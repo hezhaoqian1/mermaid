@@ -14,11 +14,13 @@
 
 - [AsyncIconLoader](interfaces/AsyncIconLoader.md)
 - [DetailedError](interfaces/DetailedError.md)
+- [DiagnosticError](interfaces/DiagnosticError.md)
 - [ExternalDiagramDefinition](interfaces/ExternalDiagramDefinition.md)
 - [LayoutData](interfaces/LayoutData.md)
 - [LayoutLoaderDefinition](interfaces/LayoutLoaderDefinition.md)
 - [Mermaid](interfaces/Mermaid.md)
 - [MermaidConfig](interfaces/MermaidConfig.md)
+- [MermaidErrorDiagnostic](interfaces/MermaidErrorDiagnostic.md)
 - [ParseOptions](interfaces/ParseOptions.md)
 - [ParseResult](interfaces/ParseResult.md)
 - [RenderOptions](interfaces/RenderOptions.md)

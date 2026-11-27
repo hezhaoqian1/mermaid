@@ -27,6 +27,8 @@ import { addDiagrams } from './diagram-api/diagram-orchestration.js';
 import { detectType } from './diagram-api/detectType.js';
 import type { DiagramCode, DiagramMetadata, DiagramStyleClassDef } from './diagram-api/types.js';
 import { Diagram } from './Diagram.js';
+import { attachErrorDiagnostic } from './errorDiagnostics.js';
+import type { DiagnosticError } from './errorDiagnostics.js';
 import { evaluate } from './diagrams/common/common.js';
 import errorRenderer from './diagrams/error/errorRenderer.js';
 import { attachFunctions } from './interactionDb.js';
@@ -169,6 +171,7 @@ async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseRe
     const diagram = await Diagram.fromText(code);
     return { diagramType: diagram.type, config };
   } catch (error) {
+    attachErrorDiagnostic(error, text);
     if (parseOptions?.suppressErrors) {
       return false;
     }
@@ -558,6 +561,7 @@ const renderDiagram = async function (
   let tempElement: Element | null = null;
   let tempElementId = '';
   let keepErrorElement = false;
+  let errorDiagramToClear: Diagram | undefined;
 
   const removeTempElements = () => {
     // -------------------------------------------------------------------------------
@@ -576,6 +580,7 @@ const renderDiagram = async function (
   };
 
   try {
+    const rawInputText = text;
     const siteConfig = configApi.getSiteConfig();
     const siteMaxTextSize = siteConfig.maxTextSize ?? MAX_TEXTLENGTH;
     const isMaxTextSizeSecure = (siteConfig.secure ?? []).includes('maxTextSize');
@@ -702,13 +707,25 @@ const renderDiagram = async function (
         ? await profiler.span('parse', () => Diagram.fromText(code, { title: processed.title }))
         : await Diagram.fromText(code, { title: processed.title });
     } catch (error) {
+      attachErrorDiagnostic(error, rawInputText, {
+        cleanedText: code?.cleaned,
+        frontmatterLineOffset: code?.frontmatterLineOffset ?? 0,
+      });
       if (config.suppressErrorRendering) {
         throw error;
       }
       diag = await Diagram.fromText('error');
+      errorDiagramToClear = diag;
       parseEncounteredException = error;
       // Let the error diagram show what actually went wrong, not just "Syntax error in text"
       diag.db.setErrorMessage?.(getErrorMessage(error));
+      const diagnostic =
+        error !== null && typeof error === 'object' && 'diagnostic' in error
+          ? (error as DiagnosticError).diagnostic
+          : undefined;
+      if (diagnostic) {
+        diag.db.setErrorDiagnostic?.(diagnostic);
+      }
     }
 
     // Get the temporary div element containing the svg
@@ -738,8 +755,34 @@ const renderDiagram = async function (
         await diag.renderer.draw(text, id, injected.version, diag);
       }
     } catch (e) {
+      attachErrorDiagnostic(e, rawInputText, {
+        cleanedText: code?.cleaned,
+        diagramType,
+        frontmatterLineOffset: code?.frontmatterLineOffset ?? 0,
+      });
       if (!config.suppressErrorRendering) {
-        errorRenderer.draw(text, id, injected.version);
+        const svgEl = root.select<SVGSVGElement>(`${enclosingDivID_selector} svg`).node();
+        if (svgEl) {
+          for (const child of [...svgEl.children]) {
+            if (child.tagName.toLowerCase() !== 'style') {
+              child.remove();
+            }
+          }
+        }
+        const errorDiag = await Diagram.fromText('error');
+        try {
+          errorDiag.db.setErrorMessage?.(getErrorMessage(e));
+          const drawDiagnostic =
+            e !== null && typeof e === 'object' && 'diagnostic' in e
+              ? (e as DiagnosticError).diagnostic
+              : undefined;
+          if (drawDiagnostic) {
+            errorDiag.db.setErrorDiagnostic?.(drawDiagnostic);
+          }
+          errorRenderer.draw(text, id, injected.version, errorDiag);
+        } finally {
+          errorDiag.db.clear?.();
+        }
         keepErrorElement = true;
       }
       throw e;
@@ -799,6 +842,7 @@ const renderDiagram = async function (
       bindFunctions: diag.db.bindFunctions,
     };
   } finally {
+    errorDiagramToClear?.db.clear?.();
     if (!keepErrorElement) {
       removeTempElements();
     }

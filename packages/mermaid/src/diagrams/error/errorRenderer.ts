@@ -1,11 +1,176 @@
 import type { Diagram } from '../../Diagram.js';
 import type { SVG, SVGGroup } from '../../diagram-api/types.js';
+import { getVisualColumnWidth } from '../../errorDiagnostics.js';
+import type { MermaidErrorDiagnostic } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
 import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
 
 const MAX_LINES = 4;
 const MAX_LINE_LENGTH = 75;
+const DIAGNOSTIC_MAX_VISUAL_WIDTH = 74;
+const DIAGNOSTIC_SNIPPET_MAX_WIDTH = 66;
+const DIAGNOSTIC_MAX_SECTION_LINES = 4;
+const DIAGNOSTIC_X = 140;
+const DIAGNOSTIC_LINE_STEP = 60;
+const MONOSPACE_FONT_FAMILY = "Consolas, 'Courier New', monospace";
+
+const isXmlControlCode = (code: number): boolean =>
+  (code >= 0x00 && code <= 0x08) ||
+  code === 0x0b ||
+  code === 0x0c ||
+  (code >= 0x0e && code <= 0x1f);
+
+const sanitizeSvgText = (text: string): string => {
+  let out = '';
+  let lastClean = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0x09) {
+      out += text.slice(lastClean, i) + ' ';
+      lastClean = i + 1;
+    } else if (isXmlControlCode(code)) {
+      out += text.slice(lastClean, i);
+      lastClean = i + 1;
+    }
+  }
+  return lastClean === 0 ? text : out + text.slice(lastClean);
+};
+
+const extractConciseErrorSummary = (message: string): string => {
+  const cleaned = sanitizeSvgText(message).trim();
+  if (!cleaned.includes('\n')) {
+    return cleaned;
+  }
+  const lines = cleaned
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const last = lines.at(-1) ?? '';
+  if (/^(?:expecting|unexpected)\b/i.test(last)) {
+    return last;
+  }
+  return lines[0] ?? cleaned;
+};
+
+/**
+ * Wraps diagnostic prose using CJK visual column widths so neither Latin nor CJK hints
+ * overflow the SVG viewBox while keeping words intact across line breaks.
+ */
+const wrapDiagnosticText = (
+  text: string,
+  maxWidth = DIAGNOSTIC_MAX_VISUAL_WIDTH,
+  maxLines = DIAGNOSTIC_MAX_SECTION_LINES
+): string[] => {
+  const normalized = sanitizeSvgText(text).replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return [];
+  }
+
+  const lines: string[] = [];
+  let current = '';
+  let currentWidth = 0;
+
+  const pushWrappedToken = (token: string) => {
+    const tokenWidth = getVisualColumnWidth(token);
+    if (tokenWidth <= maxWidth) {
+      if (current === '') {
+        current = token;
+        currentWidth = tokenWidth;
+      } else if (currentWidth + 1 + tokenWidth <= maxWidth) {
+        current = `${current} ${token}`;
+        currentWidth += 1 + tokenWidth;
+      } else {
+        lines.push(current);
+        current = token;
+        currentWidth = tokenWidth;
+      }
+      return;
+    }
+
+    // Token itself exceeds maxWidth (e.g. long CJK run or URL): wrap on code points
+    for (const ch of token) {
+      const chWidth = getVisualColumnWidth(ch);
+      if (current !== '' && currentWidth + chWidth > maxWidth) {
+        lines.push(current);
+        current = ch;
+        currentWidth = chWidth;
+      } else {
+        current += ch;
+        currentWidth += chWidth;
+      }
+    }
+  };
+
+  for (const token of normalized.split(' ')) {
+    if (token.length > 0) {
+      pushWrappedToken(token);
+    }
+  }
+  if (current) {
+    lines.push(current);
+  }
+
+  if (lines.length > maxLines) {
+    lines.length = maxLines;
+    let last = lines[maxLines - 1] ?? '';
+    while (last.length > 0 && getVisualColumnWidth(`${last}...`) > maxWidth) {
+      const chars = [...last];
+      chars.pop();
+      last = chars.join('');
+    }
+    lines[maxLines - 1] = `${last}...`;
+  }
+  return lines;
+};
+
+/**
+ * Windows a long source line around `visualColumn` so the offending token and `^` caret
+ * stay visible inside the SVG snippet box without horizontal clipping.
+ */
+const windowSourceSnippet = (
+  sourceLine: string,
+  visualColumn: number,
+  maxWidth = DIAGNOSTIC_SNIPPET_MAX_WIDTH
+): { snippet: string; caretVisualColumn: number } => {
+  const safeLine = sanitizeSvgText(sourceLine);
+  const totalWidth = getVisualColumnWidth(safeLine);
+  if (totalWidth <= maxWidth) {
+    return { snippet: safeLine, caretVisualColumn: Math.max(1, visualColumn) };
+  }
+
+  const chars = [...safeLine];
+  const prefixWidths: number[] = [0];
+  for (const ch of chars) {
+    prefixWidths.push(prefixWidths[prefixWidths.length - 1] + getVisualColumnWidth(ch));
+  }
+
+  const targetCol = Math.max(1, Math.min(visualColumn, totalWidth + 1));
+  const desiredLeftWidth = Math.max(0, targetCol - Math.floor(maxWidth / 2));
+
+  let startIdx = 0;
+  while (startIdx < chars.length && prefixWidths[startIdx] < desiredLeftWidth) {
+    startIdx++;
+  }
+  const hasLeftEllipsis = startIdx > 0;
+  const leftReserve = hasLeftEllipsis ? 3 : 0;
+
+  let endIdx = startIdx;
+  while (
+    endIdx < chars.length &&
+    leftReserve + (prefixWidths[endIdx + 1] - prefixWidths[startIdx]) <= maxWidth - 3
+  ) {
+    endIdx++;
+  }
+  const hasRightEllipsis = endIdx < chars.length;
+
+  const snippet =
+    (hasLeftEllipsis ? '...' : '') +
+    chars.slice(startIdx, endIdx).join('') +
+    (hasRightEllipsis ? '...' : '');
+  const caretVisualColumn = Math.max(1, targetCol - prefixWidths[startIdx] + leftReserve);
+  return { snippet, caretVisualColumn };
+};
 
 /**
  * Wraps an error message into a few centered lines for the error diagram.
@@ -20,15 +185,30 @@ const MAX_LINE_LENGTH = 75;
 export const wrapErrorMessage = (message: string): string[] => {
   const words: string[] = [];
   for (const token of message.split(/\s+/)) {
-    // Handle the token as code points, not UTF-16 code units, so surrogate
-    // pairs (emoji etc.) are never cut in half by the hard wrap below.
-    let rest = [...token];
-    while (rest.length > MAX_LINE_LENGTH) {
-      words.push(rest.slice(0, MAX_LINE_LENGTH).join(''));
-      rest = rest.slice(MAX_LINE_LENGTH);
+    if (!token) {
+      continue;
     }
-    if (rest.length > 0) {
-      words.push(rest.join(''));
+    // Handle the token as code points using visual column width, so surrogate
+    // pairs (emoji = width 1) are never split and CJK wide chars (width 2) wrap cleanly.
+    if (getVisualColumnWidth(token) <= MAX_LINE_LENGTH) {
+      words.push(token);
+      continue;
+    }
+    let chunk = '';
+    let chunkWidth = 0;
+    for (const ch of token) {
+      const chWidth = getVisualColumnWidth(ch);
+      if (chunk !== '' && chunkWidth + chWidth > MAX_LINE_LENGTH) {
+        words.push(chunk);
+        chunk = ch;
+        chunkWidth = chWidth;
+      } else {
+        chunk += ch;
+        chunkWidth += chWidth;
+      }
+    }
+    if (chunk) {
+      words.push(chunk);
     }
   }
 
@@ -36,7 +216,7 @@ export const wrapErrorMessage = (message: string): string[] => {
   let current = '';
   for (const word of words) {
     const candidate = current ? `${current} ${word}` : word;
-    if ([...candidate].length > MAX_LINE_LENGTH) {
+    if (current !== '' && getVisualColumnWidth(candidate) > MAX_LINE_LENGTH) {
       lines.push(current);
       current = word;
     } else {
@@ -50,33 +230,132 @@ export const wrapErrorMessage = (message: string): string[] => {
   if (lines.length > MAX_LINES) {
     lines.length = MAX_LINES;
     const lastLine = lines[MAX_LINES - 1] ?? '';
-    lines[MAX_LINES - 1] = `${[...lastLine].slice(0, MAX_LINE_LENGTH - 3).join('')}...`;
+    const maxTruncatedWidth = MAX_LINE_LENGTH - 3;
+    let truncated = '';
+    let width = 0;
+    for (const ch of lastLine) {
+      const chWidth = getVisualColumnWidth(ch);
+      if (width + chWidth > maxTruncatedWidth) {
+        break;
+      }
+      truncated += ch;
+      width += chWidth;
+    }
+    lines[MAX_LINES - 1] = `${truncated}...`;
   }
   return lines;
+};
+
+const drawDiagnosticDetails = (
+  g: SVGGroup,
+  diagnostic: MermaidErrorDiagnostic,
+  fallbackMessage: string
+): number => {
+  const summarySource = extractConciseErrorSummary(diagnostic.message || fallbackMessage);
+  const summaryPrefix = `Line ${diagnostic.line}, Col ${diagnostic.column}`;
+  const summaryText = summarySource ? `${summaryPrefix}: ${summarySource}` : summaryPrefix;
+  const summaryLines = wrapDiagnosticText(summaryText);
+
+  let curY = 580;
+  for (const line of summaryLines) {
+    g.append('text')
+      .attr('class', 'error-text')
+      .attr('x', DIAGNOSTIC_X)
+      .attr('y', curY)
+      .attr('font-size', '44px')
+      .attr('font-weight', '600')
+      .style('text-anchor', 'start')
+      .text(line);
+    curY += DIAGNOSTIC_LINE_STEP;
+  }
+
+  if (diagnostic.sourceLine.length > 0) {
+    curY += 20;
+    const { snippet, caretVisualColumn } = windowSourceSnippet(
+      diagnostic.sourceLine,
+      diagnostic.visualColumn
+    );
+    const lineNumText = String(diagnostic.line).padStart(3, ' ');
+    const linePrefix = `${lineNumText} | `;
+    const gutterPrefix = `${' '.repeat(lineNumText.length)} | `;
+    const pointerPad = ' '.repeat(Math.max(0, caretVisualColumn - 1));
+
+    g.append('rect')
+      .attr('x', DIAGNOSTIC_X - 30)
+      .attr('y', curY - 46)
+      .attr('width', 2192)
+      .attr('height', 142)
+      .attr('rx', 14)
+      .attr('fill', '#f8fafc')
+      .attr('stroke', '#cbd5e1')
+      .attr('stroke-width', 3);
+
+    g.append('text')
+      .attr('class', 'error-text')
+      .attr('x', DIAGNOSTIC_X)
+      .attr('y', curY + 8)
+      .attr('font-size', '44px')
+      .attr('font-family', MONOSPACE_FONT_FAMILY)
+      .attr('xml:space', 'preserve')
+      .style('text-anchor', 'start')
+      .style('white-space', 'pre')
+      .text(`${linePrefix}${snippet}`);
+
+    g.append('text')
+      .attr('class', 'error-text')
+      .attr('x', DIAGNOSTIC_X)
+      .attr('y', curY + 66)
+      .attr('font-size', '44px')
+      .attr('font-family', MONOSPACE_FONT_FAMILY)
+      .attr('font-weight', '700')
+      .attr('xml:space', 'preserve')
+      .style('text-anchor', 'start')
+      .style('white-space', 'pre')
+      .style('fill', '#b91c1c')
+      .text(`${gutterPrefix}${pointerPad}^`);
+
+    curY += 156;
+  }
+
+  if (diagnostic.hint) {
+    const hintLines = wrapDiagnosticText(`Hint: ${diagnostic.hint}`);
+    for (const line of hintLines) {
+      g.append('text')
+        .attr('class', 'error-text')
+        .attr('x', DIAGNOSTIC_X)
+        .attr('y', curY)
+        .attr('font-size', '42px')
+        .style('text-anchor', 'start')
+        .style('fill', '#1d4ed8')
+        .text(line);
+      curY += 58;
+    }
+  }
+
+  return Math.max(560, curY + 48);
 };
 
 /**
  * Draws an info picture in the tag with id: id based on the graph definition in text.
  *
- * When the diagram carries an error message (set on the error db by
- * `mermaidAPI.render` when parsing failed), it is drawn below the headline so
- * that hosts which only show the SVG also see the actual cause of the failure.
+ * When the diagram carries a structured diagnostic (or fallback error message) set on
+ * the error db by `mermaidAPI.render`, it is drawn below the headline so that hosts
+ * which only show the SVG also see the exact location, source line, caret, and hint.
  *
  * @param _text - Mermaid graph definition.
  * @param id - The text for the error
  * @param version - The version
- * @param diag - The error diagram, used to read the error message
+ * @param diag - The error diagram, used to read the error message/diagnostic
  */
 export const draw = (_text: string, id: string, version: string, diag?: Diagram) => {
   log.debug('rendering svg for syntax error\n');
   const svg: SVG = selectSvgElement(id);
   const g: SVGGroup = svg.append('g');
 
-  const messageLines = wrapErrorMessage(diag?.db.getErrorMessage?.() ?? '');
-  const height = messageLines.length > 0 ? 500 + messageLines.length * 56 : 512;
-
-  svg.attr('viewBox', `0 0 2412 ${height}`);
-  configureSvgSize(svg, 100, height, true);
+  const diagnostic = diag?.db.getErrorDiagnostic?.();
+  const rawMessage = diag?.db.getErrorMessage?.() ?? '';
+  const messageLines = diagnostic ? [] : wrapErrorMessage(rawMessage);
+  let height = messageLines.length > 0 ? 500 + messageLines.length * 56 : 512;
 
   g.append('path')
     .attr('class', 'error-icon')
@@ -134,6 +413,16 @@ export const draw = (_text: string, id: string, version: string, diag?: Diagram)
     .attr('font-size', '100px')
     .style('text-anchor', 'middle')
     .text(`mermaid version ${version}`);
+
+  if (diagnostic) {
+    height = drawDiagnosticDetails(g, diagnostic, rawMessage);
+    svg.attr('viewBox', `0 0 2412 ${height}`);
+    configureSvgSize(svg, 100, Math.max(height, 920), true);
+    return;
+  }
+
+  svg.attr('viewBox', `0 0 2412 ${height}`);
+  configureSvgSize(svg, 100, height, true);
 
   messageLines.forEach((line, index) => {
     g.append('text')

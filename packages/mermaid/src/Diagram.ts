@@ -2,6 +2,7 @@ import * as configApi from './config.js';
 import { getDiagram, registerDiagram } from './diagram-api/diagramAPI.js';
 import { detectType, getDiagramLoader } from './diagram-api/detectType.js';
 import { UnknownDiagramError } from './errors.js';
+import { attachErrorDiagnostic } from './errorDiagnostics.js';
 import defaultConfig from './defaultConfig.js';
 import { log } from './logger.js';
 import { encodeEntities } from './utils.js';
@@ -29,66 +30,76 @@ export class Diagram {
         ? { raw: codeObjectOrText, cleaned: codeObjectOrText }
         : codeObjectOrText;
     const config = configApi.getConfig();
-    const type = detectType(code.cleaned, config);
-    try {
-      getDiagram(type);
-    } catch {
-      const loader = getDiagramLoader(type);
-      if (!loader) {
-        throw new UnknownDiagramError(`Diagram ${type} not found.`);
-      }
-      // Diagram not available, loading it.
-      // new diagram will try getDiagram again and if fails then it is a valid throw
-      const { id, diagram } = await loader();
-      registerDiagram(id, diagram);
-    }
-    const { db, parser, renderer, init } = getDiagram(type);
-    if (parser.parser) {
-      // The parser.parser.yy is only present in JISON parsers. So, we'll only set if required.
-      parser.parser.yy = db;
-    }
-    db.clear?.();
-    init?.(config);
-    // This block was added for legacy compatibility. Use frontmatter instead of adding more special cases.
-    if (metadata.title) {
-      db.setDiagramTitle?.(metadata.title);
-    }
-    // Diagrams that report source positions set `preserveCommentsWhenParsing`
-    // so that parser positions stay meaningful in original-source space. Every
-    // other diagram parses the comment-stripped text, as before.
-    //
-    // `cleaned` is `withComments` with the comment lines removed, so the two
-    // can differ without bound — a diagram padded with `%%` comments has a tiny
-    // `cleaned` and an arbitrarily large `withComments`. Whichever string we
-    // pick is the one the lexer walks, so the cap is enforced here, on the
-    // string actually being handed over, rather than on `cleaned` alone. This
-    // covers `parse()` as well as `render()`; only the latter has its own
-    // truncation path.
+    let type: string | undefined;
     let source = code.cleaned;
-    if (db.preserveCommentsWhenParsing && code.withComments) {
-      const maxTextSize = config.maxTextSize ?? defaultConfig.maxTextSize;
-      if (code.withComments.length > maxTextSize) {
-        log.warn(
-          `Comment-preserving source exceeds maxTextSize (${code.withComments.length} > ${maxTextSize}); parsing the comment-stripped text instead. Reported source positions will not account for comment lines.`
-        );
-      } else {
-        source = code.withComments;
+    try {
+      type = detectType(code.cleaned, config);
+      try {
+        getDiagram(type);
+      } catch {
+        const loader = getDiagramLoader(type);
+        if (!loader) {
+          throw new UnknownDiagramError(`Diagram ${type} not found.`);
+        }
+        // Diagram not available, loading it.
+        // new diagram will try getDiagram again and if fails then it is a valid throw
+        const { id, diagram } = await loader();
+        registerDiagram(id, diagram);
       }
+      const { db, parser, renderer, init } = getDiagram(type);
+      if (parser.parser) {
+        // The parser.parser.yy is only present in JISON parsers. So, we'll only set if required.
+        parser.parser.yy = db;
+      }
+      db.clear?.();
+      init?.(config);
+      // This block was added for legacy compatibility. Use frontmatter instead of adding more special cases.
+      if (metadata.title) {
+        db.setDiagramTitle?.(metadata.title);
+      }
+      // Diagrams that report source positions set `preserveCommentsWhenParsing`
+      // so that parser positions stay meaningful in original-source space. Every
+      // other diagram parses the comment-stripped text, as before.
+      //
+      // `cleaned` is `withComments` with the comment lines removed, so the two
+      // can differ without bound — a diagram padded with `%%` comments has a tiny
+      // `cleaned` and an arbitrarily large `withComments`. Whichever string we
+      // pick is the one the lexer walks, so the cap is enforced here, on the
+      // string actually being handed over, rather than on `cleaned` alone. This
+      // covers `parse()` as well as `render()`; only the latter has its own
+      // truncation path.
+      if (db.preserveCommentsWhenParsing && code.withComments) {
+        const maxTextSize = config.maxTextSize ?? defaultConfig.maxTextSize;
+        if (code.withComments.length > maxTextSize) {
+          log.warn(
+            `Comment-preserving source exceeds maxTextSize (${code.withComments.length} > ${maxTextSize}); parsing the comment-stripped text instead. Reported source positions will not account for comment lines.`
+          );
+        } else {
+          source = code.withComments;
+        }
+      }
+      const textToParse = encodeEntities(source) + '\n';
+      // Pass frontmatter line offset so positions can be adjusted to match the
+      // original source (which includes frontmatter) shown in the editor.
+      if (code.frontmatterLineOffset) {
+        db.setFrontmatterLineOffset?.(code.frontmatterLineOffset);
+      }
+      await parser.parse(textToParse);
+      // Validate configured placements for every diagram type without loading the layout renderer.
+      // Diagram DBs validate their own inline placement metadata through the hook below.
+      if (config.layout === 'grid') {
+        validateGridPlacementCoordinates(config.grid?.placements, []);
+      }
+      db.validate?.();
+      return new Diagram(type, textToParse, db, parser, renderer);
+    } catch (error) {
+      attachErrorDiagnostic(error, code.raw, {
+        cleanedText: source,
+        diagramType: type,
+        frontmatterLineOffset: code.frontmatterLineOffset ?? 0,
+      });
+      throw error;
     }
-    const textToParse = encodeEntities(source) + '\n';
-    // Pass frontmatter line offset so positions can be adjusted to match the
-    // original source (which includes frontmatter) shown in the editor.
-    if (code.frontmatterLineOffset) {
-      db.setFrontmatterLineOffset?.(code.frontmatterLineOffset);
-    }
-    await parser.parse(textToParse);
-    // Validate configured placements for every diagram type without loading the layout renderer.
-    // Diagram DBs validate their own inline placement metadata through the hook below.
-    if (config.layout === 'grid') {
-      validateGridPlacementCoordinates(config.grid?.placements, []);
-    }
-    db.validate?.();
-    return new Diagram(type, textToParse, db, parser, renderer);
   }
 
   private constructor(

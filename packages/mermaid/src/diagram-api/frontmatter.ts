@@ -1,4 +1,5 @@
 import type { GanttDiagramConfig, MermaidConfig } from '../config.type.js';
+import { attachFrontmatterYamlDiagnostic } from '../errorDiagnostics.js';
 import { matchFrontMatter } from './regexes.js';
 // The "* as yaml" part is necessary for tree-shaking
 import * as yaml from 'js-yaml';
@@ -39,12 +40,37 @@ export function extractFrontMatter(text: string): FrontMatterResult {
         .join('\n')
     : match.body;
 
-  let parsed: FrontMatterMetadata =
-    yaml.load(yamlBody, {
-      // To support config, we need JSON schema.
-      // https://www.yaml.org/spec/1.2/spec.html#id2803231
-      schema: yaml.JSON_SCHEMA,
-    }) ?? {};
+  let parsed: FrontMatterMetadata;
+  try {
+    parsed =
+      yaml.load(yamlBody, {
+        // To support config, we need JSON schema.
+        // https://www.yaml.org/spec/1.2/spec.html#id2803231
+        schema: yaml.JSON_SCHEMA,
+      }) ?? {};
+  } catch (error) {
+    const firstNewline = text.indexOf('\n');
+    const bodyStartIdx = firstNewline !== -1 ? text.indexOf(match.body, firstNewline + 1) : 0;
+    const bodyStartLine =
+      bodyStartIdx > 0 ? (text.slice(0, bodyStartIdx).match(/\n/g) ?? []).length + 1 : 2;
+    const mark =
+      error !== null && typeof error === 'object' && 'mark' in error
+        ? (error as { mark?: { line?: unknown; column?: unknown } }).mark
+        : undefined;
+    const markLine =
+      typeof mark?.line === 'number' && Number.isFinite(mark.line) ? Math.max(0, mark.line) : 0;
+    const markCol =
+      typeof mark?.column === 'number' && Number.isFinite(mark.column)
+        ? Math.max(0, mark.column)
+        : 0;
+    attachFrontmatterYamlDiagnostic(
+      error,
+      text,
+      bodyStartLine + markLine,
+      indent.length + markCol + 1
+    );
+    throw error;
+  }
 
   // To handle runtime data type changes
   parsed = typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};

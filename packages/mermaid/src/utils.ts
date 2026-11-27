@@ -829,13 +829,24 @@ export interface DetailedError {
 /** @param error - The error to check */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function isDetailedError(error: any): error is DetailedError {
-  return 'str' in error;
+  return error !== null && typeof error === 'object' && 'str' in error;
 }
 
 /** @param error - The error to convert to an error message */
 export function getErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
+  }
+  if (isDetailedError(error)) {
+    return error.str;
+  }
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    'message' in error &&
+    typeof (error as { message?: unknown }).message === 'string'
+  ) {
+    return (error as { message: string }).message;
   }
   return String(error);
 }

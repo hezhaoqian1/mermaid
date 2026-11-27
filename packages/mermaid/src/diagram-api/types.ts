@@ -3,6 +3,7 @@ import type * as d3 from 'd3';
 import type { SetOptional, SetRequired } from 'type-fest';
 import type { Diagram } from '../Diagram.js';
 import type { BaseDiagramConfig, MermaidConfig } from '../config.type.js';
+import type { MermaidErrorDiagnostic } from '../errorDiagnostics.js';
 import type { DiagramOrientation } from '../diagrams/git/gitGraphTypes.js';
 
 export interface DiagramMetadata {
@@ -60,6 +61,8 @@ export interface DiagramDB {
   bindFunctions?: (element: Element) => void;
   setErrorMessage?: (message: string) => void;
   getErrorMessage?: () => string | undefined;
+  setErrorDiagnostic?: (diagnostic: MermaidErrorDiagnostic) => void;
+  getErrorDiagnostic?: () => MermaidErrorDiagnostic | undefined;
   validate?: () => void;
 
   /**

@@ -11,7 +11,7 @@ import { addDiagrams } from './diagram-api/diagram-orchestration.js';
 import { loadRegisteredDiagrams } from './diagram-api/loadDiagram.js';
 import type { ExternalDiagramDefinition, SVG, SVGGroup } from './diagram-api/types.js';
 import type { ParseErrorFunction } from './Diagram.js';
-import type { UnknownDiagramError } from './errors.js';
+import type { DiagnosticError, MermaidErrorDiagnostic, UnknownDiagramError } from './errors.js';
 import type { InternalHelpers } from './internals.js';
 import { log } from './logger.js';
 import { mermaidAPI } from './mermaidAPI.js';
@@ -25,12 +25,14 @@ import utils, { isDetailedError } from './utils.js';
 export type {
   AsyncIconLoader,
   DetailedError,
+  DiagnosticError,
   ExternalDiagramDefinition,
   IconLoader,
   InternalHelpers,
   LayoutData,
   LayoutLoaderDefinition,
   MermaidConfig,
+  MermaidErrorDiagnostic,
   ParseErrorFunction,
   ParseOptions,
   ParseResult,
