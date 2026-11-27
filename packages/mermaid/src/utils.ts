@@ -59,8 +59,47 @@ const d3CurveTypes = {
   curveStepBefore: curveStepBefore,
 } as const;
 
-const directiveWithoutOpen =
-  /\s*(?:(\w+)(?=:):|(\w+))\s*(?:(\w+)|((?:(?!}%{2}).|\r?\n)*))?\s*(?:}%{2})?/gi;
+const isLineTerminatorCode = (code: number): boolean =>
+  code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+
+/**
+ * Removes lines matching `%%}%%.*\n` in strictly O(N) linear time, matching the
+ * semantics of the previous `commentWithoutDirectives` RegExp without catastrophic
+ * lookahead backtracking.
+ */
+const stripClosingDirectiveComments = (text: string): string => {
+  if (!text.includes('%%}%%')) {
+    return text;
+  }
+  let out = '';
+  let consumed = 0;
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const marker = text.indexOf('%%}%%', searchFrom);
+    if (marker === -1) {
+      break;
+    }
+    let end = marker + 5;
+    while (end < text.length && !isLineTerminatorCode(text.charCodeAt(end))) {
+      end++;
+    }
+    if (end >= text.length) {
+      // No line terminator left in the string, so no later `%%}%%` can match either.
+      break;
+    }
+    if (text.charCodeAt(end) === 0x0a) {
+      out += text.slice(consumed, marker);
+      consumed = end + 1;
+      searchFrom = consumed;
+    } else {
+      // Hit \r, \u2028, or \u2029 before \n; skip past it so we never rescan.
+      searchFrom = end + 1;
+    }
+  }
+
+  return consumed === 0 ? text : out + text.slice(consumed);
+};
 /**
  * Detects the init config object from the text
  *
@@ -160,12 +199,9 @@ export const detectDirective = function (
   text: string,
   type: string | RegExp | null = null
 ): Directive | Directive[] {
+  directiveRegex.lastIndex = 0;
   try {
-    const commentWithoutDirectives = new RegExp(
-      `[%]{2}(?![{]${directiveWithoutOpen.source})(?=[}][%]{2}).*\n`,
-      'ig'
-    );
-    text = text.trim().replace(commentWithoutDirectives, '').replace(/'/gm, '"');
+    text = stripClosingDirectiveComments(text.trim()).replace(/'/gm, '"');
     log.debug(
       `Detecting diagram directive${type !== null ? ' type:' + type : ''} based on the text:${text}`
     );
@@ -194,6 +230,8 @@ export const detectDirective = function (
       } - Unable to parse directive type: '${type}' based on the text: '${text}'`
     );
     return { type: undefined, args: null };
+  } finally {
+    directiveRegex.lastIndex = 0;
   }
 };
 
@@ -888,19 +926,86 @@ export default {
   InitIDGenerator,
 };
 
+const WHITESPACE_CHAR_RE = /\s/;
+
+const isWhitespaceCode = (code: number): boolean => {
+  if (code <= 0x20) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  if (code < 0x80) {
+    return false;
+  }
+  return WHITESPACE_CHAR_RE.test(String.fromCodePoint(code));
+};
+
+/**
+ * Strips the last `;` on each line matching `/<keyword>.*:\S*#.*;/g` in strictly O(N) time.
+ *
+ * Jumps directly between occurrences of `keyword` via `indexOf`, then performs a single
+ * forward pass to the end of that line tracking `:\S*#` and the final `;` after it. Because
+ * `.` and `\S` never cross line terminators (`\n`, `\r`, `\u2028`, `\u2029`) and the trailing
+ * `.*` is greedy, each line can match at most once (up to its last `;`), making this
+ * byte-for-byte identical to the RegExp replacement without O(N³) backtracking or O(N²)
+ * `lastIndexOf` scans.
+ */
+const stripTrailingStyleSemicolon = (text: string, keyword: string): string => {
+  let kwIdx = text.indexOf(keyword);
+  if (kwIdx === -1) {
+    return text;
+  }
+  const keywordLength = keyword.length;
+  if (!text.includes(';', kwIdx + keywordLength)) {
+    return text;
+  }
+
+  let out = '';
+  let copiedUntil = 0;
+  const len = text.length;
+
+  while (kwIdx !== -1) {
+    let i = kwIdx + keywordLength;
+    let inColonToken = false;
+    let hasColonHash = false;
+    let lastSemi = -1;
+
+    for (; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (isLineTerminatorCode(code)) {
+        break;
+      }
+      if (hasColonHash) {
+        if (code === 0x3b) {
+          lastSemi = i;
+        }
+      } else if (code === 0x3a) {
+        inColonToken = true;
+      } else if (code === 0x23) {
+        if (inColonToken) {
+          hasColonHash = true;
+        }
+      } else if (inColonToken && isWhitespaceCode(code)) {
+        inColonToken = false;
+      }
+    }
+
+    if (hasColonHash && lastSemi !== -1) {
+      out += text.slice(copiedUntil, lastSemi);
+      copiedUntil = lastSemi + 1;
+    }
+
+    kwIdx = i < len ? text.indexOf(keyword, i + 1) : -1;
+  }
+
+  return copiedUntil === 0 ? text : out + text.slice(copiedUntil);
+};
+
 /**
  * @param  text - text to be encoded
  * @returns
  */
 export const encodeEntities = function (text: string): string {
-  let txt = text;
-
-  txt = txt.replace(/style.*:\S*#.*;/g, function (s): string {
-    return s.substring(0, s.length - 1);
-  });
-  txt = txt.replace(/classDef.*:\S*#.*;/g, function (s): string {
-    return s.substring(0, s.length - 1);
-  });
+  let txt = stripTrailingStyleSemicolon(text, 'style');
+  txt = stripTrailingStyleSemicolon(txt, 'classDef');
 
   txt = txt.replace(/#\w+;/g, function (s) {
     const innerTxt = s.substring(1, s.length - 1);
