@@ -451,7 +451,7 @@ fall back to legacy rendering for KaTeX.
 
 ### logLevel?
 
-> `optional` **logLevel**: `0` | `2` | `1` | `"trace"` | `"debug"` | `"info"` | `"warn"` | `"error"` | `"fatal"` | `3` | `4` | `5`
+> `optional` **logLevel**: `0` | `1` | `2` | `"trace"` | `"debug"` | `"info"` | `"warn"` | `"error"` | `"fatal"` | `3` | `4` | `5`
 
 Defined in: [packages/mermaid/src/config.type.ts:309](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/config.type.ts#L309)
 

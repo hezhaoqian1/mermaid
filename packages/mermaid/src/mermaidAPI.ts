@@ -48,6 +48,7 @@ import { toBase64 } from './utils/base64.js';
 import { sanitizeCss, sanitizeFontFamily } from './utils/sanitizeDirective.js';
 
 const MAX_TEXTLENGTH = 50_000;
+const RAW_COMMENT_OVERHEAD_MULTIPLIER = 10;
 const MAX_TEXTLENGTH_EXCEEDED_MSG =
   'graph TB;a[Maximum text size in diagram exceeded];style a fill:#faa';
 
@@ -70,6 +71,57 @@ const IFRAME_NOT_SUPPORTED_MSG = 'The "iframe" tag is not supported by your brow
 // DOMPurify settings for svgCode
 const DOMPURIFY_TAGS = ['foreignobject'];
 const DOMPURIFY_ATTR = ['dominant-baseline'];
+
+const isLineTerminatorCode = (code: number): boolean =>
+  code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+
+/**
+ * Checks whether raw diagram text exceeds `maxTextSize` before running full
+ * preprocessing (YAML frontmatter, directives, HTML quote normalization).
+ *
+ * Comment-padded diagrams whose non-comment content fits within `maxTextSize`
+ * remain allowed up to a hard raw ceiling (`maxTextSize * 10`), preserving
+ * compatibility with comment-heavy diagrams while bounding preprocessing work.
+ */
+function exceedsRawMaxTextSize(text: string, maxTextSize: number): boolean {
+  if (text.length <= maxTextSize) {
+    return false;
+  }
+  if (text.length > maxTextSize * RAW_COMMENT_OVERHEAD_MULTIPLIER) {
+    return true;
+  }
+  let nonCommentLength = 0;
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const lineStart = i;
+    let lineContentEnd = i;
+    while (lineContentEnd < len && !isLineTerminatorCode(text.charCodeAt(lineContentEnd))) {
+      lineContentEnd++;
+    }
+    let lineEnd = len;
+    if (lineContentEnd < len) {
+      lineEnd =
+        text.charCodeAt(lineContentEnd) === 0x0d && text.charCodeAt(lineContentEnd + 1) === 0x0a
+          ? lineContentEnd + 2
+          : lineContentEnd + 1;
+    }
+    let j = lineStart;
+    while (j < lineContentEnd && (text[j] === ' ' || text[j] === '\t')) {
+      j++;
+    }
+    const isCommentLine =
+      j + 2 < lineContentEnd && text[j] === '%' && text[j + 1] === '%' && text[j + 2] !== '{';
+    if (!isCommentLine) {
+      nonCommentLength += lineEnd - lineStart;
+      if (nonCommentLength > maxTextSize) {
+        return true;
+      }
+    }
+    i = lineEnd;
+  }
+  return false;
+}
 
 function processAndSetConfigs(text: string) {
   const processed = preprocessDiagram(text);
@@ -102,7 +154,16 @@ async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseRe
 async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseResult | false> {
   addDiagrams();
   try {
+    const siteConfig = configApi.getSiteConfig();
+    const siteMaxTextSize = siteConfig.maxTextSize ?? MAX_TEXTLENGTH;
+    const isMaxTextSizeSecure = (siteConfig.secure ?? []).includes('maxTextSize');
+    if (isMaxTextSizeSecure && exceedsRawMaxTextSize(text, siteMaxTextSize)) {
+      throw new Error('Maximum text size in diagram exceeded');
+    }
     const { code, config } = processAndSetConfigs(text);
+    if (code.cleaned.length > (configApi.getConfig().maxTextSize ?? MAX_TEXTLENGTH)) {
+      throw new Error('Maximum text size in diagram exceeded');
+    }
     // Pass the whole DiagramCode object so diagrams that report source
     // positions see the same text (and frontmatter offset) that render() uses.
     const diagram = await Diagram.fromText(code);
@@ -494,219 +555,257 @@ const renderDiagram = async function (
     profiler.start('render');
   }
 
-  let processed: ReturnType<typeof processAndSetConfigs> | undefined;
-  let preprocessingError: unknown;
-  try {
-    processed = processAndSetConfigs(text);
-  } catch (error) {
-    // Defer the error until the SVG exists, using only the site's configuration.
-    preprocessingError = error;
-    configApi.reset();
-  }
-  // Keep the DiagramCode object, not just the cleaned string: diagrams that
-  // report source positions need `withComments` and `frontmatterLineOffset`,
-  // and dropping them here silently disabled that on the render path while
-  // `parse()` still had them.
-  let code: DiagramCode | undefined = processed?.code;
-  text = code?.cleaned ?? text;
-
-  const config = configApi.getConfig();
-  log.debug(config);
-
-  // Check the maximum allowed text size. `Diagram.fromText` separately caps the
-  // comment-preserving variant, which only diagrams that report source
-  // positions ever parse.
-  if (text.length > (config?.maxTextSize ?? MAX_TEXTLENGTH)) {
-    text = MAX_TEXTLENGTH_EXCEEDED_MSG;
-    code = { raw: text, cleaned: text };
-  }
-
-  const idSelector = `#${escapeCssIdentifier(id)}` as const;
-  const iFrameID = 'i' + id;
-  const iFrameID_selector = `#${escapeCssIdentifier(iFrameID)}`;
-  const enclosingDivID = 'd' + id;
-  const enclosingDivID_selector = `#${escapeCssIdentifier(enclosingDivID)}`;
+  let tempElement: Element | null = null;
+  let tempElementId = '';
+  let keepErrorElement = false;
 
   const removeTempElements = () => {
     // -------------------------------------------------------------------------------
     // Remove the temporary HTML element if appropriate
-    const tmpElementSelector = isSandboxed ? iFrameID_selector : enclosingDivID_selector;
-    const node = select(tmpElementSelector).node();
-    if (node && 'remove' in node) {
-      node.remove();
+    if (tempElement && 'remove' in tempElement) {
+      tempElement.remove();
+      tempElement = null;
+      return;
+    }
+    if (tempElementId) {
+      const node = document.getElementById(tempElementId);
+      if (node && 'remove' in node) {
+        node.remove();
+      }
     }
   };
 
-  let root: D3HtmlSelection<HTMLElement> | D3HtmlSelection<Element> = select(document.body);
-
-  const isSandboxed = config.securityLevel === SECURITY_LVL_SANDBOX;
-  const isLooseSecurityLevel = config.securityLevel === SECURITY_LVL_LOOSE;
-
-  const safeFontFamily = sanitizeFontFamily(config.fontFamily);
-
-  // -------------------------------------------------------------------------------
-  // Define the root d3 node
-  // In regular execution the svgContainingElement will be the element with a mermaid class
-
-  if (svgContainingElement !== undefined) {
-    if (svgContainingElement) {
-      svgContainingElement.innerHTML = '';
-    }
-
-    if (isSandboxed) {
-      // If we are in sandboxed mode, we do everything mermaid related in a (sandboxed )iFrame
-      const iframe = sandboxedIframe(select(svgContainingElement), iFrameID);
-      root = select(iframe.nodes()[0].contentDocument!.body);
-      root.node()!.style.margin = '0';
-    } else {
-      root = select(svgContainingElement);
-    }
-    appendDivSvgG(
-      root,
-      id,
-      enclosingDivID,
-      safeFontFamily ? `font-family: ${safeFontFamily}` : undefined,
-      XMLNS_XLINK_STD
-    );
-  } else {
-    // No svgContainingElement was provided
-
-    // If there is an existing element with the id, we remove it. This likely a previously rendered diagram
-    removeExistingElements(document, id, enclosingDivID, iFrameID);
-
-    // Add the temporary div used for rendering with the enclosingDivID.
-    // This temporary div will contain a svg with the id == id
-
-    if (isSandboxed) {
-      // If we are in sandboxed mode, we do everything mermaid related in a (sandboxed) iFrame
-      const iframe = sandboxedIframe(select(document.body), iFrameID);
-      root = select(iframe.nodes()[0].contentDocument!.body);
-      root.node()!.style.margin = '0';
-    } else {
-      root = select('body');
-    }
-
-    appendDivSvgG(root, id, enclosingDivID);
-  }
-
-  // -------------------------------------------------------------------------------
-  // Create the diagram
-
-  // Important that we do not create the diagram until after the directives have been included
-  let diag: Diagram;
-  let parseEncounteredException;
-
   try {
-    if (!processed || !code) {
-      throw preprocessingError;
-    }
-    diag = injected.profiling
-      ? await profiler.span('parse', () => Diagram.fromText(code, { title: processed.title }))
-      : await Diagram.fromText(code, { title: processed.title });
-  } catch (error) {
-    if (config.suppressErrorRendering) {
-      removeTempElements();
-      throw error;
-    }
-    diag = await Diagram.fromText('error');
-    parseEncounteredException = error;
-    // Let the error diagram show what actually went wrong, not just "Syntax error in text"
-    diag.db.setErrorMessage?.(getErrorMessage(error));
-  }
+    const siteConfig = configApi.getSiteConfig();
+    const siteMaxTextSize = siteConfig.maxTextSize ?? MAX_TEXTLENGTH;
+    const isMaxTextSizeSecure = (siteConfig.secure ?? []).includes('maxTextSize');
 
-  // Get the temporary div element containing the svg
-  const element = root.select<HTMLDivElement>(enclosingDivID_selector).node()!;
-  const diagramType = diag.type;
-
-  // -------------------------------------------------------------------------------
-  // Create and insert the styles (user styles, theme styles, config styles)
-
-  // Insert an element into svg. This is where we put the styles
-  const svg = element.firstChild!;
-  const firstChild = svg.firstChild;
-  const diagramClassDefs = diag.renderer.getClasses?.(text, diag);
-
-  const rules = createUserStyles(config, diagramType, diagramClassDefs, idSelector);
-
-  const style1 = document.createElement('style');
-  style1.innerHTML = rules;
-  svg.insertBefore(style1, firstChild);
-
-  // -------------------------------------------------------------------------------
-  // Draw the diagram with the renderer
-  try {
-    if (injected.profiling) {
-      await profiler.span('draw', () => diag.renderer.draw(text, id, injected.version, diag));
+    let processed: ReturnType<typeof processAndSetConfigs> | undefined;
+    let preprocessingError: unknown;
+    let exceededMaxTextSize = false;
+    if (isMaxTextSizeSecure && exceedsRawMaxTextSize(text, siteMaxTextSize)) {
+      configApi.reset();
+      exceededMaxTextSize = true;
     } else {
-      await diag.renderer.draw(text, id, injected.version, diag);
+      try {
+        processed = processAndSetConfigs(text);
+      } catch (error) {
+        // Defer the error until the SVG exists, using only the site's configuration.
+        preprocessingError = error;
+        configApi.reset();
+      }
     }
-  } catch (e) {
-    if (config.suppressErrorRendering) {
-      removeTempElements();
-    } else {
-      errorRenderer.draw(text, id, injected.version);
-    }
-    throw e;
-  }
+    // Keep the DiagramCode object, not just the cleaned string: diagrams that
+    // report source positions need `withComments` and `frontmatterLineOffset`,
+    // and dropping them here silently disabled that on the render path while
+    // `parse()` still had them.
+    let code: DiagramCode | undefined = processed?.code;
+    text = code?.cleaned ?? text;
 
-  // This is the d3 node for the svg element
-  const svgNode = root.select<SVGSVGElement>(`${enclosingDivID_selector} svg`);
-  const a11yTitle: string | undefined = diag.db.getAccTitle?.();
-  const a11yDescr: string | undefined = diag.db.getAccDescription?.();
-  addA11yInfo(diagramType, svgNode, a11yTitle, a11yDescr);
-  // "paint after layout" tail: SVG serialization + sanitization, which can
-  // dominate for very large diagrams. Wrapped in a closure so it can run inside a
-  // profiler span — whose try/finally also guarantees the span can never leak —
-  // while staying zero-cost in production, where the `injected.profiling` branch
-  // (and every profiler reference) folds away to a plain `serializeSvg()` call.
-  const serializeSvg = (): string => {
+    const config = configApi.getConfig();
+    log.debug(config);
+
+    // Check the maximum allowed text size. `Diagram.fromText` separately caps the
+    // comment-preserving variant, which only diagrams that report source
+    // positions ever parse.
+    if (exceededMaxTextSize || text.length > (config?.maxTextSize ?? MAX_TEXTLENGTH)) {
+      text = MAX_TEXTLENGTH_EXCEEDED_MSG;
+      const exceededCode = {
+        raw: text,
+        cleaned: text,
+        withComments: text,
+        frontmatterLineOffset: 0,
+      };
+      code = exceededCode;
+      processed = { code: exceededCode, title: undefined, config: {} };
+      preprocessingError = undefined;
+    }
+
+    const idSelector = `#${escapeCssIdentifier(id)}` as const;
+    const iFrameID = 'i' + id;
+    const enclosingDivID = 'd' + id;
+    const enclosingDivID_selector = `#${escapeCssIdentifier(enclosingDivID)}`;
+
+    let root: D3HtmlSelection<HTMLElement> | D3HtmlSelection<Element> = select(document.body);
+
+    const isSandboxed = config.securityLevel === SECURITY_LVL_SANDBOX;
+    const isLooseSecurityLevel = config.securityLevel === SECURITY_LVL_LOOSE;
+    tempElementId = isSandboxed ? iFrameID : enclosingDivID;
+
+    const safeFontFamily = sanitizeFontFamily(config.fontFamily);
+
     // -------------------------------------------------------------------------------
-    // Clean up SVG code
-    svgNode.selectAll('foreignobject > *').attr('xmlns', XMLNS_XHTML_STD);
+    // Define the root d3 node
+    // In regular execution the svgContainingElement will be the element with a mermaid class
 
-    // Fix for when the base tag is used
-    let code: string = root.select<HTMLDivElement>(enclosingDivID_selector).node()!.innerHTML;
+    if (svgContainingElement !== undefined) {
+      if (svgContainingElement) {
+        svgContainingElement.innerHTML = '';
+      }
 
-    log.debug('config.arrowMarkerAbsolute', config.arrowMarkerAbsolute);
-    code = cleanUpSvgCode(code, isSandboxed, evaluate(config.arrowMarkerAbsolute));
+      if (isSandboxed) {
+        // If we are in sandboxed mode, we do everything mermaid related in a (sandboxed )iFrame
+        const iframe = sandboxedIframe(select(svgContainingElement), iFrameID);
+        tempElement = iframe.node();
+        root = select(iframe.nodes()[0].contentDocument!.body);
+        root.node()!.style.margin = '0';
+      } else {
+        root = select(svgContainingElement);
+      }
+      appendDivSvgG(
+        root,
+        id,
+        enclosingDivID,
+        safeFontFamily ? `font-family: ${safeFontFamily}` : undefined,
+        XMLNS_XLINK_STD
+      );
+      if (!isSandboxed) {
+        tempElement = root.node()?.lastElementChild ?? null;
+      }
+    } else {
+      // No svgContainingElement was provided
 
-    if (!isLooseSecurityLevel) {
-      // Sanitize the svgCode using DOMPurify for both strict and sandbox security levels
-      code = DOMPurify.sanitize(code, {
-        ADD_TAGS: DOMPURIFY_TAGS,
-        ADD_ATTR: DOMPURIFY_ATTR,
-        HTML_INTEGRATION_POINTS: { foreignobject: true },
-      });
+      // If there is an existing element with the id, we remove it. This likely a previously rendered diagram
+      removeExistingElements(document, id, enclosingDivID, iFrameID);
+
+      // Add the temporary div used for rendering with the enclosingDivID.
+      // This temporary div will contain a svg with the id == id
+
+      if (isSandboxed) {
+        // If we are in sandboxed mode, we do everything mermaid related in a (sandboxed) iFrame
+        const iframe = sandboxedIframe(select(document.body), iFrameID);
+        tempElement = iframe.node();
+        root = select(iframe.nodes()[0].contentDocument!.body);
+        root.node()!.style.margin = '0';
+      } else {
+        root = select('body');
+      }
+
+      appendDivSvgG(root, id, enclosingDivID);
+      if (!isSandboxed) {
+        tempElement = root.node()?.lastElementChild ?? null;
+      }
     }
 
-    if (isSandboxed) {
-      const svgEl = root.select<SVGSVGElement>(`${enclosingDivID_selector} svg`).node()!;
-      code = putIntoIFrame(code, svgEl);
+    // -------------------------------------------------------------------------------
+    // Create the diagram
+
+    // Important that we do not create the diagram until after the directives have been included
+    let diag: Diagram;
+    let parseEncounteredException;
+
+    try {
+      if (!processed || !code) {
+        throw preprocessingError;
+      }
+      diag = injected.profiling
+        ? await profiler.span('parse', () => Diagram.fromText(code, { title: processed.title }))
+        : await Diagram.fromText(code, { title: processed.title });
+    } catch (error) {
+      if (config.suppressErrorRendering) {
+        throw error;
+      }
+      diag = await Diagram.fromText('error');
+      parseEncounteredException = error;
+      // Let the error diagram show what actually went wrong, not just "Syntax error in text"
+      diag.db.setErrorMessage?.(getErrorMessage(error));
     }
 
-    attachFunctions();
-    return code;
-  };
+    // Get the temporary div element containing the svg
+    const element = root.select<HTMLDivElement>(enclosingDivID_selector).node()!;
+    const diagramType = diag.type;
 
-  const svgCode: string = injected.profiling
-    ? await profiler.span('serialize', serializeSvg)
-    : serializeSvg();
+    // -------------------------------------------------------------------------------
+    // Create and insert the styles (user styles, theme styles, config styles)
 
-  if (parseEncounteredException) {
-    throw parseEncounteredException;
+    // Insert an element into svg. This is where we put the styles
+    const svg = element.firstChild!;
+    const firstChild = svg.firstChild;
+    const diagramClassDefs = diag.renderer.getClasses?.(text, diag);
+
+    const rules = createUserStyles(config, diagramType, diagramClassDefs, idSelector);
+
+    const style1 = document.createElement('style');
+    style1.innerHTML = rules;
+    svg.insertBefore(style1, firstChild);
+
+    // -------------------------------------------------------------------------------
+    // Draw the diagram with the renderer
+    try {
+      if (injected.profiling) {
+        await profiler.span('draw', () => diag.renderer.draw(text, id, injected.version, diag));
+      } else {
+        await diag.renderer.draw(text, id, injected.version, diag);
+      }
+    } catch (e) {
+      if (!config.suppressErrorRendering) {
+        errorRenderer.draw(text, id, injected.version);
+        keepErrorElement = true;
+      }
+      throw e;
+    }
+
+    // This is the d3 node for the svg element
+    const svgNode = root.select<SVGSVGElement>(`${enclosingDivID_selector} svg`);
+    const a11yTitle: string | undefined = diag.db.getAccTitle?.();
+    const a11yDescr: string | undefined = diag.db.getAccDescription?.();
+    addA11yInfo(diagramType, svgNode, a11yTitle, a11yDescr);
+    // "paint after layout" tail: SVG serialization + sanitization, which can
+    // dominate for very large diagrams. Wrapped in a closure so it can run inside a
+    // profiler span — whose try/finally also guarantees the span can never leak —
+    // while staying zero-cost in production, where the `injected.profiling` branch
+    // (and every profiler reference) folds away to a plain `serializeSvg()` call.
+    const serializeSvg = (): string => {
+      // -------------------------------------------------------------------------------
+      // Clean up SVG code
+      svgNode.selectAll('foreignobject > *').attr('xmlns', XMLNS_XHTML_STD);
+
+      // Fix for when the base tag is used
+      let code: string = root.select<HTMLDivElement>(enclosingDivID_selector).node()!.innerHTML;
+
+      log.debug('config.arrowMarkerAbsolute', config.arrowMarkerAbsolute);
+      code = cleanUpSvgCode(code, isSandboxed, evaluate(config.arrowMarkerAbsolute));
+
+      if (!isLooseSecurityLevel) {
+        // Sanitize the svgCode using DOMPurify for both strict and sandbox security levels
+        code = DOMPurify.sanitize(code, {
+          ADD_TAGS: DOMPURIFY_TAGS,
+          ADD_ATTR: DOMPURIFY_ATTR,
+          HTML_INTEGRATION_POINTS: { foreignobject: true },
+        });
+      }
+
+      if (isSandboxed) {
+        const svgEl = root.select<SVGSVGElement>(`${enclosingDivID_selector} svg`).node()!;
+        code = putIntoIFrame(code, svgEl);
+      }
+
+      attachFunctions();
+      return code;
+    };
+
+    const svgCode: string = injected.profiling
+      ? await profiler.span('serialize', serializeSvg)
+      : serializeSvg();
+
+    if (parseEncounteredException) {
+      keepErrorElement = true;
+      throw parseEncounteredException;
+    }
+
+    return {
+      diagramType,
+      svg: svgCode,
+      bindFunctions: diag.db.bindFunctions,
+    };
+  } finally {
+    if (!keepErrorElement) {
+      removeTempElements();
+    }
+    if (injected.profiling) {
+      profiler.stop(); // render
+    }
   }
-
-  removeTempElements();
-
-  if (injected.profiling) {
-    profiler.stop(); // render
-  }
-
-  return {
-    diagramType,
-    svg: svgCode,
-    bindFunctions: diag.db.bindFunctions,
-  };
 };
 
 /**

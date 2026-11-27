@@ -27,15 +27,29 @@
  * @param config -
  * * depth: depth to traverse within src and dst for merging
  */
-const assignWithDepth = (
+const UNSAFE_SHALLOW_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ASSIGN_STACK_DEPTH = 64;
+
+const assignWithDepthInternal = (
   dst: unknown,
   src: unknown,
-  { depth = 2 }: { depth?: number } = {}
-): // eslint-disable-next-line @typescript-eslint/no-explicit-any
-any => {
-  const config = { depth };
+  depth: number,
+  visited: WeakSet<object>,
+  stackDepth = 0
+): unknown => {
+  if (stackDepth > MAX_ASSIGN_STACK_DEPTH) {
+    return dst;
+  }
   if (Array.isArray(src) && !Array.isArray(dst)) {
-    src.forEach((s) => assignWithDepth(dst, s, config));
+    if (visited.has(src)) {
+      return dst;
+    }
+    visited.add(src);
+    try {
+      src.forEach((s) => assignWithDepthInternal(dst, s, depth, visited, stackDepth + 1));
+    } finally {
+      visited.delete(src);
+    }
     return dst;
   } else if (Array.isArray(src) && Array.isArray(dst)) {
     src.forEach((s) => {
@@ -47,33 +61,14 @@ any => {
   }
   if (dst === undefined || dst === null || depth <= 0) {
     if (dst !== undefined && dst !== null && typeof dst === 'object' && typeof src === 'object') {
-      return Object.assign(dst, src);
-    } else {
-      return src;
-    }
-  }
-  if (src !== undefined && src !== null && typeof dst === 'object' && typeof src === 'object') {
-    const dstWithKeys = dst as typeof dst & Record<string, unknown>;
-    Object.entries(src).forEach(([key, srcValue]) => {
-      if (typeof srcValue === 'object') {
-        if (srcValue === null) {
-          return;
+      if (src === null) {
+        return dst;
+      }
+      const dstWithKeys = dst as Record<string, unknown>;
+      for (const [key, srcValue] of Object.entries(src)) {
+        if (UNSAFE_SHALLOW_KEYS.has(key)) {
+          continue;
         }
-        if (!Object.hasOwn(dst, key)) {
-          Object.defineProperty(dst, key, {
-            value: undefined,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        }
-        if (dstWithKeys[key] === undefined) {
-          dstWithKeys[key] = Array.isArray(srcValue) ? [] : {};
-        }
-        if (typeof dstWithKeys[key] === 'object') {
-          dstWithKeys[key] = assignWithDepth(dstWithKeys[key], srcValue, { depth: depth - 1 });
-        }
-      } else if (typeof dstWithKeys[key] !== 'object') {
         if (Object.hasOwn(dst, key)) {
           dstWithKeys[key] = srcValue;
         } else {
@@ -85,9 +80,87 @@ any => {
           });
         }
       }
-    });
+      return dst;
+    } else {
+      return src;
+    }
+  }
+  if (src !== undefined && src !== null && typeof dst === 'object' && typeof src === 'object') {
+    if (visited.has(src)) {
+      return dst;
+    }
+    visited.add(src);
+    try {
+      const dstWithKeys = dst as typeof dst & Record<string, unknown>;
+      Object.entries(src).forEach(([key, srcValue]) => {
+        // Block `constructor` and `prototype` at all depths. Note: `__proto__` at `depth > 0`
+        // is defined as an own data property via `Object.defineProperty` (never invoking the
+        // `Object.prototype.__proto__` setter) to preserve existing `utils.spec.ts` compatibility
+        // (`expect(result).to.deep.equal({ ['__proto__']: { polluted: 'yes' } })`), while still
+        // guarding against mutating `Object.prototype` or invoking any own accessor descriptor.
+        const protoDescriptor =
+          key === '__proto__' ? Object.getOwnPropertyDescriptor(dst, '__proto__') : undefined;
+        if (
+          key === 'constructor' ||
+          key === 'prototype' ||
+          (key === '__proto__' &&
+            (dst === Object.prototype ||
+              (protoDescriptor !== undefined &&
+                ('set' in protoDescriptor || 'get' in protoDescriptor))))
+        ) {
+          return;
+        }
+        if (typeof srcValue === 'object') {
+          if (srcValue === null) {
+            return;
+          }
+          if (!Object.hasOwn(dst, key)) {
+            Object.defineProperty(dst, key, {
+              value: undefined,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
+          if (dstWithKeys[key] === undefined) {
+            dstWithKeys[key] = Array.isArray(srcValue) ? [] : {};
+          }
+          if (typeof dstWithKeys[key] === 'object') {
+            dstWithKeys[key] = assignWithDepthInternal(
+              dstWithKeys[key],
+              srcValue,
+              depth - 1,
+              visited,
+              stackDepth + 1
+            );
+          }
+        } else if (typeof dstWithKeys[key] !== 'object') {
+          if (Object.hasOwn(dst, key)) {
+            dstWithKeys[key] = srcValue;
+          } else {
+            Object.defineProperty(dst, key, {
+              value: srcValue,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
+        }
+      });
+    } finally {
+      visited.delete(src);
+    }
   }
   return dst;
+};
+
+const assignWithDepth = (
+  dst: unknown,
+  src: unknown,
+  { depth = 2 }: { depth?: number } = {}
+): // eslint-disable-next-line @typescript-eslint/no-explicit-any
+any => {
+  return assignWithDepthInternal(dst, src, depth, new WeakSet<object>());
 };
 
 export default assignWithDepth;

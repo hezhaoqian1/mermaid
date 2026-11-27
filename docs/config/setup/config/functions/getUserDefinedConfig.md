@@ -12,7 +12,7 @@
 
 > **getUserDefinedConfig**(): [`MermaidConfig`](../../mermaid/interfaces/MermaidConfig.md)
 
-Defined in: [packages/mermaid/src/config.ts:334](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/config.ts#L334)
+Defined in: [packages/mermaid/src/config.ts:372](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/config.ts#L372)
 
 ## Returns
 

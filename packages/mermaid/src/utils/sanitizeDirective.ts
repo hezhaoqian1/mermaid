@@ -3,6 +3,13 @@ import { log } from '../logger.js';
 import { sanitizeGridPlacements } from './gridPlacement.js';
 
 /**
+ * Upper bounds on recursion depth and total object/property visits during directive
+ * sanitization so deeply nested or alias-expanded YAML payloads cannot cause CPU/stack exhaustion.
+ */
+const MAX_DIRECTIVE_NODES = 10_000;
+const MAX_DIRECTIVE_DEPTH = 64;
+
+/**
  * Dictionary-style configs have arbitrary user-defined keys, so instead of
  * checking the keys against configKeys, their values are validated against a
  * pattern (and suspicious keys are dropped).
@@ -32,8 +39,20 @@ const NESTED_THEME_VARIABLE_KEYS = new Set(
     .map(([key]) => key)
 );
 
+interface SanitizeState {
+  ancestors: WeakSet<object>;
+  visits: number;
+}
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const recordVisit = (state: SanitizeState): void => {
+  state.visits++;
+  if (state.visits > MAX_DIRECTIVE_NODES) {
+    throw new Error('Directive exceeds maximum allowed complexity');
+  }
+};
 
 const isAsciiHexDigit = (code: number): boolean =>
   (code >= 0x30 && code <= 0x39) ||
@@ -315,46 +334,71 @@ const stripPlainAtImports = (css: string): string => {
   return out + css.slice(cursor);
 };
 
-const sanitizeDictionaryConfig = (dict: Record<string, unknown>, valuePattern: RegExp): void => {
-  for (const key of Object.keys(dict)) {
-    const value = dict[key];
-    if (
-      key.startsWith('__') ||
-      key.includes('proto') ||
-      key.includes('constr') ||
-      typeof value !== 'string' ||
-      !valuePattern.test(value)
-    ) {
-      log.debug('sanitize deleting dictionary entry:', key, value);
-      delete dict[key];
+const sanitizeDictionaryConfig = (
+  dict: Record<string, unknown>,
+  valuePattern: RegExp,
+  state: SanitizeState
+): void => {
+  if (state.ancestors.has(dict)) {
+    return;
+  }
+  recordVisit(state);
+  state.ancestors.add(dict);
+  try {
+    for (const key of Object.keys(dict)) {
+      recordVisit(state);
+      const value = dict[key];
+      if (
+        key.startsWith('__') ||
+        key.includes('proto') ||
+        key.includes('constr') ||
+        typeof value !== 'string' ||
+        !valuePattern.test(value)
+      ) {
+        log.debug('sanitize deleting dictionary entry:', key, value);
+        delete dict[key];
+      }
     }
+  } finally {
+    state.ancestors.delete(dict);
   }
 };
 
 const sanitizeThemeVariables = (
   themeVariables: Record<string, unknown>,
+  state: SanitizeState,
   allowNested = true
 ): void => {
-  for (const k of Object.keys(themeVariables)) {
-    const val = themeVariables[k];
-    if (typeof val === 'string') {
-      if (!THEME_VARIABLE_VALUE_REGEX.test(val)) {
-        themeVariables[k] = '';
+  if (state.ancestors.has(themeVariables)) {
+    return;
+  }
+  recordVisit(state);
+  state.ancestors.add(themeVariables);
+  try {
+    for (const k of Object.keys(themeVariables)) {
+      recordVisit(state);
+      const val = themeVariables[k];
+      if (typeof val === 'string') {
+        if (!THEME_VARIABLE_VALUE_REGEX.test(val)) {
+          themeVariables[k] = '';
+        }
+      } else if (typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) {
+        // Primitive booleans (e.g. `darkMode`) and finite numbers (e.g. `radius`) are safe
+        continue;
+      } else if (
+        allowNested &&
+        isPlainObject(val) &&
+        NESTED_THEME_VARIABLE_KEYS.has(k) &&
+        !state.ancestors.has(val)
+      ) {
+        sanitizeThemeVariables(val, state, false);
+      } else {
+        log.debug('sanitize deleting non-primitive themeVariable:', k);
+        delete themeVariables[k];
       }
-    } else if (typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) {
-      // Primitive booleans (e.g. `darkMode`) and finite numbers (e.g. `radius`) are safe
-      continue;
-    } else if (
-      allowNested &&
-      isPlainObject(val) &&
-      NESTED_THEME_VARIABLE_KEYS.has(k) &&
-      val !== themeVariables
-    ) {
-      sanitizeThemeVariables(val, false);
-    } else {
-      log.debug('sanitize deleting non-primitive themeVariable:', k);
-      delete themeVariables[k];
     }
+  } finally {
+    state.ancestors.delete(themeVariables);
   }
 };
 
@@ -368,7 +412,12 @@ const isCssOptionKey = (key: string): boolean => {
  * Tracks the parent section so grid placements use shape validation instead of treating authored
  * node IDs as config keys. Invalid placement coordinates propagate as errors.
  */
-const sanitizeDirectiveValue = (args: unknown, parentKey?: string): void => {
+const sanitizeDirectiveValue = (
+  args: unknown,
+  state: SanitizeState,
+  parentKey?: string,
+  depth = 0
+): void => {
   log.debug('sanitizeDirective called with', args);
 
   // Return if not an object
@@ -376,82 +425,107 @@ const sanitizeDirectiveValue = (args: unknown, parentKey?: string): void => {
     return;
   }
 
-  // Sanitize each element if an array
-  if (Array.isArray(args)) {
-    for (const arg of args) {
-      sanitizeDirectiveValue(arg, parentKey);
-    }
+  if (depth > MAX_DIRECTIVE_DEPTH) {
+    throw new Error('Directive exceeds maximum allowed complexity');
+  }
+
+  // Prevent infinite recursion on cyclic graphs (e.g. YAML aliases) while allowing
+  // non-cyclic alias reuse across distinct validation contexts to be validated in each context.
+  if (state.ancestors.has(args)) {
     return;
   }
+  recordVisit(state);
+  state.ancestors.add(args);
 
-  const record = args as Record<string, unknown>;
-
-  // Sanitize each key if an object
-  for (const key of Object.keys(record)) {
-    log.debug('Checking key', key);
-    if (
-      key.startsWith('__') ||
-      key.includes('proto') ||
-      key.includes('constr') ||
-      !configKeys.has(key) ||
-      record[key] == null
-    ) {
-      log.debug('sanitize deleting key: ', key);
-      delete record[key];
-      continue;
+  try {
+    // Sanitize each element if an array
+    if (Array.isArray(args)) {
+      for (const arg of args) {
+        sanitizeDirectiveValue(arg, state, parentKey, depth + 1);
+      }
+      return;
     }
 
-    // Check CSS options BEFORE generic object recursion so non-string values
-    // (such as 1-element arrays) cannot bypass CSS sanitization.
-    if (isCssOptionKey(key)) {
-      const cssValue = record[key];
-      if (typeof cssValue !== 'string') {
-        log.debug('sanitize deleting non-string css option:', key);
+    const record = args as Record<string, unknown>;
+
+    // Sanitize each key if an object
+    for (const key of Object.keys(record)) {
+      recordVisit(state);
+      log.debug('Checking key', key);
+      if (
+        key.startsWith('__') ||
+        key.includes('proto') ||
+        key.includes('constr') ||
+        !configKeys.has(key) ||
+        record[key] == null
+      ) {
+        log.debug('sanitize deleting key: ', key);
         delete record[key];
         continue;
       }
-      log.debug('sanitizing css option', key);
-      record[key] = key.toLowerCase().includes('fontfamily')
-        ? sanitizeFontFamily(cssValue)
-        : sanitizeCss(cssValue);
-      continue;
-    }
 
-    if (key === 'themeVariables') {
-      const themeVars = record[key];
-      if (!isPlainObject(themeVars)) {
-        log.debug('sanitize deleting non-object themeVariables');
-        delete record[key];
-        continue;
-      }
-      sanitizeDirectiveValue(themeVars, key);
-      sanitizeThemeVariables(themeVars, true);
-      continue;
-    }
-
-    // Recurse if an object, but handle dictionary-style configs specially
-    // (like nodeColors or filenameIcons) by validating their values instead
-    if (typeof record[key] === 'object') {
-      const childObj = record[key];
-      const valuePattern = DICTIONARY_CONFIG_PATTERNS[key];
-      if (valuePattern) {
-        if (!isPlainObject(childObj)) {
-          log.debug('sanitize deleting non-object dictionary config:', key);
+      // Check CSS options BEFORE generic object recursion so non-string values
+      // (such as 1-element arrays) cannot bypass CSS sanitization.
+      if (isCssOptionKey(key)) {
+        const cssValue = record[key];
+        if (typeof cssValue !== 'string') {
+          log.debug('sanitize deleting non-string css option:', key);
           delete record[key];
-        } else {
-          sanitizeDictionaryConfig(childObj, valuePattern);
+          continue;
         }
-      } else if (parentKey === 'grid' && key === 'placements') {
-        sanitizeGridPlacements(childObj as Record<string, unknown>);
-      } else {
-        log.debug('sanitizing object', key);
-        sanitizeDirectiveValue(childObj, key);
+        log.debug('sanitizing css option', key);
+        record[key] = key.toLowerCase().includes('fontfamily')
+          ? sanitizeFontFamily(cssValue)
+          : sanitizeCss(cssValue);
+        continue;
       }
-      continue;
-    }
-  }
 
-  log.debug('After sanitization', record);
+      if (key === 'themeVariables') {
+        const themeVars = record[key];
+        if (!isPlainObject(themeVars) || state.ancestors.has(themeVars)) {
+          log.debug('sanitize deleting invalid or cyclic themeVariables');
+          delete record[key];
+          continue;
+        }
+        sanitizeDirectiveValue(themeVars, state, key, depth + 1);
+        sanitizeThemeVariables(themeVars, state, true);
+        continue;
+      }
+
+      // Recurse if an object, but handle dictionary-style configs specially
+      // (like nodeColors or filenameIcons) by validating their values instead
+      const childObj = record[key];
+      if (typeof childObj === 'object' && childObj !== null) {
+        const valuePattern = DICTIONARY_CONFIG_PATTERNS[key];
+        if (valuePattern) {
+          if (!isPlainObject(childObj) || state.ancestors.has(childObj)) {
+            log.debug('sanitize deleting invalid or cyclic dictionary config:', key);
+            delete record[key];
+          } else if (depth + 1 > MAX_DIRECTIVE_DEPTH) {
+            throw new Error('Directive exceeds maximum allowed complexity');
+          } else {
+            sanitizeDictionaryConfig(childObj, valuePattern, state);
+          }
+        } else if (parentKey === 'grid' && key === 'placements') {
+          if (state.ancestors.has(childObj)) {
+            log.debug('sanitize deleting cyclic grid placements');
+            delete record[key];
+          } else {
+            recordVisit(state);
+            sanitizeGridPlacements(childObj as Record<string, unknown>);
+          }
+        } else {
+          log.debug('sanitizing object', key);
+          sanitizeDirectiveValue(childObj, state, key, depth + 1);
+        }
+        continue;
+      }
+    }
+
+    log.debug('After sanitization', record);
+  } finally {
+    state.ancestors.delete(args);
+  }
 };
 
 /**
@@ -460,7 +534,7 @@ const sanitizeDirectiveValue = (args: unknown, parentKey?: string): void => {
  * @param args - Directive's JSON
  */
 export const sanitizeDirective = (args: unknown): void => {
-  sanitizeDirectiveValue(args);
+  sanitizeDirectiveValue(args, { ancestors: new WeakSet<object>(), visits: 0 });
 };
 
 const hasUnsafeCssInNormalized = (norm: string): boolean =>

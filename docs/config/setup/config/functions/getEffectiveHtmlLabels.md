@@ -12,7 +12,7 @@
 
 > **getEffectiveHtmlLabels**(`config`): `boolean`
 
-Defined in: [packages/mermaid/src/config.ts:353](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/config.ts#L353)
+Defined in: [packages/mermaid/src/config.ts:391](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/config.ts#L391)
 
 Helper function to handle deprecated flowchart.htmlLabels
 

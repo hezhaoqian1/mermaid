@@ -225,6 +225,72 @@ export const getConfig = (): MermaidConfig => {
   return assignWithDepth({}, currentConfig);
 };
 
+const MAX_CONFIG_NODES = 10_000;
+const MAX_CONFIG_DEPTH = 64;
+
+interface ConfigSanitizeState {
+  ancestors: WeakSet<object>;
+  visits: number;
+}
+
+const sanitizeConfigObject = (
+  record: Record<string, unknown>,
+  state: ConfigSanitizeState,
+  depth = 0
+): void => {
+  if (depth > MAX_CONFIG_DEPTH) {
+    throw new Error('Configuration exceeds maximum allowed complexity');
+  }
+  if (state.ancestors.has(record)) {
+    return;
+  }
+  state.visits++;
+  if (state.visits > MAX_CONFIG_NODES) {
+    throw new Error('Configuration exceeds maximum allowed complexity');
+  }
+  state.ancestors.add(record);
+
+  try {
+    // Checking that options are not in the list of excluded options
+    ['secure', ...(siteConfig.secure ?? [])].forEach((key) => {
+      if (Object.hasOwn(record, key)) {
+        // DO NOT attempt to print options[key] within `${}` as a malicious script
+        // can exploit the logger's attempt to stringify the value and execute arbitrary code
+        log.debug(`Denied attempt to modify a secure key ${key}`, record[key]);
+        delete record[key];
+      }
+    });
+
+    // Check that there are no attempts of prototype pollution
+    for (const key of Object.keys(record)) {
+      if (key.startsWith('__') || key === 'constructor' || key === 'prototype') {
+        delete record[key];
+      }
+    }
+    // Check that there are no attempts of xss, there should be no tags at all in the directive
+    // blocking data/javascript/vbscript urls as base64 urls can contain svg's with inline script tags
+    for (const key of Object.keys(record)) {
+      state.visits++;
+      if (state.visits > MAX_CONFIG_NODES) {
+        throw new Error('Configuration exceeds maximum allowed complexity');
+      }
+      const value = record[key];
+      if (
+        typeof value === 'string' &&
+        (value.includes('<') || value.includes('>') || hasDangerousCssUrl(value))
+      ) {
+        delete record[key];
+        continue;
+      }
+      if (typeof value === 'object' && value !== null) {
+        sanitizeConfigObject(value as Record<string, unknown>, state, depth + 1);
+      }
+    }
+  } finally {
+    state.ancestors.delete(record);
+  }
+};
+
 /**
  * Ensures options parameter does not attempt to override `siteConfig` secure keys.
  *
@@ -236,37 +302,9 @@ export const sanitize = (options: unknown): void => {
   if (!options || typeof options !== 'object') {
     return;
   }
-  const record = options as Record<string, unknown>;
-  // Checking that options are not in the list of excluded options
-  ['secure', ...(siteConfig.secure ?? [])].forEach((key) => {
-    if (Object.hasOwn(record, key)) {
-      // DO NOT attempt to print options[key] within `${}` as a malicious script
-      // can exploit the logger's attempt to stringify the value and execute arbitrary code
-      log.debug(`Denied attempt to modify a secure key ${key}`, record[key]);
-      delete record[key];
-    }
-  });
-
-  // Check that there are no attempts of prototype pollution
-  Object.keys(record).forEach((key) => {
-    if (key.startsWith('__') || key === 'constructor' || key === 'prototype') {
-      delete record[key];
-    }
-  });
-  // Check that there are no attempts of xss, there should be no tags at all in the directive
-  // blocking data/javascript/vbscript urls as base64 urls can contain svg's with inline script tags
-  Object.keys(record).forEach((key) => {
-    const value = record[key];
-    if (
-      typeof value === 'string' &&
-      (value.includes('<') || value.includes('>') || hasDangerousCssUrl(value))
-    ) {
-      delete record[key];
-      return;
-    }
-    if (typeof value === 'object' && value !== null) {
-      sanitize(value);
-    }
+  sanitizeConfigObject(options as Record<string, unknown>, {
+    ancestors: new WeakSet<object>(),
+    visits: 0,
   });
 };
 
