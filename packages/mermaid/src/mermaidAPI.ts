@@ -45,7 +45,7 @@ import type {
 } from './types.js';
 import { decodeEntities, getErrorMessage } from './utils.js';
 import { toBase64 } from './utils/base64.js';
-import { sanitizeCss } from './utils/sanitizeDirective.js';
+import { sanitizeCss, sanitizeFontFamily } from './utils/sanitizeDirective.js';
 
 const MAX_TEXTLENGTH = 50_000;
 const MAX_TEXTLENGTH_EXCEEDED_MSG =
@@ -130,7 +130,8 @@ export const cssImportantStyles = (
   element: string,
   cssClasses: string[] = []
 ): string => {
-  const declarationBlock = sanitizeCss(`{ ${cssClasses.join(' !important; ')} !important; }`);
+  const declarationBlock =
+    sanitizeCss(`{ ${cssClasses.join(' !important; ')} !important; }`) || '{}';
   return `.${cssClass} ${element} ${declarationBlock}`;
 };
 
@@ -148,19 +149,23 @@ export const createCssStyles = (
   const cssStyles = new CSSStyleSheet();
 
   // user provided theme CSS info
-  // If you add more configuration driven data into the user styles make sure that the value is
-  // sanitized by the sanitize CSS function TODO where is this method?  what should be used to replace it?  refactor so that it's always sanitized
   if (config.fontFamily !== undefined) {
-    cssStyles.insertRule(
-      `:root { --mermaid-font-family: ${config.fontFamily}}`,
-      cssStyles.cssRules.length
-    );
+    const safeFontFamily = sanitizeFontFamily(config.fontFamily);
+    if (safeFontFamily) {
+      cssStyles.insertRule(
+        `:root { --mermaid-font-family: ${safeFontFamily}}`,
+        cssStyles.cssRules.length
+      );
+    }
   }
   if (config.altFontFamily !== undefined) {
-    cssStyles.insertRule(
-      `:root { --mermaid-alt-font-family: ${config.altFontFamily}}`,
-      cssStyles.cssRules.length
-    );
+    const safeAltFontFamily = sanitizeFontFamily(config.altFontFamily);
+    if (safeAltFontFamily) {
+      cssStyles.insertRule(
+        `:root { --mermaid-alt-font-family: ${safeAltFontFamily}}`,
+        cssStyles.cssRules.length
+      );
+    }
   }
 
   // classDefs defined in the diagram text
@@ -199,16 +204,19 @@ export const createCssStyles = (
 
   let cssString = '';
   if (config.themeCSS !== undefined) {
-    if (typeof cssStyles.replaceSync === 'function') {
-      const themeCssStyleSheet = new CSSStyleSheet();
-      themeCssStyleSheet.replaceSync(config.themeCSS);
-      cssString = cssStyleSheetToString(themeCssStyleSheet) + '\n';
-    } else {
-      /**
-       * Ideally we'd do a `CSSStyleSheet.replaceSync`, but it's not supported
-       * in some older browsers and in JSDOM.
-       */
-      cssString += `${config.themeCSS}\n`;
+    const safeThemeCss = sanitizeCss(config.themeCSS);
+    if (safeThemeCss) {
+      if (typeof cssStyles.replaceSync === 'function') {
+        const themeCssStyleSheet = new CSSStyleSheet();
+        themeCssStyleSheet.replaceSync(safeThemeCss);
+        cssString = cssStyleSheetToString(themeCssStyleSheet) + '\n';
+      } else {
+        /**
+         * Ideally we'd do a `CSSStyleSheet.replaceSync`, but it's not supported
+         * in some older browsers and in JSDOM.
+         */
+        cssString += `${safeThemeCss}\n`;
+      }
     }
   }
 
@@ -515,9 +523,9 @@ const renderDiagram = async function (
 
   const idSelector = `#${escapeCssIdentifier(id)}` as const;
   const iFrameID = 'i' + id;
-  const iFrameID_selector = '#' + iFrameID;
+  const iFrameID_selector = `#${escapeCssIdentifier(iFrameID)}`;
   const enclosingDivID = 'd' + id;
-  const enclosingDivID_selector = '#' + enclosingDivID;
+  const enclosingDivID_selector = `#${escapeCssIdentifier(enclosingDivID)}`;
 
   const removeTempElements = () => {
     // -------------------------------------------------------------------------------
@@ -534,7 +542,7 @@ const renderDiagram = async function (
   const isSandboxed = config.securityLevel === SECURITY_LVL_SANDBOX;
   const isLooseSecurityLevel = config.securityLevel === SECURITY_LVL_LOOSE;
 
-  const fontFamily = config.fontFamily;
+  const safeFontFamily = sanitizeFontFamily(config.fontFamily);
 
   // -------------------------------------------------------------------------------
   // Define the root d3 node
@@ -553,7 +561,13 @@ const renderDiagram = async function (
     } else {
       root = select(svgContainingElement);
     }
-    appendDivSvgG(root, id, enclosingDivID, `font-family: ${fontFamily}`, XMLNS_XLINK_STD);
+    appendDivSvgG(
+      root,
+      id,
+      enclosingDivID,
+      safeFontFamily ? `font-family: ${safeFontFamily}` : undefined,
+      XMLNS_XLINK_STD
+    );
   } else {
     // No svgContainingElement was provided
 
@@ -648,7 +662,7 @@ const renderDiagram = async function (
   const serializeSvg = (): string => {
     // -------------------------------------------------------------------------------
     // Clean up SVG code
-    root.select(`[id="${id}"]`).selectAll('foreignobject > *').attr('xmlns', XMLNS_XHTML_STD);
+    svgNode.selectAll('foreignobject > *').attr('xmlns', XMLNS_XHTML_STD);
 
     // Fix for when the base tag is used
     let code: string = root.select<HTMLDivElement>(enclosingDivID_selector).node()!.innerHTML;
@@ -656,16 +670,18 @@ const renderDiagram = async function (
     log.debug('config.arrowMarkerAbsolute', config.arrowMarkerAbsolute);
     code = cleanUpSvgCode(code, isSandboxed, evaluate(config.arrowMarkerAbsolute));
 
-    if (isSandboxed) {
-      const svgEl = root.select<SVGSVGElement>(enclosingDivID_selector + ' svg').node()!;
-      code = putIntoIFrame(code, svgEl);
-    } else if (!isLooseSecurityLevel) {
-      // Sanitize the svgCode using DOMPurify
+    if (!isLooseSecurityLevel) {
+      // Sanitize the svgCode using DOMPurify for both strict and sandbox security levels
       code = DOMPurify.sanitize(code, {
         ADD_TAGS: DOMPURIFY_TAGS,
         ADD_ATTR: DOMPURIFY_ATTR,
         HTML_INTEGRATION_POINTS: { foreignobject: true },
       });
+    }
+
+    if (isSandboxed) {
+      const svgEl = root.select<SVGSVGElement>(`${enclosingDivID_selector} svg`).node()!;
+      code = putIntoIFrame(code, svgEl);
     }
 
     attachFunctions();

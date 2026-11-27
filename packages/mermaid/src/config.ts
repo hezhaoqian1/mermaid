@@ -4,7 +4,7 @@ import theme from './themes/index.js';
 import config from './defaultConfig.js';
 import type { BaseDiagramConfig, MermaidConfig } from './config.type.js';
 import { getDiagramConfigKey } from './diagram-api/diagramConfigKeys.js';
-import { sanitizeDirective } from './utils/sanitizeDirective.js';
+import { hasDangerousCssUrl, sanitizeDirective } from './utils/sanitizeDirective.js';
 
 export const defaultConfig: MermaidConfig = Object.freeze(config);
 
@@ -232,39 +232,40 @@ export const getConfig = (): MermaidConfig => {
  *
  * @param options - The potential `setConfig` parameter
  */
-export const sanitize = (options: any) => {
-  if (!options) {
+export const sanitize = (options: unknown): void => {
+  if (!options || typeof options !== 'object') {
     return;
   }
+  const record = options as Record<string, unknown>;
   // Checking that options are not in the list of excluded options
   ['secure', ...(siteConfig.secure ?? [])].forEach((key) => {
-    if (Object.hasOwn(options, key)) {
+    if (Object.hasOwn(record, key)) {
       // DO NOT attempt to print options[key] within `${}` as a malicious script
       // can exploit the logger's attempt to stringify the value and execute arbitrary code
-      log.debug(`Denied attempt to modify a secure key ${key}`, options[key]);
-      delete options[key];
+      log.debug(`Denied attempt to modify a secure key ${key}`, record[key]);
+      delete record[key];
     }
   });
 
-  // Check that there no attempts of prototype pollution
-  Object.keys(options).forEach((key) => {
-    if (key.startsWith('__')) {
-      delete options[key];
+  // Check that there are no attempts of prototype pollution
+  Object.keys(record).forEach((key) => {
+    if (key.startsWith('__') || key === 'constructor' || key === 'prototype') {
+      delete record[key];
     }
   });
-  // Check that there no attempts of xss, there should be no tags at all in the directive
-  // blocking data urls as base64 urls can contain svg's with inline script tags
-  Object.keys(options).forEach((key) => {
+  // Check that there are no attempts of xss, there should be no tags at all in the directive
+  // blocking data/javascript/vbscript urls as base64 urls can contain svg's with inline script tags
+  Object.keys(record).forEach((key) => {
+    const value = record[key];
     if (
-      typeof options[key] === 'string' &&
-      (options[key].includes('<') ||
-        options[key].includes('>') ||
-        options[key].includes('url(data:'))
+      typeof value === 'string' &&
+      (value.includes('<') || value.includes('>') || hasDangerousCssUrl(value))
     ) {
-      delete options[key];
+      delete record[key];
+      return;
     }
-    if (typeof options[key] === 'object') {
-      sanitize(options[key]);
+    if (typeof value === 'object' && value !== null) {
+      sanitize(value);
     }
   });
 };

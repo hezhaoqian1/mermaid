@@ -20,7 +20,7 @@ Ensures options parameter does not attempt to override `siteConfig` secure keys.
 
 ### options
 
-`any`
+`unknown`
 
 The potential `setConfig` parameter
 
