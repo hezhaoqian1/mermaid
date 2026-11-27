@@ -16,6 +16,21 @@ import {
 import type { Actor, AddMessageParams, Box, Message, Note } from './types.js';
 import type { ParticipantMetaData } from '../../types.js';
 
+interface SequenceLoc {
+  first_line: number;
+  last_line: number;
+  first_column: number;
+  last_column: number;
+}
+
+interface SequenceErrorHash {
+  text: string;
+  token: string;
+  line: string;
+  loc: SequenceLoc;
+  expected: string[];
+}
+
 interface SequenceState {
   prevActor?: string;
   actors: Map<string, Actor>;
@@ -27,8 +42,8 @@ interface SequenceState {
   sequenceNumbersEnabled: boolean;
   wrapEnabled?: boolean;
   currentBox?: Box;
-  lastCreated?: Actor;
-  lastDestroyed?: Actor;
+  lastCreated?: string;
+  lastDestroyed?: string;
 }
 
 const LINETYPE = {
@@ -275,20 +290,28 @@ export class SequenceDB implements DiagramDB {
     message?: { text: string; wrap: boolean },
     messageType?: number,
     activate = false,
-    centralConnection?: number
+    centralConnection?: number,
+    loc?: SequenceLoc
   ) {
     if (messageType === this.LINETYPE.ACTIVE_END) {
       const cnt = this.activationCount(idFrom ?? '');
       if (cnt < 1) {
         // Bail out as there is an activation signal from an inactive participant
-        const error = new Error('Trying to inactivate an inactive participant (' + idFrom + ')');
+        const resolvedLoc: SequenceLoc = loc ?? {
+          first_line: 1,
+          last_line: 1,
+          first_column: 0,
+          last_column: 1,
+        };
+        const error = new Error(
+          'Trying to inactivate an inactive participant (' + idFrom + ')'
+        ) as Error & { hash?: SequenceErrorHash };
 
-        // @ts-ignore: we are passing hash param to the error object, however we should define our own custom error class to make it type safe
         error.hash = {
           text: '->>-',
           token: '->>-',
-          line: '1',
-          loc: { first_line: 1, last_line: 1, first_column: 1, last_column: 1 },
+          line: String(resolvedLoc.first_line),
+          loc: resolvedLoc,
           expected: ["'ACTIVE_PARTICIPANT'"],
         };
         throw error;
@@ -580,9 +603,19 @@ export class SequenceDB implements DiagramDB {
           break;
         case 'createParticipant':
           if (this.state.records.actors.has(param.actor)) {
-            throw new Error(
+            const error = new Error(
               "It is not possible to have actors with the same id, even if one is destroyed before the next is created. Use 'AS' aliases to simulate the behavior"
-            );
+            ) as Error & { hash?: SequenceErrorHash };
+            if (param.loc) {
+              error.hash = {
+                text: String(param.actor ?? ''),
+                token: 'ACTOR',
+                line: String(param.loc.first_line),
+                loc: param.loc,
+                expected: ["'UNIQUE_PARTICIPANT'"],
+              };
+            }
+            throw error;
           }
           this.state.records.lastCreated = param.actor;
           this.addActor(param.actor, param.actor, param.description, param.draw, param.config);
@@ -602,7 +635,15 @@ export class SequenceDB implements DiagramDB {
           this.addSignal(param.actor, undefined, undefined, param.signalType);
           break;
         case 'activeEnd':
-          this.addSignal(param.actor, undefined, undefined, param.signalType);
+          this.addSignal(
+            param.actor,
+            undefined,
+            undefined,
+            param.signalType,
+            false,
+            undefined,
+            param.loc
+          );
           break;
         case 'addNote':
           this.addNote(param.actor, param.placement, param.text);
@@ -622,11 +663,22 @@ export class SequenceDB implements DiagramDB {
         case 'addMessage':
           if (this.state.records.lastCreated) {
             if (param.to !== this.state.records.lastCreated) {
-              throw new Error(
+              const createdName = this.state.records.lastCreated;
+              const error = new Error(
                 'The created participant ' +
-                  this.state.records.lastCreated.name +
+                  createdName +
                   ' does not have an associated creating message after its declaration. Please check the sequence diagram.'
-              );
+              ) as Error & { hash?: SequenceErrorHash };
+              if (param.loc) {
+                error.hash = {
+                  text: String(param.to ?? ''),
+                  token: 'ACTOR',
+                  line: String(param.loc.first_line),
+                  loc: param.loc,
+                  expected: [`'${createdName}'`],
+                };
+              }
+              throw error;
             } else {
               this.state.records.lastCreated = undefined;
             }
@@ -635,11 +687,22 @@ export class SequenceDB implements DiagramDB {
               param.to !== this.state.records.lastDestroyed &&
               param.from !== this.state.records.lastDestroyed
             ) {
-              throw new Error(
+              const destroyedName = this.state.records.lastDestroyed;
+              const error = new Error(
                 'The destroyed participant ' +
-                  this.state.records.lastDestroyed.name +
+                  destroyedName +
                   ' does not have an associated destroying message after its declaration. Please check the sequence diagram.'
-              );
+              ) as Error & { hash?: SequenceErrorHash };
+              if (param.loc) {
+                error.hash = {
+                  text: String(param.to ?? ''),
+                  token: 'ACTOR',
+                  line: String(param.loc.first_line),
+                  loc: param.loc,
+                  expected: [`'${destroyedName}'`],
+                };
+              }
+              throw error;
             } else {
               this.state.records.lastDestroyed = undefined;
             }
@@ -650,7 +713,8 @@ export class SequenceDB implements DiagramDB {
             param.msg,
             param.signalType,
             param.activate,
-            param.centralConnection
+            param.centralConnection,
+            param.loc
           );
           break;
         case 'boxStart':

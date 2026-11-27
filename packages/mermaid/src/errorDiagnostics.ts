@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle chevrotain erdiagram fullwidth kanban langium levenshtein linkstyle mindmap sankey sequencediagram treemap unquoted xychart zenuml
+// cspell:ignore accdescr acctitle autonumber chevrotain erdiagram fullwidth kanban langium levenshtein linkstyle mindmap sankey sequencediagram treemap unquoted xychart zenuml
 import { directiveRegex, matchFrontMatter } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -84,8 +84,11 @@ const FULLWIDTH_RULES: readonly FullwidthRule[] = [
   { token: '，', label: '全角逗号', ascii: ',' },
 ];
 
-const FULLWIDTH_FREE_TEXT_DECLARATION_RE =
-  /^\s*(?:participant|actor|title|section|acctitle|accdescr)\b/i;
+const SEQUENCE_FREE_TEXT_DECLARATION_RE =
+  /^\s*(?:participant|actor|create|box|loop|alt|else|opt|par_over|par|and|critical|option|break|title|acctitle|accdescr)(?=[\s#;]|$)/i;
+const NON_SEQUENCE_FREE_TEXT_DECLARATION_RE = /^\s*(?:title|section|acctitle|accdescr)(?=\s|$)/i;
+const SEQUENCE_NON_MESSAGE_LINE_RE =
+  /^\s*(?:participant|actor|create|destroy|activate|deactivate|box|loop|alt|else|opt|par_over|par|and|critical|option|break|rect|note|title|autonumber|end|links?|properties|details|acctitle|accdescr)(?=[\s#;]|$)/i;
 const MAX_EXTRA_FULLWIDTH_NOTES = 3;
 
 interface MappedPosition {
@@ -714,6 +717,14 @@ const isFlowchartDiagram = (diagramType: string | undefined, headerLine: string)
   );
 };
 
+const isSequenceDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
+  const dt = (diagramType ?? '').toLowerCase();
+  if (dt.startsWith('sequence')) {
+    return true;
+  }
+  return /^sequencediagram\b/i.test(headerLine.trimStart());
+};
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   const dt = (diagramType ?? '').toLowerCase();
   if (dt.startsWith('sequence') || dt === 'er' || dt === 'gantt') {
@@ -732,10 +743,13 @@ const hasFreeTextDeclarations = (diagramType: string | undefined, headerLine: st
   return /^(?:sequencediagram|gantt)\b/i.test(trimmed);
 };
 
+const isSequenceCommentRawLine = (line: string): boolean =>
+  isCommentRawLine(line) || line.trimStart().startsWith('#');
+
 /**
  * Scans a single raw line for full-width Chinese punctuation outside ASCII quoted strings.
- * Skips free-text declarations (`participant`, `actor`, `title`, `section`) in sequence/gantt
- * diagrams, stops at the first ASCII `:` in colon-delimited diagrams, and skips full-width
+ * Skips free-text declarations (`participant`, `actor`, `create`, block headers, `title`,
+ * `section`), stops at the first ASCII `:` in colon-delimited diagrams, and skips full-width
  * punctuation inside balanced ASCII `[...]`, `(...)`, `{...}`, and `|...|` labels in flowcharts
  * so valid Chinese node/edge text (including Chinese quotes) never masks a real syntax error.
  *
@@ -746,13 +760,17 @@ const scanLineForFullwidth = (
   line: string,
   lineNumber: number,
   isFlowchart: boolean,
+  isSequence: boolean,
   stopAtAsciiColon: boolean,
   skipFreeTextDecl: boolean
 ): DiagnosticMistakeMatch | undefined => {
-  if (isCommentRawLine(line)) {
+  if (isSequence ? isSequenceCommentRawLine(line) : isCommentRawLine(line)) {
     return undefined;
   }
-  if (skipFreeTextDecl && FULLWIDTH_FREE_TEXT_DECLARATION_RE.test(line)) {
+  if (isSequence && SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)) {
+    return undefined;
+  }
+  if (!isSequence && skipFreeTextDecl && NON_SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)) {
     return undefined;
   }
 
@@ -790,6 +808,9 @@ const scanLineForFullwidth = (
       continue;
     }
     if (ch === '%' && line[i + 1] === '%') {
+      break;
+    }
+    if (isSequence && ch === '#') {
       break;
     }
     if (stopAtAsciiColon && ch === ':') {
@@ -878,6 +899,7 @@ const detectFullwidthInNeighborhood = (
   mappedLine: number,
   bodyStartIdx: number,
   isFlowchart: boolean,
+  isSequence: boolean,
   stopAtAsciiColon: boolean,
   skipFreeTextDecl: boolean
 ): DiagnosticMistakeMatch | undefined => {
@@ -891,6 +913,7 @@ const detectFullwidthInNeighborhood = (
       rawLines[idx] ?? '',
       idx + 1,
       isFlowchart,
+      isSequence,
       stopAtAsciiColon,
       skipFreeTextDecl
     );
@@ -906,6 +929,7 @@ const detectFullwidthInBody = (
   mappedLine: number,
   bodyStartIdx: number,
   isFlowchart: boolean,
+  isSequence: boolean,
   stopAtAsciiColon: boolean,
   skipFreeTextDecl: boolean
 ): DiagnosticMistakeMatch | undefined => {
@@ -918,6 +942,7 @@ const detectFullwidthInBody = (
       rawLines[idx],
       idx + 1,
       isFlowchart,
+      isSequence,
       stopAtAsciiColon,
       skipFreeTextDecl
     );
@@ -1425,6 +1450,148 @@ const detectFlowchartSyntaxMistakes = (
   return findUnclosedSubgraph(rawLines, bodyStartIdx);
 };
 
+const detectSequenceDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  column: number,
+  bodyStartIdx: number,
+  hasExplicitPosition: boolean
+): DiagnosticMistakeMatch | undefined => {
+  const deactivateMatch = /trying to inactivate an inactive participant \((.+)\)/i.exec(message);
+  if (deactivateMatch) {
+    const actor = deactivateMatch[1];
+    const displayActor = actor.length > 40 ? `${actor.slice(0, 37)}...` : actor;
+    let targetLine = mappedLine;
+    let targetCol = column;
+    if (!hasExplicitPosition) {
+      for (let i = bodyStartIdx; i < rawLines.length; i++) {
+        const m = /^(\s*)deactivate\s+(\S+)/i.exec(rawLines[i]);
+        if (m && m[2] === actor) {
+          targetLine = i + 1;
+          targetCol = m[1].length + 1;
+          break;
+        }
+      }
+    }
+    return {
+      code: 'SEQ_DEACTIVATE_INACTIVE',
+      line: targetLine,
+      column: targetCol,
+      hint: `Cannot deactivate '${displayActor}' because it is not active. Did you mean to add 'activate ${displayActor}' (or 'Alice->>+${displayActor}: ...') before line ${targetLine}?`,
+    };
+  }
+
+  const lifecycleMatch =
+    /the (created|destroyed) participant (.+?) does not have an associated (creating|destroying) message/i.exec(
+      message
+    );
+  if (lifecycleMatch) {
+    const kind = lifecycleMatch[1].toLowerCase();
+    const actor = lifecycleMatch[2];
+    const displayActor = actor.length > 40 ? `${actor.slice(0, 37)}...` : actor;
+    return {
+      code: 'SEQ_CREATE_DESTROY_MISMATCH',
+      line: mappedLine,
+      column,
+      hint: `The ${kind} participant '${displayActor}' must be used in the immediately following message. Did you mean to target '${displayActor}' in the next message?`,
+    };
+  }
+
+  return undefined;
+};
+
+const findUnclosedSequenceBlock = (
+  rawLines: readonly string[],
+  bodyStartIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const stack: { keyword: string; line: number; col: number }[] = [];
+  for (let i = bodyStartIdx; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (isSequenceCommentRawLine(line)) {
+      continue;
+    }
+    const openMatch = /^(\s*)(loop|alt|opt|par_over|par|critical|break|rect|box)(?=[\s#;]|$)/i.exec(
+      line
+    );
+    if (openMatch) {
+      stack.push({
+        keyword: openMatch[2].toLowerCase(),
+        line: i + 1,
+        col: openMatch[1].length + 1,
+      });
+      continue;
+    }
+    if (/^\s*end\s*(?:(?:[#;]|%%).*)?$/i.test(line) && stack.length > 0) {
+      stack.pop();
+    }
+  }
+  const opener = stack.at(-1);
+  if (!opener) {
+    return undefined;
+  }
+  return {
+    code: 'SEQ_UNCLOSED_BLOCK',
+    line: opener.line,
+    column: opener.col,
+    hint: `Unclosed '${opener.keyword}' block opened on line ${opener.line}. Did you mean to close it with 'end'?`,
+  };
+};
+
+const detectSequenceSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  bodyStartIdx: number,
+  isEofError: boolean
+): DiagnosticMistakeMatch | undefined => {
+  if (isEofError) {
+    const unclosedBlock = findUnclosedSequenceBlock(rawLines, bodyStartIdx);
+    if (unclosedBlock) {
+      return unclosedBlock;
+    }
+  }
+
+  const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+  const candidateIndices = [targetIdx];
+  if (targetIdx - 1 >= bodyStartIdx) {
+    candidateIndices.push(targetIdx - 1);
+  }
+
+  for (const idx of candidateIndices) {
+    const line = rawLines[idx] ?? '';
+    if (
+      isSequenceCommentRawLine(line) ||
+      line.includes(':') ||
+      SEQUENCE_NON_MESSAGE_LINE_RE.test(line)
+    ) {
+      continue;
+    }
+    const arrowMatch =
+      /^(\s*[^\s:][^\n:]*?(?:<<?--?>>?|--?>>?|--?[)x]|--?>)[+-]?\s*)([^\s,:;]+)(.*)$/.exec(line);
+    if (arrowMatch) {
+      const prefixWithArrow = arrowMatch[1];
+      const targetActor = arrowMatch[2];
+      const rest = arrowMatch[3].trim();
+      const targetEndIdx = prefixWithArrow.length + targetActor.length;
+      const beforeColon = line.slice(0, targetEndIdx).trimStart();
+      const displayBefore =
+        beforeColon.length > 40 ? `${beforeColon.slice(0, 37)}...` : beforeColon;
+      const displayRest = rest.length > 40 ? `${rest.slice(0, 37)}...` : rest;
+      const example = displayRest
+        ? `${displayBefore}: ${displayRest}`
+        : `${displayBefore}: message`;
+      return {
+        code: 'SEQ_MISSING_COLON',
+        line: idx + 1,
+        column: targetEndIdx + 1,
+        hint: `Sequence messages require ':' before the message text. Did you mean '${example}'?`,
+      };
+    }
+  }
+
+  return findUnclosedSequenceBlock(rawLines, bodyStartIdx);
+};
+
 const finalizeDiagnostic = (params: {
   code?: string;
   message: string;
@@ -1623,22 +1790,32 @@ export function buildErrorDiagnostic(
 
   const headerLine = rawLines[headerIdx] ?? '';
   const isFlowchart = isFlowchartDiagram(options?.diagramType, headerLine);
+  const isSequence = isSequenceDiagram(options?.diagramType, headerLine);
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
 
-  // 5. Flowchart domain errors (`linkStyle` OOB / no edges, bare `subgraph`)
-  const flowchartDomainMistake = detectFlowchartDomainErrors(message, rawLines, headerIdx);
-  if (flowchartDomainMistake) {
-    return finalizeDiagnostic({
-      code: flowchartDomainMistake.code,
+  // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`)
+  const domainMistake =
+    detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
+    detectSequenceDomainErrors(
       message,
-      line: flowchartDomainMistake.line,
-      column: flowchartDomainMistake.column,
+      rawLines,
+      baseLine,
+      baseColumn,
+      headerIdx,
+      parsedPos.hasExplicitPosition
+    );
+  if (domainMistake) {
+    return finalizeDiagnostic({
+      code: domainMistake.code,
+      message,
+      line: domainMistake.line,
+      column: domainMistake.column,
       endLine: mappedEndLine,
       endColumn: parsedPos.endColumn,
       rawLines,
-      hint: flowchartDomainMistake.hint,
+      hint: domainMistake.hint,
       diagramType: options?.diagramType,
     });
   }
@@ -1649,6 +1826,7 @@ export function buildErrorDiagnostic(
     baseLine,
     headerIdx,
     isFlowchart,
+    isSequence,
     stopAtAsciiColon,
     skipFreeTextDecl
   );
@@ -1664,27 +1842,25 @@ export function buildErrorDiagnostic(
     });
   }
 
-  // 7. Flowchart syntax mistake detectors (PR #2B; PR #2C–#2D plug remaining diagram families here)
+  // 7. Diagram-family syntax mistake detectors (Flowchart PR #2B, Sequence PR #2C; PR #2D plugs rest)
+  let syntaxMistake: DiagnosticMistakeMatch | undefined;
   if (isFlowchart) {
-    const flowchartMistake = detectFlowchartSyntaxMistakes(
+    syntaxMistake = detectFlowchartSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
+  } else if (isSequence) {
+    syntaxMistake = detectSequenceSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
+  }
+  if (syntaxMistake) {
+    return finalizeDiagnostic({
+      code: syntaxMistake.code,
+      message,
+      line: syntaxMistake.line,
+      column: syntaxMistake.column,
+      endLine: mappedEndLine,
+      endColumn: parsedPos.endColumn,
       rawLines,
-      baseLine,
-      headerIdx,
-      isEofError
-    );
-    if (flowchartMistake) {
-      return finalizeDiagnostic({
-        code: flowchartMistake.code,
-        message,
-        line: flowchartMistake.line,
-        column: flowchartMistake.column,
-        endLine: mappedEndLine,
-        endColumn: parsedPos.endColumn,
-        rawLines,
-        hint: flowchartMistake.hint,
-        diagramType: options?.diagramType,
-      });
-    }
+      hint: syntaxMistake.hint,
+      diagramType: options?.diagramType,
+    });
   }
 
   // 8. Wider diagram-body full-width punctuation fallback (only if Step 7 found no specific mistake)
@@ -1693,6 +1869,7 @@ export function buildErrorDiagnostic(
     baseLine,
     headerIdx,
     isFlowchart,
+    isSequence,
     stopAtAsciiColon,
     skipFreeTextDecl
   );
