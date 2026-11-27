@@ -445,15 +445,36 @@ You have to call mermaid.initialize.`
     }
   }
 
+  private resolveLinkIndex(pos: number | string): 'default' | number {
+    if (pos === 'default') {
+      return 'default';
+    }
+    const idx = typeof pos === 'number' ? pos : Number(pos);
+    if (this.edges.length === 0) {
+      throw new Error(
+        `Cannot apply 'linkStyle ${pos}' because the diagram has no edges yet. Add an edge (e.g. 'A --> B') first.`
+      );
+    }
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.edges.length) {
+      throw new Error(
+        `The index ${pos} for linkStyle is out of bounds. Valid indices for linkStyle are between 0 and ${
+          this.edges.length - 1
+        }. (Help: Ensure that the index is within the range of existing edges.)`
+      );
+    }
+    return idx;
+  }
+
   /**
    * Updates a link's line interpolation algorithm
    */
-  public updateLinkInterpolate(positions: ('default' | number)[], interpolate: string) {
+  public updateLinkInterpolate(positions: (number | string)[], interpolate: string) {
     positions.forEach((pos) => {
-      if (pos === 'default') {
+      const resolved = this.resolveLinkIndex(pos);
+      if (resolved === 'default') {
         this.edges.defaultInterpolate = interpolate;
       } else {
-        this.edges[pos].interpolate = interpolate;
+        this.edges[resolved].interpolate = interpolate;
       }
     });
   }
@@ -462,25 +483,19 @@ You have to call mermaid.initialize.`
    * Updates a link with a style
    *
    */
-  public updateLink(positions: ('default' | number)[], style: string[]) {
+  public updateLink(positions: (number | string)[], style: string[]) {
     positions.forEach((pos) => {
-      if (typeof pos === 'number' && pos >= this.edges.length) {
-        throw new Error(
-          `The index ${pos} for linkStyle is out of bounds. Valid indices for linkStyle are between 0 and ${
-            this.edges.length - 1
-          }. (Help: Ensure that the index is within the range of existing edges.)`
-        );
-      }
-      if (pos === 'default') {
+      const resolved = this.resolveLinkIndex(pos);
+      if (resolved === 'default') {
         this.edges.defaultStyle = style;
       } else {
-        this.edges[pos].style = style;
-        // if edges[pos].style does have fill not set, set it to none
+        this.edges[resolved].style = style;
+        // if edges[resolved].style does have fill not set, set it to none
         if (
-          (this.edges[pos]?.style?.length ?? 0) > 0 &&
-          !this.edges[pos]?.style?.some((s) => s?.startsWith('fill'))
+          (this.edges[resolved]?.style?.length ?? 0) > 0 &&
+          !this.edges[resolved]?.style?.some((s) => s?.startsWith('fill'))
         ) {
-          this.edges[pos]?.style?.push('fill:none');
+          this.edges[resolved]?.style?.push('fill:none');
         }
       }
     });
@@ -747,13 +762,18 @@ You have to call mermaid.initialize.`
   }
 
   public addSubGraph(
-    _id: { text: string },
+    _id: { text: string } | undefined,
     list: string[],
-    _title: { text: string; type: string }
+    _title: { text: string; type: string } | undefined
   ) {
+    if (!_id || typeof _id !== 'object' || typeof _id.text !== 'string') {
+      throw new Error(
+        "'subgraph' requires an ID or title. Did you mean 'subgraph MyGroup' or 'subgraph sg1 [My Group]'?"
+      );
+    }
     let id: string | undefined = _id.text.trim();
-    let title = _title.text;
-    if (_id === _title && /\s/.exec(_title.text)) {
+    let title = _title?.text ?? _id.text;
+    if (_id === _title && /\s/.exec(title)) {
       id = undefined;
     }
 
