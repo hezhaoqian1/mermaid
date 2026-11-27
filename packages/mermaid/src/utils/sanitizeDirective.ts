@@ -1,5 +1,8 @@
+// cspell:ignore lbrace rbrace lparen rparen
 import defaultConfig, { configKeys } from '../defaultConfig.js';
 import { log } from '../logger.js';
+import { hasDangerousCssScheme, tokenizeCss } from './cssTokenizer.js';
+import type { CssToken } from './cssTokenizer.js';
 import { sanitizeGridPlacements } from './gridPlacement.js';
 
 /**
@@ -26,7 +29,9 @@ const THEME_VARIABLE_VALUE_REGEX = /^[\d "#%(),.;A-Za-z]+$/;
 const CSS_KEY_MATCHERS = ['themeCSS', 'fontFamily', 'altFontFamily'].map((key) =>
   key.toLowerCase()
 );
-const DANGEROUS_CSS_URL_SCHEMES = ['data:', 'javascript:', 'vbscript:'] as const;
+const URL_FUNCTION_NAMES = new Set(['url', 'src', 'image-set', '-webkit-image-set']);
+const LEGACY_EXEC_PROPERTIES = new Set(['-moz-binding', 'behavior']);
+const FONT_FAMILY_FORBIDDEN_DECODED_RE = /[\0\n\r():;<>\\{}]/;
 
 /**
  * Theme variable keys whose defaults are nested plain objects (e.g. `xyChart`, `radar`).
@@ -54,284 +59,296 @@ const recordVisit = (state: SanitizeState): void => {
   }
 };
 
-const isAsciiHexDigit = (code: number): boolean =>
-  (code >= 0x30 && code <= 0x39) ||
-  (code >= 0x41 && code <= 0x46) ||
-  (code >= 0x61 && code <= 0x66);
-
-const isCssWhitespaceCode = (code: number): boolean =>
-  code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
-
-const isCssIdentCode = (code: number): boolean =>
-  (code >= 0x61 && code <= 0x7a) ||
-  (code >= 0x30 && code <= 0x39) ||
-  code === 0x5f ||
-  code === 0x2d;
+const isStructuralErrorToken = (tok: CssToken): boolean =>
+  tok.type === 'bad-string' ||
+  tok.type === 'bad-url' ||
+  ((tok.type === 'comment' || tok.type === 'string') && Boolean(tok.unclosed));
 
 /**
- * Strips CSS block comments (`/* ... *\/`) outside single- and double-quoted CSS
- * string literals in a single O(N) pass so `"/*"` inside a string cannot blind
- * downstream security checks.
+ * Strips inline `/* ... *\/` fragments inside unquoted `url(...)` values so legacy/quirks
+ * comment smuggling such as `url(/*c*\/javascript:alert(1))` cannot hide a dangerous scheme.
  */
-const stripCssComments = (css: string): string => {
-  if (!css.includes('/*')) {
-    return css;
-  }
-  let out = '';
-  let copiedUntil = 0;
-  let quote: string | undefined;
-  let i = 0;
-  const len = css.length;
-
-  while (i < len) {
-    const ch = css[i];
-    if (quote) {
-      if (ch === '\\' && i + 1 < len) {
-        i += 2;
-        continue;
-      }
-      if (ch === quote || ch === '\n' || ch === '\r' || ch === '\f') {
-        quote = undefined;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      i++;
-      continue;
-    }
-    if (ch === '/' && i + 1 < len && css[i + 1] === '*') {
-      out += css.slice(copiedUntil, i);
-      const end = css.indexOf('*/', i + 2);
-      if (end === -1) {
-        return out;
-      }
-      i = end + 2;
-      copiedUntil = i;
-      continue;
-    }
-    i++;
-  }
-
-  return copiedUntil === 0 ? css : out + css.slice(copiedUntil);
-};
-
-/**
- * Decodes CSS backslash escapes (including up to 6-digit hex escapes) in a single O(N) pass
- * for security detection.
- */
-const decodeCssEscapes = (css: string): string => {
-  if (!css.includes('\\')) {
-    return css;
-  }
+const stripInlineBlockComments = (value: string): string => {
   let out = '';
   let i = 0;
-  while (i < css.length) {
-    const ch = css[i];
-    if (ch !== '\\' || i + 1 >= css.length) {
-      out += ch;
-      i++;
-      continue;
+  while (i < value.length) {
+    const start = value.indexOf('/*', i);
+    if (start === -1) {
+      out += value.slice(i);
+      break;
     }
-    const nextCode = css.charCodeAt(i + 1);
-    if (isAsciiHexDigit(nextCode)) {
-      let end = i + 2;
-      const limit = Math.min(css.length, i + 7);
-      while (end < limit && isAsciiHexDigit(css.charCodeAt(end))) {
-        end++;
-      }
-      const codePoint = Number.parseInt(css.slice(i + 1, end), 16);
-      if (codePoint > 0 && codePoint <= 0x10ffff) {
-        out += String.fromCodePoint(codePoint);
-      }
-      // CSS consumes one optional trailing whitespace after a hex escape (CRLF counts as one)
-      if (end < css.length && isCssWhitespaceCode(css.charCodeAt(end))) {
-        if (css.charCodeAt(end) === 0x0d && css.charCodeAt(end + 1) === 0x0a) {
-          end += 2;
-        } else {
-          end += 1;
-        }
-      }
-      i = end;
-    } else if (nextCode === 0x0a || nextCode === 0x0c) {
-      // Escaped line break inside CSS string
-      i += 2;
-    } else if (nextCode === 0x0d) {
-      i += css.charCodeAt(i + 2) === 0x0a ? 3 : 2;
-    } else {
-      out += css[i + 1];
-      i += 2;
+    out += value.slice(i, start);
+    const end = value.indexOf('*/', start + 2);
+    if (end === -1) {
+      out += value.slice(start + 2);
+      break;
     }
+    i = end + 2;
   }
   return out;
 };
 
-const hasDangerousCssUrlInNormalized = (norm: string): boolean => {
-  let searchFrom = 0;
-  while (searchFrom < norm.length) {
-    const idx = norm.indexOf('url', searchFrom);
-    if (idx === -1) {
-      return false;
-    }
-    searchFrom = idx + 3;
-    if (idx > 0 && isCssIdentCode(norm.charCodeAt(idx - 1))) {
-      continue;
-    }
-    let pos = idx + 3;
-    while (pos < norm.length && isCssWhitespaceCode(norm.charCodeAt(pos))) {
-      pos++;
-    }
-    if (norm[pos] !== '(') {
-      continue;
-    }
-    pos++;
-    // Skip leading whitespace, control chars, and opening quotes
-    while (pos < norm.length) {
-      const code = norm.charCodeAt(pos);
-      if (code <= 0x20 || code === 0x22 || code === 0x27) {
-        pos++;
-      } else {
-        break;
-      }
-    }
-    // Collect up to 16 non-whitespace/non-control chars up to ')' to inspect the scheme
-    let schemePrefix = '';
-    let scan = pos;
-    while (scan < norm.length && schemePrefix.length < 16) {
-      const code = norm.charCodeAt(scan);
-      if (code === 0x29 || code === 0x22 || code === 0x27) {
-        break;
-      }
-      if (code > 0x20) {
-        schemePrefix += norm[scan];
-      }
-      scan++;
-    }
-    if (DANGEROUS_CSS_URL_SCHEMES.some((scheme) => schemePrefix.startsWith(scheme))) {
-      return true;
+const isDangerousUrlTokenValue = (value: string): boolean =>
+  hasDangerousCssScheme(value) ||
+  (value.includes('/*') && hasDangerousCssScheme(stripInlineBlockComments(value)));
+
+const nextSignificantIndex = (tokens: readonly CssToken[], startIdx: number): number => {
+  for (let i = startIdx; i < tokens.length; i++) {
+    const type = tokens[i].type;
+    if (type !== 'whitespace' && type !== 'comment') {
+      return i;
     }
   }
-  return false;
+  return -1;
+};
+
+const MAX_COALESCED_KEYWORD_LENGTH = 20;
+const MAX_URL_PREFIX_LENGTH = 32;
+
+interface CoalescedToken {
+  kind: 'at-keyword' | 'function' | 'ident';
+  name: string;
+  lastIndex: number;
+}
+
+interface UrlFunctionFrame {
+  depth: number;
+  prefix: string;
+}
+
+/**
+ * Detects a trailing unescaped `\` optionally followed only by CSS whitespace.
+ * Even when `\ ` is tokenized as an escaped space inside CSS, trimming the string
+ * would expose a live trailing `\` capable of escaping an enclosing `}` block.
+ */
+const hasTrailingUnescapedBackslash = (str: string): boolean => {
+  let end = str.length - 1;
+  while (end >= 0) {
+    const code = str.charCodeAt(end);
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c) {
+      end--;
+      continue;
+    }
+    break;
+  }
+  let slashCount = 0;
+  while (end >= 0 && str.charCodeAt(end) === 0x5c) {
+    slashCount++;
+    end--;
+  }
+  return slashCount % 2 === 1;
 };
 
 /**
- * Returns true if a string contains a CSS `url(...)` with a dangerous scheme
- * (`data:`, `javascript:`, or `vbscript:`), accounting for mixed case, quotes,
- * whitespace, control characters, CSS comments, and backslash escapes.
+ * Appends non-whitespace, non-control characters to a URL function frame's unquoted prefix
+ * buffer (up to `MAX_URL_PREFIX_LENGTH`) and checks for dangerous schemes.
+ */
+const appendUrlPrefix = (frame: UrlFunctionFrame, text: string): boolean => {
+  if (frame.prefix.length >= MAX_URL_PREFIX_LENGTH) {
+    return false;
+  }
+  for (let idx = 0; idx < text.length && frame.prefix.length < MAX_URL_PREFIX_LENGTH; idx++) {
+    const code = text.charCodeAt(idx);
+    if (code <= 0x20 || code === 0x7f) {
+      continue;
+    }
+    frame.prefix += text[idx];
+  }
+  return frame.prefix.length > 0 && hasDangerousCssScheme(frame.prefix);
+};
+
+/**
+ * Detects legacy CSS parsers' comment-split token smuggling (e.g. a comment inserted
+ * mid-identifier or before a function call) when a `comment` immediately follows an
+ * `at-keyword` or `ident` with no intervening whitespace. Bounded to
+ * `MAX_COALESCED_KEYWORD_LENGTH` so repeated `a/**\/` sequences stay strictly O(N).
+ */
+const coalesceCommentSplit = (
+  tokens: readonly CssToken[],
+  startIdx: number
+): CoalescedToken | undefined => {
+  const first = tokens[startIdx];
+  if (first.type !== 'at-keyword' && first.type !== 'ident') {
+    return undefined;
+  }
+  if (first.value.length > MAX_COALESCED_KEYWORD_LENGTH) {
+    return undefined;
+  }
+  if (tokens[startIdx + 1]?.type !== 'comment') {
+    return undefined;
+  }
+  let combined = first.value.toLowerCase();
+  let lastIndex = startIdx;
+  let cursor = startIdx + 1;
+
+  while (cursor < tokens.length && tokens[cursor].type === 'comment') {
+    while (cursor < tokens.length && tokens[cursor].type === 'comment') {
+      cursor++;
+    }
+    const next = tokens[cursor];
+    if (!next) {
+      break;
+    }
+    if (next.type === 'ident') {
+      combined += next.value.toLowerCase();
+      if (combined.length > MAX_COALESCED_KEYWORD_LENGTH) {
+        return undefined;
+      }
+      lastIndex = cursor;
+      cursor++;
+      continue;
+    }
+    if (first.type === 'ident' && next.type === 'function') {
+      combined += next.value.toLowerCase();
+      if (combined.length > MAX_COALESCED_KEYWORD_LENGTH) {
+        return undefined;
+      }
+      return { kind: 'function', name: combined, lastIndex: cursor };
+    }
+    break;
+  }
+
+  if (lastIndex === startIdx) {
+    return undefined;
+  }
+  return {
+    kind: first.type === 'at-keyword' ? 'at-keyword' : 'ident',
+    name: combined,
+    lastIndex,
+  };
+};
+
+/**
+ * Single-pass O(N) scanner for dangerous CSS URL schemes inside `url(...)`, `src(...)`,
+ * `image-set(...)`, and `-webkit-image-set(...)`. Preserves backward compatibility for
+ * non-CSS config strings containing stray apostrophes or slash-star sequences outside URL
+ * functions while still scanning inside unclosed strings/comments when parentheses appear.
+ */
+const scanDangerousCssUrl = (str: string, fallbackDepth: number): boolean => {
+  const tokens = tokenizeCss(str);
+  let parenDepth = 0;
+  const urlFrames: UrlFunctionFrame[] = [];
+  const pendingUrlOpeners = new Set<number>();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+
+    if (tok.type === 'bad-url') {
+      return true;
+    }
+    if (isStructuralErrorToken(tok)) {
+      if (urlFrames.length > 0) {
+        return true;
+      }
+      if (fallbackDepth > 0) {
+        const openerLength = tok.type === 'comment' ? 2 : 1;
+        const inner = str.slice(tok.start + openerLength, tok.end);
+        if (inner.includes('(') && scanDangerousCssUrl(inner, fallbackDepth - 1)) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    if (tok.type === 'url') {
+      if (isDangerousUrlTokenValue(tok.value)) {
+        return true;
+      }
+      continue;
+    }
+
+    const topFrame = urlFrames.at(-1);
+    if (topFrame) {
+      if (tok.type === 'string') {
+        if (hasDangerousCssScheme(tok.value)) {
+          return true;
+        }
+        continue;
+      }
+      if (parenDepth === topFrame.depth) {
+        if (tok.type === 'comma') {
+          if (topFrame.prefix.length > 0 && hasDangerousCssScheme(topFrame.prefix)) {
+            return true;
+          }
+          topFrame.prefix = '';
+          continue;
+        }
+        if (
+          tok.type !== 'whitespace' &&
+          tok.type !== 'comment' &&
+          tok.type !== 'rparen' &&
+          appendUrlPrefix(topFrame, tok.value)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    if (tok.type === 'function') {
+      parenDepth++;
+      const isPendingUrl = pendingUrlOpeners.delete(i);
+      if (isPendingUrl || URL_FUNCTION_NAMES.has(tok.value.toLowerCase())) {
+        urlFrames.push({ depth: parenDepth, prefix: '' });
+      }
+      continue;
+    }
+
+    if (tok.type === 'lparen') {
+      parenDepth++;
+      if (pendingUrlOpeners.delete(i)) {
+        urlFrames.push({ depth: parenDepth, prefix: '' });
+      }
+      continue;
+    }
+
+    if (tok.type === 'rparen') {
+      const activeFrame = urlFrames.at(-1);
+      if (activeFrame && activeFrame.depth === parenDepth) {
+        urlFrames.pop();
+        if (activeFrame.prefix.length > 0 && hasDangerousCssScheme(activeFrame.prefix)) {
+          return true;
+        }
+      }
+      if (parenDepth > 0) {
+        parenDepth--;
+      }
+      continue;
+    }
+
+    if (tok.type === 'ident' && URL_FUNCTION_NAMES.has(tok.value.toLowerCase())) {
+      const nextSig = nextSignificantIndex(tokens, i + 1);
+      if (nextSig !== -1 && tokens[nextSig].type === 'lparen') {
+        pendingUrlOpeners.add(nextSig);
+      }
+    }
+
+    const coalesced = coalesceCommentSplit(tokens, i);
+    if (coalesced && URL_FUNCTION_NAMES.has(coalesced.name)) {
+      if (coalesced.kind === 'function') {
+        pendingUrlOpeners.add(coalesced.lastIndex);
+      } else if (coalesced.kind === 'ident') {
+        const nextSig = nextSignificantIndex(tokens, coalesced.lastIndex + 1);
+        if (nextSig !== -1 && tokens[nextSig].type === 'lparen') {
+          pendingUrlOpeners.add(nextSig);
+        }
+      }
+    }
+  }
+
+  // Unclosed URL function before EOF -> fail closed
+  return urlFrames.length > 0;
+};
+
+/**
+ * Returns true if a string contains a dangerous `url(...)` / `src(...)` / `image-set(...)`
+ * carrying a `data:`, `javascript:`, or `vbscript:` scheme, a `bad-url`, or an unclosed
+ * URL function call.
  */
 export const hasDangerousCssUrl = (str: string): boolean => {
   if (typeof str !== 'string') {
     return false;
   }
-  const normalizedRaw = decodeCssEscapes(str).toLowerCase();
-  if (hasDangerousCssUrlInNormalized(normalizedRaw)) {
-    return true;
-  }
-  if (!str.includes('/*')) {
-    return false;
-  }
-  const normalizedNoComments = decodeCssEscapes(stripCssComments(str)).toLowerCase();
-  return hasDangerousCssUrlInNormalized(normalizedNoComments);
-};
-
-const hasAtImportInNormalized = (norm: string): boolean => {
-  let searchFrom = 0;
-  while (searchFrom < norm.length) {
-    const idx = norm.indexOf('@import', searchFrom);
-    if (idx === -1) {
-      return false;
-    }
-    const afterIdx = idx + 7;
-    if (afterIdx >= norm.length || !isCssIdentCode(norm.charCodeAt(afterIdx))) {
-      return true;
-    }
-    searchFrom = afterIdx;
-  }
-  return false;
-};
-
-const hasCssExpressionInNormalized = (norm: string): boolean => {
-  let searchFrom = 0;
-  while (searchFrom < norm.length) {
-    const idx = norm.indexOf('expression', searchFrom);
-    if (idx === -1) {
-      return false;
-    }
-    searchFrom = idx + 10;
-    if (idx > 0 && isCssIdentCode(norm.charCodeAt(idx - 1))) {
-      continue;
-    }
-    let pos = idx + 10;
-    while (pos < norm.length && norm.charCodeAt(pos) <= 0x20) {
-      pos++;
-    }
-    if (norm[pos] === '(') {
-      return true;
-    }
-  }
-  return false;
-};
-
-/**
- * Strips plain, brace-free `@import ...;` rules in a single O(N) pass so legitimate
- * rules alongside an `@import` can survive while remaining obfuscated `@import`s are
- * caught by the normalized check.
- */
-const stripPlainAtImports = (css: string): string => {
-  const lower = css.toLowerCase();
-  if (!lower.includes('@import')) {
-    return css;
-  }
-  let out = '';
-  let cursor = 0;
-  let searchFrom = 0;
-  while (searchFrom < css.length) {
-    const idx = lower.indexOf('@import', searchFrom);
-    if (idx === -1) {
-      break;
-    }
-    const afterIdx = idx + 7;
-    if (afterIdx < css.length && isCssIdentCode(lower.charCodeAt(afterIdx))) {
-      searchFrom = afterIdx;
-      continue;
-    }
-    let end = afterIdx;
-    let quote: string | undefined;
-    let sawBrace = false;
-    while (end < css.length) {
-      const ch = css[end];
-      if (quote) {
-        if (ch === '\\' && end + 1 < css.length) {
-          end += 2;
-          continue;
-        }
-        if (ch === quote) {
-          quote = undefined;
-        }
-      } else {
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === '{' || ch === '}') {
-          sawBrace = true;
-          break;
-        } else if (ch === ';') {
-          end++;
-          break;
-        }
-      }
-      end++;
-    }
-    if (sawBrace) {
-      // Leave intact so the subsequent normalized security check rejects the whole string
-      searchFrom = afterIdx;
-      continue;
-    }
-    out += css.slice(cursor, idx);
-    cursor = end;
-    searchFrom = end;
-  }
-  return out + css.slice(cursor);
+  return scanDangerousCssUrl(str, 2);
 };
 
 const sanitizeDictionaryConfig = (
@@ -537,66 +554,319 @@ export const sanitizeDirective = (args: unknown): void => {
   sanitizeDirectiveValue(args, { ancestors: new WeakSet<object>(), visits: 0 });
 };
 
-const hasUnsafeCssInNormalized = (norm: string): boolean =>
-  hasAtImportInNormalized(norm) ||
-  hasCssExpressionInNormalized(norm) ||
-  hasDangerousCssUrlInNormalized(norm);
-
 /**
- * Sanitizes CSS font-family values to prevent breaking out of CSS rules or inline `style` attributes.
- * Allows an optional single trailing `;` (matching Mermaid's default `fontFamily` config) while
- * rejecting any interior `;`, `:`, parentheses, comments, escapes, braces, angle brackets, or newlines.
+ * Sanitizes CSS font-family values via strict CSS Level 3 token allowlisting.
+ * Allows only `ident`, closed `string`, `comma`, `whitespace`, and an optional single
+ * trailing `semicolon` (preserving Mermaid's default `fontFamily` verbatim for SVG identity).
  */
 export const sanitizeFontFamily = (fontFamily: unknown): string => {
   if (typeof fontFamily !== 'string') {
     return '';
   }
-  const sanitized = sanitizeCss(fontFamily);
-  const trimmed = sanitized.trim();
-  const body = trimmed.endsWith(';') ? trimmed.slice(0, -1).trimEnd() : trimmed;
-  if (!body || body.includes('/*') || body.includes('*/') || /[\0\n\r():;<>\\{}]/.test(body)) {
+  if (
+    fontFamily.includes('<') ||
+    fontFamily.includes('>') ||
+    fontFamily.includes('\0') ||
+    fontFamily.includes('\n') ||
+    fontFamily.includes('\r') ||
+    fontFamily.includes('\\')
+  ) {
     return '';
   }
-  return sanitized;
+
+  const tokens = tokenizeCss(fontFamily);
+  const nonWhitespaceTokens = tokens.filter((tok) => tok.type !== 'whitespace');
+  if (nonWhitespaceTokens.length === 0) {
+    return '';
+  }
+
+  const endIdx =
+    nonWhitespaceTokens.at(-1)?.type === 'semicolon'
+      ? nonWhitespaceTokens.length - 1
+      : nonWhitespaceTokens.length;
+  if (endIdx === 0) {
+    return '';
+  }
+
+  let hasFamilyName = false;
+  for (let i = 0; i < endIdx; i++) {
+    const tok = nonWhitespaceTokens[i];
+    if (tok.unclosed) {
+      return '';
+    }
+    if (tok.type === 'ident') {
+      if (FONT_FAMILY_FORBIDDEN_DECODED_RE.test(tok.value)) {
+        return '';
+      }
+      hasFamilyName = true;
+      continue;
+    }
+    if (tok.type === 'string') {
+      if (
+        FONT_FAMILY_FORBIDDEN_DECODED_RE.test(tok.value) ||
+        tok.value.includes('/*') ||
+        tok.value.includes('*/')
+      ) {
+        return '';
+      }
+      hasFamilyName = true;
+      continue;
+    }
+    if (tok.type === 'comma') {
+      continue;
+    }
+    return '';
+  }
+
+  return hasFamilyName ? fontFamily : '';
+};
+
+/**
+ * Single-pass O(N) CSS validation and optional depth-0 plain `@import ...;` stripping.
+ * When any `@import` spans are stripped (`allowImportStrip = true`), runs one bounded
+ * re-validation pass (`allowImportStrip = false`) so removing `@import` cannot splice
+ * adjacent tokens into a dangerous construct.
+ */
+const validateAndStripCss = (
+  str: string,
+  allowImportStrip: boolean,
+  unsafeResult: string
+): string => {
+  const tokens = tokenizeCss(str);
+
+  // Pass 1: verify `{`/`}` brace balance on actual CSS tokens (ignoring braces inside
+  // valid closed strings or closed comments).
+  let braceDepth = 0;
+  for (const tok of tokens) {
+    if (tok.type === 'lbrace') {
+      braceDepth++;
+    } else if (tok.type === 'rbrace') {
+      braceDepth--;
+      if (braceDepth < 0) {
+        return '{ /* ERROR: Unbalanced CSS */ }';
+      }
+    }
+  }
+  if (braceDepth !== 0) {
+    return '{ /* ERROR: Unbalanced CSS */ }';
+  }
+
+  // Fail closed on HTML raw-text `</style` breakout, trim-exposed trailing `\`,
+  // structural tokenizer errors, or stray backslash delimiters.
+  if (str.toLowerCase().includes('</style') || hasTrailingUnescapedBackslash(str)) {
+    return unsafeResult;
+  }
+  for (const tok of tokens) {
+    if (isStructuralErrorToken(tok) || (tok.type === 'delim' && tok.value === '\\')) {
+      return unsafeResult;
+    }
+  }
+
+  // Pass 2: single-pass O(N) token-level security filtering + optional depth-0 `@import` stripping.
+  const strippedRanges: [number, number][] = [];
+  let depth = 0;
+  let parenDepth = 0;
+  const urlFrames: UrlFunctionFrame[] = [];
+  const pendingUrlOpeners = new Set<number>();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === 'lbrace') {
+      depth++;
+      continue;
+    }
+    if (tok.type === 'rbrace') {
+      depth--;
+      continue;
+    }
+
+    if (
+      allowImportStrip &&
+      depth === 0 &&
+      parenDepth === 0 &&
+      tok.type === 'at-keyword' &&
+      tok.value.toLowerCase() === 'import' &&
+      str.slice(tok.start, tok.end).toLowerCase() === '@import'
+    ) {
+      let semiIdx = -1;
+      for (let j = i + 1; j < tokens.length; j++) {
+        const candidate = tokens[j];
+        if (candidate.type === 'lbrace' || candidate.type === 'rbrace') {
+          break;
+        }
+        if (candidate.type === 'semicolon') {
+          semiIdx = j;
+          break;
+        }
+      }
+      if (semiIdx !== -1) {
+        strippedRanges.push([tok.start, tokens[semiIdx].end]);
+        i = semiIdx;
+        continue;
+      }
+      return unsafeResult;
+    }
+
+    if (tok.type === 'at-keyword' && tok.value.toLowerCase() === 'import') {
+      return unsafeResult;
+    }
+
+    if (tok.type === 'url') {
+      if (isDangerousUrlTokenValue(tok.value)) {
+        return unsafeResult;
+      }
+      continue;
+    }
+
+    const topFrame = urlFrames.at(-1);
+    if (topFrame) {
+      if (tok.type === 'string') {
+        if (hasDangerousCssScheme(tok.value)) {
+          return unsafeResult;
+        }
+        continue;
+      }
+      if (parenDepth === topFrame.depth) {
+        if (tok.type === 'comma') {
+          if (topFrame.prefix.length > 0 && hasDangerousCssScheme(topFrame.prefix)) {
+            return unsafeResult;
+          }
+          topFrame.prefix = '';
+          continue;
+        }
+        if (
+          tok.type !== 'whitespace' &&
+          tok.type !== 'comment' &&
+          tok.type !== 'rparen' &&
+          appendUrlPrefix(topFrame, tok.value)
+        ) {
+          return unsafeResult;
+        }
+      }
+    }
+
+    if (tok.type === 'function') {
+      const fnName = tok.value.toLowerCase();
+      if (fnName === 'expression') {
+        return unsafeResult;
+      }
+      parenDepth++;
+      const isPendingUrl = pendingUrlOpeners.delete(i);
+      if (isPendingUrl || URL_FUNCTION_NAMES.has(fnName)) {
+        urlFrames.push({ depth: parenDepth, prefix: '' });
+      }
+      continue;
+    }
+
+    if (tok.type === 'lparen') {
+      parenDepth++;
+      if (pendingUrlOpeners.delete(i)) {
+        urlFrames.push({ depth: parenDepth, prefix: '' });
+      }
+      continue;
+    }
+
+    if (tok.type === 'rparen') {
+      const activeFrame = urlFrames.at(-1);
+      if (activeFrame && activeFrame.depth === parenDepth) {
+        urlFrames.pop();
+        if (activeFrame.prefix.length > 0 && hasDangerousCssScheme(activeFrame.prefix)) {
+          return unsafeResult;
+        }
+      }
+      if (parenDepth > 0) {
+        parenDepth--;
+      }
+      continue;
+    }
+
+    if (tok.type === 'ident') {
+      const lowerIdent = tok.value.toLowerCase();
+      if (LEGACY_EXEC_PROPERTIES.has(lowerIdent)) {
+        const nextSig = nextSignificantIndex(tokens, i + 1);
+        if (nextSig !== -1 && tokens[nextSig].type === 'colon') {
+          return unsafeResult;
+        }
+      }
+      if (lowerIdent === 'expression') {
+        const nextSig = nextSignificantIndex(tokens, i + 1);
+        if (nextSig !== -1 && tokens[nextSig].type === 'lparen') {
+          return unsafeResult;
+        }
+      }
+      if (URL_FUNCTION_NAMES.has(lowerIdent)) {
+        const nextSig = nextSignificantIndex(tokens, i + 1);
+        if (nextSig !== -1 && tokens[nextSig].type === 'lparen') {
+          pendingUrlOpeners.add(nextSig);
+        }
+      }
+    }
+
+    const coalesced = coalesceCommentSplit(tokens, i);
+    if (coalesced) {
+      if (coalesced.kind === 'at-keyword' && coalesced.name === 'import') {
+        return unsafeResult;
+      }
+      if (coalesced.kind === 'function') {
+        if (coalesced.name === 'expression') {
+          return unsafeResult;
+        }
+        if (URL_FUNCTION_NAMES.has(coalesced.name)) {
+          pendingUrlOpeners.add(coalesced.lastIndex);
+        }
+      } else if (coalesced.kind === 'ident') {
+        const nextSig = nextSignificantIndex(tokens, coalesced.lastIndex + 1);
+        if (
+          LEGACY_EXEC_PROPERTIES.has(coalesced.name) &&
+          nextSig !== -1 &&
+          tokens[nextSig].type === 'colon'
+        ) {
+          return unsafeResult;
+        }
+        if (
+          coalesced.name === 'expression' &&
+          nextSig !== -1 &&
+          tokens[nextSig].type === 'lparen'
+        ) {
+          return unsafeResult;
+        }
+        if (
+          URL_FUNCTION_NAMES.has(coalesced.name) &&
+          nextSig !== -1 &&
+          tokens[nextSig].type === 'lparen'
+        ) {
+          pendingUrlOpeners.add(nextSig);
+        }
+      }
+    }
+  }
+
+  // Unclosed URL function before EOF -> fail closed
+  if (urlFrames.length > 0) {
+    return unsafeResult;
+  }
+
+  if (strippedRanges.length === 0) {
+    return str;
+  }
+
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of strippedRanges) {
+    out += str.slice(cursor, start);
+    cursor = end;
+  }
+  out += str.slice(cursor);
+
+  return validateAndStripCss(out, false, unsafeResult);
 };
 
 export const sanitizeCss = (str: string): string => {
   if (typeof str !== 'string') {
     return '';
   }
-
-  let startCnt = 0;
-  let endCnt = 0;
-
-  for (const element of str) {
-    if (startCnt < endCnt) {
-      return '{ /* ERROR: Unbalanced CSS */ }';
-    }
-    if (element === '{') {
-      startCnt++;
-    } else if (element === '}') {
-      endCnt++;
-    }
-  }
-  if (startCnt !== endCnt) {
-    return '{ /* ERROR: Unbalanced CSS */ }';
-  }
-
-  const stripped = stripPlainAtImports(str);
-  const normalizedRaw = decodeCssEscapes(stripped).toLowerCase();
-  const normalizedNoComments = stripped.includes('/*')
-    ? decodeCssEscapes(stripCssComments(stripped)).toLowerCase()
-    : normalizedRaw;
-  if (
-    hasUnsafeCssInNormalized(normalizedRaw) ||
-    (normalizedNoComments !== normalizedRaw && hasUnsafeCssInNormalized(normalizedNoComments))
-  ) {
-    const trimmed = str.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      return '{ /* ERROR: Unsafe CSS */ }';
-    }
-    return '';
-  }
-
-  return stripped;
+  const trimmed = str.trim();
+  const unsafeResult =
+    trimmed.startsWith('{') && trimmed.endsWith('}') ? '{ /* ERROR: Unsafe CSS */ }' : '';
+  return validateAndStripCss(str, true, unsafeResult);
 };
