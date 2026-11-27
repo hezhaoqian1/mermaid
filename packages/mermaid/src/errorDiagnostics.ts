@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle autonumber chevrotain erdiagram fullwidth kanban langium levenshtein linkstyle mindmap sankey sequencediagram treemap unquoted xychart zenuml
+// cspell:ignore accdescr acctitle autonumber chevrotain classdiagram descr erdiagram fullwidth kanban langium levenshtein linkstyle mindmap sankey sequencediagram treemap unquoted xychart zenuml
 import { directiveRegex, matchFrontMatter } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -26,6 +26,40 @@ export interface BuildErrorDiagnosticOptions {
   cleanedText?: string;
   diagramType?: string;
   frontmatterLineOffset?: number;
+}
+
+export interface ClassDiagramBlockEntry {
+  kind: 'class' | 'namespace';
+  /** 1-based raw line number */
+  line: number;
+  /** 1-based column of the opening keyword */
+  col: number;
+  name?: string;
+  rawLine: string;
+}
+
+export interface ClassDiagramLineContext {
+  /** Whether the line is inside a `class ... { ... }` body */
+  inClassBody: boolean;
+  /** Whether the line is inside a `namespace ... { ... }` body */
+  inNamespaceBody: boolean;
+  /** Whether the line is inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+}
+
+export interface ClassDiagramStructure {
+  /** Unclosed `class` / `namespace` blocks remaining on the stack at EOF */
+  unclosedBlocks: ClassDiagramBlockEntry[];
+  /** First nested `{` found inside an already-open `class { ... }` body (e.g. method body) */
+  nestedBraceInClass?: {
+    line: number;
+    col: number;
+    classLine: number;
+    className?: string;
+    rawLine: string;
+  };
+  /** Context at the start of each raw line, indexed by 0-based raw line index. */
+  lineContexts: ClassDiagramLineContext[];
 }
 
 interface JisonLocationLike {
@@ -741,6 +775,21 @@ const isSequenceDiagram = (diagramType: string | undefined, headerLine: string):
   }
   return /^sequencediagram\b/i.test(headerLine.trimStart());
 };
+
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid Class diagram (`class`, `classDiagram`, or `classDiagram-v2`).
+ */
+export function isClassDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'class' || dt === 'classdiagram' || dt === 'classdiagram-v2') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    return /^classdiagram(?:-v2)?(?:td|tb|bt|rl|lr)?(?=[\s;]|$)/i.test(headerLine.trimStart());
+  }
+  return false;
+}
 
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   const dt = (diagramType ?? '').toLowerCase();
@@ -1694,6 +1743,381 @@ const detectSequenceSyntaxMistakes = (
 
   return findUnclosedSequenceBlock(rawLines, bodyStartIdx);
 };
+
+interface ClassBlockStackFrame {
+  entry: ClassDiagramBlockEntry;
+  extraBraceDepth: number;
+}
+
+const isClassKeywordDelimiter = (ch: string | undefined): boolean =>
+  ch === undefined || ch === ' ' || ch === '\t' || ch === '`' || ch === '{';
+
+const isIdentifierCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f ||
+  code === 0x2d ||
+  code >= 0x80;
+
+const matchAccDirectiveAt = (
+  line: string,
+  pos: number
+): { kind: 'descr-block' | 'single-line'; nextIdx: number } | undefined => {
+  if (pos > 0 && isIdentifierCharCode(line.charCodeAt(pos - 1))) {
+    return undefined;
+  }
+  const slice8 = line.slice(pos, pos + 8).toLowerCase();
+  const isAccDescr = slice8 === 'accdescr';
+  const isAccTitle = slice8 === 'acctitle';
+  if (!isAccDescr && !isAccTitle) {
+    return undefined;
+  }
+  let scan = pos + 8;
+  while (scan < line.length && (line[scan] === ' ' || line[scan] === '\t')) {
+    scan++;
+  }
+  if (isAccDescr && line[scan] === '{') {
+    return { kind: 'descr-block', nextIdx: scan + 1 };
+  }
+  if (line[scan] === ':') {
+    return { kind: 'single-line', nextIdx: line.length };
+  }
+  return undefined;
+};
+
+const extractClassOrNamespaceName = (
+  line: string,
+  afterKeywordIdx: number
+): { name?: string; nextIdx: number } => {
+  let pos = afterKeywordIdx;
+  while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) {
+    pos++;
+  }
+  if (pos >= line.length) {
+    return { name: undefined, nextIdx: pos };
+  }
+  const first = line[pos];
+  if (
+    first === '{' ||
+    first === '}' ||
+    first === '[' ||
+    first === ':' ||
+    first === '<' ||
+    (first === '%' && line[pos + 1] === '%')
+  ) {
+    return { name: undefined, nextIdx: pos };
+  }
+
+  // Backtick-quoted class or namespace name (e.g. `My{Class}` or `List`~T~)
+  if (first === '`') {
+    const closeTick = line.indexOf('`', pos + 1);
+    if (closeTick === -1) {
+      const raw = line.slice(pos + 1).trim();
+      return { name: raw || undefined, nextIdx: line.length };
+    }
+    let name = line.slice(pos + 1, closeTick);
+    pos = closeTick + 1;
+    if (line[pos] === '~') {
+      const genericStart = pos;
+      let inTilde = false;
+      while (pos < line.length) {
+        const ch = line[pos];
+        if (ch === '~') {
+          inTilde = !inTilde;
+          pos++;
+          continue;
+        }
+        if (
+          ch === '{' ||
+          ch === '}' ||
+          (ch === '%' && line[pos + 1] === '%') ||
+          (!inTilde && (ch === ' ' || ch === '\t' || ch === '[' || ch === ':' || ch === '<'))
+        ) {
+          break;
+        }
+        pos++;
+      }
+      name += line.slice(genericStart, pos);
+    }
+    return { name: name || undefined, nextIdx: pos };
+  }
+
+  // Regular identifier, dotted name, or generic name (e.g. Animal, Core.Order, List~T~, Map~K, V~)
+  const start = pos;
+  let inTilde = false;
+  while (pos < line.length) {
+    const ch = line[pos];
+    if (ch === '~') {
+      inTilde = !inTilde;
+      pos++;
+      continue;
+    }
+    if (
+      ch === '{' ||
+      ch === '}' ||
+      (ch === '%' && line[pos + 1] === '%') ||
+      (!inTilde &&
+        (ch === ' ' ||
+          ch === '\t' ||
+          ch === '[' ||
+          ch === ']' ||
+          ch === ':' ||
+          ch === '<' ||
+          ch === '>' ||
+          ch === ';'))
+    ) {
+      break;
+    }
+    pos++;
+  }
+  const name = line.slice(start, pos).trim();
+  return { name: name || undefined, nextIdx: pos };
+};
+
+/**
+ * Performs a single-pass O(N) structural scan of a Mermaid Class diagram to track
+ * `class { ... }`, `namespace { ... }`, and `accDescr { ... }` blocks, per-line
+ * structural contexts, and any illegal nested `{` inside an open `class` body.
+ *
+ * Ignores `%%` comments, `%%{...}%%` directives, `"..."` strings, and backtick-quoted names.
+ */
+export function scanClassDiagramStructure(
+  rawLines: readonly string[],
+  startLineIndex = 0
+): ClassDiagramStructure {
+  const safeStart = Number.isFinite(startLineIndex)
+    ? Math.max(0, Math.min(Math.floor(startLineIndex), rawLines.length))
+    : 0;
+
+  const lineContexts: ClassDiagramLineContext[] = [];
+  for (let i = 0; i < safeStart; i++) {
+    lineContexts.push({ inClassBody: false, inNamespaceBody: false, inAccDescr: false });
+  }
+
+  const blockStack: ClassBlockStackFrame[] = [];
+  let namespaceDepth = 0;
+  let nestedBraceInClass: ClassDiagramStructure['nestedBraceInClass'];
+  let inAccDescr = false;
+  let inDirective = false;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const startTop = blockStack.at(-1);
+    const startInClass = !inAccDescr && startTop?.entry.kind === 'class';
+    const startInNamespace = !inAccDescr && namespaceDepth > 0;
+    lineContexts.push({
+      inClassBody: startInClass,
+      inNamespaceBody: startInNamespace,
+      inAccDescr,
+    });
+
+    let pos = 0;
+    let pendingHeader: ClassDiagramBlockEntry | undefined;
+    let inDoubleQuote = false;
+    let inBacktick = false;
+    let atStatementStart = !inAccDescr && !startInClass;
+
+    while (pos < line.length) {
+      if (inDirective) {
+        const directiveEnd = line.indexOf('}%%', pos);
+        if (directiveEnd === -1) {
+          break;
+        }
+        inDirective = false;
+        pos = directiveEnd + 3;
+        continue;
+      }
+
+      if (inAccDescr) {
+        const closeBrace = line.indexOf('}', pos);
+        if (closeBrace === -1) {
+          break;
+        }
+        inAccDescr = false;
+        pos = closeBrace + 1;
+        atStatementStart = blockStack.at(-1)?.entry.kind !== 'class';
+        continue;
+      }
+
+      const ch = line[pos];
+
+      if (inDoubleQuote) {
+        if (ch === '"') {
+          inDoubleQuote = false;
+        }
+        pos++;
+        continue;
+      }
+
+      if (inBacktick) {
+        if (ch === '`') {
+          inBacktick = false;
+        }
+        pos++;
+        continue;
+      }
+
+      if (ch === '%' && line[pos + 1] === '%') {
+        if (line[pos + 2] === '{') {
+          const directiveEnd = line.indexOf('}%%', pos + 3);
+          if (directiveEnd === -1) {
+            inDirective = true;
+            break;
+          }
+          pos = directiveEnd + 3;
+          continue;
+        }
+        break;
+      }
+
+      if (ch === '"') {
+        if (atStatementStart) {
+          pendingHeader = undefined;
+          atStatementStart = false;
+        }
+        inDoubleQuote = true;
+        pos++;
+        continue;
+      }
+
+      if (ch === '`') {
+        if (atStatementStart) {
+          pendingHeader = undefined;
+          atStatementStart = false;
+        }
+        inBacktick = true;
+        pos++;
+        continue;
+      }
+
+      if (ch === ' ' || ch === '\t') {
+        pos++;
+        continue;
+      }
+
+      const topFrame = blockStack.at(-1);
+      const inClassBody = topFrame?.entry.kind === 'class';
+
+      if (ch === '{') {
+        if (inClassBody && topFrame) {
+          nestedBraceInClass ??= {
+            line: i + 1,
+            col: pos + 1,
+            classLine: topFrame.entry.line,
+            ...(topFrame.entry.name !== undefined ? { className: topFrame.entry.name } : {}),
+            rawLine: line,
+          };
+          topFrame.extraBraceDepth++;
+        } else if (pendingHeader) {
+          const openedKind = pendingHeader.kind;
+          blockStack.push({ entry: pendingHeader, extraBraceDepth: 0 });
+          if (openedKind === 'namespace') {
+            namespaceDepth++;
+          }
+          pendingHeader = undefined;
+          atStatementStart = openedKind === 'namespace';
+        } else if (topFrame) {
+          topFrame.extraBraceDepth++;
+          atStatementStart = false;
+        } else {
+          atStatementStart = false;
+        }
+        pos++;
+        continue;
+      }
+
+      if (ch === '}') {
+        pendingHeader = undefined;
+        if (topFrame) {
+          if (topFrame.extraBraceDepth > 0) {
+            topFrame.extraBraceDepth--;
+          } else {
+            const popped = blockStack.pop();
+            if (popped?.entry.kind === 'namespace') {
+              namespaceDepth--;
+            }
+          }
+        }
+        atStatementStart = blockStack.at(-1)?.entry.kind !== 'class';
+        pos++;
+        continue;
+      }
+
+      if (ch === ':') {
+        if (!inClassBody) {
+          if (line[pos + 1] === ':' && line[pos + 2] === ':') {
+            pos += 3;
+            continue;
+          }
+          if (line[pos + 1] === ':') {
+            pos += 2;
+            continue;
+          }
+          // Single `:` outside a class body starts a free-text LABEL to EOL (e.g. `A --> B : returns {ok}`)
+          pendingHeader = undefined;
+          break;
+        }
+        pos++;
+        continue;
+      }
+
+      if (atStatementStart && !inClassBody) {
+        const accMatch = matchAccDirectiveAt(line, pos);
+        if (accMatch) {
+          pendingHeader = undefined;
+          atStatementStart = false;
+          if (accMatch.kind === 'descr-block') {
+            inAccDescr = true;
+            pos = accMatch.nextIdx;
+            continue;
+          }
+          break;
+        }
+
+        if (line.startsWith('class', pos) && isClassKeywordDelimiter(line[pos + 5])) {
+          const { name, nextIdx } = extractClassOrNamespaceName(line, pos + 5);
+          pendingHeader = {
+            kind: 'class',
+            line: i + 1,
+            col: pos + 1,
+            ...(name !== undefined ? { name } : {}),
+            rawLine: line,
+          };
+          atStatementStart = false;
+          pos = nextIdx;
+          continue;
+        }
+
+        if (line.startsWith('namespace', pos) && isClassKeywordDelimiter(line[pos + 9])) {
+          const { name, nextIdx } = extractClassOrNamespaceName(line, pos + 9);
+          pendingHeader = {
+            kind: 'namespace',
+            line: i + 1,
+            col: pos + 1,
+            ...(name !== undefined ? { name } : {}),
+            rawLine: line,
+          };
+          atStatementStart = false;
+          pos = nextIdx;
+          continue;
+        }
+
+        pendingHeader = undefined;
+        atStatementStart = false;
+      }
+
+      pos++;
+    }
+  }
+
+  const unclosedBlocks = blockStack.map((frame) => frame.entry);
+  return {
+    unclosedBlocks,
+    ...(nestedBraceInClass ? { nestedBraceInClass } : {}),
+    lineContexts,
+  };
+}
 
 const normalizeSuggestion = (
   candidate: string | undefined,
