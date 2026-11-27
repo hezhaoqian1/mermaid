@@ -165,7 +165,10 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
       expect(diag.line).toBe(2);
       expect(diag.sourceLine).toBe('  Alice->>Bob Hello there');
       expect(diag.hint).toContain('Alice->>Bob: Hello there');
+      expect(diag.suggestion).toBe('Alice->>Bob: Hello there');
       expect(diag.formatted).toContain(diag.hint!);
+      expect(diag.formatted).toContain('Try:');
+      expect(diag.formatted).toContain('Alice->>Bob: Hello there');
     });
 
     it('does not falsely flag valid Chinese parentheses in participant aliases when a later message lacks a colon', async () => {
@@ -301,7 +304,9 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
         expect(diag.hint).toMatch(/line\s+2/i);
         expect(diag.hint).toMatch(/\bend\b/i);
         expect(diag.hint?.toLowerCase()).toContain(block.keyword);
+        expect(diag.suggestion).toBe('end');
         expect(diag.formatted).toContain(diag.hint!);
+        expect(diag.formatted).toContain('Try:');
       });
     }
 
@@ -338,8 +343,8 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
     });
   });
 
-  describe('5. Chinese Full-Width Colon in Sequence Diagrams', () => {
-    it('pinpoints full-width colon in Alice->>Bob：你好 with exact column and Chinese replacement hint', async () => {
+  describe('5. Chinese Full-Width Colon in Sequence Diagrams (D-014)', () => {
+    it('pinpoints full-width colon in Alice->>Bob：你好 with English multi-line hint and copy-pastable suggestion', async () => {
       const input = ['sequenceDiagram', '  Alice->>Bob：你好'].join('\n');
       const err = await captureParseError(input);
       const diag = assertValidDiagnostic(err.diagnostic, input, 'seq-fullwidth-colon-ascii-actors');
@@ -349,10 +354,14 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
       expect(diag.column).toBe(14);
       expect(diag.visualColumn).toBe(14);
       expect(diag.pointer.indexOf('^')).toBe(13);
-      expect(diag.hint).toContain('第 2 行第 14 列是全角冒号：，请改成半角 :');
+      expect(diag.hint).toContain("line 2, col 14: full-width '：' -> use ':'");
+      expect(diag.hint).not.toMatch(/第\s*\d+\s*行第\s*\d+\s*列/);
+      expect(diag.suggestion).toBe('Alice->>Bob:你好');
+      expect(diag.formatted).toContain('Try:');
+      expect(diag.formatted).toContain('Alice->>Bob:你好');
     });
 
-    it('aligns CJK visual-width caret accurately on 用户->>系统：提交订单', async () => {
+    it('aligns CJK visual-width caret accurately on 用户->>系统：提交订单 with copy-pastable suggestion', async () => {
       const input = ['sequenceDiagram', '  用户->>系统：提交订单'].join('\n');
       const err = await captureParseError(input);
       const diag = assertValidDiagnostic(err.diagnostic, input, 'seq-fullwidth-colon-cjk-actors');
@@ -362,7 +371,11 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
       expect(diag.column).toBe(10);
       expect(diag.visualColumn).toBe(14);
       expect(diag.pointer.indexOf('^')).toBe(13);
-      expect(diag.hint).toContain('第 2 行第 10 列是全角冒号：，请改成半角 :');
+      expect(diag.hint).toContain("line 2, col 10: full-width '：' -> use ':'");
+      expect(diag.hint).not.toMatch(/第\s*\d+\s*行第\s*\d+\s*列/);
+      expect(diag.suggestion).toBe('用户->>系统:提交订单');
+      expect(diag.formatted).toContain('Try:');
+      expect(diag.formatted).toContain('用户->>系统:提交订单');
     });
 
     it('ignores valid Chinese labels in loop/create headers while catching full-width colon after hyphenated actors', async () => {
@@ -407,7 +420,11 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
       expect(hyphenDiag.column).toBe(16);
       expect(hyphenDiag.visualColumn).toBe(16);
       expect(hyphenDiag.pointer.indexOf('^')).toBe(15);
-      expect(hyphenDiag.hint).toContain('第 2 行第 16 列是全角冒号：，请改成半角 :');
+      expect(hyphenDiag.hint).toContain("line 2, col 16: full-width '：' -> use ':'");
+      expect(hyphenDiag.hint).not.toMatch(/第\s*\d+\s*行第\s*\d+\s*列/);
+      expect(hyphenDiag.suggestion).toBe('actor-1->>Bob:你好');
+      expect(hyphenDiag.formatted).toContain('Try:');
+      expect(hyphenDiag.formatted).toContain('actor-1->>Bob:你好');
     });
   });
 
@@ -466,6 +483,7 @@ describe('PR #2C Sequence Diagram Diagnostics Suite', () => {
         expect(Number.isFinite(diag.line)).toBe(true);
         expect(diag.line).toBeGreaterThanOrEqual(1);
         expect((diag.hint ?? '').length).toBeLessThan(400);
+        expect((diag.suggestion ?? '').length).toBeLessThanOrEqual(200);
         expect(elapsedMs).toBeLessThan(100);
       }
     });

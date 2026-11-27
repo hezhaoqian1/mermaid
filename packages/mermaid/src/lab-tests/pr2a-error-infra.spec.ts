@@ -382,6 +382,9 @@ describe('PR #2A Error Diagnostics Infrastructure & Downstream Contract Lock', (
       expect(tabDiag.column).toBe(1);
       expect(tabDiag.sourceLine).toBe('\ttheme: dark');
       expect(tabDiag.hint).toMatch(/yaml|frontmatter|indent|tab|space/i);
+      expect(tabDiag.suggestion).toBe('  theme: dark');
+      expect(tabDiag.formatted).toContain('Try:');
+      expect(tabDiag.formatted).toContain('  theme: dark');
 
       const badMapping = [
         '---',
@@ -418,6 +421,9 @@ describe('PR #2A Error Diagnostics Infrastructure & Downstream Contract Lock', (
       expect(typoDiag.code).toBe('UNKNOWN_DIAGRAM_TYPO');
       expect(typoDiag.line).toBe(1);
       expect(typoDiag.hint).toMatch(/flowchart/i);
+      expect(typoDiag.suggestion).toBe('flowchart TD');
+      expect(typoDiag.formatted).toContain('Try:');
+      expect(typoDiag.formatted).toContain('flowchart TD');
 
       const caseInput = ['sequencediagram', '  Alice->>Bob: Hi'].join('\n');
       const caseErr = await captureParseError(caseInput);
@@ -425,6 +431,9 @@ describe('PR #2A Error Diagnostics Infrastructure & Downstream Contract Lock', (
       expect(caseDiag.code).toBe('HEADER_CASE_MISMATCH');
       expect(caseDiag.line).toBe(1);
       expect(caseDiag.hint).toContain('sequenceDiagram');
+      expect(caseDiag.suggestion).toBe('sequenceDiagram');
+      expect(caseDiag.formatted).toContain('Try:');
+      expect(caseDiag.formatted).toContain('sequenceDiagram');
 
       const unrelatedInput = ['thor TD', '  A --> B'].join('\n');
       const unrelatedErr = await captureParseError(unrelatedInput);
@@ -580,6 +589,60 @@ describe('PR #2A Error Diagnostics Infrastructure & Downstream Contract Lock', (
         .join('\n');
       expect(textContents).toContain('Syntax error in text');
       expect(textContents).toMatch(/line\s*2|parse error|syntax error/i);
+    });
+
+    it('renders Try: suggestion safely via SVG <text> with zero XSS even when suggestion carries HTML payloads', async () => {
+      const container = document.createElement('div');
+      document.body.append(container);
+
+      const benignBad = ['flowchart TD', '  A[Start] -> B[End]'].join('\n');
+      await expect(
+        mermaidAPI.render(nextId('pr2a-try-box'), benignBad, container)
+      ).rejects.toThrow();
+
+      const benignSvg = container.querySelector('svg');
+      expect(benignSvg).not.toBeNull();
+      const benignTexts = [...benignSvg!.querySelectorAll('text')]
+        .map((node) => node.textContent ?? '')
+        .join('\n');
+      expect(benignTexts).toContain('Try:');
+      expect(benignTexts).toContain('A[Start] --> B[End]');
+
+      const xssContainer = document.createElement('div');
+      document.body.append(xssContainer);
+      const xssQuoteBad = [
+        'flowchart TD',
+        '  A["<img src=x onerror=alert(1)><script>alert(2)</script>] --> B',
+      ].join('\n');
+
+      let caught: DiagnosticError | undefined;
+      try {
+        await mermaidAPI.render(nextId('pr2a-xss-try-box'), xssQuoteBad, xssContainer);
+      } catch (error) {
+        caught = error as DiagnosticError;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught?.diagnostic?.suggestion).toContain('<img src=x onerror=alert(1)>');
+
+      const xssSvg = xssContainer.querySelector('svg');
+      expect(xssSvg).not.toBeNull();
+      expect(xssSvg!.querySelectorAll('img, script, iframe, foreignObject')).toHaveLength(0);
+      expect(xssContainer.innerHTML).not.toMatch(/<img[\s/>]/i);
+      expect(xssContainer.innerHTML).not.toMatch(/<script[\s/>]/i);
+
+      const parsedDoc = new DOMParser().parseFromString(xssContainer.innerHTML, 'text/html');
+      expect(parsedDoc.querySelectorAll('img, script, iframe, foreignObject')).toHaveLength(0);
+      for (const el of [...parsedDoc.querySelectorAll('*')]) {
+        for (const attr of [...el.attributes]) {
+          expect(attr.name.toLowerCase()).not.toMatch(/^on/);
+        }
+      }
+
+      const xssTexts = [...xssSvg!.querySelectorAll('text')]
+        .map((node) => node.textContent ?? '')
+        .join('\n');
+      expect(xssTexts).toContain('Try:');
     });
 
     it('strips non-printable XML 1.0 control characters from malformed lines before SVG error rendering', async () => {

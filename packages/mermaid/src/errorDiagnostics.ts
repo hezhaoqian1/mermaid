@@ -12,6 +12,8 @@ export interface MermaidErrorDiagnostic {
   sourceLine: string;
   pointer: string;
   hint?: string;
+  /** Ready-to-copy corrected source line when a concrete fix can be generated. */
+  suggestion?: string;
   diagramType?: string;
   formatted: string;
 }
@@ -60,28 +62,28 @@ interface DiagnosticMistakeMatch {
   line: number;
   column: number;
   hint: string;
+  suggestion?: string;
 }
 
 interface FullwidthRule {
   token: string;
-  label: string;
   ascii: string;
 }
 
 const FULLWIDTH_RULES: readonly FullwidthRule[] = [
-  { token: '——>', label: '全角箭头', ascii: '-->' },
-  { token: '—>', label: '全角箭头', ascii: '-->' },
-  { token: '：', label: '全角冒号', ascii: ':' },
-  { token: '；', label: '全角分号', ascii: ';' },
-  { token: '（', label: '全角括号', ascii: '(' },
-  { token: '）', label: '全角括号', ascii: ')' },
-  { token: '【', label: '全角方括号', ascii: '[' },
-  { token: '】', label: '全角方括号', ascii: ']' },
-  { token: '“', label: '全角引号', ascii: '"' },
-  { token: '”', label: '全角引号', ascii: '"' },
-  { token: '‘', label: '全角单引号', ascii: "'" },
-  { token: '’', label: '全角单引号', ascii: "'" },
-  { token: '，', label: '全角逗号', ascii: ',' },
+  { token: '——>', ascii: '-->' },
+  { token: '—>', ascii: '-->' },
+  { token: '：', ascii: ':' },
+  { token: '；', ascii: ';' },
+  { token: '（', ascii: '(' },
+  { token: '）', ascii: ')' },
+  { token: '【', ascii: '[' },
+  { token: '】', ascii: ']' },
+  { token: '“', ascii: '"' },
+  { token: '”', ascii: '"' },
+  { token: '‘', ascii: "'" },
+  { token: '’', ascii: "'" },
+  { token: '，', ascii: ',' },
 ];
 
 const SEQUENCE_FREE_TEXT_DECLARATION_RE =
@@ -89,7 +91,8 @@ const SEQUENCE_FREE_TEXT_DECLARATION_RE =
 const NON_SEQUENCE_FREE_TEXT_DECLARATION_RE = /^\s*(?:title|section|acctitle|accdescr)(?=\s|$)/i;
 const SEQUENCE_NON_MESSAGE_LINE_RE =
   /^\s*(?:participant|actor|create|destroy|activate|deactivate|box|loop|alt|else|opt|par_over|par|and|critical|option|break|rect|note|title|autonumber|end|links?|properties|details|acctitle|accdescr)(?=[\s#;]|$)/i;
-const MAX_EXTRA_FULLWIDTH_NOTES = 3;
+const MAX_FULLWIDTH_ISSUES_PER_LINE = 6;
+const MAX_SUGGESTION_LENGTH = 160;
 
 interface MappedPosition {
   line: number;
@@ -206,7 +209,8 @@ const buildPointer = (visualColumn: number): string =>
   ' '.repeat(Math.max(0, visualColumn - 1)) + '^';
 
 /**
- * Formats a diagnostic into a human-readable multi-line snippet with aligned caret and hint.
+ * Formats a diagnostic into a human-readable multi-line snippet with aligned caret, hint,
+ * and optional ready-to-copy corrected source line.
  */
 export function formatErrorDiagnostic(diagnostic: MermaidErrorDiagnostic): string {
   const lineStr = String(diagnostic.line);
@@ -218,6 +222,9 @@ export function formatErrorDiagnostic(diagnostic: MermaidErrorDiagnostic): strin
   ];
   if (diagnostic.hint) {
     lines.push(`Hint: ${diagnostic.hint}`);
+  }
+  if (diagnostic.suggestion) {
+    lines.push('Try:', `  ${diagnostic.suggestion}`);
   }
   return lines.join('\n');
 }
@@ -609,6 +616,7 @@ const findUnclosedFrontmatter = (
         line,
         column: col,
         hint: `YAML frontmatter opened on line ${line} is missing a closing '---' line.`,
+        suggestion: '---',
       };
     }
     break;
@@ -631,11 +639,16 @@ const detectUnknownDiagramHeader = (
   if (missingSpaceMatch) {
     const keyword = missingSpaceMatch[2];
     const dir = missingSpaceMatch[3];
+    const fixedHeader =
+      headerLine.length <= MAX_SUGGESTION_LENGTH
+        ? `${keyword} ${dir}${headerLine.slice(missingSpaceMatch[0].length)}`
+        : undefined;
     return {
       code: 'HEADER_MISSING_SPACE',
       line: headerLineNumber,
       column: missingSpaceMatch[1].length + keyword.length + 1,
       hint: `Missing space between diagram keyword and direction. Did you mean '${keyword} ${dir}'?`,
+      suggestion: fixedHeader,
     };
   }
 
@@ -662,6 +675,8 @@ const detectUnknownDiagramHeader = (
   const displayToken = token.length > 40 ? `${token.slice(0, 37)}...` : token;
   const column = tokenMatch[1].length + 1;
   const lowerToken = token.toLowerCase();
+  const headerRest =
+    headerLine.length <= MAX_SUGGESTION_LENGTH ? headerLine.slice(tokenMatch[0].length) : undefined;
 
   for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
     if (canonical.toLowerCase() === lowerToken && canonical !== token) {
@@ -670,6 +685,7 @@ const detectUnknownDiagramHeader = (
         line: headerLineNumber,
         column,
         hint: `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
+        suggestion: headerRest !== undefined ? `${canonical}${headerRest}` : undefined,
       };
     }
   }
@@ -693,6 +709,7 @@ const detectUnknownDiagramHeader = (
         line: headerLineNumber,
         column,
         hint: `Unknown diagram type '${displayToken}'. Did you mean '${bestKeyword}'?`,
+        suggestion: headerRest !== undefined ? `${bestKeyword}${headerRest}` : undefined,
       };
     }
   }
@@ -747,14 +764,14 @@ const isSequenceCommentRawLine = (line: string): boolean =>
   isCommentRawLine(line) || line.trimStart().startsWith('#');
 
 /**
- * Scans a single raw line for full-width Chinese punctuation outside ASCII quoted strings.
+ * Scans a single raw line for full-width punctuation outside ASCII quoted strings.
  * Skips free-text declarations (`participant`, `actor`, `create`, block headers, `title`,
  * `section`), stops at the first ASCII `:` in colon-delimited diagrams, and skips full-width
  * punctuation inside balanced ASCII `[...]`, `(...)`, `{...}`, and `|...|` labels in flowcharts
- * so valid Chinese node/edge text (including Chinese quotes) never masks a real syntax error.
+ * so valid CJK node/edge text (including CJK quotes) never masks a real syntax error.
  *
- * When multiple distinct full-width punctuation characters appear on the same line, appends a
- * concise same-line summary note so users can fix all full-width typos on that line in one edit.
+ * Emits a clean English-default multi-line hint listing one issue per line (capped at
+ * `MAX_FULLWIDTH_ISSUES_PER_LINE`) together with a ready-to-copy corrected `suggestion` line.
  */
 const scanLineForFullwidth = (
   line: string,
@@ -786,9 +803,11 @@ const scanLineForFullwidth = (
   let braceDepth = 0;
   let inPipeLabel = false;
 
-  let firstHit: { rule: FullwidthRule; column: number } | undefined;
-  const extraRules: FullwidthRule[] = [];
-  const seenTokens = new Set<string>();
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const buildCorrected = line.length <= MAX_SUGGESTION_LENGTH;
+  let corrected = '';
+  let copiedFrom = 0;
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
@@ -854,43 +873,51 @@ const scanLineForFullwidth = (
     }
 
     const insideFlowLabel = bracketDepth > 0 || parenDepth > 0 || braceDepth > 0 || inPipeLabel;
+    let stopScanningAfterColon = false;
     for (const rule of FULLWIDTH_RULES) {
       if (line.startsWith(rule.token, i)) {
         if (insideFlowLabel) {
           break;
         }
-        if (!firstHit) {
-          firstHit = { rule, column: i + 1 };
-          seenTokens.add(rule.token);
-        } else if (!seenTokens.has(rule.token) && extraRules.length < MAX_EXTRA_FULLWIDTH_NOTES) {
-          seenTokens.add(rule.token);
-          extraRules.push(rule);
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: rule.token, ascii: rule.ascii });
+        }
+        if (buildCorrected) {
+          corrected += line.slice(copiedFrom, i) + rule.ascii;
+          copiedFrom = i + rule.token.length;
         }
         i += rule.token.length - 1;
+        if (stopAtAsciiColon && rule.ascii === ':') {
+          stopScanningAfterColon = true;
+        }
         break;
       }
     }
+    if (stopScanningAfterColon) {
+      break;
+    }
   }
 
-  if (!firstHit) {
+  if (issues.length === 0) {
     return undefined;
   }
 
-  const { rule, column } = firstHit;
-  let extraNote = '';
-  if (extraRules.length === 1) {
-    const extra = extraRules[0];
-    extraNote = `；同行还发现${extra.label}${extra.token}，请一并改成半角 ${extra.ascii}`;
-  } else if (extraRules.length > 1) {
-    const extraDesc = extraRules.map((r) => `${r.label}${r.token}→${r.ascii}`).join('、');
-    extraNote = `；同行还发现${extraDesc}，请一并改成半角`;
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
   }
 
+  const suggestion = buildCorrected ? corrected + line.slice(copiedFrom) : undefined;
   return {
     code: 'FULLWIDTH_PUNCTUATION',
     line: lineNumber,
-    column,
-    hint: `第 ${lineNumber} 行第 ${column} 列是${rule.label}${rule.token}，请改成半角 ${rule.ascii}${extraNote} (Full-width '${rule.token}' at line ${lineNumber}, column ${column}; replace with ASCII '${rule.ascii}')`,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+    suggestion,
   };
 };
 
@@ -1009,23 +1036,37 @@ const detectFlowchartDomainErrors = (
   if (oobMatch) {
     const badIndex = oobMatch[1];
     const maxIndex = oobMatch[2];
+    let fallbackLineIdx = -1;
+    let fallbackCol = 1;
     for (let i = bodyStartIdx; i < rawLines.length; i++) {
-      const m = /^(\s*linkstyle\s+)([^\n]+)/i.exec(rawLines[i]);
+      const lineText = rawLines[i];
+      const m = /^(\s*linkstyle\s+)([^\n]+)/i.exec(lineText);
       if (m) {
+        if (fallbackLineIdx === -1) {
+          fallbackLineIdx = i;
+          fallbackCol = m[1].length + 1;
+        }
         const tokenOffset = findIndexTokenOffset(m[2], badIndex);
-        const colOffset = tokenOffset !== -1 ? m[1].length + tokenOffset : m[1].length;
-        return {
-          code: 'FLOW_LINKSTYLE_OOB',
-          line: i + 1,
-          column: colOffset + 1,
-          hint: `Edge index ${badIndex} for 'linkStyle' is out of bounds (valid indices: 0 to ${maxIndex}). Did you mean 'linkStyle 0 ...'?`,
-        };
+        if (tokenOffset !== -1) {
+          const colOffset = m[1].length + tokenOffset;
+          const fixedLine =
+            lineText.length <= MAX_SUGGESTION_LENGTH
+              ? `${lineText.slice(0, colOffset)}0${lineText.slice(colOffset + badIndex.length)}`
+              : undefined;
+          return {
+            code: 'FLOW_LINKSTYLE_OOB',
+            line: i + 1,
+            column: colOffset + 1,
+            hint: `Edge index ${badIndex} for 'linkStyle' is out of bounds (valid indices: 0 to ${maxIndex}). Did you mean 'linkStyle 0 ...'?`,
+            suggestion: fixedLine,
+          };
+        }
       }
     }
     return {
       code: 'FLOW_LINKSTYLE_OOB',
-      line: bodyStartIdx + 1,
-      column: 1,
+      line: (fallbackLineIdx !== -1 ? fallbackLineIdx : bodyStartIdx) + 1,
+      column: fallbackCol,
       hint: `Edge index ${badIndex} for 'linkStyle' is out of bounds (valid indices: 0 to ${maxIndex}). Did you mean 'linkStyle 0 ...'?`,
     };
   }
@@ -1040,6 +1081,7 @@ const detectFlowchartDomainErrors = (
           line: i + 1,
           column: m[1].length + 1,
           hint: "'subgraph' requires an ID or title. Did you mean 'subgraph MyGroup' or 'subgraph sg1 [My Group]'?",
+          suggestion: 'subgraph MyGroup',
         };
       }
     }
@@ -1048,6 +1090,7 @@ const detectFlowchartDomainErrors = (
       line: bodyStartIdx + 1,
       column: 1,
       hint: "'subgraph' requires an ID or title. Did you mean 'subgraph MyGroup' or 'subgraph sg1 [My Group]'?",
+      suggestion: 'subgraph MyGroup',
     };
   }
 
@@ -1141,6 +1184,7 @@ const findUnclosedSubgraph = (
     line: opener.line,
     column: opener.col,
     hint: `Unclosed 'subgraph' opened on line ${opener.line}. Did you mean to add a matching 'end' line?`,
+    suggestion: 'end',
   };
 };
 
@@ -1175,11 +1219,28 @@ const findUnclosedQuoteOnLines = (
     }
   }
   if (inQuote && openLine !== -1 && openCol !== -1) {
+    const offendingLine = rawLines[openLine - 1] ?? '';
+    let suggestion: string | undefined;
+    if (offendingLine.length <= MAX_SUGGESTION_LENGTH) {
+      const prevChar = openCol >= 2 ? offendingLine[openCol - 2] : '';
+      const expectedCloser =
+        prevChar === '[' ? ']' : prevChar === '(' ? ')' : prevChar === '{' ? '}' : undefined;
+      let insertAt = offendingLine.length;
+      for (let k = openCol; k < offendingLine.length; k++) {
+        const ch = offendingLine[k];
+        if (expectedCloser ? ch === expectedCloser : ch === ']' || ch === ')' || ch === '}') {
+          insertAt = k;
+          break;
+        }
+      }
+      suggestion = `${offendingLine.slice(0, insertAt)}"${offendingLine.slice(insertAt)}`;
+    }
     return {
       code: 'FLOW_UNCLOSED_QUOTE',
       line: openLine,
       column: openCol,
       hint: `Unclosed double quote '"' starting at line ${openLine}, column ${openCol}. Did you mean to close it with '"'?`,
+      suggestion,
     };
   }
   return undefined;
@@ -1258,11 +1319,16 @@ const findFlowUnquotedSpecialLabel = (
       const specialChar = inner[specialIdx];
       const displayId = nodeId.length > 24 ? `${nodeId.slice(0, 21)}...` : nodeId;
       const displayInner = inner.length > 40 ? `${inner.slice(0, 37)}...` : inner;
+      const suggestion =
+        line.length <= MAX_SUGGESTION_LENGTH && !inner.includes('"')
+          ? `${line.slice(0, i + 1)}"${inner}"${line.slice(outerCloseIdx)}`
+          : undefined;
       return {
         code: 'FLOW_UNQUOTED_SPECIAL_LABEL',
         line: lineNumber,
         column: i + 1 + specialIdx + 1,
         hint: `Unquoted '${specialChar}' inside '[...]' node label conflicts with shape delimiters. Did you mean '${displayId}["${displayInner}"]'?`,
+        suggestion,
       };
     }
     i = outerCloseIdx + 1;
@@ -1308,11 +1374,32 @@ const findFlowUnclosedBracket = (
   if (!opener) {
     return undefined;
   }
+  const closer = closerFor[opener.ch];
+  let suggestion: string | undefined;
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    let closers = closer;
+    let prevCol = opener.col;
+    for (let s = stack.length - 2; s >= 0; s--) {
+      if (stack[s].col !== prevCol - 1) {
+        break;
+      }
+      closers += closerFor[stack[s].ch];
+      prevCol = stack[s].col;
+    }
+    const tail = line.slice(opener.col);
+    const arrowOffset = tail.search(/-->|---|-\.->|==>|;/);
+    let insertAt = arrowOffset !== -1 ? opener.col + arrowOffset : line.length;
+    while (insertAt > opener.col && (line[insertAt - 1] === ' ' || line[insertAt - 1] === '\t')) {
+      insertAt--;
+    }
+    suggestion = `${line.slice(0, insertAt)}${closers}${line.slice(insertAt)}`;
+  }
   return {
     code: 'FLOW_UNCLOSED_BRACKET',
     line: lineNumber,
     column: opener.col,
-    hint: `Unclosed '${opener.ch}' shape delimiter starting at line ${lineNumber}, column ${opener.col}. Did you mean to close it with '${closerFor[opener.ch]}'?`,
+    hint: `Unclosed '${opener.ch}' shape delimiter starting at line ${lineNumber}, column ${opener.col}. Did you mean to close it with '${closer}'?`,
+    suggestion,
   };
 };
 
@@ -1382,11 +1469,16 @@ const findFlowReservedEndKeyword = (
   if (!endMatch) {
     return undefined;
   }
+  const suggestion =
+    line.length <= MAX_SUGGESTION_LENGTH
+      ? `${line.slice(0, endMatch.index)}End${line.slice(endMatch.index + 3)}`
+      : undefined;
   return {
     code: 'FLOW_RESERVED_END_KEYWORD',
     line: lineNumber,
     column: endMatch.index + 1,
     hint: "'end' is a reserved keyword in flowcharts (closes 'subgraph'). Did you mean 'End' or 'endNode[\"end\"]'?",
+    suggestion,
   };
 };
 
@@ -1423,11 +1515,16 @@ const detectFlowchartSyntaxMistakes = (
 
     const singleDashIdx = findFlowSingleDashArrow(line);
     if (singleDashIdx !== -1) {
+      const suggestion =
+        line.length <= MAX_SUGGESTION_LENGTH
+          ? `${line.slice(0, singleDashIdx)}-->${line.slice(singleDashIdx + 2)}`
+          : undefined;
       return {
         code: 'FLOW_SINGLE_DASH_ARROW',
         line: lineNum,
         column: singleDashIdx + 1,
         hint: "Flowchart arrows require at least two dashes. Did you mean '-->' (solid) or '-.->' (dotted)?",
+        suggestion,
       };
     }
 
@@ -1535,6 +1632,7 @@ const findUnclosedSequenceBlock = (
     line: opener.line,
     column: opener.col,
     hint: `Unclosed '${opener.keyword}' block opened on line ${opener.line}. Did you mean to close it with 'end'?`,
+    suggestion: 'end',
   };
 };
 
@@ -1580,16 +1678,36 @@ const detectSequenceSyntaxMistakes = (
       const example = displayRest
         ? `${displayBefore}: ${displayRest}`
         : `${displayBefore}: message`;
+      let fullSuggestion: string | undefined;
+      if (line.length <= MAX_SUGGESTION_LENGTH) {
+        fullSuggestion = rest ? `${beforeColon}: ${rest}` : `${beforeColon}: message`;
+      }
       return {
         code: 'SEQ_MISSING_COLON',
         line: idx + 1,
         column: targetEndIdx + 1,
         hint: `Sequence messages require ':' before the message text. Did you mean '${example}'?`,
+        suggestion: fullSuggestion,
       };
     }
   }
 
   return findUnclosedSequenceBlock(rawLines, bodyStartIdx);
+};
+
+const normalizeSuggestion = (
+  candidate: string | undefined,
+  preserveLeadingIndent = false
+): string | undefined => {
+  if (!candidate) {
+    return undefined;
+  }
+  const clean = stripXmlControlChars(candidate);
+  const normalized = preserveLeadingIndent ? clean.trimEnd() : clean.trim();
+  if (!normalized || normalized.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return normalized;
 };
 
 const finalizeDiagnostic = (params: {
@@ -1601,6 +1719,8 @@ const finalizeDiagnostic = (params: {
   endColumn?: number;
   rawLines: readonly string[];
   hint?: string;
+  suggestion?: string;
+  preserveSuggestionIndent?: boolean;
   diagramType?: string;
 }): MermaidErrorDiagnostic => {
   const safeLine = clampPositiveInt(params.line, Math.max(1, params.rawLines.length));
@@ -1609,6 +1729,7 @@ const finalizeDiagnostic = (params: {
   const safeColumn = clampPositiveInt(params.column, sourceLine.length + 1);
   const visualColumn = computeVisualColumn(sourceLine, safeColumn);
   const pointer = buildPointer(visualColumn);
+  const suggestion = normalizeSuggestion(params.suggestion, params.preserveSuggestionIndent);
 
   const diagnostic: MermaidErrorDiagnostic = {
     code: params.code,
@@ -1621,6 +1742,7 @@ const finalizeDiagnostic = (params: {
     sourceLine,
     pointer,
     hint: params.hint,
+    suggestion,
     diagramType: params.diagramType,
     formatted: '',
   };
@@ -1638,9 +1760,13 @@ const buildFrontmatterYamlDiagnostic = (
   const sourceLine = rawLines[safeLine - 1] ?? '';
 
   let hint: string;
+  let suggestion: string | undefined;
   if (sourceLine.includes('\t') || /tab character/i.test(message)) {
     hint =
       'Invalid YAML frontmatter indentation (tabs are disallowed in YAML). Did you mean spaces (e.g. 2 spaces)?';
+    if (sourceLine.includes('\t') && sourceLine.length <= MAX_SUGGESTION_LENGTH) {
+      suggestion = sourceLine.replaceAll('\t', '  ');
+    }
   } else if (/indentation/i.test(message)) {
     hint = `Invalid YAML frontmatter indentation on line ${safeLine}. Did you mean consistent 2-space indentation?`;
   } else {
@@ -1654,6 +1780,8 @@ const buildFrontmatterYamlDiagnostic = (
     column,
     rawLines,
     hint,
+    suggestion,
+    preserveSuggestionIndent: true,
   });
 };
 
@@ -1734,6 +1862,7 @@ export function buildErrorDiagnostic(
         column: unclosedFm.column,
         rawLines,
         hint: unclosedFm.hint,
+        suggestion: unclosedFm.suggestion,
         diagramType: options?.diagramType,
       });
     }
@@ -1784,6 +1913,7 @@ export function buildErrorDiagnostic(
       column: headerMistake.column,
       rawLines,
       hint: headerMistake.hint,
+      suggestion: headerMistake.suggestion,
       diagramType: options?.diagramType,
     });
   }
@@ -1816,11 +1946,12 @@ export function buildErrorDiagnostic(
       endColumn: parsedPos.endColumn,
       rawLines,
       hint: domainMistake.hint,
+      suggestion: domainMistake.suggestion,
       diagramType: options?.diagramType,
     });
   }
 
-  // 6. Full-width Chinese punctuation in parser error neighborhood (D-011 / D-013)
+  // 6. Full-width punctuation in parser error neighborhood (D-011 / D-014)
   const localFullwidthMistake = detectFullwidthInNeighborhood(
     rawLines,
     baseLine,
@@ -1838,6 +1969,7 @@ export function buildErrorDiagnostic(
       column: localFullwidthMistake.column,
       rawLines,
       hint: localFullwidthMistake.hint,
+      suggestion: localFullwidthMistake.suggestion,
       diagramType: options?.diagramType,
     });
   }
@@ -1859,6 +1991,7 @@ export function buildErrorDiagnostic(
       endColumn: parsedPos.endColumn,
       rawLines,
       hint: syntaxMistake.hint,
+      suggestion: syntaxMistake.suggestion,
       diagramType: options?.diagramType,
     });
   }
@@ -1881,6 +2014,7 @@ export function buildErrorDiagnostic(
       column: bodyFullwidthMistake.column,
       rawLines,
       hint: bodyFullwidthMistake.hint,
+      suggestion: bodyFullwidthMistake.suggestion,
       diagramType: options?.diagramType,
     });
   }

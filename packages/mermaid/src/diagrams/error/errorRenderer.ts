@@ -10,7 +10,10 @@ const MAX_LINES = 4;
 const MAX_LINE_LENGTH = 75;
 const DIAGNOSTIC_MAX_VISUAL_WIDTH = 74;
 const DIAGNOSTIC_SNIPPET_MAX_WIDTH = 66;
+const DIAGNOSTIC_SUGGESTION_MAX_WIDTH = 68;
 const DIAGNOSTIC_MAX_SECTION_LINES = 4;
+const DIAGNOSTIC_MAX_HINT_LINES = 8;
+const DIAGNOSTIC_MAX_SUGGESTION_LINES = 2;
 const DIAGNOSTIC_X = 140;
 const DIAGNOSTIC_LINE_STEP = 60;
 const MONOSPACE_FONT_FAMILY = "Consolas, 'Courier New', monospace";
@@ -246,6 +249,86 @@ export const wrapErrorMessage = (message: string): string[] => {
   return lines;
 };
 
+interface RenderedHintLine {
+  text: string;
+  monospace: boolean;
+}
+
+/**
+ * Splits a diagnostic hint on explicit `\n` boundaries before wrapping each logical line
+ * so multi-line lists (e.g. one full-width punctuation issue per line) stay cleanly aligned.
+ */
+const wrapMultiLineHint = (hint: string): RenderedHintLine[] => {
+  const safeHint = sanitizeSvgText(hint);
+  const rawLines = safeHint.split('\n');
+  const result: RenderedHintLine[] = [];
+
+  for (const [idx, logicalLine] of rawLines.entries()) {
+    if (result.length >= DIAGNOSTIC_MAX_HINT_LINES) {
+      break;
+    }
+    const prefixed = idx === 0 ? `Hint: ${logicalLine}` : logicalLine;
+    const rawIndent = /^ */.exec(prefixed)?.[0] ?? '';
+    const body = prefixed.slice(rawIndent.length);
+    if (!body.trim()) {
+      continue;
+    }
+    const indent = ' '.repeat(Math.min(rawIndent.length, 8));
+    const monospace = rawIndent.length > 0;
+    const availableWidth = Math.max(20, DIAGNOSTIC_MAX_VISUAL_WIDTH - indent.length);
+    const remaining = DIAGNOSTIC_MAX_HINT_LINES - result.length;
+    const wrapped = wrapDiagnosticText(body, availableWidth, remaining);
+    for (const part of wrapped) {
+      result.push({ text: `${indent}${part}`, monospace });
+    }
+  }
+  return result;
+};
+
+/**
+ * Wraps a ready-to-copy suggestion line preserving exact spacing and indentation.
+ */
+const wrapSuggestionLines = (suggestion: string): string[] => {
+  const safe = sanitizeSvgText(suggestion).replace(/[\n\r]+/g, ' ');
+  if (!safe.trim()) {
+    return [];
+  }
+  if (getVisualColumnWidth(safe) <= DIAGNOSTIC_SUGGESTION_MAX_WIDTH) {
+    return [safe];
+  }
+  const lines: string[] = [];
+  let current = '';
+  let currentWidth = 0;
+  for (const ch of safe) {
+    const chWidth = getVisualColumnWidth(ch);
+    if (current !== '' && currentWidth + chWidth > DIAGNOSTIC_SUGGESTION_MAX_WIDTH) {
+      lines.push(current);
+      if (lines.length >= DIAGNOSTIC_MAX_SUGGESTION_LINES) {
+        let last = lines[DIAGNOSTIC_MAX_SUGGESTION_LINES - 1] ?? '';
+        while (
+          last.length > 0 &&
+          getVisualColumnWidth(`${last}...`) > DIAGNOSTIC_SUGGESTION_MAX_WIDTH
+        ) {
+          const chars = [...last];
+          chars.pop();
+          last = chars.join('');
+        }
+        lines[DIAGNOSTIC_MAX_SUGGESTION_LINES - 1] = `${last}...`;
+        return lines;
+      }
+      current = ch;
+      currentWidth = chWidth;
+    } else {
+      current += ch;
+      currentWidth += chWidth;
+    }
+  }
+  if (current) {
+    lines.push(current);
+  }
+  return lines;
+};
+
 const drawDiagnosticDetails = (
   g: SVGGroup,
   diagnostic: MermaidErrorDiagnostic,
@@ -318,17 +401,67 @@ const drawDiagnosticDetails = (
   }
 
   if (diagnostic.hint) {
-    const hintLines = wrapDiagnosticText(`Hint: ${diagnostic.hint}`);
+    const hintLines = wrapMultiLineHint(diagnostic.hint);
     for (const line of hintLines) {
+      const textEl = g
+        .append('text')
+        .attr('class', 'error-text')
+        .attr('x', DIAGNOSTIC_X)
+        .attr('y', curY)
+        .attr('font-size', '42px')
+        .attr('xml:space', 'preserve')
+        .style('text-anchor', 'start')
+        .style('white-space', 'pre')
+        .style('fill', '#1d4ed8')
+        .text(line.text);
+      if (line.monospace) {
+        textEl.attr('font-family', MONOSPACE_FONT_FAMILY);
+      }
+      curY += 58;
+    }
+  }
+
+  if (diagnostic.suggestion) {
+    const suggestionLines = wrapSuggestionLines(diagnostic.suggestion);
+    if (suggestionLines.length > 0) {
+      curY += 16;
       g.append('text')
         .attr('class', 'error-text')
         .attr('x', DIAGNOSTIC_X)
         .attr('y', curY)
         .attr('font-size', '42px')
+        .attr('font-weight', '600')
         .style('text-anchor', 'start')
-        .style('fill', '#1d4ed8')
-        .text(line);
-      curY += 58;
+        .style('fill', '#15803d')
+        .text('Try:');
+      curY += 24;
+
+      const boxHeight = 32 + suggestionLines.length * 56;
+      g.append('rect')
+        .attr('x', DIAGNOSTIC_X - 30)
+        .attr('y', curY)
+        .attr('width', 2192)
+        .attr('height', boxHeight)
+        .attr('rx', 14)
+        .attr('fill', '#f0fdf4')
+        .attr('stroke', '#86efac')
+        .attr('stroke-width', 3);
+
+      for (const [idx, line] of suggestionLines.entries()) {
+        g.append('text')
+          .attr('class', 'error-text')
+          .attr('x', DIAGNOSTIC_X)
+          .attr('y', curY + 56 + idx * 56)
+          .attr('font-size', '44px')
+          .attr('font-family', MONOSPACE_FONT_FAMILY)
+          .attr('xml:space', 'preserve')
+          .style('text-anchor', 'start')
+          .style('white-space', 'pre')
+          .style('fill', '#166534')
+          .text(line);
+      }
+
+      curY += boxHeight + 20;
     }
   }
 

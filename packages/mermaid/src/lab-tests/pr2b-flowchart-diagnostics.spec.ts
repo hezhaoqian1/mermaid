@@ -30,6 +30,7 @@ interface FlowchartMistakeCase {
   expectedLines: readonly number[];
   expectedColumn?: number;
   hintPattern: RegExp;
+  expectedSuggestion?: string;
   forbiddenText?: string;
   expectedRawMessagePrefix?: string;
 }
@@ -41,6 +42,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'UNCLOSED_SUBGRAPH',
     expectedLines: [2, 3],
     hintPattern: /line\s+2.*\bend\b|\bend\b.*line\s+2/i,
+    expectedSuggestion: 'end',
   },
   {
     id: 'err-02-flow-single-dash-arrow',
@@ -49,6 +51,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedLines: [2],
     expectedColumn: 12,
     hintPattern: /-->/,
+    expectedSuggestion: 'A[Start] --> B[End]',
   },
   {
     id: 'err-07b-flow-single-dash-shifted',
@@ -67,6 +70,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedLines: [9],
     expectedColumn: 11,
     hintPattern: /-->/,
+    expectedSuggestion: 'A[Cart] --> B[Pay]',
     expectedRawMessagePrefix: 'Parse error on line 2:',
   },
   {
@@ -75,6 +79,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'FLOW_UNCLOSED_QUOTE',
     expectedLines: [2],
     hintPattern: /quote|"/i,
+    expectedSuggestion: 'A["Hello"] --> B',
   },
   {
     id: 'err-04-flow-unclosed-bracket',
@@ -82,6 +87,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'FLOW_UNCLOSED_BRACKET',
     expectedLines: [2],
     hintPattern: /bracket|\[|]|unclosed/i,
+    expectedSuggestion: 'A[Start] --> B',
   },
   {
     id: 'err-08c-header-missing-space-graphTD',
@@ -89,6 +95,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'HEADER_MISSING_SPACE',
     expectedLines: [1],
     hintPattern: /graph TD/,
+    expectedSuggestion: 'graph TD',
   },
   {
     id: 'err-09a-flow-linkstyle-oob',
@@ -111,6 +118,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'FLOW_BARE_SUBGRAPH',
     expectedLines: [2],
     hintPattern: /subgraph\s+mygroup|subgraph.*(?:id|title)/i,
+    expectedSuggestion: 'subgraph MyGroup',
   },
   {
     id: 'err-11-flow-unquoted-special-label',
@@ -118,6 +126,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'FLOW_UNQUOTED_SPECIAL_LABEL',
     expectedLines: [2],
     hintPattern: /a\["getuser\(id\)"]|quote|"/i,
+    expectedSuggestion: 'A["getUser(id)"] --> B[Done]',
   },
   {
     id: 'err-12-flow-reserved-end-keyword',
@@ -125,6 +134,7 @@ const FLOWCHART_MISTAKES: readonly FlowchartMistakeCase[] = [
     expectedCode: 'FLOW_RESERVED_END_KEYWORD',
     expectedLines: [2],
     hintPattern: /\bend\b|endnode\["end"]|reserved/i,
+    expectedSuggestion: 'start --> End',
   },
 ];
 
@@ -134,6 +144,7 @@ interface FullwidthFlowchartCase {
   expectedLine: number;
   expectedColumn: number;
   expectedVisualColumn: number;
+  expectedToken: string;
   expectedReplacement: string;
 }
 
@@ -144,6 +155,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 3,
     expectedColumn: 12,
     expectedVisualColumn: 16,
+    expectedToken: '（',
     expectedReplacement: '(',
   },
   {
@@ -152,6 +164,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 6,
     expectedVisualColumn: 8,
+    expectedToken: '）',
     expectedReplacement: ')',
   },
   {
@@ -160,6 +173,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 6,
     expectedVisualColumn: 8,
+    expectedToken: '【',
     expectedReplacement: '[',
   },
   {
@@ -168,6 +182,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 6,
     expectedVisualColumn: 8,
+    expectedToken: '】',
     expectedReplacement: ']',
   },
   {
@@ -176,6 +191,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 20,
     expectedVisualColumn: 20,
+    expectedToken: '：',
     expectedReplacement: ':',
   },
   {
@@ -184,6 +200,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 12,
     expectedVisualColumn: 14,
+    expectedToken: '；',
     expectedReplacement: ';',
   },
   {
@@ -192,6 +209,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 11,
     expectedVisualColumn: 13,
+    expectedToken: '“',
     expectedReplacement: '"',
   },
   {
@@ -200,6 +218,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 11,
     expectedVisualColumn: 13,
+    expectedToken: '”',
     expectedReplacement: '"',
   },
   {
@@ -208,6 +227,7 @@ const FULLWIDTH_FLOWCHART_MATRIX: readonly FullwidthFlowchartCase[] = [
     expectedLine: 2,
     expectedColumn: 7,
     expectedVisualColumn: 9,
+    expectedToken: '——>',
     expectedReplacement: '-->',
   },
 ];
@@ -300,6 +320,14 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
         expect(diag.hint).toMatch(mistake.hintPattern);
         expect(diag.formatted).toContain(diag.hint!);
 
+        if (mistake.expectedSuggestion !== undefined) {
+          expect(diag.suggestion, `Suggestion mismatch for ${mistake.id}`).toBe(
+            mistake.expectedSuggestion
+          );
+          expect(diag.formatted).toContain('Try:');
+          expect(diag.formatted).toContain(mistake.expectedSuggestion);
+        }
+
         if (mistake.forbiddenText) {
           expect(err.message).not.toContain(mistake.forbiddenText);
           expect(diag.message).not.toContain(mistake.forbiddenText);
@@ -340,11 +368,54 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
       expect(diag.column).toBeGreaterThanOrEqual(28);
       expect(diag.column).toBeLessThanOrEqual(29);
     });
+
+    it('pinpoints exact line 4 and corrected suggestion when an earlier linkStyle is valid', async () => {
+      const multiLinkStyle = [
+        'flowchart TD',
+        '  A --> B',
+        '  linkStyle 0 stroke:#0f0',
+        '  linkStyle 5 stroke:#ff3',
+      ].join('\n');
+
+      const err = await captureParseError(multiLinkStyle);
+      const diag = assertValidDiagnostic(err.diagnostic, multiLinkStyle, 'multi-linkstyle-oob');
+
+      expect(diag.code).toBe('FLOW_LINKSTYLE_OOB');
+      expect(diag.line).toBe(4);
+      expect(diag.sourceLine).toBe('  linkStyle 5 stroke:#ff3');
+      expect(diag.suggestion).toBe('linkStyle 0 stroke:#ff3');
+      expect(diag.formatted).toContain('Try:');
+      expect(diag.formatted).toContain('linkStyle 0 stroke:#ff3');
+    });
+
+    it('closes matching outer delimiters on FLOW_UNCLOSED_QUOTE and compound LIFO shapes on FLOW_UNCLOSED_BRACKET', async () => {
+      const quotedParen = ['flowchart TD', '  A["fn(x)] --> B'].join('\n');
+      const quoteErr = await captureParseError(quotedParen);
+      const quoteDiag = assertValidDiagnostic(
+        quoteErr.diagnostic,
+        quotedParen,
+        'unclosed-quote-matching-delim'
+      );
+      expect(quoteDiag.code).toBe('FLOW_UNCLOSED_QUOTE');
+      expect(quoteDiag.line).toBe(2);
+      expect(quoteDiag.suggestion).toBe('A["fn(x)"] --> B');
+
+      const compoundCylinder = ['flowchart TD', '  A[(DB --> B'].join('\n');
+      const cylErr = await captureParseError(compoundCylinder);
+      const cylDiag = assertValidDiagnostic(
+        cylErr.diagnostic,
+        compoundCylinder,
+        'unclosed-bracket-compound-lifo'
+      );
+      expect(cylDiag.code).toBe('FLOW_UNCLOSED_BRACKET');
+      expect(cylDiag.line).toBe(2);
+      expect(cylDiag.suggestion).toBe('A[(DB)] --> B');
+    });
   });
 
-  describe('2. First-Class Chinese Full-Width Punctuation & Zero False Positives (D-011 / D-013)', () => {
+  describe('2. First-Class Chinese Full-Width Punctuation & Zero False Positives (D-011 / D-013 / D-014)', () => {
     for (const item of FULLWIDTH_FLOWCHART_MATRIX) {
-      it(`pinpoints ${item.name} with CJK-aligned caret and Chinese ASCII replacement hint`, async () => {
+      it(`pinpoints ${item.name} with CJK-aligned caret and English multi-line replacement hint`, async () => {
         const err = await captureParseError(item.input);
         const diag = assertValidDiagnostic(err.diagnostic, item.input, item.name);
 
@@ -354,13 +425,16 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
         expect(diag.visualColumn).toBe(item.expectedVisualColumn);
         expect(diag.pointer.indexOf('^')).toBe(item.expectedVisualColumn - 1);
 
-        const expectedLoc = `第 ${item.expectedLine} 行第 ${item.expectedColumn} 列是全角`;
-        expect(diag.hint).toContain(expectedLoc);
-        expect(diag.hint).toContain(`请改成半角 ${item.expectedReplacement}`);
+        const expectedLineHint = `line ${item.expectedLine}, col ${item.expectedColumn}: full-width '${item.expectedToken}' -> use '${item.expectedReplacement}'`;
+        expect(diag.hint).toContain(expectedLineHint);
+        expect(diag.hint).not.toMatch(/第\s*\d+\s*行第\s*\d+\s*列/);
+        expect(diag.suggestion).toBeDefined();
+        expect(diag.formatted).toContain('Try:');
+        expect(diag.formatted).toContain(diag.suggestion!);
       });
     }
 
-    it('guides replacing BOTH full-width （ and ： on the D-013 mixed Chinese flowchart line', async () => {
+    it('lists every full-width issue on its own line and emits copy-pastable suggestion for mixed Chinese flowchart', async () => {
       const mixedInput = [
         'flowchart TD',
         '  A[开始下单] --> B[风控审核]',
@@ -368,7 +442,7 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
       ].join('\n');
 
       const err = await captureParseError(mixedInput);
-      const diag = assertValidDiagnostic(err.diagnostic, mixedInput, 'd013-mixed-fullwidth');
+      const diag = assertValidDiagnostic(err.diagnostic, mixedInput, 'd014-mixed-fullwidth');
 
       expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
       expect(diag.line).toBe(3);
@@ -376,10 +450,52 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
       expect(diag.visualColumn).toBe(11);
       expect(diag.pointer.indexOf('^')).toBe(10);
       expect(diag.sourceLine).toBe('  用户登录（鉴权）：结果 --> 订单创建');
-      expect(diag.hint).toContain('第 3 行第 7 列是全角');
-      expect(diag.hint).toContain('请改成半角 (');
-      expect(diag.hint).toContain('：');
-      expect(diag.hint).toContain(':');
+
+      const hintLines = (diag.hint ?? '').split('\n').map((line) => line.trim());
+      expect(hintLines).toContain("line 3, col 7: full-width '（' -> use '('");
+      expect(hintLines).toContain("line 3, col 10: full-width '）' -> use ')'");
+      expect(hintLines).toContain("line 3, col 11: full-width '：' -> use ':'");
+      expect(diag.hint).not.toMatch(/第\s*\d+\s*行第\s*\d+\s*列/);
+
+      expect(diag.suggestion).toBe('用户登录(鉴权):结果 --> 订单创建');
+      expect(diag.formatted).toContain('Try:');
+      expect(diag.formatted).toContain('用户登录(鉴权):结果 --> 订单创建');
+    });
+
+    it('caps >6 full-width issues with overflow summary and expands errorRenderer SVG viewBox safely', async () => {
+      const overflowInput = ['flowchart TD', '  甲（一）【二】：三；四“五” --> 乙'].join('\n');
+
+      const err = await captureParseError(overflowInput);
+      const diag = assertValidDiagnostic(err.diagnostic, overflowInput, 'fullwidth-overflow-cap');
+
+      expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diag.line).toBe(2);
+
+      const hintLines = (diag.hint ?? '').split('\n').map((line) => line.trim());
+      const issueLines = hintLines.filter((line) => /^line 2, col \d+: full-width /.test(line));
+      expect(issueLines).toHaveLength(6);
+      expect(diag.hint).toContain('... and 2 more on line 2');
+      expect(diag.suggestion).toBe('甲(一)[二]:三;四"五" --> 乙');
+
+      const container = document.createElement('div');
+      document.body.append(container);
+      await expect(
+        mermaidAPI.render('pr2b-fw-overflow-svg', overflowInput, container)
+      ).rejects.toThrow();
+
+      const svgEl = container.querySelector('svg');
+      expect(svgEl).not.toBeNull();
+      const viewBoxParts = (svgEl!.getAttribute('viewBox') ?? '').trim().split(/\s+/);
+      expect(Number(viewBoxParts[3])).toBeGreaterThan(920);
+
+      expect(svgEl!.querySelectorAll('img, script, iframe, foreignObject')).toHaveLength(0);
+      const parsedDoc = new DOMParser().parseFromString(container.innerHTML, 'text/html');
+      expect(parsedDoc.querySelectorAll('img, script, iframe, foreignObject')).toHaveLength(0);
+      for (const el of [...parsedDoc.querySelectorAll('*')]) {
+        for (const attr of [...el.attributes]) {
+          expect(attr.name.toLowerCase()).not.toMatch(/^on/);
+        }
+      }
     });
 
     it('does not falsely flag valid Chinese punctuation inside flowchart node labels when a later line fails', async () => {
@@ -457,6 +573,7 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
       const err = await captureParseError(adversarialFlow);
       const parseElapsedMs = performance.now() - parseStart;
       expect(err.diagnostic?.line).toBe(2);
+      expect((err.diagnostic?.suggestion ?? '').length).toBeLessThanOrEqual(200);
       expect(parseElapsedMs).toBeLessThan(100);
 
       // Direct 50KB full-width & bracket scan through buildErrorDiagnostic.
@@ -470,6 +587,8 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
 
       expect(diag.line).toBe(2);
       expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect((diag.hint ?? '').length).toBeLessThanOrEqual(500);
+      expect((diag.suggestion ?? '').length).toBeLessThanOrEqual(200);
       expect(diagElapsedMs).toBeLessThan(100);
 
       // Additional 50KB O(N) bracket-nesting & unquoted-label DoS probes.
@@ -485,6 +604,8 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
         const probeElapsedMs = performance.now() - probeStart;
 
         expect(probeDiag.line).toBe(2);
+        expect((probeDiag.hint ?? '').length).toBeLessThanOrEqual(500);
+        expect((probeDiag.suggestion ?? '').length).toBeLessThanOrEqual(200);
         expect(probeElapsedMs).toBeLessThan(100);
       }
     });
