@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
 import { directiveRegex, matchFrontMatter } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -8236,6 +8236,894 @@ export function scanStateDiagramStructure(
   };
 }
 
+const STATE_MULTIWORD_ERROR_RE = /state name must be a single word\.\s*found:\s*"(.+)"\s*$/i;
+const STATE_GROUP_EXTRA_DESC_RE =
+  /group nodes can only have label\.\s*remove the additional description for node \[([^\]]+)]/i;
+const STATE_REVERSED_ALIAS_IN_FOUND_RE = /^([^\s"{}]+)\s+as\s+"([^"]+)"(\s*{)?$/i;
+const STATE_RESERVED_IDS = new Set([
+  'default',
+  'click',
+  'href',
+  'note',
+  'class',
+  'style',
+  'classdef',
+  'scale',
+  'state',
+]);
+const STATE_CLEAN_OPERAND_RE = /^(?:\[\*]|[^\s":{}-]+)(?::::[^\s":{}-]+)?$/;
+const STATE_SINGLE_ID_RE = /^[^\s":[\]{}-]+(?::::[^\s":{}-]+)?$/;
+const STATE_CLASSDEF_STYLE_RE = /^(\s*)(classdef|style)(\s+)(\S+)(.*)$/i;
+const STATE_NOTE_INLINE_HYPHEN_RE = /^(\s*note\s+(?:left|right)\s+of\s+)([^\s:]+)(\s*:\s*.*)$/i;
+const STATE_PREV_STATE_HEADER_RE = /^\s*state\s+([^\s"{}]+)\s*$/i;
+const STATE_END_ONLY_RE = /^\s*end\s*$/i;
+const STATE_GLUED_BRACE_RE = /\S}\s*$/;
+
+const clampSuggestion = (candidate: string): string | undefined => {
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_SUGGESTION_LENGTH ? trimmed : undefined;
+};
+
+const deriveStateAliasId = (words: string): string => {
+  const sanitized = words
+    .replace(/\W+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  if (sanitized.length === 0) {
+    return 's1';
+  }
+  if (STATE_RESERVED_IDS.has(sanitized.toLowerCase())) {
+    return `${sanitized}State`;
+  }
+  return sanitized;
+};
+
+interface StatePrefixScan {
+  prefixEnd: number;
+  colonIdx: number;
+  commentIdx: number;
+}
+
+const scanStatePrefixBeforeColonOrComment = (line: string): StatePrefixScan => {
+  let inDoubleQuote = false;
+  let colonIdx = -1;
+  let commentIdx = -1;
+  let prevWasTokenBoundary = true;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      prevWasTokenBoundary = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      prevWasTokenBoundary = false;
+      continue;
+    }
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const dEnd = line.indexOf('}%%', i + 3);
+        if (dEnd === -1) {
+          commentIdx = i;
+          break;
+        }
+        i = dEnd + 2;
+        prevWasTokenBoundary = true;
+        continue;
+      }
+      commentIdx = i;
+      break;
+    }
+    if (ch === '#' && prevWasTokenBoundary) {
+      commentIdx = i;
+      break;
+    }
+    if (ch === ':') {
+      if (line.charAt(i + 1) === ':' && line.charAt(i + 2) === ':') {
+        i += 2;
+        prevWasTokenBoundary = false;
+        continue;
+      }
+      colonIdx = i;
+      break;
+    }
+    prevWasTokenBoundary = isStateHorizontalSpace(ch) || ch === '{' || ch === '}' || ch === ';';
+  }
+
+  let prefixEnd = line.length;
+  if (colonIdx !== -1 && colonIdx < prefixEnd) {
+    prefixEnd = colonIdx;
+  }
+  if (commentIdx !== -1 && commentIdx < prefixEnd) {
+    prefixEnd = commentIdx;
+  }
+  return { prefixEnd, colonIdx, commentIdx };
+};
+
+const countStateGroupLabelSourcesOnLine = (line: string, nodeId: string): number => {
+  const { commentIdx } = scanStatePrefixBeforeColonOrComment(line);
+  const effective = (commentIdx === -1 ? line : line.slice(0, commentIdx)).trim();
+  if (effective.length === 0) {
+    return 0;
+  }
+
+  // Case 1: `state "<non-empty>" as <nodeId>` (and optional `: extra` without `{`)
+  if (
+    matchAsciiCaseInsensitiveAt(effective, 0, 'state') &&
+    isStateHorizontalSpace(effective.charAt(5))
+  ) {
+    const quoteStart = skipStateSpaces(effective, 5);
+    if (effective.charAt(quoteStart) === '"') {
+      const quoteEnd = effective.indexOf('"', quoteStart + 1);
+      if (quoteEnd > quoteStart + 1) {
+        const afterQuote = skipStateSpaces(effective, quoteEnd + 1);
+        if (
+          matchAsciiCaseInsensitiveAt(effective, afterQuote, 'as') &&
+          isStateHorizontalSpace(effective.charAt(afterQuote + 2))
+        ) {
+          const idStart = skipStateSpaces(effective, afterQuote + 2);
+          if (effective.startsWith(nodeId, idStart)) {
+            const afterId = idStart + nodeId.length;
+            const nextCh = effective.charAt(afterId);
+            const hasValidBoundary =
+              afterId === effective.length ||
+              isStateHorizontalSpace(nextCh) ||
+              nextCh === '{' ||
+              nextCh === ':' ||
+              nextCh === ';';
+            if (hasValidBoundary) {
+              return 1;
+            }
+          }
+        }
+      }
+    }
+    return 0;
+  }
+
+  // Case 2: `<nodeId>[:::class] : <non-empty description>`
+  if (!effective.startsWith(nodeId)) {
+    return 0;
+  }
+  let pos = nodeId.length;
+  if (effective.startsWith(':::', pos)) {
+    pos += 3;
+    while (
+      pos < effective.length &&
+      !isStateHorizontalSpace(effective.charAt(pos)) &&
+      effective.charAt(pos) !== ':'
+    ) {
+      pos++;
+    }
+  }
+  pos = skipStateSpaces(effective, pos);
+  if (effective.charAt(pos) === ':' && !effective.startsWith(':::', pos)) {
+    const desc = effective.slice(pos + 1).trim();
+    if (desc.length > 0) {
+      return 1;
+    }
+  }
+  return 0;
+};
+
+const detectStateDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  structure: StateDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const multiWordMatch = STATE_MULTIWORD_ERROR_RE.exec(message);
+  if (multiWordMatch) {
+    const rawFound = multiWordMatch[1].trim();
+    const reversed = STATE_REVERSED_ALIAS_IN_FOUND_RE.exec(rawFound);
+
+    let matchedLine = bodyStartIdx + 1;
+    let matchedCol = 1;
+    for (let i = bodyStartIdx; i < rawLines.length; i++) {
+      const ctx = structure.lineContexts[i];
+      if (ctx?.inAccDescr || ctx?.inNoteBlock) {
+        continue;
+      }
+      const line = rawLines[i];
+      const trimmed = line.trimStart();
+      if (trimmed.startsWith('%%') || trimmed.startsWith('#')) {
+        continue;
+      }
+      const foundIdx = line.indexOf(rawFound);
+      if (foundIdx !== -1) {
+        matchedLine = i + 1;
+        matchedCol = foundIdx + 1;
+        break;
+      }
+    }
+
+    if (reversed) {
+      const aliasId = reversed[1];
+      const label = reversed[2];
+      const braceSuffix = reversed[3] ? ' {' : '';
+      return {
+        code: 'STATE_ALIAS_SYNTAX',
+        line: matchedLine,
+        column: matchedCol,
+        hint: `Put the quoted description before 'as' in state alias declarations (use 'state "<label>" as <id>').`,
+        suggestion: clampSuggestion(`state "${label}" as ${aliasId}${braceSuffix}`),
+      };
+    }
+
+    const wordsOnly = rawFound.endsWith('{') ? rawFound.slice(0, -1).trim() : rawFound;
+    const aliasId = deriveStateAliasId(wordsOnly);
+    return {
+      code: 'STATE_MULTIWORD_NAME',
+      line: matchedLine,
+      column: matchedCol,
+      hint: `Composite state names cannot contain spaces ('${wordsOnly}'). Give it a single-word ID using 'state "<label>" as <id> {'.`,
+      suggestion: wordsOnly.includes('"')
+        ? undefined
+        : clampSuggestion(`state "${wordsOnly}" as ${aliasId} {`),
+    };
+  }
+
+  const extraDescMatch = STATE_GROUP_EXTRA_DESC_RE.exec(message);
+  if (extraDescMatch) {
+    const nodeId = extraDescMatch[1];
+    let seenSources = 0;
+    let lastMatchLine: { line: number; col: number } | undefined;
+
+    for (let i = bodyStartIdx; i < rawLines.length; i++) {
+      const ctx = structure.lineContexts[i];
+      if (ctx?.inAccDescr || ctx?.inNoteBlock) {
+        continue;
+      }
+      const line = rawLines[i];
+      const trimmed = line.trimStart();
+      if (trimmed.length === 0 || trimmed.startsWith('%%') || trimmed.startsWith('#')) {
+        continue;
+      }
+      const added = countStateGroupLabelSourcesOnLine(line, nodeId);
+      if (added > 0) {
+        const col = line.length - trimmed.length + 1;
+        seenSources += added;
+        lastMatchLine = { line: i + 1, col };
+        if (seenSources >= 2) {
+          return {
+            code: 'STATE_GROUP_EXTRA_DESCRIPTION',
+            line: i + 1,
+            column: col,
+            hint: `Composite state '${nodeId}' can only have one label/description. Remove this additional description line for '${nodeId}'.`,
+          };
+        }
+      }
+    }
+
+    if (lastMatchLine) {
+      return {
+        code: 'STATE_GROUP_EXTRA_DESCRIPTION',
+        line: lastMatchLine.line,
+        column: lastMatchLine.col,
+        hint: `Composite state '${nodeId}' can only have one label/description. Remove the extra description for '${nodeId}'.`,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const buildStateUnclosedCompositeDiagnostic = (
+  structure: StateDiagramStructure,
+  rawLines: readonly string[]
+): DiagnosticMistakeMatch | undefined => {
+  const innermost = structure.unclosedBlocks.at(-1);
+  if (innermost?.kind !== 'composite') {
+    return undefined;
+  }
+
+  let sawEndKeyword = false;
+  let sawGluedBrace = false;
+  for (let i = Math.max(0, innermost.line - 1); i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (STATE_END_ONLY_RE.test(line)) {
+      sawEndKeyword = true;
+      break;
+    }
+    if (STATE_GLUED_BRACE_RE.test(line) || STATE_DIRECTION_LINE_RE.test(line)) {
+      const trimmed = line.trim();
+      if (trimmed.endsWith('}') && trimmed.length > 1) {
+        sawGluedBrace = true;
+      }
+    }
+  }
+
+  const label = innermost.name ? `composite state '${innermost.name}'` : 'composite state block';
+  let hint: string;
+  if (sawEndKeyword) {
+    hint = `Unclosed ${label} opened on line ${innermost.line}. Mermaid state diagrams close composite blocks with '}', not 'end'.`;
+  } else if (sawGluedBrace) {
+    hint = `Unclosed ${label} opened on line ${innermost.line}. Ensure the closing '}' is separated by whitespace or placed on its own line.`;
+  } else {
+    hint = `Unclosed ${label} opened on line ${innermost.line}. Add a closing '}' before the end of the diagram.`;
+  }
+
+  return {
+    code: 'STATE_UNCLOSED_COMPOSITE',
+    line: innermost.line,
+    column: innermost.col,
+    hint,
+    suggestion: '}',
+  };
+};
+
+const findStateMissingKeyword = (
+  rawLines: readonly string[],
+  candidateIdx: number,
+  bodyStartIdx: number,
+  lineCtx: StateDiagramLineContext,
+  rawStateToken: unknown,
+  isLexicalError: boolean
+): DiagnosticMistakeMatch | undefined => {
+  if (rawStateToken !== 'STRUCT_START' && !(isLexicalError && lineCtx.inCompositeState)) {
+    return undefined;
+  }
+
+  const line = rawLines[candidateIdx] ?? '';
+  const { prefixEnd } = scanStatePrefixBeforeColonOrComment(line);
+  const prefix = line.slice(0, prefixEnd);
+
+  // Locate first `{` outside double quotes in prefix
+  let inDoubleQuote = false;
+  let braceIdx = -1;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix.charAt(i);
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (!inDoubleQuote && ch === '{') {
+      braceIdx = i;
+      break;
+    }
+  }
+  if (braceIdx === -1) {
+    return undefined;
+  }
+
+  const beforeBrace = prefix.slice(0, braceIdx).trim();
+  const lowerBefore = beforeBrace.toLowerCase();
+  if (
+    lowerBefore === 'state' ||
+    lowerBefore.startsWith('state ') ||
+    lowerBefore.startsWith('state\t') ||
+    STATE_RESERVED_IDS.has(lowerBefore) ||
+    (!lineCtx.inCompositeState && lowerBefore === 'accdescr')
+  ) {
+    return undefined;
+  }
+
+  if (beforeBrace.length === 0) {
+    // Bare `{` on its own line (e.g. after blank/`#`/bare `%%` or inside nested composite state)
+    let prevStateName: string | undefined;
+    for (let back = candidateIdx - 1; back >= bodyStartIdx; back--) {
+      const prevTrimmed = rawLines[back].trim();
+      if (
+        prevTrimmed.length === 0 ||
+        prevTrimmed === '%%' ||
+        prevTrimmed.startsWith('#') ||
+        (prevTrimmed.startsWith('%%') && !prevTrimmed.startsWith('%%{'))
+      ) {
+        continue;
+      }
+      const prevMatch = STATE_PREV_STATE_HEADER_RE.exec(rawLines[back]);
+      if (prevMatch) {
+        prevStateName = prevMatch[1];
+      }
+      break;
+    }
+
+    return {
+      code: 'STATE_MISSING_STATE_KEYWORD',
+      line: candidateIdx + 1,
+      column: braceIdx + 1,
+      hint: prevStateName
+        ? `Put '{' on the same line as 'state ${prevStateName}' (do not separate them with blank or comment lines, especially inside a composite state).`
+        : `Composite state blocks must start with 'state <name> {' on the same line.`,
+      suggestion: prevStateName ? clampSuggestion(`state ${prevStateName} {`) : undefined,
+    };
+  }
+
+  if (STATE_SINGLE_ID_RE.test(beforeBrace)) {
+    const firstNonWs = skipStateSpaces(line, 0);
+    const afterBrace = line.slice(braceIdx + 1).trim();
+    const rebuilt =
+      afterBrace.length > 0 ? `state ${beforeBrace} { ${afterBrace}` : `state ${beforeBrace} {`;
+    return {
+      code: 'STATE_MISSING_STATE_KEYWORD',
+      line: candidateIdx + 1,
+      column: firstNonWs + 1,
+      hint: `Composite state blocks require the 'state' keyword before '${beforeBrace} {' (use 'state ${beforeBrace} {').`,
+      suggestion: clampSuggestion(rebuilt),
+    };
+  }
+
+  return undefined;
+};
+
+interface StateArrowHit {
+  start: number;
+  end: number;
+  token: string;
+  reversed: boolean;
+}
+
+const matchPlantUmlStateArrowAt = (prefix: string, pos: number): number => {
+  // Matches `-up->`, `-down->`, `-left->`, `-right->`, `-u->`, `-d->`, `-l->`, `-r->`, `-[#color]->`
+  if (prefix.charAt(pos) !== '-') {
+    return -1;
+  }
+  const next = prefix.charAt(pos + 1);
+  if (next === '[') {
+    const limit = Math.min(prefix.length, pos + 34);
+    for (let scan = pos + 2; scan < limit; scan++) {
+      if (prefix.charAt(scan) === ']') {
+        if (prefix.charAt(scan + 1) === '-' && prefix.charAt(scan + 2) === '>') {
+          return scan + 3;
+        }
+        return -1;
+      }
+    }
+    return -1;
+  }
+  const dirs = ['right', 'down', 'left', 'up', 'r', 'd', 'l', 'u'];
+  for (const dir of dirs) {
+    if (
+      matchAsciiCaseInsensitiveAt(prefix, pos + 1, dir) &&
+      prefix.charAt(pos + 1 + dir.length) === '-' &&
+      prefix.charAt(pos + 2 + dir.length) === '>'
+    ) {
+      return pos + 3 + dir.length;
+    }
+  }
+  return -1;
+};
+
+const findInvalidStateArrowInPrefix = (
+  prefix: string,
+  inCompositeState: boolean
+): StateArrowHit | undefined => {
+  let inDoubleQuote = false;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix.charAt(i);
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      continue;
+    }
+
+    // Skip valid arrows: `-->`, `==>`, `..>`, `<-->`, `-->>`
+    if (ch === '<' && prefix.startsWith('<-->', i)) {
+      i += 3;
+      continue;
+    }
+    if (ch === '=' && prefix.startsWith('==>', i)) {
+      i += 2;
+      continue;
+    }
+    if (ch === '.' && prefix.startsWith('..>', i)) {
+      i += 2;
+      continue;
+    }
+
+    // Reversed `<--` or `<-` (not `<-->`)
+    if (ch === '<' && prefix.charAt(i + 1) === '-') {
+      let end = i + 2;
+      while (end < prefix.length && prefix.charAt(end) === '-') {
+        end++;
+      }
+      if (prefix.charAt(end) !== '>') {
+        return { start: i, end, token: prefix.slice(i, end), reversed: true };
+      }
+      i = end;
+      continue;
+    }
+
+    if (ch === '-') {
+      const prev = i > 0 ? prefix.charAt(i - 1) : '';
+      // Skip valid `-->` and `-->>`
+      if (prefix.startsWith('-->>', i) && prev !== '-') {
+        i += 3;
+        continue;
+      }
+      if (prefix.startsWith('-->', i) && prev !== '-') {
+        i += 2;
+        continue;
+      }
+      // `-.->`
+      if (prefix.startsWith('-.->', i)) {
+        return { start: i, end: i + 4, token: '-.->', reversed: false };
+      }
+      // `->>`
+      if (prefix.startsWith('->>', i) && prev !== '-') {
+        return { start: i, end: i + 3, token: '->>', reversed: false };
+      }
+      // PlantUML directional/styled arrows (`-up->`, `-[#red]->`)
+      const plantEnd = matchPlantUmlStateArrowAt(prefix, i);
+      if (plantEnd !== -1) {
+        return { start: i, end: plantEnd, token: prefix.slice(i, plantEnd), reversed: false };
+      }
+      // 3+ dashes followed by `>` (`--->`)
+      if (prefix.charAt(i + 1) === '-' && prev !== '-') {
+        let dashEnd = i + 2;
+        while (dashEnd < prefix.length && prefix.charAt(dashEnd) === '-') {
+          dashEnd++;
+        }
+        if (prefix.charAt(dashEnd) === '>') {
+          return {
+            start: i,
+            end: dashEnd + 1,
+            token: prefix.slice(i, dashEnd + 1),
+            reversed: false,
+          };
+        }
+        // Root-level whitespace-delimited `A -- B`
+        if (
+          !inCompositeState &&
+          dashEnd === i + 2 &&
+          isStateHorizontalSpace(prev) &&
+          isStateHorizontalSpace(prefix.charAt(dashEnd))
+        ) {
+          return { start: i, end: dashEnd, token: '--', reversed: false };
+        }
+        i = dashEnd - 1;
+        continue;
+      }
+      // Single-dash `->` (not `-->`, `==>`, `..>`, `->>`)
+      if (
+        prefix.charAt(i + 1) === '>' &&
+        prev !== '-' &&
+        prev !== '=' &&
+        prev !== '.' &&
+        prev !== '<'
+      ) {
+        return { start: i, end: i + 2, token: '->', reversed: false };
+      }
+    }
+  }
+  return undefined;
+};
+
+const sanitizeStateOperandHyphens = (operand: string): string => {
+  if (operand === '[*]') {
+    return operand;
+  }
+  const styleIdx = operand.indexOf(':::');
+  if (styleIdx !== -1) {
+    return `${operand.slice(0, styleIdx).replace(/-/g, '_')}${operand.slice(styleIdx)}`;
+  }
+  return operand.replace(/-/g, '_');
+};
+
+const findStateArrowOrHyphenMistake = (
+  line: string,
+  lineNumber: number,
+  lineCtx: StateDiagramLineContext,
+  rawStateToken: unknown,
+  isLexicalError: boolean
+): DiagnosticMistakeMatch | undefined => {
+  if (lineCtx.inNoteBlock || lineCtx.inAccDescr) {
+    return undefined;
+  }
+
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('%%') || trimmed.startsWith('#')) {
+    return undefined;
+  }
+
+  // ClassDef / style hyphenated ID token on Lexical error ONLY (never CSS property values!)
+  if (isLexicalError) {
+    const styleIdMatch = STATE_CLASSDEF_STYLE_RE.exec(line);
+    if (styleIdMatch?.[4].includes('-')) {
+      const indent = styleIdMatch[1];
+      const kw = styleIdMatch[2];
+      const sp = styleIdMatch[3];
+      const badId = styleIdMatch[4];
+      const rest = styleIdMatch[5];
+      const hyphenOffset = badId.indexOf('-');
+      const fixedId = badId.replace(/-/g, '_');
+      return {
+        code: 'STATE_HYPHEN_IN_ID',
+        line: lineNumber,
+        column: indent.length + kw.length + sp.length + hyphenOffset + 1,
+        hint: `State diagram '${kw}' names cannot contain hyphens ('${badId}'). Replace '-' with '_' (e.g. '${fixedId}').`,
+        suggestion: clampSuggestion(`${kw}${sp}${fixedId}${rest}`.trim()),
+      };
+    }
+  }
+
+  // Skip diagram header line (`stateDiagram-v2`), non-transition directives & `class` assignments
+  if (
+    /^\s*(?:statediagram(?:-v2)?(?=$|[\s;])|acctitle\s*:|accdescr\s*[:{]|direction\s+(?:tb|bt|rl|lr)\b|hide\s+empty\s+description\b|scale\s+|class\s+|classdef\s+|style\s+)/i.test(
+      line
+    )
+  ) {
+    return undefined;
+  }
+
+  const { prefixEnd, colonIdx, commentIdx } = scanStatePrefixBeforeColonOrComment(line);
+  const prefix = line.slice(0, prefixEnd);
+
+  // Root-level standalone `--` concurrency divider
+  if (!lineCtx.inCompositeState && rawStateToken === 'INVALID' && prefix.trim() === '--') {
+    const dashCol = prefix.indexOf('--') + 1;
+    return {
+      code: 'STATE_INVALID_ARROW',
+      line: lineNumber,
+      column: dashCol,
+      hint: `Concurrency divider '--' is only valid inside a composite 'state Name { ... }' block.`,
+    };
+  }
+
+  // Chained transitions (`A --> B --> C`)
+  if (rawStateToken === '-->') {
+    let arrowCount = 0;
+    let secondArrowIdx = -1;
+    let inDoubleQuote = false;
+    for (let i = 0; i < prefix.length; i++) {
+      const ch = prefix.charAt(i);
+      if (ch === '"') {
+        inDoubleQuote = !inDoubleQuote;
+        continue;
+      }
+      if (!inDoubleQuote && ch === '-' && prefix.startsWith('-->', i)) {
+        arrowCount++;
+        if (arrowCount === 2) {
+          secondArrowIdx = i;
+          break;
+        }
+        i += 2;
+      }
+    }
+    if (secondArrowIdx !== -1) {
+      return {
+        code: 'STATE_INVALID_ARROW',
+        line: lineNumber,
+        column: secondArrowIdx + 1,
+        hint: `Mermaid state diagrams do not support chained transitions on a single line. Split chained transitions into separate 'A --> B' lines.`,
+      };
+    }
+  }
+
+  // Skip `state ...` declarations for arrow/hyphen checks (`state my-state {` is valid!)
+  const lowerTrimmed = trimmed.toLowerCase();
+  const isStateDeclLine = lowerTrimmed.startsWith('state ') || lowerTrimmed.startsWith('state\t');
+  const isNoteLine = lowerTrimmed.startsWith('note ') || lowerTrimmed.startsWith('note\t');
+
+  if (!isStateDeclLine && !isNoteLine) {
+    const arrowHit = findInvalidStateArrowInPrefix(prefix, lineCtx.inCompositeState);
+    if (arrowHit) {
+      const lhs = prefix.slice(0, arrowHit.start).trim();
+      const rhs = prefix.slice(arrowHit.end).trim();
+      if (lhs.length > 0 && rhs.length > 0) {
+        const labelSuffix =
+          colonIdx !== -1
+            ? line.slice(colonIdx, commentIdx === -1 ? line.length : commentIdx).trimEnd()
+            : '';
+        let suggestion: string | undefined;
+        if (arrowHit.reversed) {
+          if (STATE_CLEAN_OPERAND_RE.test(lhs) && STATE_CLEAN_OPERAND_RE.test(rhs)) {
+            const spacedLabel = labelSuffix.length > 0 ? ` ${labelSuffix.trimStart()}` : '';
+            suggestion = clampSuggestion(`${rhs} --> ${lhs}${spacedLabel}`);
+          }
+        } else {
+          const cleanLhs = sanitizeStateOperandHyphens(lhs);
+          const cleanRhs = sanitizeStateOperandHyphens(rhs);
+          if (STATE_CLEAN_OPERAND_RE.test(cleanLhs) && STATE_CLEAN_OPERAND_RE.test(cleanRhs)) {
+            const spacedLabel = labelSuffix.length > 0 ? ` ${labelSuffix.trimStart()}` : '';
+            suggestion = clampSuggestion(`${cleanLhs} --> ${cleanRhs}${spacedLabel}`);
+          }
+        }
+
+        return {
+          code: 'STATE_INVALID_ARROW',
+          line: lineNumber,
+          column: arrowHit.start + 1,
+          hint: arrowHit.reversed
+            ? `Mermaid state diagrams do not support reverse '${arrowHit.token}' arrows. Reverse the states and use '-->'.`
+            : `State diagrams use '-->' for transitions instead of '${arrowHit.token}'.`,
+          suggestion,
+        };
+      }
+    }
+  }
+
+  // Inline `note (left|right) of my-state : text` hyphenated target (exempts multi-line notes!)
+  if (isNoteLine) {
+    const noteHyphen = STATE_NOTE_INLINE_HYPHEN_RE.exec(line);
+    if (noteHyphen?.[2].includes('-')) {
+      const beforeTarget = noteHyphen[1];
+      const badTarget = noteHyphen[2];
+      const afterTarget = noteHyphen[3];
+      const fixedTarget = badTarget.replace(/-/g, '_');
+      return {
+        code: 'STATE_HYPHEN_IN_ID',
+        line: lineNumber,
+        column: beforeTarget.length + badTarget.indexOf('-') + 1,
+        hint: `State IDs in inline notes cannot contain hyphens ('${badTarget}'). Use underscores instead (e.g. '${fixedTarget}').`,
+        suggestion: clampSuggestion(`${beforeTarget.trimStart()}${fixedTarget}${afterTarget}`),
+      };
+    }
+    return undefined;
+  }
+
+  if (isStateDeclLine) {
+    return undefined;
+  }
+
+  // Hyphenated state IDs in transitions, descriptions, or standalone state lines
+  let firstHyphenIdx = -1;
+  let firstBadToken = '';
+  let inDoubleQuote = false;
+  let fixedPrefix = '';
+  let copiedFrom = 0;
+
+  let i = 0;
+  while (i < prefix.length) {
+    const ch = prefix.charAt(i);
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      i++;
+      continue;
+    }
+    if (inDoubleQuote) {
+      i++;
+      continue;
+    }
+    if (isStateHorizontalSpace(ch) || ch === '{' || ch === '}' || ch === ';') {
+      i++;
+      continue;
+    }
+    // Skip valid arrows and `[*]`
+    if (prefix.startsWith('<-->', i)) {
+      i += 4;
+      continue;
+    }
+    if (prefix.startsWith('-->>', i)) {
+      i += 4;
+      continue;
+    }
+    if (
+      prefix.startsWith('-->', i) ||
+      prefix.startsWith('==>', i) ||
+      prefix.startsWith('..>', i) ||
+      prefix.startsWith('[*]', i)
+    ) {
+      i += 3;
+      continue;
+    }
+    if (prefix.startsWith('--', i)) {
+      i += 2;
+      continue;
+    }
+
+    // Consume non-space token stopping before valid arrows (`-->`, `==>`, `..>`, `<-->`)
+    const tokStart = i;
+    while (i < prefix.length) {
+      const c = prefix.charAt(i);
+      if (isStateHorizontalSpace(c) || c === '"' || c === '{' || c === '}' || c === ';') {
+        break;
+      }
+      if (
+        prefix.startsWith('-->', i) ||
+        prefix.startsWith('==>', i) ||
+        prefix.startsWith('..>', i) ||
+        prefix.startsWith('<-->', i)
+      ) {
+        break;
+      }
+      i++;
+    }
+    const token = prefix.slice(tokStart, i);
+    const styleIdx = token.indexOf(':::');
+    const idPart = styleIdx === -1 ? token : token.slice(0, styleIdx);
+    const dashOffset = idPart.indexOf('-');
+    if (dashOffset > 0 && dashOffset < idPart.length - 1) {
+      if (firstHyphenIdx === -1) {
+        firstHyphenIdx = tokStart + dashOffset;
+        firstBadToken = idPart;
+      }
+      const fixedTok = `${idPart.replace(/-/g, '_')}${styleIdx === -1 ? '' : token.slice(styleIdx)}`;
+      fixedPrefix += prefix.slice(copiedFrom, tokStart) + fixedTok;
+      copiedFrom = i;
+    }
+  }
+
+  if (firstHyphenIdx !== -1) {
+    fixedPrefix += prefix.slice(copiedFrom);
+    const tail = line.slice(prefixEnd, commentIdx === -1 ? line.length : commentIdx).trimEnd();
+    const fixedLine = `${fixedPrefix}${tail}`.trim();
+    const fixedSample = firstBadToken.replace(/-/g, '_');
+    return {
+      code: 'STATE_HYPHEN_IN_ID',
+      line: lineNumber,
+      column: firstHyphenIdx + 1,
+      hint: `State IDs cannot contain hyphens ('${firstBadToken}') because '-' starts a transition arrow. Replace '-' with '_' (e.g. '${fixedSample}') or declare an alias with 'state "${firstBadToken}" as ${fixedSample}'.`,
+      suggestion: clampSuggestion(fixedLine),
+    };
+  }
+
+  return undefined;
+};
+
+const detectStateSyntaxMistakes = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  bodyStartIdx: number,
+  isStateEofError: boolean,
+  hasExplicitPosition: boolean,
+  rawStateToken: unknown,
+  structure: StateDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const isLexicalError = /lexical error/i.test(message);
+
+  // Priority 2: EOF unclosed composite state (`got '1'`, token === 1)
+  if (isStateEofError) {
+    const unclosed = buildStateUnclosedCompositeDiagnostic(structure, rawLines);
+    if (unclosed) {
+      return unclosed;
+    }
+  }
+
+  const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+  const candidateIndices = targetIdx > bodyStartIdx + 1 ? [targetIdx, targetIdx - 1] : [targetIdx];
+
+  for (const idx of candidateIndices) {
+    const lineCtx = structure.lineContexts[idx] ?? {
+      inCompositeState: false,
+      compositeDepth: 0,
+      inNoteBlock: false,
+      inAccDescr: false,
+    };
+    const line = rawLines[idx] ?? '';
+    const lineNumber = idx + 1;
+
+    // Priority 3.3: Missing `state` keyword before `{` or detached `{`
+    const missingKw = findStateMissingKeyword(
+      rawLines,
+      idx,
+      bodyStartIdx,
+      lineCtx,
+      rawStateToken,
+      isLexicalError
+    );
+    if (missingKw) {
+      return missingKw;
+    }
+
+    // Priority 3.4: Invalid arrows (`->`, `<-`, `<--`, `-.->`, `->>`, `--->`, PlantUML, root `--`, chained) & hyphenated IDs
+    const arrowOrHyphen = findStateArrowOrHyphenMistake(
+      line,
+      lineNumber,
+      lineCtx,
+      rawStateToken,
+      isLexicalError
+    );
+    if (arrowOrHyphen) {
+      return arrowOrHyphen;
+    }
+  }
+
+  // Priority 4: Synthetic fallback (errors without Jison hash at EOF / no explicit position)
+  if (rawStateToken === undefined && (isStateEofError || !hasExplicitPosition)) {
+    return buildStateUnclosedCompositeDiagnostic(structure, rawLines);
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -8369,9 +9257,11 @@ export function buildErrorDiagnostic(
   const isSequence = isSequenceDiagram(options?.diagramType, headerLine);
   const classStructure = isClass ? scanClassDiagramStructure(rawLines, headerIdx) : undefined;
   const erStructure = isEr ? scanErDiagramStructure(rawLines, headerIdx) : undefined;
+  const stateStructure = isState ? scanStateDiagramStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
+  const isStateEofError = isEofError || rawStateToken === 1 || message.includes("got '1'");
   const fullwidthOptions: FullwidthScanOptions = {
     isFlowchart,
     isSequence,
@@ -8383,7 +9273,7 @@ export function buildErrorDiagnostic(
     erLineContexts: erStructure?.lineContexts,
   };
 
-  // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`)
+  // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`; State multiword/group)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
@@ -8393,7 +9283,10 @@ export function buildErrorDiagnostic(
       baseColumn,
       headerIdx,
       parsedPos.hasExplicitPosition
-    );
+    ) ??
+    (isState && stateStructure
+      ? detectStateDomainErrors(message, rawLines, headerIdx, stateStructure)
+      : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
       code: domainMistake.code,
@@ -8449,6 +9342,17 @@ export function buildErrorDiagnostic(
     );
   } else if (isEr && erStructure) {
     syntaxMistake = detectErSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError, erStructure);
+  } else if (isState && stateStructure) {
+    syntaxMistake = detectStateSyntaxMistakes(
+      message,
+      rawLines,
+      baseLine,
+      headerIdx,
+      isStateEofError,
+      parsedPos.hasExplicitPosition,
+      rawStateToken,
+      stateStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

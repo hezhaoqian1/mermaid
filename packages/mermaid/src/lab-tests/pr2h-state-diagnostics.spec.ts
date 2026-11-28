@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle classdef fullwidth jison lookahead lookback statediagram unquoted
+// cspell:ignore accdescr acctitle classdef fullwidth jison lookahead lookback multiword statediagram unquoted
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import type {
@@ -206,8 +206,8 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
         {
           name: 'struct-eof-numeric-token-1',
           body: '  state Active {\n    [*] --> Idle',
-          expectedBareLine: 3,
-          expectedFmLine: 7,
+          expectedBareLine: 2,
+          expectedFmLine: 6,
           expectNumericEofToken: true,
         },
       ];
@@ -748,6 +748,377 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
       const legacyRes = await mermaidAPI.parse(validLegacy);
       expect(legacyRes).toBeTruthy();
       expect(legacyRes.diagramType).toBe('stateDiagram');
+    });
+  });
+
+  describe('7. PR #2H-2a High-Pain User-Visible State Mistakes & Round-Trip Try Verification', () => {
+    it('diagnoses location-less STATE_MULTIWORD_NAME and reversed composite alias in Step 5', async () => {
+      const multiWord = [
+        'stateDiagram-v2',
+        '  [*] --> Order_Processing',
+        '  state Order Processing {',
+        '    [*] --> Validating',
+        '    Validating --> Charged',
+        '  }',
+      ].join('\n');
+
+      const err = await captureParseError(multiWord);
+      const diag = assertValidDiagnostic(err.diagnostic, multiWord, 'multiword-name');
+      expect(diag.code).toBe('STATE_MULTIWORD_NAME');
+      expect(diag.line).toBe(3);
+      expect(diag.column).toBe(9);
+      expect(diag.suggestion).toBe('state "Order Processing" as Order_Processing {');
+
+      // Reversed composite alias `state s1 as "Long" {` hits jison L133 -> STATE_ALIAS_SYNTAX
+      const reversedAlias = [
+        'stateDiagram-v2',
+        '  state myState as "Long Title" {',
+        '    [*] --> A',
+        '  }',
+      ].join('\n');
+      const revErr = await captureParseError(reversedAlias);
+      const revDiag = assertValidDiagnostic(revErr.diagnostic, reversedAlias, 'reversed-alias');
+      expect(revDiag.code).toBe('STATE_ALIAS_SYNTAX');
+      expect(revDiag.line).toBe(2);
+      expect(revDiag.suggestion).toBe('state "Long Title" as myState {');
+
+      // Embedded double quote in multi-word name suppresses broken nested-quote Try suggestion
+      const quotedMulti = [
+        'stateDiagram-v2',
+        '  state Foo Bar "Baz" {',
+        '    [*] --> A',
+        '  }',
+      ].join('\n');
+      const qmErr = await captureParseError(quotedMulti);
+      const qmDiag = assertValidDiagnostic(qmErr.diagnostic, quotedMulti, 'multiword-embedded-q');
+      expect(qmDiag.code).toBe('STATE_MULTIWORD_NAME');
+      expect(qmDiag.suggestion).toBeUndefined();
+
+      // Synthetic reserved-word-only multiword (`default !` -> sanitized `default` -> `defaultState`)
+      const resDiag = buildErrorDiagnostic(
+        new Error('Error: State name must be a single word. Found: "default !"'),
+        'stateDiagram-v2\n  state default ! {\n    [*] --> A\n  }',
+        { diagramType: 'stateDiagram' }
+      );
+      expect(resDiag.code).toBe('STATE_MULTIWORD_NAME');
+      expect(resDiag.suggestion).toBe('state "default !" as defaultState {');
+    });
+
+    it('diagnoses STATE_GROUP_EXTRA_DESCRIPTION pointing directly to the 2nd label source', async () => {
+      const twoDescs = [
+        'stateDiagram-v2',
+        '  state S1 {',
+        '    [*] --> A',
+        '  }',
+        '  S1 : first label',
+        '  S1 : duplicate label',
+      ].join('\n');
+
+      const err = await captureParseError(twoDescs);
+      const diag = assertValidDiagnostic(err.diagnostic, twoDescs, 'group-extra-desc');
+      expect(diag.code).toBe('STATE_GROUP_EXTRA_DESCRIPTION');
+      expect(diag.line).toBe(6);
+      expect(diag.sourceLine).toBe('  S1 : duplicate label');
+
+      const aliasPlusDesc = [
+        'stateDiagram-v2',
+        '  state "Title" as S1 {',
+        '    [*] --> A',
+        '  }',
+        '  S1 : extra label',
+      ].join('\n');
+      const err2 = await captureParseError(aliasPlusDesc);
+      const diag2 = assertValidDiagnostic(err2.diagnostic, aliasPlusDesc, 'group-alias-extra');
+      expect(diag2.code).toBe('STATE_GROUP_EXTRA_DESCRIPTION');
+      expect(diag2.line).toBe(5);
+      expect(diag2.sourceLine).toBe('  S1 : extra label');
+    });
+
+    it('diagnoses STATE_UNCLOSED_COMPOSITE (end instead of }, glued brace, plain EOF)', async () => {
+      const endCase = [
+        'stateDiagram-v2',
+        '  [*] --> Active',
+        '  state Active {',
+        '    [*] --> Running',
+        '    Running --> Paused',
+        '  end',
+      ].join('\n');
+
+      const err = await captureParseError(endCase);
+      const diag = assertValidDiagnostic(err.diagnostic, endCase, 'unclosed-end');
+      expect(diag.code).toBe('STATE_UNCLOSED_COMPOSITE');
+      expect(diag.line).toBe(3);
+      expect(diag.column).toBe(3);
+      expect(diag.hint).toContain("not 'end'");
+      expect(diag.suggestion).toBe('}');
+
+      const gluedCase = ['stateDiagram-v2', '  state Active { A}'].join('\n');
+      const gluedErr = await captureParseError(gluedCase);
+      const gluedDiag = assertValidDiagnostic(gluedErr.diagnostic, gluedCase, 'unclosed-glued');
+      expect(gluedDiag.code).toBe('STATE_UNCLOSED_COMPOSITE');
+      expect(gluedDiag.line).toBe(2);
+      expect(gluedDiag.hint).toContain('whitespace');
+      expect(gluedDiag.suggestion).toBe('}');
+    });
+
+    it('diagnoses STATE_MISSING_STATE_KEYWORD for bare Active { and detached { without misfiring on state {', async () => {
+      const bareBlock = ['stateDiagram-v2', '  Active {', '    [*] --> Running', '  }'].join('\n');
+      const err = await captureParseError(bareBlock);
+      const diag = assertValidDiagnostic(err.diagnostic, bareBlock, 'missing-state-kw');
+      expect(diag.code).toBe('STATE_MISSING_STATE_KEYWORD');
+      expect(diag.line).toBe(2);
+      expect(diag.column).toBe(3);
+      expect(diag.suggestion).toBe('state Active {');
+
+      const detachedBrace = [
+        'stateDiagram-v2',
+        '  state Active',
+        '',
+        '  {',
+        '    [*] --> Running',
+        '  }',
+      ].join('\n');
+      const err2 = await captureParseError(detachedBrace);
+      const diag2 = assertValidDiagnostic(err2.diagnostic, detachedBrace, 'detached-brace');
+      expect(diag2.code).toBe('STATE_MISSING_STATE_KEYWORD');
+      expect(diag2.line).toBe(4);
+      expect(diag2.suggestion).toBe('state Active {');
+
+      // Anonymous `state {` must NEVER emit `Try: state state {`
+      const anonState = ['stateDiagram-v2', '  state {', '    [*] --> A', '  }'].join('\n');
+      const anonErr = await captureParseError(anonState);
+      const anonDiag = assertValidDiagnostic(anonErr.diagnostic, anonState, 'anon-state-brace');
+      expect(anonDiag.code).not.toBe('STATE_MISSING_STATE_KEYWORD');
+      expect(anonDiag.suggestion).not.toBe('state state {');
+    });
+
+    it('diagnoses STATE_INVALID_ARROW (frontmatter ->, <-, <--, -.->, ->>, --->, PlantUML, root --, chained)', async () => {
+      const fmArrow = [
+        '---',
+        'title: Order Lifecycle',
+        '---',
+        '%% Draft workflow states',
+        'stateDiagram-v2',
+        '  [*] --> Pending',
+        '  Pending -> Paid : payment confirmed',
+        '  Paid --> [*]',
+      ].join('\n');
+      const err = await captureParseError(fmArrow);
+      const diag = assertValidDiagnostic(err.diagnostic, fmArrow, 'fm-arrow');
+      expect(diag.code).toBe('STATE_INVALID_ARROW');
+      expect(diag.line).toBe(7);
+      expect(diag.column).toBe(11);
+      expect(diag.suggestion).toBe('Pending --> Paid : payment confirmed');
+
+      const reverseArrow = 'stateDiagram-v2\n  Done <-- Active : finish';
+      const revErr = await captureParseError(reverseArrow);
+      const revDiag = assertValidDiagnostic(revErr.diagnostic, reverseArrow, 'rev-arrow');
+      expect(revDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(revDiag.suggestion).toBe('Active --> Done : finish');
+
+      const plantUml = 'stateDiagram-v2\n  Pending -down-> Paid';
+      const plantErr = await captureParseError(plantUml);
+      const plantDiag = assertValidDiagnostic(plantErr.diagnostic, plantUml, 'plantuml-arrow');
+      expect(plantDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(plantDiag.suggestion).toBe('Pending --> Paid');
+
+      const hyphenPlusArrow = 'stateDiagram-v2\n  my-state -> next-state : go';
+      const haErr = await captureParseError(hyphenPlusArrow);
+      const haDiag = assertValidDiagnostic(haErr.diagnostic, hyphenPlusArrow, 'hyphen-arrow');
+      expect(haDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(haDiag.suggestion).toBe('my_state --> next_state : go');
+
+      const rootConcurrent = 'stateDiagram-v2\n  [*] --> A\n  --\n  [*] --> B';
+      const rcErr = await captureParseError(rootConcurrent);
+      const rcDiag = assertValidDiagnostic(rcErr.diagnostic, rootConcurrent, 'root-concurrent');
+      expect(rcDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(rcDiag.line).toBe(3);
+      expect(rcDiag.suggestion).toBeUndefined();
+
+      const chained = 'stateDiagram-v2\n  A --> B --> C';
+      const chErr = await captureParseError(chained);
+      const chDiag = assertValidDiagnostic(chErr.diagnostic, chained, 'chained-arrow');
+      expect(chDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(chDiag.column).toBe(11);
+      expect(chDiag.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses STATE_HYPHEN_IN_ID across transitions, inline notes, and classDef/style IDs with zero-FP exemptions', async () => {
+      const hyphenTrans = 'stateDiagram-v2\n  my-state --> next-state : ok';
+      const err = await captureParseError(hyphenTrans);
+      const diag = assertValidDiagnostic(err.diagnostic, hyphenTrans, 'hyphen-trans');
+      expect(diag.code).toBe('STATE_HYPHEN_IN_ID');
+      expect(diag.line).toBe(2);
+      expect(diag.column).toBe(5);
+      expect(diag.suggestion).toBe('my_state --> next_state : ok');
+
+      const inlineNote = 'stateDiagram-v2\n  note right of my-state : inline note';
+      const noteErr = await captureParseError(inlineNote);
+      const noteDiag = assertValidDiagnostic(noteErr.diagnostic, inlineNote, 'hyphen-inline-note');
+      expect(noteDiag.code).toBe('STATE_HYPHEN_IN_ID');
+      expect(noteDiag.suggestion).toBe('note right of my_state : inline note');
+
+      const classDefHyphen = 'stateDiagram-v2\n  classDef my-style fill:#f00,font-weight:bold';
+      const cdErr = await captureParseError(classDefHyphen);
+      const cdDiag = assertValidDiagnostic(cdErr.diagnostic, classDefHyphen, 'hyphen-classdef');
+      expect(cdDiag.code).toBe('STATE_HYPHEN_IN_ID');
+      expect(cdDiag.suggestion).toBe('classDef my_style fill:#f00,font-weight:bold');
+
+      // Zero-FP exemptions: valid arrows (`==>`, `..>`, `<-->`, `-->>`) & valid hyphen contexts parse cleanly
+      const validHyphenContexts = [
+        'stateDiagram-v2',
+        '  classDef goodStyle fill:#f00,font-weight:bold,stroke-width:2px',
+        '  state my-state {',
+        '    [*] ==> Inner',
+        '    Inner ..> Next',
+        '    Next <--> Final',
+        '    Final -->> [*]',
+        '  }',
+        '  state "Label" as my-alias',
+        '  class my-state goodStyle',
+        '  note right of my-state',
+        '    multi-line note allows hyphenated target',
+        '  end note',
+      ].join('\n');
+      const parsed = await mermaidAPI.parse(validHyphenContexts);
+      expect(parsed.diagramType).toBe('stateDiagram');
+    });
+
+    it('round-trips Try suggestions cleanly through mermaidAPI.parse across PR #2H-2a detectors', async () => {
+      const cases: readonly { name: string; raw: string; expectedCode: string }[] = [
+        {
+          name: 'multiword-composite',
+          raw: 'stateDiagram-v2\n  state Order Processing {\n    [*] --> Validating\n  }',
+          expectedCode: 'STATE_MULTIWORD_NAME',
+        },
+        {
+          name: 'reversed-composite-alias',
+          raw: 'stateDiagram-v2\n  state orderState as "Order Flow" {\n    [*] --> Validating\n  }',
+          expectedCode: 'STATE_ALIAS_SYNTAX',
+        },
+        {
+          name: 'missing-state-keyword',
+          raw: 'stateDiagram-v2\n  Active {\n    [*] --> Running\n  }',
+          expectedCode: 'STATE_MISSING_STATE_KEYWORD',
+        },
+        {
+          name: 'single-dash-arrow',
+          raw: 'stateDiagram-v2\n  Pending -> Paid : confirmed',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'dotted-arrow',
+          raw: 'stateDiagram-v2\n  Pending -.-> Paid : retry',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'sequence-arrow',
+          raw: 'stateDiagram-v2\n  Pending ->> Paid',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'long-dash-arrow',
+          raw: 'stateDiagram-v2\n  Pending ---> Paid',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'reverse-arrow',
+          raw: 'stateDiagram-v2\n  Paid <-- Pending : pay',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'plantuml-arrow',
+          raw: 'stateDiagram-v2\n  Pending -right-> Paid',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'root-double-dash-arrow',
+          raw: 'stateDiagram-v2\n  Pending -- Paid',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'hyphen-plus-arrow',
+          raw: 'stateDiagram-v2\n  in-progress -> all-done : complete',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'hyphen-transition',
+          raw: 'stateDiagram-v2\n  in-progress --> all-done : complete',
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+        },
+        {
+          name: 'hyphen-inline-note',
+          raw: 'stateDiagram-v2\n  note right of in-progress : working',
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+        },
+        {
+          name: 'hyphen-classdef',
+          raw: 'stateDiagram-v2\n  classDef my-style fill:#f9f,stroke-width:2px',
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+        },
+      ];
+
+      for (const tc of cases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe(tc.expectedCode);
+        expect(diag.suggestion, `${tc.name} missing suggestion`).toBeDefined();
+
+        const lines = tc.raw.split('\n');
+        lines[diag.line - 1] = diag.suggestion!;
+        const fixed = lines.join('\n');
+        const parsed = await mermaidAPI.parse(fixed);
+        expect(parsed.diagramType, `${tc.name} round-trip failed for:\n${fixed}`).toBe(
+          'stateDiagram'
+        );
+      }
+
+      // Unclosed composite round-trip: append `}`
+      const unclosed = 'stateDiagram-v2\n  state Active {\n    [*] --> Idle';
+      const uErr = await captureParseError(unclosed);
+      const uDiag = assertValidDiagnostic(uErr.diagnostic, unclosed, 'unclosed-rt');
+      expect(uDiag.code).toBe('STATE_UNCLOSED_COMPOSITE');
+      expect(uDiag.suggestion).toBe('}');
+      const fixedUnclosed = `${unclosed}\n${uDiag.suggestion!}`;
+      expect((await mermaidAPI.parse(fixedUnclosed)).diagramType).toBe('stateDiagram');
+    });
+
+    it('keeps all PR #2H-2a detectors strictly O(N) (< 250ms) on 50KB+ adversarial inputs', () => {
+      const probes: readonly { name: string; raw: string; errorLine: number }[] = [
+        {
+          name: '50kb-dashes-and-arrows',
+          raw: `stateDiagram-v2\n  A ${'-'.repeat(50_000)}> B`,
+          errorLine: 2,
+        },
+        {
+          name: '50kb-plantuml-unclosed-brackets',
+          raw: `stateDiagram-v2\n  A ${'-[#red'.repeat(8_500)} B`,
+          errorLine: 2,
+        },
+        {
+          name: '50kb-hyphen-burst',
+          raw: `stateDiagram-v2\n  ${'a-b '.repeat(12_600)}`,
+          errorLine: 2,
+        },
+        {
+          name: '50kb-chained-arrows',
+          raw: `stateDiagram-v2\n  ${'A --> '.repeat(8_500)}B`,
+          errorLine: 2,
+        },
+      ];
+
+      for (const probe of probes) {
+        expect(probe.raw.length).toBeGreaterThanOrEqual(50_000);
+        const start = performance.now();
+        const diag = buildErrorDiagnostic(
+          new Error(`Parse error on line ${probe.errorLine}:`),
+          probe.raw,
+          { diagramType: 'stateDiagram' }
+        );
+        const elapsedMs = performance.now() - start;
+        expect(elapsedMs, `${probe.name} exceeded 250ms`).toBeLessThan(250);
+        expect(diag.line).toBe(probe.errorLine);
+      }
     });
   });
 });
