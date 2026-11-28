@@ -127,6 +127,8 @@ export interface StateDiagramStructure {
   unclosedBlocks: StateDiagramBlockEntry[];
   /** Context at the start of each raw line, indexed by 0-based raw line index */
   lineContexts: StateDiagramLineContext[];
+  /** 1-based raw line of an unclosed `state "..."` multi-line string reaching EOF, if any */
+  unclosedStateQuoteLine?: number;
 }
 
 export interface DiagnosticLocation {
@@ -1047,6 +1049,8 @@ interface FullwidthScanOptions {
   classLineContexts?: readonly ClassDiagramLineContext[];
   isEr?: boolean;
   erLineContexts?: readonly ErDiagramLineContext[];
+  isState?: boolean;
+  stateStructure?: StateDiagramStructure;
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -1436,6 +1440,43 @@ const collectErAllowedBlockCommas = (
   return allowed.size > 0 ? allowed : undefined;
 };
 
+const STATE_FULLWIDTH_SKIP_LINE_RE =
+  /^\s*(?:acctitle\s*:|accdescr\s*[:{]|classdef\s+|style\s+|class\s+|direction\s+(?:tb|bt|rl|lr)\b|hide\s+empty\s+description\b|scale\s+)/i;
+const STATE_FULLWIDTH_QUOTED_ALIAS_RE = /^\s*(?:state|note)\s+["“][^\n"”]*["”]\s+as\s+\S/i;
+const STATE_FULLWIDTH_CLICK_HREF_RE = /^\s*click\s+\S+\s+href\s+["“][^\n"”]*["”]/i;
+const STATE_FULLWIDTH_CLICK_PAIR_RE = /^\s*click\s+\S+(?:\s+["“][^\n"”]*["”]){2}/i;
+
+const isStateFullwidthHashBoundary = (line: string, idx: number): boolean => {
+  if (idx === 0) {
+    return true;
+  }
+  const prev = line.charAt(idx - 1);
+  return (
+    prev === ' ' || prev === '\t' || prev === '\r' || prev === '{' || prev === '}' || prev === ';'
+  );
+};
+
+const isStateFullwidthClosingBraceBoundary = (line: string, idx: number): boolean => {
+  if (idx === 0) {
+    return true;
+  }
+  const prev = line.charAt(idx - 1);
+  if (prev === ' ' || prev === '\t' || prev === '\r' || prev === '{' || prev === '}') {
+    return true;
+  }
+  if (idx >= 3 && line.slice(idx - 3, idx) === '[*]') {
+    return true;
+  }
+  if (
+    idx >= 8 &&
+    line.slice(idx - 8, idx).toLowerCase() === 'end note' &&
+    (idx === 8 || isStateFullwidthHashBoundary(line, idx - 8))
+  ) {
+    return true;
+  }
+  return false;
+};
+
 /**
  * Scans a single raw line for full-width punctuation outside ASCII quoted strings.
  * Skips free-text declarations (`participant`, `actor`, `create`, block headers, `title`,
@@ -1455,7 +1496,9 @@ const scanLineForFullwidth = (
   lineNumber: number,
   options: FullwidthScanOptions
 ): DiagnosticMistakeMatch | undefined => {
-  if (options.isSequence ? isSequenceCommentRawLine(line) : isCommentRawLine(line)) {
+  if (
+    options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
+  ) {
     return undefined;
   }
   if (options.isSequence && SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)) {
@@ -1480,6 +1523,32 @@ const scanLineForFullwidth = (
   if (isEr && (erLineContext?.inAccDescr || ER_FULLWIDTH_SKIP_LINE_RE.test(line))) {
     return undefined;
   }
+
+  const isState = Boolean(options.isState);
+  const stateLineContext = isState
+    ? options.stateStructure?.lineContexts[lineNumber - 1]
+    : undefined;
+  if (
+    isState &&
+    (stateLineContext?.inNoteBlock ||
+      stateLineContext?.inAccDescr ||
+      STATE_FULLWIDTH_SKIP_LINE_RE.test(line))
+  ) {
+    return undefined;
+  }
+
+  const stateAllowQuotes =
+    isState &&
+    (STATE_FULLWIDTH_QUOTED_ALIAS_RE.test(line) ||
+      (!stateLineContext?.inCompositeState &&
+        (STATE_FULLWIDTH_CLICK_HREF_RE.test(line) || STATE_FULLWIDTH_CLICK_PAIR_RE.test(line))));
+  const stateAllowColon =
+    isState &&
+    Boolean(
+      options.stateStructure?.unclosedBlocks.some((b) => b.kind === 'note' && b.line === lineNumber)
+    );
+  const stateHasUnclosedComposite =
+    isState && Boolean(options.stateStructure?.unclosedBlocks.some((b) => b.kind === 'composite'));
 
   const inErEntityAtStart = isEr && Boolean(erLineContext?.inEntityBlock);
   const erInlineSpan =
@@ -1538,7 +1607,7 @@ const scanLineForFullwidth = (
   const lastClickParenClose = isClassClickLine ? line.lastIndexOf(')') : -1;
 
   const allowSingleQuotes =
-    !options.isFlowchart && !options.isSequence && !options.isClass && !isEr;
+    !options.isFlowchart && !options.isSequence && !options.isClass && !isEr && !isState;
   let inDoubleQuote = false;
   let inSingleQuote = false;
   let inBacktick = false;
@@ -1560,7 +1629,7 @@ const scanLineForFullwidth = (
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
-    if (!options.isClass && !isEr && ch === '\\' && (inDoubleQuote || inSingleQuote)) {
+    if (!options.isClass && !isEr && !isState && ch === '\\' && (inDoubleQuote || inSingleQuote)) {
       i++;
       continue;
     }
@@ -1665,7 +1734,7 @@ const scanLineForFullwidth = (
       }
     }
     if (ch === '%' && line[i + 1] === '%') {
-      if (isEr && line[i + 2] === '{') {
+      if ((isEr || isState) && line[i + 2] === '{') {
         const directiveEnd = line.indexOf('}%%', i + 3);
         if (directiveEnd !== -1) {
           i = directiveEnd + 2;
@@ -1677,9 +1746,16 @@ const scanLineForFullwidth = (
     if (options.isSequence && ch === '#') {
       break;
     }
+    if (isState && ch === '#' && isStateFullwidthHashBoundary(line, i)) {
+      break;
+    }
     if (stopAtSingleColon && ch === ':') {
       if (options.isClass && line[i + 1] === ':') {
         i += line[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      if (isState && line[i + 1] === ':' && line[i + 2] === ':') {
+        i += 2;
         continue;
       }
       if (isEr) {
@@ -1776,6 +1852,23 @@ const scanLineForFullwidth = (
           }
           if (!inErEntityAtPos && !isErStyleLine && rule.token === '，' && erStyleIdState > 0) {
             erStyleIdState = 1;
+          }
+        }
+        if (isState) {
+          let stateAllowed = false;
+          if (rule.token === '“' || rule.token === '”') {
+            stateAllowed = stateAllowQuotes;
+          } else if (rule.token === '：') {
+            stateAllowed = stateAllowColon;
+          } else if (rule.token === '｝') {
+            stateAllowed =
+              stateHasUnclosedComposite && isStateFullwidthClosingBraceBoundary(line, i);
+          }
+          if (!stateAllowed) {
+            if (rule.token.length > 1) {
+              i += rule.token.length - 1;
+            }
+            break;
           }
         }
         totalIssues++;
@@ -8230,9 +8323,12 @@ export function scanStateDiagramStructure(
   }
 
   const unclosedBlocks = activeNote ? [...compositeStack, activeNote] : [...compositeStack];
+  const unclosedStateQuoteLine =
+    inQuoteKind === 'state' && stateStringOrigin ? stateStringOrigin.line : undefined;
   return {
     unclosedBlocks,
     lineContexts,
+    ...(unclosedStateQuoteLine !== undefined ? { unclosedStateQuoteLine } : {}),
   };
 }
 
@@ -9057,6 +9153,574 @@ const findStateArrowOrHyphenMistake = (
   return undefined;
 };
 
+const STATE_HEADER_DIRECTION_RE = /^(statediagram(?:-v2)?)(\s+)(direction\s+(?:tb|bt|rl|lr))\b/i;
+const STATE_HEADER_BAD_VERSION_RE = /^(statediagram)(-v\d+)(?=[\s;]|%%|$)/i;
+const STATE_HEADER_GLUED_DIR_RE = /^(statediagram(?:-v2)?)(td|tb|bt|rl|lr)(?=[\s;]|%%|$)/i;
+const STATE_HEADER_SEMI_RE = /^(statediagram(?:-v2)?)(;)/i;
+const STATE_HEADER_GLUED_COMMENT_RE = /^(statediagram(?:-v2)?)(%%.+)$/i;
+
+const STATE_NOTE_EMPTY_INLINE_RE =
+  /^(\s*note\s+(left\s+of|right\s+of)\s+)(\[\*]|[^\s:-]+)(\s*)(:{1,2}|:;)\s*$/i;
+const STATE_NOTE_FULLWIDTH_COLON_RE = /^\s*note\s+(?:left|right)\s+of\s+(?:\[\*]|[^\s:-]+)\s*：/i;
+const STATE_NOTE_BAD_SIDE_RE =
+  /^(\s*note\s+)(over|top\s+of|bottom\s+of|for|(?:left|right)\s{2,}of)(\s+)(.*)$/i;
+const STATE_NOTE_GLUED_TARGET_RE = /^(\s*note\s+(left|right)\s+of)([^\s:]+)(\s*:\s*.*)?$/i;
+const STATE_NOTE_MISSING_TARGET_RE = /^(\s*note\s+(?:left|right)\s+of\s*)(:.*)$/i;
+const STATE_NOTE_SINGLE_QUOTE_FLOAT_RE = /^(\s*note\s+)'([^\n']+)'(\s+as\s+)(\S+)\s*$/i;
+const STATE_NOTE_MISSING_AS_FLOAT_RE = /^(\s*note\s+)"([^\n"]+)"\s*$/i;
+const STATE_NOTE_EXTRA_COLON_INLINE_RE =
+  /^(\s*note\s+(?:left|right)\s+of\s+(?:\[\*]|[^\s:-]+)\s*:)([^\n:;]+)(:.*)$/i;
+const STATE_BAD_END_NOTE_RE = /^\s*(?:end\s{2,}note|endnote|end)\s*$/i;
+
+const STATE_ALIAS_EMPTY_QUOTE_RE = /^(\s*state\s+)""(\s+as\s+)([^\s"{}]+)(\s*{)?\s*$/i;
+const STATE_ALIAS_REVERSED_RE = /^(\s*state\s+)([^\s"{}]+)(\s+as\s+)"([^\n"]+)"(\s*{)?\s*$/i;
+const STATE_ALIAS_SINGLE_OR_CURLY_RE =
+  /^(\s*state\s+)(['‘])([^\n'’]+)['’](\s+as\s+)([^\s"{}]+)(\s*{)?\s*$/i;
+const STATE_ALIAS_MISSING_AS_KW_RE = /^(\s*state\s+)"([^\n"]+)"(\s+)([^\s"{}]+)(\s*{)?\s*$/i;
+const STATE_ALIAS_MISSING_ID_RE = /^(\s*state\s+)"([^\n"]+)"(\s*{)?\s*$/i;
+
+const STATE_RESERVED_RHS_TOKENS = new Set([
+  'default',
+  'click',
+  'href',
+  'note',
+  'class',
+  'style',
+  'classdef',
+  'scale',
+]);
+const STATE_INITIAL_ONLY_RESERVED_IDS = new Set(['default', 'click', 'href', 'scale']);
+const STATE_RESERVED_LHS_RE =
+  /^(\s*)(default|href|click|note|class|style|classdef|scale)(\s*-->.*)$/i;
+const STATE_RESERVED_RHS_RE =
+  /^(\s*(?:\[\*]|[^\s":{}-]+)\s*-->\s*)(default|click|href|note|class|style|classdef|scale|state)(\s*(?::.*)?)$/i;
+const STATE_DEFAULT_CLASSDEF_RE = /^(\s*classdef\s+)(default)(\s+.*)$/i;
+
+const findStateHeaderSyntax = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  mappedLine: number,
+  rawStateToken: unknown
+): DiagnosticMistakeMatch | undefined => {
+  if (mappedLine !== bodyStartIdx + 1) {
+    return undefined;
+  }
+  const tokenAllowed =
+    rawStateToken === 'ID' ||
+    rawStateToken === undefined ||
+    (typeof rawStateToken === 'string' && rawStateToken.startsWith('direction_'));
+  if (!tokenAllowed) {
+    return undefined;
+  }
+
+  const line = rawLines[bodyStartIdx] ?? '';
+  const directiveState = { inDirective: false };
+  const startPos = skipStateSpacesAndDirectives(line, 0, directiveState);
+  if (directiveState.inDirective || startPos >= line.length) {
+    return undefined;
+  }
+  const rest = line.slice(startPos);
+
+  const dirMatch = STATE_HEADER_DIRECTION_RE.exec(rest);
+  if (dirMatch) {
+    const dirPart = dirMatch[3].trim();
+    const parts = dirPart.split(/\s+/);
+    const dirCode = (parts[1] ?? 'LR').toUpperCase();
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + dirMatch[1].length + dirMatch[2].length + 1,
+      hint: `Put '${dirPart}' on its own line after '${dirMatch[1]}' (do not place 'direction' on the header line).`,
+      suggestion: `direction ${dirCode}`,
+    };
+  }
+
+  const badVerMatch = STATE_HEADER_BAD_VERSION_RE.exec(rest);
+  if (badVerMatch && badVerMatch[2].toLowerCase() !== '-v2') {
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + badVerMatch[1].length + 1,
+      hint: `Mermaid state diagrams only support 'stateDiagram' or 'stateDiagram-v2' (not '${badVerMatch[1]}${badVerMatch[2]}').`,
+      suggestion: 'stateDiagram-v2',
+    };
+  }
+
+  const gluedDirMatch = STATE_HEADER_GLUED_DIR_RE.exec(rest);
+  if (gluedDirMatch) {
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + gluedDirMatch[1].length + 1,
+      hint: `Do not attach '${gluedDirMatch[2]}' directly to '${gluedDirMatch[1]}'. Use 'stateDiagram-v2' on line 1 and 'direction ${gluedDirMatch[2].toUpperCase() === 'TD' ? 'TB' : gluedDirMatch[2].toUpperCase()}' on the next line.`,
+      suggestion: 'stateDiagram-v2',
+    };
+  }
+
+  const semiMatch = STATE_HEADER_SEMI_RE.exec(rest);
+  if (semiMatch) {
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + semiMatch[1].length + 1,
+      hint: `Remove the trailing ';' after '${semiMatch[1]}'.`,
+      suggestion: semiMatch[1],
+    };
+  }
+
+  const gluedCommentMatch = STATE_HEADER_GLUED_COMMENT_RE.exec(rest);
+  if (gluedCommentMatch) {
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + gluedCommentMatch[1].length + 1,
+      hint: `Add a space between '${gluedCommentMatch[1]}' and '${gluedCommentMatch[2].slice(0, 2)}' comment.`,
+      suggestion: clampSuggestion(`${gluedCommentMatch[1]} ${gluedCommentMatch[2]}`),
+    };
+  }
+
+  return undefined;
+};
+
+const findStateNoteMistake = (
+  rawLines: readonly string[],
+  candidateIndices: readonly number[],
+  structure: StateDiagramStructure,
+  isStateEofError: boolean,
+  isLexicalError: boolean,
+  rawStateToken: unknown
+): DiagnosticMistakeMatch | undefined => {
+  // Check empty inline note on an unclosed note opener BEFORE generic unclosed note
+  const innermost = structure.unclosedBlocks.at(-1);
+  if (innermost?.kind === 'note') {
+    const emptyInline = STATE_NOTE_EMPTY_INLINE_RE.exec(innermost.rawLine);
+    if (emptyInline) {
+      const side = emptyInline[2].replace(/\s+/g, ' ').toLowerCase();
+      const target = emptyInline[3];
+      const colonCol = emptyInline[1].length + emptyInline[3].length + emptyInline[4].length + 1;
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: innermost.line,
+        column: colonCol,
+        hint: `Inline notes require non-empty text after ':' (use 'note ${side} ${target} : <text>' or omit ':' for a multi-line note ending with 'end note').`,
+        suggestion: clampSuggestion(`note ${side} ${target} : Note text`),
+      };
+    }
+
+    // Yield hyphenated inline note (`note right of my-state : text`) to Priority 3.4 STATE_HYPHEN_IN_ID
+    const hyphenInline = STATE_NOTE_INLINE_HYPHEN_RE.exec(innermost.rawLine);
+    if (isLexicalError && hyphenInline?.[2].includes('-')) {
+      return undefined;
+    }
+
+    // Yield full-width `：` on note opener to Step 8 FULLWIDTH_PUNCTUATION even when EOF is far away
+    if (STATE_NOTE_FULLWIDTH_COLON_RE.test(innermost.rawLine)) {
+      return undefined;
+    }
+
+    if (isStateEofError || isLexicalError || rawStateToken === undefined) {
+      let sawBadEnd = false;
+      let sawSameLineEnd = false;
+      let sawNextLineColon = false;
+      if (/\bend\s+note\b/i.test(innermost.rawLine)) {
+        sawSameLineEnd = true;
+      }
+      for (let i = innermost.line; i < rawLines.length; i++) {
+        const bodyLine = rawLines[i];
+        if (STATE_BAD_END_NOTE_RE.test(bodyLine)) {
+          sawBadEnd = true;
+          break;
+        }
+        if (i === innermost.line && /^\s*:/.test(bodyLine)) {
+          sawNextLineColon = true;
+        }
+      }
+      const targetLabel = innermost.name ? ` for '${innermost.name}'` : '';
+      let hint: string;
+      if (sawSameLineEnd) {
+        hint = `Multi-line note${targetLabel} opened on line ${innermost.line} must put 'end note' on a new line (or use inline 'note right of <State> : <text>').`;
+      } else if (sawBadEnd) {
+        hint = `Unclosed note${targetLabel} opened on line ${innermost.line}. Close multi-line notes with exact 'end note' (single space, not 'end' or 'endnote').`;
+      } else if (sawNextLineColon) {
+        hint = `Note${targetLabel} opened on line ${innermost.line} has a leading ':' on the next line, which breaks multi-line note parsing. Put ': text' on the same line or remove ':' before 'end note'.`;
+      } else {
+        hint = `Unclosed multi-line note${targetLabel} opened on line ${innermost.line}. Add 'end note' on its own line to close it.`;
+      }
+      return {
+        code: 'STATE_UNCLOSED_NOTE',
+        line: innermost.line,
+        column: innermost.col,
+        hint,
+        suggestion: 'end note',
+      };
+    }
+  }
+
+  for (const idx of candidateIndices) {
+    const lineCtx = structure.lineContexts[idx];
+    if (lineCtx?.inNoteBlock || lineCtx?.inAccDescr) {
+      continue;
+    }
+    const line = rawLines[idx] ?? '';
+    const lineNumber = idx + 1;
+    const trimmed = line.trimStart();
+    if (
+      !matchAsciiCaseInsensitiveAt(trimmed, 0, 'note') ||
+      !isStateHorizontalSpace(trimmed.charAt(4))
+    ) {
+      continue;
+    }
+
+    // Empty inline note `note right of S :` / `::` / `:;`
+    const emptyInline = STATE_NOTE_EMPTY_INLINE_RE.exec(line);
+    if (emptyInline) {
+      const side = emptyInline[2].replace(/\s+/g, ' ').toLowerCase();
+      const target = emptyInline[3];
+      const colonCol = emptyInline[1].length + emptyInline[3].length + emptyInline[4].length + 1;
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: colonCol,
+        hint: `Inline notes require non-empty text after ':' (use 'note ${side} ${target} : <text>').`,
+        suggestion: clampSuggestion(`note ${side} ${target} : Note text`),
+      };
+    }
+
+    // Extra colon inside single-line inline note (`note right of S : k: v`)
+    const extraColon = STATE_NOTE_EXTRA_COLON_INLINE_RE.exec(line);
+    if (extraColon && (rawStateToken === 'DESCR' || rawStateToken === undefined)) {
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: extraColon[1].length + extraColon[2].length + 1,
+        hint: `Single-line state notes cannot contain an extra ':' in the note text. Use a multi-line 'note right of <State> ... end note' block instead.`,
+      };
+    }
+
+    // Floating note missing `as <id>` or using single quotes
+    const singleQuoteFloat = STATE_NOTE_SINGLE_QUOTE_FLOAT_RE.exec(line);
+    if (singleQuoteFloat) {
+      const floatText = singleQuoteFloat[2];
+      const floatId = singleQuoteFloat[4];
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: singleQuoteFloat[1].length + 1,
+        hint: `Floating state notes require double quotes around the text (use 'note "${floatText}" as ${floatId}').`,
+        suggestion: floatText.includes('"')
+          ? undefined
+          : clampSuggestion(`note "${floatText}" as ${floatId}`),
+      };
+    }
+
+    const missingAsFloat = STATE_NOTE_MISSING_AS_FLOAT_RE.exec(line);
+    if (missingAsFloat) {
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: missingAsFloat[1].length + missingAsFloat[2].length + 3,
+        hint: `Floating state notes require 'as <id>' after the quoted text (use 'note "${missingAsFloat[2]}" as N1').`,
+        suggestion: clampSuggestion(`note "${missingAsFloat[2]}" as N1`),
+      };
+    }
+
+    // Wrong placement (`note over`, `note top of`, `note bottom of`, `note for`, double-space `right  of`)
+    const badSide = STATE_NOTE_BAD_SIDE_RE.exec(line);
+    if (badSide) {
+      const badKeyword = badSide[2];
+      const remainder = badSide[4].trim();
+      let suggestion: string | undefined;
+      if (badKeyword.toLowerCase() === 'for') {
+        const forMatch = /^(\[\*]|[^\s",:-]+)\s+"([^\n"]+)"$/.exec(remainder);
+        const noteBody = forMatch?.[2].trim() ?? '';
+        if (
+          forMatch &&
+          noteBody.length > 0 &&
+          !forMatch[2].includes(':') &&
+          !forMatch[2].includes(';')
+        ) {
+          suggestion = clampSuggestion(`note right of ${forMatch[1]} : ${noteBody}`);
+        }
+      } else {
+        const targetColon = /^(\[\*]|[^\s",:-]+)\s*:\s*([^\n:;]+)$/.exec(remainder);
+        const noteBody = targetColon?.[2].trim() ?? '';
+        if (targetColon && noteBody.length > 0) {
+          const normalizedSide = badKeyword.toLowerCase().startsWith('left')
+            ? 'left of'
+            : 'right of';
+          suggestion = clampSuggestion(`note ${normalizedSide} ${targetColon[1]} : ${noteBody}`);
+        }
+      }
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: badSide[1].length + 1,
+        hint: `State diagram notes only support 'note left of <State>' or 'note right of <State>' (single space), not 'note ${badKeyword}'.`,
+        suggestion,
+      };
+    }
+
+    // Missing space after `left of` / `right of` (`note right ofS : hi`)
+    const gluedTarget = STATE_NOTE_GLUED_TARGET_RE.exec(line);
+    if (gluedTarget) {
+      const side = `${gluedTarget[2].toLowerCase()} of`;
+      const target = gluedTarget[3];
+      const tail = gluedTarget[4] ?? '';
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: gluedTarget[1].length + 1,
+        hint: `Add a space between 'note ${side}' and state '${target}'.`,
+        suggestion: target.includes('-')
+          ? undefined
+          : clampSuggestion(`note ${side} ${target}${tail}`),
+      };
+    }
+
+    // Missing target (`note right of : text`)
+    const missingTarget = STATE_NOTE_MISSING_TARGET_RE.exec(line);
+    if (missingTarget) {
+      return {
+        code: 'STATE_NOTE_SYNTAX',
+        line: lineNumber,
+        column: missingTarget[1].length + 1,
+        hint: `Specify a target state ID between 'note right of' and ':' (e.g. 'note right of StateA : text').`,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const findStateAliasMistake = (
+  line: string,
+  lineNumber: number,
+  lineCtx: StateDiagramLineContext,
+  rawStateToken: unknown,
+  unclosedStateQuoteLine: number | undefined
+): DiagnosticMistakeMatch | undefined => {
+  if (lineCtx.inNoteBlock || lineCtx.inAccDescr) {
+    return undefined;
+  }
+
+  // Top-level quoted transition `"A" --> "B"` (`token === 'STRING'`)
+  if (rawStateToken === 'STRING' && !lineCtx.inCompositeState && line.includes('-->')) {
+    const firstQuote = line.indexOf('"');
+    if (firstQuote !== -1) {
+      return {
+        code: 'STATE_ALIAS_SYNTAX',
+        line: lineNumber,
+        column: firstQuote + 1,
+        hint: `State transitions cannot use quoted strings directly. Declare aliases first with 'state "Label" as id' and connect unquoted IDs with '-->'.`,
+      };
+    }
+  }
+
+  const trimmed = line.trimStart();
+  if (
+    !matchAsciiCaseInsensitiveAt(trimmed, 0, 'state') ||
+    !isStateHorizontalSpace(trimmed.charAt(5))
+  ) {
+    return undefined;
+  }
+  if (findLastStateStereotypeStart(line) !== -1) {
+    return undefined;
+  }
+
+  const { commentIdx } = scanStatePrefixBeforeColonOrComment(line);
+  const effective = commentIdx === -1 ? line : line.slice(0, commentIdx);
+
+  // Unclosed double quote (`state "Long Name as s1`) — confirmed via full-file scanner to avoid FP on multi-line quotes
+  if (unclosedStateQuoteLine === lineNumber) {
+    const firstQuoteIdx = effective.indexOf('"');
+    if (firstQuoteIdx !== -1) {
+      return {
+        code: 'STATE_ALIAS_SYNTAX',
+        line: lineNumber,
+        column: firstQuoteIdx + 1,
+        hint: `Unclosed '"' in state alias declaration. Close the quoted label before 'as <id>' (e.g. 'state "Long Name" as s1').`,
+      };
+    }
+  }
+
+  // Empty quoted label (`state "" as s1`)
+  const emptyQuote = STATE_ALIAS_EMPTY_QUOTE_RE.exec(effective);
+  if (emptyQuote) {
+    const id = emptyQuote[3];
+    const brace = emptyQuote[4] ? ' {' : '';
+    return {
+      code: 'STATE_ALIAS_SYNTAX',
+      line: lineNumber,
+      column: emptyQuote[1].length + 1,
+      hint: `State alias description cannot be empty ('""'). Provide a non-empty label inside double quotes.`,
+      suggestion: clampSuggestion(`state "${id}" as ${id}${brace}`),
+    };
+  }
+
+  // Reversed alias (`state s1 as "Long"` or CJK `state 状态1 as "长名称" {`)
+  const reversed = STATE_ALIAS_REVERSED_RE.exec(effective);
+  if (reversed) {
+    const id = reversed[2];
+    const label = reversed[4];
+    const brace = reversed[5] ? ' {' : '';
+    return {
+      code: 'STATE_ALIAS_SYNTAX',
+      line: lineNumber,
+      column: reversed[1].length + reversed[2].length + 2,
+      hint: `Put the quoted description before 'as' in state alias declarations (use 'state "${label}" as ${id}${brace}').`,
+      suggestion: clampSuggestion(`state "${label}" as ${id}${brace}`),
+    };
+  }
+
+  // Single or curly quotes (`state 'Long Name' as s1`)
+  const singleQuote = STATE_ALIAS_SINGLE_OR_CURLY_RE.exec(effective);
+  if (singleQuote) {
+    const label = singleQuote[3];
+    const id = singleQuote[5];
+    const brace = singleQuote[6] ? ' {' : '';
+    return {
+      code: 'STATE_ALIAS_SYNTAX',
+      line: lineNumber,
+      column: singleQuote[1].length + 1,
+      hint: `State alias descriptions must use double quotes ("...") instead of '${singleQuote[2]}'.`,
+      suggestion: label.includes('"')
+        ? undefined
+        : clampSuggestion(`state "${label}" as ${id}${brace}`),
+    };
+  }
+
+  // Missing `as` keyword (`state "Long Name" s1 [{]`) or dangling `state "Long Name" as [{]`
+  const missingAsKw = STATE_ALIAS_MISSING_AS_KW_RE.exec(effective);
+  if (missingAsKw) {
+    const label = missingAsKw[2];
+    const id = missingAsKw[4];
+    const brace = missingAsKw[5] ? ' {' : '';
+    if (id.toLowerCase() === 'as') {
+      const aliasId = deriveStateAliasId(label);
+      return {
+        code: 'STATE_ALIAS_SYNTAX',
+        line: lineNumber,
+        column: missingAsKw[1].length + missingAsKw[2].length + 2 + missingAsKw[3].length + 1,
+        hint: `Missing state ID after 'as' (use 'state "${label}" as ${aliasId}${brace}').`,
+        suggestion: clampSuggestion(`state "${label}" as ${aliasId}${brace}`),
+      };
+    }
+    const safeSuggestion =
+      STATE_RESERVED_IDS.has(id.toLowerCase()) || id.includes('-')
+        ? undefined
+        : clampSuggestion(`state "${label}" as ${id}${brace}`);
+    return {
+      code: 'STATE_ALIAS_SYNTAX',
+      line: lineNumber,
+      column: missingAsKw[1].length + missingAsKw[2].length + 2 + missingAsKw[3].length + 1,
+      hint: `Missing 'as' keyword between quoted description and state ID '${id}' (use 'state "${label}" as ${id}${brace}').`,
+      suggestion: safeSuggestion,
+    };
+  }
+
+  // Missing `as <id>` (`state "Long Name"` or `state "Long Name" {`)
+  const missingId = STATE_ALIAS_MISSING_ID_RE.exec(effective);
+  if (missingId) {
+    const label = missingId[2];
+    const aliasId = deriveStateAliasId(label);
+    const brace = missingId[3] ? ' {' : '';
+    return {
+      code: 'STATE_ALIAS_SYNTAX',
+      line: lineNumber,
+      column: missingId[1].length + missingId[2].length + 2,
+      hint: `Quoted state declarations require 'as <id>' (use 'state "${label}" as ${aliasId}${brace}').`,
+      suggestion: clampSuggestion(`state "${label}" as ${aliasId}${brace}`),
+    };
+  }
+
+  return undefined;
+};
+
+const findStateReservedKeywordMistake = (
+  line: string,
+  lineNumber: number,
+  lineCtx: StateDiagramLineContext,
+  rawStateToken: unknown,
+  isLexicalError: boolean
+): DiagnosticMistakeMatch | undefined => {
+  if (lineCtx.inNoteBlock || lineCtx.inAccDescr) {
+    return undefined;
+  }
+
+  if (rawStateToken === 'DEFAULT_CLASSDEF_ID') {
+    const cdMatch = STATE_DEFAULT_CLASSDEF_RE.exec(line);
+    if (cdMatch) {
+      return {
+        code: 'STATE_RESERVED_KEYWORD',
+        line: lineNumber,
+        column: cdMatch[1].length + 1,
+        hint: `'default' is a reserved class name in 'classDef'. Rename the class (e.g. 'defaultStyle').`,
+        suggestion: clampSuggestion(`${cdMatch[1].trimStart()}defaultStyle${cdMatch[3]}`),
+      };
+    }
+  }
+
+  const { commentIdx } = scanStatePrefixBeforeColonOrComment(line);
+  const effective = (commentIdx === -1 ? line : line.slice(0, commentIdx)).trimEnd();
+
+  // RHS reserved keyword (`[*] --> default|click|href|note|class|style|classDef|scale|state`)
+  const lowerToken = typeof rawStateToken === 'string' ? rawStateToken.toLowerCase() : '';
+  const isRhsReservedToken =
+    STATE_RESERVED_RHS_TOKENS.has(lowerToken) ||
+    rawStateToken === 1 ||
+    rawStateToken === 'COMPOSIT_STATE';
+  if (isRhsReservedToken) {
+    const rhsMatch = STATE_RESERVED_RHS_RE.exec(effective);
+    if (rhsMatch) {
+      const kw = rhsMatch[2];
+      const kwLower = kw.toLowerCase();
+      if (lineCtx.inCompositeState && STATE_INITIAL_ONLY_RESERVED_IDS.has(kwLower)) {
+        return undefined;
+      }
+      const matchesToken =
+        kwLower === 'state'
+          ? rawStateToken === 1 || rawStateToken === 'COMPOSIT_STATE'
+          : lowerToken === kwLower;
+      if (matchesToken) {
+        const safeName = `${kw}State`;
+        return {
+          code: 'STATE_RESERVED_KEYWORD',
+          line: lineNumber,
+          column: rhsMatch[1].length + 1,
+          hint: `'${kw}' is a reserved keyword in Mermaid state diagrams and cannot be used as a state ID. Rename it (e.g. '${safeName}') or use 'state "${kw}" as ${safeName}'.`,
+          suggestion: clampSuggestion(`${rhsMatch[1].trimStart()}${safeName}${rhsMatch[3]}`),
+        };
+      }
+    }
+  }
+
+  // LHS reserved keyword (`default|href|click|note|class|style|classDef|scale --> A`; exempts valid `state --> A` & INITIAL-only keywords inside `<struct>`!)
+  if (
+    lowerToken === 'default' ||
+    lowerToken === 'href' ||
+    rawStateToken === '-->' ||
+    isLexicalError
+  ) {
+    const lhsMatch = STATE_RESERVED_LHS_RE.exec(effective);
+    if (lhsMatch) {
+      const kw = lhsMatch[2];
+      if (lineCtx.inCompositeState && STATE_INITIAL_ONLY_RESERVED_IDS.has(kw.toLowerCase())) {
+        return undefined;
+      }
+      const safeName = `${kw}State`;
+      return {
+        code: 'STATE_RESERVED_KEYWORD',
+        line: lineNumber,
+        column: lhsMatch[1].length + 1,
+        hint: `'${kw}' is a reserved keyword in Mermaid state diagrams and cannot be used as a state ID. Rename it (e.g. '${safeName}') or use 'state "${kw}" as ${safeName}'.`,
+        suggestion: clampSuggestion(`${safeName}${lhsMatch[3]}`),
+      };
+    }
+  }
+
+  return undefined;
+};
+
 const detectStateSyntaxMistakes = (
   message: string,
   rawLines: readonly string[],
@@ -9069,8 +9733,26 @@ const detectStateSyntaxMistakes = (
 ): DiagnosticMistakeMatch | undefined => {
   const isLexicalError = /lexical error/i.test(message);
 
-  // Priority 2: EOF unclosed composite state (`got '1'`, token === 1)
+  // Priority 1: Header syntax (`stateDiagram-v2 direction LR`, `stateDiagram-v2LR`, `stateDiagram-v3`, `;`, `%%`)
+  const headerMistake = findStateHeaderSyntax(rawLines, bodyStartIdx, mappedLine, rawStateToken);
+  if (headerMistake) {
+    return headerMistake;
+  }
+
+  // Priority 2: EOF unclosed composite state (`got '1'`, token === 1) or unclosed `state "..."` quote
   if (isStateEofError) {
+    if (structure.unclosedStateQuoteLine !== undefined) {
+      const qLine = rawLines[structure.unclosedStateQuoteLine - 1] ?? '';
+      const qCol = qLine.indexOf('"') + 1;
+      if (qCol > 0) {
+        return {
+          code: 'STATE_ALIAS_SYNTAX',
+          line: structure.unclosedStateQuoteLine,
+          column: qCol,
+          hint: `Unclosed '"' in state alias declaration. Close the quoted label before 'as <id>' (e.g. 'state "Long Name" as s1').`,
+        };
+      }
+    }
     const unclosed = buildStateUnclosedCompositeDiagnostic(structure, rawLines);
     if (unclosed) {
       return unclosed;
@@ -9079,6 +9761,19 @@ const detectStateSyntaxMistakes = (
 
   const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
   const candidateIndices = targetIdx > bodyStartIdx + 1 ? [targetIdx, targetIdx - 1] : [targetIdx];
+
+  // Priority 3.1: Note syntax & unclosed multi-line notes
+  const noteMistake = findStateNoteMistake(
+    rawLines,
+    candidateIndices,
+    structure,
+    isStateEofError,
+    isLexicalError,
+    rawStateToken
+  );
+  if (noteMistake) {
+    return noteMistake;
+  }
 
   for (const idx of candidateIndices) {
     const lineCtx = structure.lineContexts[idx] ?? {
@@ -9089,6 +9784,18 @@ const detectStateSyntaxMistakes = (
     };
     const line = rawLines[idx] ?? '';
     const lineNumber = idx + 1;
+
+    // Priority 3.2: State alias syntax (`state "Long"`, reversed `state s1 as "Long"`, single quotes, `"A" --> "B"`)
+    const aliasMistake = findStateAliasMistake(
+      line,
+      lineNumber,
+      lineCtx,
+      rawStateToken,
+      structure.unclosedStateQuoteLine
+    );
+    if (aliasMistake) {
+      return aliasMistake;
+    }
 
     // Priority 3.3: Missing `state` keyword before `{` or detached `{`
     const missingKw = findStateMissingKeyword(
@@ -9103,7 +9810,7 @@ const detectStateSyntaxMistakes = (
       return missingKw;
     }
 
-    // Priority 3.4: Invalid arrows (`->`, `<-`, `<--`, `-.->`, `->>`, `--->`, PlantUML, root `--`, chained) & hyphenated IDs
+    // Priority 3.4: Invalid arrows & hyphenated IDs
     const arrowOrHyphen = findStateArrowOrHyphenMistake(
       line,
       lineNumber,
@@ -9113,6 +9820,18 @@ const detectStateSyntaxMistakes = (
     );
     if (arrowOrHyphen) {
       return arrowOrHyphen;
+    }
+
+    // Priority 3.5: Reserved keywords used as state IDs or `classDef default`
+    const reservedMistake = findStateReservedKeywordMistake(
+      line,
+      lineNumber,
+      lineCtx,
+      rawStateToken,
+      isLexicalError
+    );
+    if (reservedMistake) {
+      return reservedMistake;
     }
   }
 
@@ -9267,10 +9986,12 @@ export function buildErrorDiagnostic(
     isSequence,
     isClass,
     isEr,
+    isState,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
     erLineContexts: erStructure?.lineContexts,
+    stateStructure,
   };
 
   // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`; State multiword/group)

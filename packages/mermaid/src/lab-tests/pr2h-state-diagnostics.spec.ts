@@ -1121,4 +1121,492 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
       }
     });
   });
+
+  describe('8. PR #2H-2b Notes, Aliases, Header, Reserved Keywords & Zero-FP State CJK Full-Width', () => {
+    it('diagnoses STATE_HEADER_SYNTAX without false-positiving on valid headers', async () => {
+      const cases: readonly { name: string; raw: string; expectedTry: string }[] = [
+        {
+          name: 'header-inline-direction-lr',
+          raw: 'stateDiagram-v2 direction LR\n  [*] --> A',
+          expectedTry: 'direction LR',
+        },
+        {
+          name: 'header-glued-lr',
+          raw: 'stateDiagram-v2LR\n  [*] --> A',
+          expectedTry: 'stateDiagram-v2',
+        },
+        {
+          name: 'header-trailing-semi',
+          raw: 'stateDiagram-v2;\n  [*] --> A',
+          expectedTry: 'stateDiagram-v2',
+        },
+        {
+          name: 'header-bad-v3',
+          raw: 'stateDiagram-v3\n  [*] --> A',
+          expectedTry: 'stateDiagram-v2',
+        },
+        {
+          name: 'header-glued-comment',
+          raw: 'stateDiagram-v2%%comment\n  [*] --> A',
+          expectedTry: 'stateDiagram-v2 %%comment',
+        },
+      ];
+
+      for (const tc of cases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe('STATE_HEADER_SYNTAX');
+        expect(diag.line, `${tc.name} line`).toBe(1);
+        expect(diag.suggestion, `${tc.name} Try`).toBe(tc.expectedTry);
+      }
+
+      // Valid headers parse cleanly (zero false positives)
+      for (const valid of [
+        'stateDiagram-v2 LR\n  [*] --> A',
+        'stateDiagram-v2 TD\n  [*] --> A',
+        'stateDiagram-v2 direction TD\n  [*] --> A',
+      ]) {
+        expect((await mermaidAPI.parse(valid)).diagramType).toBe('stateDiagram');
+      }
+    });
+
+    it('diagnoses STATE_NOTE_SYNTAX and STATE_UNCLOSED_NOTE across placement, floating, colon, and EOF mistakes', async () => {
+      const noteOver = 'stateDiagram-v2\n  [*] --> Active\n  note over Active : Awaiting payment';
+      const overErr = await captureParseError(noteOver);
+      const overDiag = assertValidDiagnostic(overErr.diagnostic, noteOver, 'note-over');
+      expect(overDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(overDiag.line).toBe(3);
+      expect(overDiag.column).toBe(8);
+      expect(overDiag.suggestion).toBe('note right of Active : Awaiting payment');
+
+      const noteFor = 'stateDiagram-v2\n  note for Active "Wait here"';
+      const forErr = await captureParseError(noteFor);
+      const forDiag = assertValidDiagnostic(forErr.diagnostic, noteFor, 'note-for');
+      expect(forDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(forDiag.suggestion).toBe('note right of Active : Wait here');
+
+      const floatNoAs = 'stateDiagram-v2\n  note "Floating text"';
+      const floatErr = await captureParseError(floatNoAs);
+      const floatDiag = assertValidDiagnostic(floatErr.diagnostic, floatNoAs, 'float-no-as');
+      expect(floatDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(floatDiag.suggestion).toBe('note "Floating text" as N1');
+
+      const emptyColon = 'stateDiagram-v2\n  note right of Active :';
+      const emptyErr = await captureParseError(emptyColon);
+      const emptyDiag = assertValidDiagnostic(emptyErr.diagnostic, emptyColon, 'note-empty-colon');
+      expect(emptyDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(emptyDiag.suggestion).toBe('note right of Active : Note text');
+
+      const extraColon = 'stateDiagram-v2\n  note right of Active : status: ok';
+      const extraErr = await captureParseError(extraColon);
+      const extraDiag = assertValidDiagnostic(extraErr.diagnostic, extraColon, 'note-extra-colon');
+      expect(extraDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(extraDiag.suggestion).toBeUndefined();
+
+      const unclosedNote = 'stateDiagram-v2\n  note right of Active\n    forgot end note';
+      const uncErr = await captureParseError(unclosedNote);
+      const uncDiag = assertValidDiagnostic(uncErr.diagnostic, unclosedNote, 'unclosed-note');
+      expect(uncDiag.code).toBe('STATE_UNCLOSED_NOTE');
+      expect(uncDiag.line).toBe(2);
+      expect(uncDiag.suggestion).toBe('end note');
+
+      const badEndNote = 'stateDiagram-v2\n  note right of Active\n    body\n  endnote';
+      const badEndErr = await captureParseError(badEndNote);
+      const badEndDiag = assertValidDiagnostic(badEndErr.diagnostic, badEndNote, 'bad-endnote');
+      expect(badEndDiag.code).toBe('STATE_UNCLOSED_NOTE');
+      expect(badEndDiag.hint).toContain('end note');
+      expect(badEndDiag.suggestion).toBe('end note');
+
+      // Suggestion-safety guards: never emit invalid Try for hyphenated/empty/nested-quote notes
+      const noteForHyphen = 'stateDiagram-v2\n  note for my-state "Wait"';
+      const nfHErr = await captureParseError(noteForHyphen);
+      const nfHDiag = assertValidDiagnostic(nfHErr.diagnostic, noteForHyphen, 'note-for-hyphen');
+      expect(nfHDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(nfHDiag.suggestion).toBeUndefined();
+
+      const noteOverBlank = 'stateDiagram-v2\n  note over Active :   ';
+      const noBErr = await captureParseError(noteOverBlank);
+      const noBDiag = assertValidDiagnostic(noBErr.diagnostic, noteOverBlank, 'note-over-blank');
+      expect(noBDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(noBDiag.suggestion).toBeUndefined();
+
+      const noteNestedQuote = 'stateDiagram-v2\n  note \'Say "hi"\' as N1';
+      const nqErr = await captureParseError(noteNestedQuote);
+      const nqDiag = assertValidDiagnostic(nqErr.diagnostic, noteNestedQuote, 'note-nested-quote');
+      expect(nqDiag.code).toBe('STATE_NOTE_SYNTAX');
+      expect(nqDiag.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses STATE_ALIAS_SYNTAX (missing as, reversed non-ASCII, single quotes, empty quotes, quoted transition)', async () => {
+      const cases: readonly { name: string; raw: string; expectedTry?: string }[] = [
+        {
+          name: 'missing-as-id',
+          raw: 'stateDiagram-v2\n  state "Long Name"\n  [*] --> A',
+          expectedTry: 'state "Long Name" as Long_Name',
+        },
+        {
+          name: 'missing-as-before-brace',
+          raw: 'stateDiagram-v2\n  state "Long Name" {\n    [*] --> A\n  }',
+          expectedTry: 'state "Long Name" as Long_Name {',
+        },
+        {
+          name: 'dangling-as-before-brace',
+          raw: 'stateDiagram-v2\n  state "Long Name" as{\n    [*] --> A\n  }',
+          expectedTry: 'state "Long Name" as Long_Name {',
+        },
+        {
+          name: 'missing-as-keyword',
+          raw: 'stateDiagram-v2\n  state "Long Name" s1',
+          expectedTry: 'state "Long Name" as s1',
+        },
+        {
+          name: 'reversed-non-ascii',
+          raw: 'stateDiagram-v2\n  state 状态1 as "长名称" {\n    [*] --> A\n  }',
+          expectedTry: 'state "长名称" as 状态1 {',
+        },
+        {
+          name: 'single-quoted-alias',
+          raw: "stateDiagram-v2\n  state 'Long Name' as s1",
+          expectedTry: 'state "Long Name" as s1',
+        },
+        {
+          name: 'single-quoted-nested-double-quote',
+          raw: 'stateDiagram-v2\n  state \'Say "hi"\' as s1',
+          expectedTry: undefined,
+        },
+        {
+          name: 'empty-quoted-alias',
+          raw: 'stateDiagram-v2\n  state "" as s1',
+          expectedTry: 'state "s1" as s1',
+        },
+        {
+          name: 'quoted-transition',
+          raw: 'stateDiagram-v2\n  "A" --> "B"',
+          expectedTry: undefined,
+        },
+        {
+          name: 'unclosed-state-quote',
+          raw: 'stateDiagram-v2\n  state "Unclosed Label as s1\n  [*] --> A',
+          expectedTry: undefined,
+        },
+      ];
+
+      for (const tc of cases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe('STATE_ALIAS_SYNTAX');
+        expect(diag.line, `${tc.name} line`).toBe(2);
+        expect(diag.suggestion, `${tc.name} Try`).toBe(tc.expectedTry);
+      }
+
+      // Zero-FP: valid multi-line `state "L1\nL2" as s1` must NOT trigger unclosed-quote FP on prior-line lookback
+      const multiLineQuotedWithLaterErr = [
+        'stateDiagram-v2',
+        '  state "Line 1',
+        '  Line 2" as s1 { --> }',
+      ].join('\n');
+      const mlErr = await captureParseError(multiLineQuotedWithLaterErr);
+      const mlDiag = assertValidDiagnostic(
+        mlErr.diagnostic,
+        multiLineQuotedWithLaterErr,
+        'multiline-quoted-zero-fp'
+      );
+      expect(mlDiag.code).not.toBe('STATE_ALIAS_SYNTAX');
+    });
+
+    it('diagnoses STATE_RESERVED_KEYWORD on RHS, LHS, and classDef default while exempting valid state --> A', async () => {
+      const cases: readonly { name: string; raw: string; expectedTry: string }[] = [
+        {
+          name: 'rhs-default',
+          raw: 'stateDiagram-v2\n  [*] --> default',
+          expectedTry: '[*] --> defaultState',
+        },
+        {
+          name: 'rhs-state',
+          raw: 'stateDiagram-v2\n  [*] --> state\n  A --> B',
+          expectedTry: '[*] --> stateState',
+        },
+        {
+          name: 'lhs-click',
+          raw: 'stateDiagram-v2\n  click --> Active',
+          expectedTry: 'clickState --> Active',
+        },
+        {
+          name: 'lhs-note',
+          raw: 'stateDiagram-v2\n  note --> Active',
+          expectedTry: 'noteState --> Active',
+        },
+        {
+          name: 'classdef-default',
+          raw: 'stateDiagram-v2\n  classDef default fill:#f9f',
+          expectedTry: 'classDef defaultStyle fill:#f9f',
+        },
+      ];
+
+      for (const tc of cases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe('STATE_RESERVED_KEYWORD');
+        expect(diag.line, `${tc.name} line`).toBe(2);
+        expect(diag.suggestion, `${tc.name} Try`).toBe(tc.expectedTry);
+      }
+
+      // Valid `state --> A` and INITIAL-only `default --> A` inside composite `<struct>` parse cleanly
+      expect((await mermaidAPI.parse('stateDiagram-v2\n  state --> Active')).diagramType).toBe(
+        'stateDiagram'
+      );
+      expect(
+        (await mermaidAPI.parse('stateDiagram-v2\n  state Active {\n    default --> A\n  }'))
+          .diagramType
+      ).toBe('stateDiagram');
+
+      // Zero-FP: valid `default --> A` inside composite `<struct>` must NOT trigger STATE_RESERVED_KEYWORD on prior-line lookback
+      const validDefaultInComposite = [
+        'stateDiagram-v2',
+        '  state Active {',
+        '    default --> A',
+        '    --> B',
+        '  }',
+      ].join('\n');
+      const vdcErr = await captureParseError(validDefaultInComposite);
+      const vdcDiag = assertValidDiagnostic(
+        vdcErr.diagnostic,
+        validDefaultInComposite,
+        'default-in-composite-zero-fp'
+      );
+      expect(vdcDiag.code).not.toBe('STATE_RESERVED_KEYWORD');
+    });
+
+    it('applies audited zero-FP State CJK full-width rules (note ：, alias “”, token-start ｝)', async () => {
+      // Flagship Case 4: CJK full-width `：` in inline note with valid CJK `（30分钟超时）`
+      const cjkNote = [
+        'stateDiagram-v2',
+        '  [*] --> 待支付',
+        '  note right of 待支付 ： 等待付款（30分钟超时）',
+        '  待支付 --> 已完成',
+      ].join('\n');
+      const cjkErr = await captureParseError(cjkNote);
+      const cjkDiag = assertValidDiagnostic(cjkErr.diagnostic, cjkNote, 'cjk-note-colon');
+      expect(cjkDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(cjkDiag.line).toBe(3);
+      expect(cjkDiag.column).toBe(21);
+      expect(cjkDiag.visualColumn).toBe(24);
+      expect(cjkDiag.suggestion).toBe('note right of 待支付 : 等待付款（30分钟超时）');
+
+      // Same full-width `：` when EOF is many lines away -> still FULLWIDTH_PUNCTUATION (not STATE_UNCLOSED_NOTE)
+      const cjkNoteFarEof = [
+        'stateDiagram-v2',
+        '  [*] --> 待支付',
+        '  note right of 待支付 ： 等待付款（30分钟超时）',
+        '  待支付 --> 审核中',
+        '  审核中 --> 待发货',
+        '  待发货 --> 已发货',
+        '  已发货 --> 已完成',
+        '  已完成 --> [*]',
+      ].join('\n');
+      const cjkFarErr = await captureParseError(cjkNoteFarEof);
+      const cjkFarDiag = assertValidDiagnostic(cjkFarErr.diagnostic, cjkNoteFarEof, 'cjk-note-far');
+      expect(cjkFarDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(cjkFarDiag.line).toBe(3);
+      expect(cjkFarDiag.column).toBe(21);
+      expect(cjkFarDiag.visualColumn).toBe(24);
+
+      // Smart quotes on `state “待支付” as pending` -> FULLWIDTH_PUNCTUATION with valid Try
+      const smartQuoteAlias = 'stateDiagram-v2\n  state “待支付” as pending';
+      const sqErr = await captureParseError(smartQuoteAlias);
+      const sqDiag = assertValidDiagnostic(sqErr.diagnostic, smartQuoteAlias, 'smart-quote-alias');
+      expect(sqDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(sqDiag.suggestion).toBe('state "待支付" as pending');
+
+      // Token-start full-width `｝` closing an unclosed composite
+      const fullwidthBrace = [
+        'stateDiagram-v2',
+        '  state 订单 {',
+        '    [*] --> 待支付',
+        '  ｝',
+      ].join('\n');
+      const fbErr = await captureParseError(fullwidthBrace);
+      const fbDiag = assertValidDiagnostic(fbErr.diagnostic, fullwidthBrace, 'fullwidth-brace');
+      expect(fbDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(fbDiag.line).toBe(4);
+      expect(fbDiag.suggestion).toBe('}');
+
+      // Zero-FP: closed CJK multi-line note with `：` followed by an unrelated error later MUST NOT trigger Step 8 FP
+      const closedNoteThenErr = [
+        'stateDiagram-v2',
+        '  note right of 待支付 ： 标题',
+        '    详情内容',
+        '  end note',
+        '  Idle -> Running',
+      ].join('\n');
+      const cnErr = await captureParseError(closedNoteThenErr);
+      const cnDiag = assertValidDiagnostic(cnErr.diagnostic, closedNoteThenErr, 'closed-cjk-note');
+      expect(cnDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(cnDiag.line).toBe(5);
+    });
+
+    it('round-trips Try suggestions cleanly through mermaidAPI.parse across PR #2H-2b & all 4 Flagship Part 3 fixtures', async () => {
+      const roundTrips: readonly { name: string; raw: string; expectedCode: string }[] = [
+        {
+          name: 'flagship-17-arrow-fm',
+          raw: [
+            '---',
+            'title: Order Lifecycle',
+            '---',
+            '%% Draft workflow states',
+            'stateDiagram-v2',
+            '  [*] --> Pending',
+            '  Pending -> Paid : payment confirmed',
+            '  Paid --> [*]',
+          ].join('\n'),
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: 'flagship-19-multiword',
+          raw: [
+            'stateDiagram-v2',
+            '  [*] --> Order_Processing',
+            '  state Order Processing {',
+            '    [*] --> Validating',
+            '    Validating --> Charged',
+            '  }',
+          ].join('\n'),
+          expectedCode: 'STATE_MULTIWORD_NAME',
+        },
+        {
+          name: 'flagship-20-cjk-note',
+          raw: [
+            'stateDiagram-v2',
+            '  [*] --> 待支付',
+            '  note right of 待支付 ： 等待付款（30分钟超时）',
+            '  待支付 --> 已完成',
+          ].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'note-over-rt',
+          raw: 'stateDiagram-v2\n  [*] --> Active\n  note over Active : Awaiting payment',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+        },
+        {
+          name: 'note-for-rt',
+          raw: 'stateDiagram-v2\n  note for Active "Wait here"',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+        },
+        {
+          name: 'note-float-rt',
+          raw: 'stateDiagram-v2\n  note "Floating text"',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+        },
+        {
+          name: 'alias-missing-as-rt',
+          raw: 'stateDiagram-v2\n  state "Long Name"\n  [*] --> A',
+          expectedCode: 'STATE_ALIAS_SYNTAX',
+        },
+        {
+          name: 'alias-reversed-cjk-rt',
+          raw: 'stateDiagram-v2\n  state 状态1 as "长名称" {\n    [*] --> A\n  }',
+          expectedCode: 'STATE_ALIAS_SYNTAX',
+        },
+        {
+          name: 'alias-single-quote-rt',
+          raw: "stateDiagram-v2\n  state 'Long Name' as s1",
+          expectedCode: 'STATE_ALIAS_SYNTAX',
+        },
+        {
+          name: 'reserved-rhs-default-rt',
+          raw: 'stateDiagram-v2\n  [*] --> default',
+          expectedCode: 'STATE_RESERVED_KEYWORD',
+        },
+        {
+          name: 'reserved-lhs-click-rt',
+          raw: 'stateDiagram-v2\n  click --> Active',
+          expectedCode: 'STATE_RESERVED_KEYWORD',
+        },
+        {
+          name: 'reserved-classdef-rt',
+          raw: 'stateDiagram-v2\n  classDef default fill:#f9f',
+          expectedCode: 'STATE_RESERVED_KEYWORD',
+        },
+        {
+          name: 'fullwidth-smart-quote-rt',
+          raw: 'stateDiagram-v2\n  state “待支付” as pending',
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'fullwidth-closing-brace-rt',
+          raw: 'stateDiagram-v2\n  state 订单 {\n    [*] --> 待支付\n  ｝',
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+      ];
+
+      for (const tc of roundTrips) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe(tc.expectedCode);
+        expect(diag.suggestion, `${tc.name} missing suggestion`).toBeDefined();
+        expect(diag.suggestion!.length, `${tc.name} suggestion fits Try box`).toBeLessThanOrEqual(
+          68
+        );
+
+        const lines = tc.raw.split('\n');
+        lines[diag.line - 1] = diag.suggestion!;
+        const fixed = lines.join('\n');
+        expect((await mermaidAPI.parse(fixed)).diagramType, `${tc.name} round-trip failed`).toBe(
+          'stateDiagram'
+        );
+      }
+
+      // Flagship 18 (`end` -> `}`) & unclosed note (`end note`) round-trips
+      const f18 = [
+        'stateDiagram-v2',
+        '  [*] --> Active',
+        '  state Active {',
+        '    [*] --> Running',
+        '    Running --> Paused',
+        '  end',
+      ].join('\n');
+      const f18Err = await captureParseError(f18);
+      const f18Diag = assertValidDiagnostic(f18Err.diagnostic, f18, 'flagship-18');
+      expect(f18Diag.code).toBe('STATE_UNCLOSED_COMPOSITE');
+      expect(f18Diag.line).toBe(3);
+      expect(f18Diag.column).toBe(3);
+      expect(f18Diag.suggestion).toBe('}');
+      const f18Fixed = f18.replace(/\bend\s*$/, f18Diag.suggestion!);
+      expect((await mermaidAPI.parse(f18Fixed)).diagramType).toBe('stateDiagram');
+    });
+
+    it('keeps PR #2H-2b detectors & State fullwidth scanner strictly O(N) (< 250ms) on 50KB+ inputs', () => {
+      const probes: readonly { name: string; raw: string; errorLine: number }[] = [
+        {
+          name: '50kb-state-fullwidth-burst',
+          raw: `stateDiagram-v2\n  ${'：'.repeat(50_000)}`,
+          errorLine: 2,
+        },
+        {
+          name: '50kb-state-unclosed-quote-alias',
+          raw: `stateDiagram-v2\n  state "${'a'.repeat(50_000)} as s1`,
+          errorLine: 2,
+        },
+        {
+          name: '50kb-note-over-burst',
+          raw: `stateDiagram-v2\n  note over Active : ${'x'.repeat(50_000)}`,
+          errorLine: 2,
+        },
+      ];
+
+      for (const probe of probes) {
+        expect(probe.raw.length).toBeGreaterThanOrEqual(50_000);
+        const start = performance.now();
+        const diag = buildErrorDiagnostic(
+          new Error(`Parse error on line ${probe.errorLine}:`),
+          probe.raw,
+          { diagramType: 'stateDiagram' }
+        );
+        const elapsedMs = performance.now() - start;
+        expect(elapsedMs, `${probe.name} exceeded 250ms`).toBeLessThan(250);
+        expect(diag.line).toBe(probe.errorLine);
+      }
+    });
+  });
 });
