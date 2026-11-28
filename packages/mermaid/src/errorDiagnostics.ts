@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap nvarchar sankey sequencediagram smallint timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
 import { directiveRegex, matchFrontMatter } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -99,6 +99,34 @@ export interface ErDiagramStructure {
 export interface InlineEntityBlockSpan {
   openIdx: number;
   closeIdx: number;
+}
+
+export interface StateDiagramBlockEntry {
+  kind: 'composite' | 'note';
+  /** 1-based raw line of opening `state ... {` or multi-line `note ...` */
+  line: number;
+  /** 1-based column of `state` or `note` */
+  col: number;
+  name?: string;
+  rawLine: string;
+}
+
+export interface StateDiagramLineContext {
+  /** Whether the line starts inside an open composite `state ... { ... }` block */
+  inCompositeState: boolean;
+  /** Nesting depth of open composite `state ... { ... }` blocks at line start */
+  compositeDepth: number;
+  /** Whether the line starts inside an open multi-line `note ... end note` block */
+  inNoteBlock: boolean;
+  /** Whether the line starts inside an open `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+}
+
+export interface StateDiagramStructure {
+  /** Outermost-to-innermost unclosed composite states and active multi-line note at EOF */
+  unclosedBlocks: StateDiagramBlockEntry[];
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: StateDiagramLineContext[];
 }
 
 export interface DiagnosticLocation {
@@ -956,8 +984,27 @@ export function isErDiagram(diagramType?: string, headerLine?: string): boolean 
   return false;
 }
 
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid State diagram (`state`, `stateDiagram`, or `stateDiagram-v2`). Guards strictly
+ * against `diagramType === 'error'` and unrelated prefixes such as `statement`.
+ */
+export function isStateDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'state' || dt === 'statediagram' || dt === 'statediagram-v2') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^statediagram(?:-v2)?(?:td|tb|bt|rl|lr)?(?=[\s;]|%%|$)/i.test(cleaned);
+  }
+  return false;
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
-  if (isErDiagram(diagramType, headerLine)) {
+  if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
   }
   const dt = (diagramType ?? '').toLowerCase();
@@ -7464,6 +7511,731 @@ const extractYamlMark = (error: unknown): { line: number; column: number } | und
   return undefined;
 };
 
+const STATE_DIRECTION_LINE_RE = /(?:^|\W)direction[\t\r ]+(?:tb|bt|rl|lr)(?!\w)/i;
+
+const findLastStateStereotypeStart = (line: string): number => {
+  if (!line.includes('<<') && !line.includes('[[')) {
+    return -1;
+  }
+  let commentEnd = line.length;
+  let pos = 0;
+  while (pos < line.length) {
+    const pct = line.indexOf('%%', pos);
+    if (pct === -1) {
+      break;
+    }
+    if (line.charAt(pct + 2) === '{') {
+      const close = line.indexOf('}%%', pct + 3);
+      if (close === -1) {
+        commentEnd = pct;
+        break;
+      }
+      pos = close + 3;
+      continue;
+    }
+    commentEnd = pct;
+    break;
+  }
+  const searchSlice = commentEnd === line.length ? line : line.slice(0, commentEnd);
+  let lastStart = -1;
+  const re = /(?:\[\[|<<)(?:fork|join|choice)(?:]]|>>)/gi;
+  for (const match of searchSlice.matchAll(re)) {
+    if (match.index !== undefined) {
+      lastStart = match.index;
+    }
+  }
+  return lastStart;
+};
+
+const isStateHorizontalSpace = (ch: string | undefined): boolean =>
+  ch === ' ' || ch === '\t' || ch === '\r';
+
+const matchAsciiCaseInsensitiveAt = (line: string, pos: number, lowerWord: string): boolean => {
+  if (pos + lowerWord.length > line.length) {
+    return false;
+  }
+  for (let offset = 0; offset < lowerWord.length; offset++) {
+    let code = line.charCodeAt(pos + offset);
+    if (code >= 0x41 && code <= 0x5a) {
+      code += 0x20;
+    }
+    if (code !== lowerWord.charCodeAt(offset)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const skipStateSpaces = (line: string, start: number): number => {
+  let pos = start;
+  while (pos < line.length && isStateHorizontalSpace(line.charAt(pos))) {
+    pos++;
+  }
+  return pos;
+};
+
+const skipStateSpacesAndDirectives = (
+  line: string,
+  start: number,
+  directiveState: { inDirective: boolean }
+): number => {
+  let pos = start;
+  while (pos < line.length) {
+    const ch = line.charAt(pos);
+    if (isStateHorizontalSpace(ch)) {
+      pos++;
+      continue;
+    }
+    if (ch === '%' && line.charAt(pos + 1) === '%' && line.charAt(pos + 2) === '{') {
+      const end = line.indexOf('}%%', pos + 3);
+      if (end === -1) {
+        directiveState.inDirective = true;
+        return line.length;
+      }
+      pos = end + 3;
+      continue;
+    }
+    break;
+  }
+  return pos;
+};
+
+const consumeStateRemainderForDirective = (
+  line: string,
+  start: number,
+  directiveState: { inDirective: boolean }
+): void => {
+  let pos = start;
+  while (pos < line.length) {
+    const open = line.indexOf('%%{', pos);
+    if (open === -1) {
+      return;
+    }
+    const close = line.indexOf('}%%', open + 3);
+    if (close === -1) {
+      directiveState.inDirective = true;
+      return;
+    }
+    pos = close + 3;
+  }
+};
+
+const isStateIdRunChar = (ch: string): boolean =>
+  ch !== ':' && ch !== '\n' && ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '-' && ch !== '{';
+
+const isStateDeclWordChar = (ch: string): boolean =>
+  ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n' && ch !== '{';
+
+const isStateNoteTargetChar = (ch: string): boolean =>
+  ch !== ':' && ch !== '\n' && ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '-';
+
+const cleanStateCompositeName = (rawName: string): string | undefined => {
+  const styleIdx = rawName.indexOf(':::');
+  const trimmed = (styleIdx === -1 ? rawName : rawName.slice(0, styleIdx)).trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+interface StateOrigin {
+  line: number;
+  col: number;
+  rawLine: string;
+}
+
+const parseStateAliasAfterQuote = (
+  line: string,
+  start: number,
+  origin: StateOrigin,
+  directiveState: { inDirective: boolean }
+): { nextPos: number; pending?: StateDiagramBlockEntry } => {
+  const afterSpaces = skipStateSpacesAndDirectives(line, start, directiveState);
+  if (afterSpaces >= line.length) {
+    return { nextPos: line.length };
+  }
+  if (
+    !matchAsciiCaseInsensitiveAt(line, afterSpaces, 'as') ||
+    !isStateHorizontalSpace(line.charAt(afterSpaces + 2))
+  ) {
+    return { nextPos: afterSpaces };
+  }
+
+  const idStart = skipStateSpacesAndDirectives(line, afterSpaces + 2, directiveState);
+  if (idStart >= line.length) {
+    return { nextPos: line.length };
+  }
+
+  let end = idStart;
+  while (end < line.length && line.charAt(end) !== '{') {
+    if (line.charAt(end) === '%' && line.charAt(end + 1) === '%') {
+      if (line.charAt(end + 2) === '{') {
+        const dEnd = line.indexOf('}%%', end + 3);
+        if (dEnd === -1) {
+          directiveState.inDirective = true;
+          end = line.length;
+          break;
+        }
+        end = dEnd + 3;
+        continue;
+      }
+      break;
+    }
+    end++;
+  }
+
+  const rawAlias = line.slice(idStart, end).trim();
+  const aliasName = rawAlias.includes('%%{')
+    ? cleanStateCompositeName(stripInlineDirectivesLinear(rawAlias))
+    : cleanStateCompositeName(rawAlias);
+
+  if (!aliasName) {
+    return { nextPos: end };
+  }
+
+  return {
+    nextPos: end,
+    pending: {
+      kind: 'composite',
+      line: origin.line,
+      col: origin.col,
+      name: aliasName,
+      rawLine: origin.rawLine,
+    },
+  };
+};
+
+/**
+ * Performs a single-pass O(N) structural scan of a Mermaid State diagram (`stateDiagram` or
+ * `stateDiagram-v2`) to track composite `state ... { ... }` blocks, multi-line `note ... end note`
+ * blocks, `accDescr { ... }` blocks, and per-line structural contexts.
+ *
+ * Strictly models `stateDiagram.jison`'s lexer rules: token-start-only `}` and `#`, same-line
+ * `<STATE>` handling, line-wide `direction`, multi-line quoted `state "..." as id {` and floating
+ * notes, inline `:`/`;` semantics, and non-empty `%%` comment stripping.
+ */
+export function scanStateDiagramStructure(
+  rawLines: readonly string[],
+  startLineIndex = 0
+): StateDiagramStructure {
+  const safeStart = Number.isFinite(startLineIndex)
+    ? Math.max(0, Math.min(Math.floor(startLineIndex), rawLines.length))
+    : 0;
+
+  const lineContexts: StateDiagramLineContext[] = [];
+  for (let i = 0; i < safeStart; i++) {
+    lineContexts.push({
+      inCompositeState: false,
+      compositeDepth: 0,
+      inNoteBlock: false,
+      inAccDescr: false,
+    });
+  }
+
+  const compositeStack: StateDiagramBlockEntry[] = [];
+  let activeNote: StateDiagramBlockEntry | undefined;
+  let inAccDescr = false;
+  const directiveState = { inDirective: false };
+  let inQuoteKind: 'state' | 'note' | undefined;
+  let stateStringOrigin: StateOrigin | undefined;
+  let pendingComposite: StateDiagramBlockEntry | undefined;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    lineContexts.push({
+      inCompositeState: !inAccDescr && compositeStack.length > 0,
+      compositeDepth: !inAccDescr ? compositeStack.length : 0,
+      inNoteBlock: !inAccDescr && activeNote !== undefined,
+      inAccDescr,
+    });
+
+    const trimmedLine = line.trim();
+    if (
+      !directiveState.inDirective &&
+      trimmedLine.startsWith('%%') &&
+      !trimmedLine.startsWith('%%{') &&
+      trimmedLine.length > 2
+    ) {
+      continue;
+    }
+
+    let pos = 0;
+    let inStateDecl = false;
+    let stateDeclHasName = false;
+    let currentStateOrigin: StateOrigin | undefined;
+    let sawNonWsToken = false;
+    let lastStereotypeStart: number | undefined;
+
+    if (directiveState.inDirective) {
+      const directiveEnd = line.indexOf('}%%', pos);
+      if (directiveEnd === -1) {
+        continue;
+      }
+      directiveState.inDirective = false;
+      pos = directiveEnd + 3;
+    }
+
+    if (inAccDescr) {
+      while (pos < line.length) {
+        const ch = line.charAt(pos);
+        if (ch === '%' && line.charAt(pos + 1) === '%' && line.charAt(pos + 2) === '{') {
+          const directiveEnd = line.indexOf('}%%', pos + 3);
+          if (directiveEnd === -1) {
+            directiveState.inDirective = true;
+            pos = line.length;
+            break;
+          }
+          pos = directiveEnd + 3;
+          continue;
+        }
+        if (ch === '}') {
+          inAccDescr = false;
+          pos++;
+          break;
+        }
+        pos++;
+      }
+      if (inAccDescr || directiveState.inDirective || pos >= line.length) {
+        continue;
+      }
+    }
+
+    if (activeNote !== undefined) {
+      const scan = skipStateSpacesAndDirectives(line, pos, directiveState);
+      if (directiveState.inDirective || scan >= line.length) {
+        continue;
+      }
+      if (
+        matchAsciiCaseInsensitiveAt(line, scan, 'end note') &&
+        (scan + 8 >= line.length || !isAsciiWordCharCode(line.charCodeAt(scan + 8)))
+      ) {
+        activeNote = undefined;
+        pos = scan + 8;
+        sawNonWsToken = true;
+      } else {
+        consumeStateRemainderForDirective(line, scan, directiveState);
+        continue;
+      }
+    }
+
+    if (inQuoteKind !== undefined) {
+      const closeQuote = line.indexOf('"', pos);
+      if (closeQuote === -1) {
+        continue;
+      }
+      const finishedKind = inQuoteKind;
+      inQuoteKind = undefined;
+      pos = closeQuote + 1;
+      sawNonWsToken = true;
+      if (finishedKind === 'note') {
+        consumeStateRemainderForDirective(line, pos, directiveState);
+        continue;
+      }
+      if (stateStringOrigin) {
+        const parsed = parseStateAliasAfterQuote(line, pos, stateStringOrigin, directiveState);
+        stateStringOrigin = undefined;
+        pos = parsed.nextPos;
+        inStateDecl = true;
+        if (parsed.pending) {
+          pendingComposite = parsed.pending;
+          stateDeclHasName = true;
+        } else {
+          pendingComposite = undefined;
+          stateDeclHasName = false;
+        }
+      }
+    }
+
+    if (!sawNonWsToken) {
+      const firstTokenPos = skipStateSpacesAndDirectives(line, pos, directiveState);
+      if (directiveState.inDirective) {
+        continue;
+      }
+      if (firstTokenPos >= line.length) {
+        pendingComposite = undefined;
+        continue;
+      }
+      if (
+        line.charAt(firstTokenPos) === '%' &&
+        line.charAt(firstTokenPos + 1) === '%' &&
+        line.charAt(firstTokenPos + 2) !== '{'
+      ) {
+        pendingComposite = undefined;
+        continue;
+      }
+      pos = firstTokenPos;
+      if (line.charAt(pos) !== '#') {
+        const rest = pos === 0 ? line : line.slice(pos);
+        const dirCheck = rest.includes('%%{') ? stripInlineDirectivesLinear(rest) : rest;
+        if (STATE_DIRECTION_LINE_RE.test(dirCheck)) {
+          pendingComposite = undefined;
+          consumeStateRemainderForDirective(line, pos, directiveState);
+          continue;
+        }
+      }
+    }
+
+    while (pos < line.length) {
+      const ch = line.charAt(pos);
+
+      if (isStateHorizontalSpace(ch)) {
+        pos++;
+        continue;
+      }
+
+      if (ch === '%' && line.charAt(pos + 1) === '%') {
+        if (line.charAt(pos + 2) === '{') {
+          const directiveEnd = line.indexOf('}%%', pos + 3);
+          if (directiveEnd === -1) {
+            directiveState.inDirective = true;
+            break;
+          }
+          pos = directiveEnd + 3;
+          continue;
+        }
+        break;
+      }
+
+      if (ch === '#') {
+        if (!sawNonWsToken) {
+          pendingComposite = undefined;
+        }
+        consumeStateRemainderForDirective(line, pos + 1, directiveState);
+        break;
+      }
+
+      sawNonWsToken = true;
+
+      if (ch === '"') {
+        if (inStateDecl && currentStateOrigin) {
+          const closeQuote = line.indexOf('"', pos + 1);
+          if (closeQuote === -1) {
+            inQuoteKind = 'state';
+            stateStringOrigin = currentStateOrigin;
+            pendingComposite = undefined;
+            break;
+          }
+          const parsed = parseStateAliasAfterQuote(
+            line,
+            closeQuote + 1,
+            currentStateOrigin,
+            directiveState
+          );
+          pos = parsed.nextPos;
+          if (parsed.pending) {
+            pendingComposite = parsed.pending;
+            stateDeclHasName = true;
+          } else {
+            pendingComposite = undefined;
+          }
+          continue;
+        }
+        pendingComposite = undefined;
+        const closeQuote = line.indexOf('"', pos + 1);
+        if (closeQuote === -1) {
+          break;
+        }
+        pos = closeQuote + 1;
+        continue;
+      }
+
+      if (ch === '{') {
+        inStateDecl = false;
+        stateDeclHasName = false;
+        currentStateOrigin = undefined;
+        if (pendingComposite !== undefined) {
+          compositeStack.push(pendingComposite);
+          pendingComposite = undefined;
+        }
+        pos++;
+        continue;
+      }
+
+      if (inStateDecl) {
+        let wordEnd = pos;
+        while (wordEnd < line.length && isStateDeclWordChar(line.charAt(wordEnd))) {
+          if (line.charAt(wordEnd) === '%' && line.charAt(wordEnd + 1) === '%') {
+            break;
+          }
+          wordEnd++;
+        }
+        if (wordEnd === pos) {
+          pos++;
+          continue;
+        }
+        const word = line.slice(pos, wordEnd);
+        if (!stateDeclHasName && currentStateOrigin) {
+          const name = cleanStateCompositeName(word);
+          pendingComposite = {
+            kind: 'composite',
+            line: currentStateOrigin.line,
+            col: currentStateOrigin.col,
+            ...(name !== undefined ? { name } : {}),
+            rawLine: currentStateOrigin.rawLine,
+          };
+          stateDeclHasName = true;
+        } else {
+          pendingComposite = undefined;
+        }
+        pos = wordEnd;
+        continue;
+      }
+
+      if (ch === '}') {
+        pendingComposite = undefined;
+        if (compositeStack.length > 0) {
+          compositeStack.pop();
+        }
+        pos++;
+        continue;
+      }
+
+      if (ch === ':') {
+        if (line.charAt(pos + 1) === ':' && line.charAt(pos + 2) === ':') {
+          pos += 3;
+          continue;
+        }
+        pendingComposite = undefined;
+        const semiIdx = line.indexOf(';', pos + 1);
+        if (semiIdx === -1) {
+          consumeStateRemainderForDirective(line, pos + 1, directiveState);
+          break;
+        }
+        // Jump directly to `;` (not `semiIdx + 1`) so `;}` lexes as ID while `; }` pops `}`.
+        pos = semiIdx;
+        continue;
+      }
+
+      if (ch === '[' && line.charAt(pos + 1) === '*' && line.charAt(pos + 2) === ']') {
+        pendingComposite = undefined;
+        pos += 3;
+        continue;
+      }
+
+      if (ch === '-') {
+        pendingComposite = undefined;
+        if (line.charAt(pos + 1) === '-') {
+          pos += line.charAt(pos + 2) === '>' ? 3 : 2;
+        } else {
+          pos++;
+        }
+        continue;
+      }
+
+      // Keywords at token start (case-insensitive)
+      if (compositeStack.length === 0 && matchAsciiCaseInsensitiveAt(line, pos, 'statediagram')) {
+        const afterV2 = matchAsciiCaseInsensitiveAt(line, pos + 12, '-v2') ? pos + 15 : pos + 12;
+        if (afterV2 >= line.length || isStateHorizontalSpace(line.charAt(afterV2))) {
+          pendingComposite = undefined;
+          pos = afterV2;
+          continue;
+        }
+      }
+
+      if (compositeStack.length === 0 && matchAsciiCaseInsensitiveAt(line, pos, 'accdescr')) {
+        const afterAcc = skipStateSpaces(line, pos + 8);
+        const delim = line.charAt(afterAcc);
+        if (delim === '{') {
+          pendingComposite = undefined;
+          inAccDescr = true;
+          pos = afterAcc + 1;
+          while (pos < line.length) {
+            const c = line.charAt(pos);
+            if (c === '%' && line.charAt(pos + 1) === '%' && line.charAt(pos + 2) === '{') {
+              const directiveEnd = line.indexOf('}%%', pos + 3);
+              if (directiveEnd === -1) {
+                directiveState.inDirective = true;
+                pos = line.length;
+                break;
+              }
+              pos = directiveEnd + 3;
+              continue;
+            }
+            if (c === '}') {
+              inAccDescr = false;
+              pos++;
+              break;
+            }
+            pos++;
+          }
+          continue;
+        }
+        if (delim === ':') {
+          pendingComposite = undefined;
+          consumeStateRemainderForDirective(line, afterAcc + 1, directiveState);
+          break;
+        }
+      }
+
+      if (matchAsciiCaseInsensitiveAt(line, pos, 'acctitle')) {
+        const afterTitle = skipStateSpaces(line, pos + 8);
+        if (line.charAt(afterTitle) === ':') {
+          pendingComposite = undefined;
+          consumeStateRemainderForDirective(line, afterTitle + 1, directiveState);
+          break;
+        }
+      }
+
+      if (
+        matchAsciiCaseInsensitiveAt(line, pos, 'classdef') &&
+        isStateHorizontalSpace(line.charAt(pos + 8))
+      ) {
+        pendingComposite = undefined;
+        consumeStateRemainderForDirective(line, pos + 8, directiveState);
+        break;
+      }
+
+      if (
+        (matchAsciiCaseInsensitiveAt(line, pos, 'style') &&
+          isStateHorizontalSpace(line.charAt(pos + 5))) ||
+        (matchAsciiCaseInsensitiveAt(line, pos, 'class') &&
+          isStateHorizontalSpace(line.charAt(pos + 5)))
+      ) {
+        pendingComposite = undefined;
+        consumeStateRemainderForDirective(line, pos + 5, directiveState);
+        break;
+      }
+
+      if (
+        matchAsciiCaseInsensitiveAt(line, pos, 'state') &&
+        isStateHorizontalSpace(line.charAt(pos + 5))
+      ) {
+        pendingComposite = undefined;
+        const afterKw = skipStateSpacesAndDirectives(line, pos + 5, directiveState);
+        if (directiveState.inDirective || afterKw >= line.length) {
+          break;
+        }
+        lastStereotypeStart ??= findLastStateStereotypeStart(line);
+        if (lastStereotypeStart >= afterKw) {
+          consumeStateRemainderForDirective(line, afterKw, directiveState);
+          break;
+        }
+        currentStateOrigin = { line: i + 1, col: pos + 1, rawLine: line };
+        inStateDecl = true;
+        stateDeclHasName = false;
+        pos = afterKw;
+        continue;
+      }
+
+      if (
+        matchAsciiCaseInsensitiveAt(line, pos, 'note') &&
+        isStateHorizontalSpace(line.charAt(pos + 4))
+      ) {
+        pendingComposite = undefined;
+        const noteCol = pos + 1;
+        const afterNote = skipStateSpacesAndDirectives(line, pos + 4, directiveState);
+        if (directiveState.inDirective || afterNote >= line.length) {
+          break;
+        }
+        if (line.charAt(afterNote) === '"') {
+          const closeQuote = line.indexOf('"', afterNote + 1);
+          if (closeQuote === -1) {
+            inQuoteKind = 'note';
+          } else {
+            consumeStateRemainderForDirective(line, closeQuote + 1, directiveState);
+          }
+          break;
+        }
+
+        let afterSide = -1;
+        if (
+          matchAsciiCaseInsensitiveAt(line, afterNote, 'left of') &&
+          isStateHorizontalSpace(line.charAt(afterNote + 7))
+        ) {
+          afterSide = afterNote + 7;
+        } else if (
+          matchAsciiCaseInsensitiveAt(line, afterNote, 'right of') &&
+          isStateHorizontalSpace(line.charAt(afterNote + 8))
+        ) {
+          afterSide = afterNote + 8;
+        }
+
+        if (afterSide === -1) {
+          consumeStateRemainderForDirective(line, afterNote, directiveState);
+          break;
+        }
+
+        const targetStart = skipStateSpacesAndDirectives(line, afterSide, directiveState);
+        if (directiveState.inDirective || targetStart >= line.length) {
+          break;
+        }
+
+        let targetEnd = targetStart;
+        if (
+          line.charAt(targetStart) === '[' &&
+          line.charAt(targetStart + 1) === '*' &&
+          line.charAt(targetStart + 2) === ']'
+        ) {
+          targetEnd = targetStart + 3;
+        } else {
+          while (targetEnd < line.length && isStateNoteTargetChar(line.charAt(targetEnd))) {
+            if (line.charAt(targetEnd) === '%' && line.charAt(targetEnd + 1) === '%') {
+              break;
+            }
+            targetEnd++;
+          }
+        }
+
+        if (targetEnd === targetStart) {
+          consumeStateRemainderForDirective(line, targetStart, directiveState);
+          break;
+        }
+
+        const targetName = line.slice(targetStart, targetEnd);
+        const afterTarget = skipStateSpacesAndDirectives(line, targetEnd, directiveState);
+        if (directiveState.inDirective) {
+          break;
+        }
+
+        // Inline `<NOTE_TEXT>\s*":"[^:\n;]+` requires a non-`:`/non-`;` char right after `:`
+        if (
+          afterTarget < line.length &&
+          line.charAt(afterTarget) === ':' &&
+          afterTarget + 1 < line.length &&
+          line.charAt(afterTarget + 1) !== ':' &&
+          line.charAt(afterTarget + 1) !== ';'
+        ) {
+          const semiIdx = line.indexOf(';', afterTarget + 1);
+          if (semiIdx === -1) {
+            consumeStateRemainderForDirective(line, afterTarget + 1, directiveState);
+            break;
+          }
+          pos = semiIdx;
+          continue;
+        }
+
+        activeNote = {
+          kind: 'note',
+          line: i + 1,
+          col: noteCol,
+          name: targetName,
+          rawLine: line,
+        };
+        consumeStateRemainderForDirective(line, afterTarget, directiveState);
+        break;
+      }
+
+      // General `ID` run (`[^:\n\s\-\{]+`, stopping before `%%`, intentionally consuming `}` & `#`)
+      pendingComposite = undefined;
+      let idEnd = pos;
+      while (idEnd < line.length && isStateIdRunChar(line.charAt(idEnd))) {
+        if (line.charAt(idEnd) === '%' && line.charAt(idEnd + 1) === '%') {
+          break;
+        }
+        idEnd++;
+      }
+      pos = idEnd > pos ? idEnd : pos + 1;
+    }
+
+    if (compositeStack.length > 0) {
+      pendingComposite = undefined;
+    }
+  }
+
+  const unclosedBlocks = activeNote ? [...compositeStack, activeNote] : [...compositeStack];
+  return {
+    unclosedBlocks,
+    lineContexts,
+  };
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -7531,7 +8303,21 @@ export function buildErrorDiagnostic(
   const headerLine = rawLines[headerIdx] ?? '';
   const isClass = isClassDiagram(options?.diagramType, headerLine);
   const isEr = isErDiagram(options?.diagramType, headerLine);
-  const parsedPos = extractParserPosition(error, message, options?.cleanedText, isClass || isEr);
+  const isState = isStateDiagram(options?.diagramType, headerLine);
+  const stateJisonHash = isState ? extractJisonHash(error) : undefined;
+  const rawStateToken = stateJisonHash?.token;
+  const rawStateTextHasNewline =
+    typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
+  const isStateStatementBoundary =
+    Array.isArray(stateJisonHash?.expected) && stateJisonHash.expected.includes("'HIDE_EMPTY'");
+  const advanceLookahead =
+    isClass ||
+    isEr ||
+    (isState &&
+      isStateStatementBoundary &&
+      !rawStateTextHasNewline &&
+      rawStateToken !== 'STRUCT_STOP');
+  const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
         parsedPos.cleanedLine,
