@@ -62,6 +62,45 @@ export interface ClassDiagramStructure {
   lineContexts: ClassDiagramLineContext[];
 }
 
+export interface ErDiagramBlockEntry {
+  kind: 'entity' | 'subgraph';
+  /** 1-based raw line number */
+  line: number;
+  /** 1-based column of the opening entity name or `subgraph` keyword */
+  col: number;
+  name?: string;
+  rawLine: string;
+}
+
+export interface ErDiagramLineContext {
+  /** Whether the line starts inside an open `ENTITY { ... }` attribute block */
+  inEntityBlock: boolean;
+  /** Whether the line starts inside an open `subgraph ... end` block */
+  inSubgraph: boolean;
+  /** Whether the line starts inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+}
+
+export interface ErDiagramStructure {
+  /** Unclosed `subgraph` and `ENTITY {` blocks at EOF (outermost-to-innermost; open entity last) */
+  unclosedBlocks: ErDiagramBlockEntry[];
+  /** First illegal nested `{` inside an already-open entity `{ ... }` block */
+  nestedBraceInEntity?: {
+    line: number;
+    col: number;
+    entityLine: number;
+    entityName?: string;
+    rawLine: string;
+  };
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: ErDiagramLineContext[];
+}
+
+export interface InlineEntityBlockSpan {
+  openIdx: number;
+  closeIdx: number;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -878,13 +917,55 @@ export function isClassDiagram(diagramType?: string, headerLine?: string): boole
   return false;
 }
 
+const stripInlineDirectivesLinear = (line: string): string => {
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < line.length) {
+    const start = line.indexOf('%%{', pos);
+    if (start === -1) {
+      parts.push(line.slice(pos));
+      break;
+    }
+    if (start > pos) {
+      parts.push(line.slice(pos, start));
+    }
+    const end = line.indexOf('}%%', start + 3);
+    if (end === -1) {
+      break;
+    }
+    pos = end + 3;
+  }
+  return parts.join('');
+};
+
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid ER diagram (`er` or `erDiagram`). Guards strictly against `diagramType === 'error'`.
+ */
+export function isErDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'er' || dt === 'erdiagram') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^erdiagram(?=[\s;]|$)/i.test(cleaned);
+  }
+  return false;
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
+  if (isErDiagram(diagramType, headerLine)) {
+    return true;
+  }
   const dt = (diagramType ?? '').toLowerCase();
-  if (dt.startsWith('sequence') || dt === 'er' || dt === 'gantt') {
+  if (dt.startsWith('sequence') || dt === 'gantt') {
     return true;
   }
   const trimmed = headerLine.trimStart();
-  return /^(?:sequencediagram|erdiagram|gantt)\b/i.test(trimmed);
+  return /^(?:sequencediagram|gantt)\b/i.test(trimmed);
 };
 
 const hasFreeTextDeclarations = (diagramType: string | undefined, headerLine: string): boolean => {
@@ -2302,6 +2383,966 @@ export function scanClassDiagramStructure(
     ...(nestedBraceInClass ? { nestedBraceInClass } : {}),
     lineContexts,
   };
+}
+
+interface ErEntityToken {
+  name: string;
+  col: number;
+}
+
+interface ErBlockStackFrame {
+  entry: ErDiagramBlockEntry;
+  extraBraceDepth: number;
+}
+
+interface ErInitialScanState {
+  pos: number;
+  inDirective: boolean;
+  inAccDescr: boolean;
+  lastEntityToken?: ErEntityToken;
+}
+
+interface ErOpenEntityEvent {
+  kind: 'open-entity';
+  openIdx: number;
+  entity: ErEntityToken;
+}
+
+interface ErSubgraphEvent {
+  kind: 'subgraph';
+  col: number;
+  name?: string;
+}
+
+interface ErEndEvent {
+  kind: 'end';
+}
+
+const isErHorizontalSpace = (ch: string | undefined): boolean =>
+  ch === ' ' || ch === '\t' || ch === '\r';
+
+const isAsciiWordCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
+const isErUnicodeTextCharCode = (code: number): boolean =>
+  code >= 0x80 ||
+  isAsciiWordCharCode(code) ||
+  code === 0x2d || // '-'
+  code === 0x2a || // '*'
+  code === 0x2e; // '.'
+
+const isErRelationLineAt = (line: string, pos: number): boolean => {
+  const first = line[pos];
+  const second = line[pos + 1];
+  return (first === '-' || first === '.') && (second === '-' || second === '.');
+};
+
+const matchesLowercaseWordAt = (line: string, pos: number, lowerWord: string): boolean => {
+  const len = lowerWord.length;
+  if (pos + len > line.length) {
+    return false;
+  }
+  for (let k = 0; k < len; k++) {
+    let code = line.charCodeAt(pos + k);
+    if (code >= 0x41 && code <= 0x5a) {
+      code += 32;
+    }
+    if (code !== lowerWord.charCodeAt(k)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/**
+ * Matches ER word cardinality aliases (`one or zero`, `one or more`, `one or many`,
+ * `zero or one`, `zero or more`, `zero or many`, `only one`, `many`, `one`) and word
+ * relation keywords (`to`, `optionally to`) case-insensitively when immediately followed
+ * by `--`, `..`, `.-`, or `-.`. Returns the end index pointing at the relation line or `-1`
+ * if no keyword matches. Strictly linear with zero backtracking.
+ */
+const matchErWordCardinalityBeforeRelation = (line: string, pos: number): number => {
+  if (pos >= line.length) {
+    return -1;
+  }
+  let firstCode = line.charCodeAt(pos);
+  if (firstCode >= 0x41 && firstCode <= 0x5a) {
+    firstCode += 32;
+  }
+
+  // `many`
+  if (firstCode === 0x6d) {
+    if (matchesLowercaseWordAt(line, pos, 'many') && isErRelationLineAt(line, pos + 4)) {
+      return pos + 4;
+    }
+    return -1;
+  }
+
+  // `to`
+  if (firstCode === 0x74) {
+    if (matchesLowercaseWordAt(line, pos, 'to') && isErRelationLineAt(line, pos + 2)) {
+      return pos + 2;
+    }
+    return -1;
+  }
+
+  // `zero or one` | `zero or more` | `zero or many`
+  if (firstCode === 0x7a) {
+    if (!matchesLowercaseWordAt(line, pos, 'zero')) {
+      return -1;
+    }
+    let scan = pos + 4;
+    if (!isErHorizontalSpace(line[scan])) {
+      return -1;
+    }
+    while (scan < line.length && isErHorizontalSpace(line[scan])) {
+      scan++;
+    }
+    if (!matchesLowercaseWordAt(line, scan, 'or')) {
+      return -1;
+    }
+    scan += 2;
+    if (!isErHorizontalSpace(line[scan])) {
+      return -1;
+    }
+    while (scan < line.length && isErHorizontalSpace(line[scan])) {
+      scan++;
+    }
+    if (matchesLowercaseWordAt(line, scan, 'one') && isErRelationLineAt(line, scan + 3)) {
+      return scan + 3;
+    }
+    if (
+      (matchesLowercaseWordAt(line, scan, 'more') || matchesLowercaseWordAt(line, scan, 'many')) &&
+      isErRelationLineAt(line, scan + 4)
+    ) {
+      return scan + 4;
+    }
+    return -1;
+  }
+
+  // `only one` | `optionally to` | `one or zero` | `one or more` | `one or many` | `one`
+  if (firstCode === 0x6f) {
+    if (matchesLowercaseWordAt(line, pos, 'only')) {
+      let scan = pos + 4;
+      if (!isErHorizontalSpace(line[scan])) {
+        return -1;
+      }
+      while (scan < line.length && isErHorizontalSpace(line[scan])) {
+        scan++;
+      }
+      if (matchesLowercaseWordAt(line, scan, 'one') && isErRelationLineAt(line, scan + 3)) {
+        return scan + 3;
+      }
+      return -1;
+    }
+
+    if (matchesLowercaseWordAt(line, pos, 'optionally')) {
+      let scan = pos + 10;
+      if (!isErHorizontalSpace(line[scan])) {
+        return -1;
+      }
+      while (scan < line.length && isErHorizontalSpace(line[scan])) {
+        scan++;
+      }
+      if (matchesLowercaseWordAt(line, scan, 'to') && isErRelationLineAt(line, scan + 2)) {
+        return scan + 2;
+      }
+      return -1;
+    }
+
+    if (matchesLowercaseWordAt(line, pos, 'one')) {
+      let scan = pos + 3;
+      if (isErRelationLineAt(line, scan)) {
+        return scan;
+      }
+      if (!isErHorizontalSpace(line[scan])) {
+        return -1;
+      }
+      while (scan < line.length && isErHorizontalSpace(line[scan])) {
+        scan++;
+      }
+      if (!matchesLowercaseWordAt(line, scan, 'or')) {
+        return -1;
+      }
+      scan += 2;
+      if (!isErHorizontalSpace(line[scan])) {
+        return -1;
+      }
+      while (scan < line.length && isErHorizontalSpace(line[scan])) {
+        scan++;
+      }
+      if (
+        (matchesLowercaseWordAt(line, scan, 'zero') ||
+          matchesLowercaseWordAt(line, scan, 'more') ||
+          matchesLowercaseWordAt(line, scan, 'many')) &&
+        isErRelationLineAt(line, scan + 4)
+      ) {
+        return scan + 4;
+      }
+    }
+  }
+
+  return -1;
+};
+
+const matchErNumberBeforeRelation = (line: string, pos: number): number => {
+  if (pos >= line.length) {
+    return -1;
+  }
+  const firstCode = line.charCodeAt(pos);
+  if (firstCode < 0x30 || firstCode > 0x39) {
+    return -1;
+  }
+  let scan = pos + 1;
+  while (scan < line.length) {
+    const digitCode = line.charCodeAt(scan);
+    if (digitCode < 0x30 || digitCode > 0x39) {
+      break;
+    }
+    scan++;
+  }
+  if (line[scan] === '.' && scan + 1 < line.length) {
+    const fractionDigit = line.charCodeAt(scan + 1);
+    if (fractionDigit >= 0x30 && fractionDigit <= 0x39) {
+      scan += 2;
+      while (scan < line.length) {
+        const digitCode = line.charCodeAt(scan);
+        if (digitCode < 0x30 || digitCode > 0x39) {
+          break;
+        }
+        scan++;
+      }
+    }
+  }
+  return isErRelationLineAt(line, scan) ? scan : -1;
+};
+
+const startsErRelationTokenAt = (line: string, pos: number): boolean => {
+  const ch = line[pos];
+  const next = line[pos + 1];
+  if ((ch === 'o' || ch === 'O') && (next === '{' || next === '|')) {
+    return true;
+  }
+  if (isErRelationLineAt(line, pos)) {
+    return true;
+  }
+  if ((ch === 'u' || ch === 'U') && (next === '-' || next === '.' || next === '|')) {
+    return true;
+  }
+  if (matchErNumberBeforeRelation(line, pos) !== -1) {
+    return true;
+  }
+  return matchErWordCardinalityBeforeRelation(line, pos) !== -1;
+};
+
+const matchErAccDirectiveAt = (
+  line: string,
+  pos: number
+): { kind: 'descr-block' | 'single-line'; nextIdx: number } | undefined => {
+  const isAccDescr = matchesLowercaseWordAt(line, pos, 'accdescr');
+  const isAccTitle = !isAccDescr && matchesLowercaseWordAt(line, pos, 'acctitle');
+  if (!isAccDescr && !isAccTitle) {
+    return undefined;
+  }
+  let scan = pos + 8;
+  while (scan < line.length && isErHorizontalSpace(line[scan])) {
+    scan++;
+  }
+  if (isAccDescr && line[scan] === '{') {
+    return { kind: 'descr-block', nextIdx: scan + 1 };
+  }
+  if (line[scan] === ':') {
+    return { kind: 'single-line', nextIdx: scan + 1 };
+  }
+  return undefined;
+};
+
+const consumeRestOfLineForDirective = (
+  line: string,
+  startPos: number,
+  state: ErInitialScanState
+): void => {
+  let scan = startPos;
+  while (scan < line.length) {
+    if (line[scan] === '%' && line[scan + 1] === '%') {
+      if (line[scan + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', scan + 3);
+        if (directiveEnd === -1) {
+          state.inDirective = true;
+          break;
+        }
+        scan = directiveEnd + 3;
+        continue;
+      }
+      break;
+    }
+    scan++;
+  }
+  state.pos = line.length;
+};
+
+const matchesErDirectionKeywordAt = (line: string, pos: number): boolean => {
+  if (!matchesLowercaseWordAt(line, pos, 'direction')) {
+    return false;
+  }
+  let scan = pos + 9;
+  if (!isErHorizontalSpace(line[scan])) {
+    return false;
+  }
+  while (scan < line.length && isErHorizontalSpace(line[scan])) {
+    scan++;
+  }
+  if (scan + 2 > line.length) {
+    return false;
+  }
+  const dir = line.slice(scan, scan + 2).toLowerCase();
+  if (dir !== 'tb' && dir !== 'bt' && dir !== 'rl' && dir !== 'lr') {
+    return false;
+  }
+  return scan + 2 >= line.length || !isAsciiWordCharCode(line.charCodeAt(scan + 2));
+};
+
+const skipErIdList = (line: string, startPos: number): number => {
+  let pos = startPos;
+  while (pos < line.length) {
+    let scan = pos;
+    while (scan < line.length && isErHorizontalSpace(line[scan])) {
+      scan++;
+    }
+    if (startsErRelationTokenAt(line, scan)) {
+      return pos;
+    }
+    const idStart = scan;
+    while (scan < line.length && isErUnicodeTextCharCode(line.charCodeAt(scan))) {
+      scan++;
+    }
+    if (scan === idStart) {
+      return pos;
+    }
+    pos = scan;
+    let commaScan = pos;
+    while (commaScan < line.length && isErHorizontalSpace(line[commaScan])) {
+      commaScan++;
+    }
+    if (line[commaScan] === ',') {
+      pos = commaScan + 1;
+      continue;
+    }
+    return pos;
+  }
+  return pos;
+};
+
+const extractErSubgraphName = (line: string, afterKeywordIdx: number): string | undefined => {
+  let scan = afterKeywordIdx;
+  while (scan < line.length) {
+    while (scan < line.length && isErHorizontalSpace(line[scan])) {
+      scan++;
+    }
+    if (line[scan] === '%' && line[scan + 1] === '%' && line[scan + 2] === '{') {
+      const directiveEnd = line.indexOf('}%%', scan + 3);
+      if (directiveEnd === -1) {
+        return undefined;
+      }
+      scan = directiveEnd + 3;
+      continue;
+    }
+    break;
+  }
+  if (scan >= line.length || (line[scan] === '%' && line[scan + 1] === '%')) {
+    return undefined;
+  }
+  if (line[scan] === '"') {
+    const close = line.indexOf('"', scan + 1);
+    if (close === -1) {
+      const raw = line.slice(scan + 1).trim();
+      return raw.length > 0 ? raw : undefined;
+    }
+    const raw = line.slice(scan + 1, close);
+    return raw.length > 0 ? raw : undefined;
+  }
+  const start = scan;
+  while (scan < line.length && isErUnicodeTextCharCode(line.charCodeAt(scan))) {
+    scan++;
+  }
+  if (scan === start) {
+    return undefined;
+  }
+  return line.slice(start, scan);
+};
+
+const advanceErInitialUntilEvent = (
+  line: string,
+  state: ErInitialScanState
+): ErOpenEntityEvent | ErSubgraphEvent | ErEndEvent | undefined => {
+  while (state.pos < line.length) {
+    if (state.inDirective) {
+      const directiveEnd = line.indexOf('}%%', state.pos);
+      if (directiveEnd === -1) {
+        state.pos = line.length;
+        return undefined;
+      }
+      state.inDirective = false;
+      state.pos = directiveEnd + 3;
+      continue;
+    }
+
+    if (state.inAccDescr) {
+      while (state.pos < line.length) {
+        const descrChar = line[state.pos];
+        if (descrChar === '%' && line[state.pos + 1] === '%' && line[state.pos + 2] === '{') {
+          const directiveEnd = line.indexOf('}%%', state.pos + 3);
+          if (directiveEnd === -1) {
+            state.inDirective = true;
+            state.pos = line.length;
+            return undefined;
+          }
+          state.pos = directiveEnd + 3;
+          continue;
+        }
+        if (descrChar === '}') {
+          state.inAccDescr = false;
+          state.pos++;
+          break;
+        }
+        state.pos++;
+      }
+      continue;
+    }
+
+    const pos = state.pos;
+    const ch = line[pos];
+
+    // Inline `%%{...}%%` directives and defensive `%%` comment recovery
+    if (ch === '%' && line[pos + 1] === '%') {
+      if (line[pos + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', pos + 3);
+        if (directiveEnd === -1) {
+          state.inDirective = true;
+          state.pos = line.length;
+          return undefined;
+        }
+        state.pos = directiveEnd + 3;
+        continue;
+      }
+      state.pos = line.length;
+      return undefined;
+    }
+
+    if (isErHorizontalSpace(ch)) {
+      state.pos++;
+      continue;
+    }
+
+    // Double-quoted entity name or role (`"..."`, no backslash escaping in ER)
+    if (ch === '"') {
+      const close = line.indexOf('"', pos + 1);
+      if (close === -1) {
+        state.pos = line.length;
+        return undefined;
+      }
+      state.lastEntityToken =
+        close > pos + 1 ? { name: line.slice(pos + 1, close), col: pos + 1 } : undefined;
+      state.pos = close + 1;
+      continue;
+    }
+
+    // Crow's-foot and relation-specification tokens (matching erDiagram.jison lines 58-90)
+    const next = line[pos + 1];
+    if (ch === '}') {
+      state.lastEntityToken = undefined;
+      const isRightZero =
+        (next === 'o' || next === 'O') &&
+        (pos + 2 >= line.length || !isAsciiWordCharCode(line.charCodeAt(pos + 2)));
+      state.pos += isRightZero || next === '|' ? 2 : 1;
+      continue;
+    }
+    if (ch === '|') {
+      state.lastEntityToken = undefined;
+      const isLeftZero =
+        (next === 'o' || next === 'O') &&
+        (pos + 2 >= line.length || !isAsciiWordCharCode(line.charCodeAt(pos + 2)));
+      state.pos += next === '{' || next === '|' || isLeftZero ? 2 : 1;
+      continue;
+    }
+    if ((ch === '-' || ch === '.') && (next === '-' || next === '.')) {
+      state.lastEntityToken = undefined;
+      state.pos += 2;
+      continue;
+    }
+    if ((ch === 'o' || ch === 'O') && (next === '{' || next === '|')) {
+      state.lastEntityToken = undefined;
+      state.pos += 2;
+      continue;
+    }
+    if ((ch === 'u' || ch === 'U') && (next === '-' || next === '.' || next === '|')) {
+      state.lastEntityToken = undefined;
+      state.pos += 1;
+      continue;
+    }
+
+    const numberEnd = matchErNumberBeforeRelation(line, pos);
+    if (numberEnd !== -1) {
+      state.lastEntityToken = undefined;
+      state.pos = numberEnd;
+      continue;
+    }
+
+    const wordCardEnd = matchErWordCardinalityBeforeRelation(line, pos);
+    if (wordCardEnd !== -1) {
+      state.lastEntityToken = undefined;
+      state.pos = wordCardEnd;
+      continue;
+    }
+
+    // Entity block opener (`BLOCK_START`)
+    if (ch === '{') {
+      state.pos = pos + 1;
+      if (state.lastEntityToken !== undefined) {
+        const entity = state.lastEntityToken;
+        state.lastEntityToken = undefined;
+        return { kind: 'open-entity', openIdx: pos, entity };
+      }
+      continue;
+    }
+
+    // Entity alias `[...]` preserves `lastEntityToken`
+    if (ch === '[' && state.lastEntityToken !== undefined) {
+      let scan = pos + 1;
+      let closed = false;
+      while (scan < line.length) {
+        const aliasChar = line[scan];
+        if (aliasChar === '"') {
+          const closeQuote = line.indexOf('"', scan + 1);
+          if (closeQuote === -1) {
+            break;
+          }
+          scan = closeQuote + 1;
+          continue;
+        }
+        if (aliasChar === '%' && line[scan + 1] === '%') {
+          if (line[scan + 2] === '{') {
+            const directiveEnd = line.indexOf('}%%', scan + 3);
+            if (directiveEnd === -1) {
+              state.inDirective = true;
+              break;
+            }
+            scan = directiveEnd + 3;
+            continue;
+          }
+          break;
+        }
+        if (aliasChar === ']') {
+          state.pos = scan + 1;
+          closed = true;
+          break;
+        }
+        scan++;
+      }
+      if (closed) {
+        continue;
+      }
+      state.pos = line.length;
+      return undefined;
+    }
+
+    // `:::` class shorthand preserves `lastEntityToken`; single `:` resets it
+    if (ch === ':') {
+      if (next === ':' && line[pos + 2] === ':') {
+        state.pos = skipErIdList(line, pos + 3);
+        continue;
+      }
+      state.lastEntityToken = undefined;
+      state.pos = pos + 1;
+      continue;
+    }
+
+    // Keywords (case-insensitive at token start)
+    const accMatch = matchErAccDirectiveAt(line, pos);
+    if (accMatch) {
+      state.lastEntityToken = undefined;
+      if (accMatch.kind === 'descr-block') {
+        state.inAccDescr = true;
+        state.pos = accMatch.nextIdx;
+        continue;
+      }
+      consumeRestOfLineForDirective(line, accMatch.nextIdx, state);
+      return undefined;
+    }
+
+    if (matchesErDirectionKeywordAt(line, pos)) {
+      state.lastEntityToken = undefined;
+      consumeRestOfLineForDirective(line, pos + 9, state);
+      return undefined;
+    }
+
+    if (
+      (matchesLowercaseWordAt(line, pos, 'style') && isErHorizontalSpace(line[pos + 5])) ||
+      (matchesLowercaseWordAt(line, pos, 'classdef') && isErHorizontalSpace(line[pos + 8])) ||
+      (matchesLowercaseWordAt(line, pos, 'class') && isErHorizontalSpace(line[pos + 5]))
+    ) {
+      state.lastEntityToken = undefined;
+      consumeRestOfLineForDirective(line, pos + 5, state);
+      return undefined;
+    }
+
+    if (matchesLowercaseWordAt(line, pos, 'subgraph')) {
+      const afterSubgraph = line[pos + 8];
+      if (afterSubgraph === undefined || isErHorizontalSpace(afterSubgraph)) {
+        const name = extractErSubgraphName(line, pos + 8);
+        state.lastEntityToken = undefined;
+        consumeRestOfLineForDirective(line, pos + 8, state);
+        return {
+          kind: 'subgraph',
+          col: pos + 1,
+          ...(name !== undefined ? { name } : {}),
+        };
+      }
+    }
+
+    if (
+      matchesLowercaseWordAt(line, pos, 'end') &&
+      (pos + 3 >= line.length || !isAsciiWordCharCode(line.charCodeAt(pos + 3)))
+    ) {
+      state.lastEntityToken = undefined;
+      state.pos = pos + 3;
+      return { kind: 'end' };
+    }
+
+    if (matchesLowercaseWordAt(line, pos, 'erdiagram')) {
+      const afterHeader = line[pos + 9];
+      if (
+        afterHeader === undefined ||
+        isErHorizontalSpace(afterHeader) ||
+        afterHeader === ';' ||
+        (afterHeader === '%' && line[pos + 10] === '%')
+      ) {
+        state.lastEntityToken = undefined;
+        state.pos = pos + 9;
+        continue;
+      }
+    }
+
+    // `UNICODE_TEXT` run (erDiagram.jison line 93)
+    const code = line.charCodeAt(pos);
+    if (isErUnicodeTextCharCode(code)) {
+      let end = pos + 1;
+      while (end < line.length && isErUnicodeTextCharCode(line.charCodeAt(end))) {
+        end++;
+      }
+      state.lastEntityToken = { name: line.slice(pos, end), col: pos + 1 };
+      state.pos = end;
+      continue;
+    }
+
+    state.lastEntityToken = undefined;
+    state.pos = pos + 1;
+  }
+
+  return undefined;
+};
+
+/**
+ * Performs a single-pass O(N) structural scan of a Mermaid ER diagram (`erDiagram`) to track
+ * `ENTITY { ... }` attribute blocks, `subgraph ... end` blocks, `accDescr { ... }` blocks,
+ * per-line structural contexts, and any illegal nested `{` inside an open entity block.
+ *
+ * Strictly distinguishes crow's-foot relationship braces (`o{`, `|{`, `}o`, `}|`) from entity
+ * block delimiters while ignoring `%%` comments, `%%{...}%%` directives, `"..."` strings
+ * (without backslash escaping), and backtick-quoted attribute tokens inside entity blocks.
+ */
+export function scanErDiagramStructure(
+  rawLines: readonly string[],
+  startLineIndex = 0
+): ErDiagramStructure {
+  const safeStart = Number.isFinite(startLineIndex)
+    ? Math.max(0, Math.min(Math.floor(startLineIndex), rawLines.length))
+    : 0;
+
+  const lineContexts: ErDiagramLineContext[] = [];
+  for (let i = 0; i < safeStart; i++) {
+    lineContexts.push({ inEntityBlock: false, inSubgraph: false, inAccDescr: false });
+  }
+
+  const subgraphStack: ErDiagramBlockEntry[] = [];
+  let activeEntityBlock: ErBlockStackFrame | undefined;
+  let nestedBraceInEntity: ErDiagramStructure['nestedBraceInEntity'];
+  let inAccDescr = false;
+  let inDirective = false;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    lineContexts.push({
+      inEntityBlock: !inAccDescr && activeEntityBlock !== undefined,
+      inSubgraph: !inAccDescr && subgraphStack.length > 0,
+      inAccDescr,
+    });
+
+    if (!inDirective && isCommentRawLine(line)) {
+      continue;
+    }
+
+    let inDoubleQuote = false;
+    let inBacktick = false;
+    const lineState: ErInitialScanState = {
+      pos: 0,
+      inDirective,
+      inAccDescr,
+      lastEntityToken: undefined,
+    };
+
+    while (lineState.pos < line.length) {
+      if (activeEntityBlock !== undefined) {
+        if (lineState.inDirective) {
+          const directiveEnd = line.indexOf('}%%', lineState.pos);
+          if (directiveEnd === -1) {
+            lineState.pos = line.length;
+            break;
+          }
+          lineState.inDirective = false;
+          lineState.pos = directiveEnd + 3;
+          continue;
+        }
+
+        const ch = line[lineState.pos];
+
+        if (inDoubleQuote) {
+          if (ch === '"') {
+            inDoubleQuote = false;
+          }
+          lineState.pos++;
+          continue;
+        }
+
+        if (inBacktick) {
+          if (ch === '`') {
+            inBacktick = false;
+          }
+          lineState.pos++;
+          continue;
+        }
+
+        if (ch === '%' && line[lineState.pos + 1] === '%') {
+          if (line[lineState.pos + 2] === '{') {
+            const directiveEnd = line.indexOf('}%%', lineState.pos + 3);
+            if (directiveEnd === -1) {
+              lineState.inDirective = true;
+              lineState.pos = line.length;
+              break;
+            }
+            lineState.pos = directiveEnd + 3;
+            continue;
+          }
+          lineState.pos = line.length;
+          break;
+        }
+
+        if (ch === '"') {
+          inDoubleQuote = true;
+          lineState.pos++;
+          continue;
+        }
+
+        if (ch === '`') {
+          inBacktick = true;
+          lineState.pos++;
+          continue;
+        }
+
+        if (ch === '{') {
+          nestedBraceInEntity ??= {
+            line: i + 1,
+            col: lineState.pos + 1,
+            entityLine: activeEntityBlock.entry.line,
+            ...(activeEntityBlock.entry.name !== undefined
+              ? { entityName: activeEntityBlock.entry.name }
+              : {}),
+            rawLine: line,
+          };
+          activeEntityBlock.extraBraceDepth++;
+          lineState.pos++;
+          continue;
+        }
+
+        if (ch === '}') {
+          if (activeEntityBlock.extraBraceDepth > 0) {
+            activeEntityBlock.extraBraceDepth--;
+          } else {
+            activeEntityBlock = undefined;
+            lineState.lastEntityToken = undefined;
+          }
+          lineState.pos++;
+          continue;
+        }
+
+        lineState.pos++;
+        continue;
+      }
+
+      const event = advanceErInitialUntilEvent(line, lineState);
+      if (!event) {
+        break;
+      }
+      if (event.kind === 'open-entity') {
+        activeEntityBlock = {
+          entry: {
+            kind: 'entity',
+            line: i + 1,
+            col: event.entity.col,
+            name: event.entity.name,
+            rawLine: line,
+          },
+          extraBraceDepth: 0,
+        };
+        inDoubleQuote = false;
+        inBacktick = false;
+      } else if (event.kind === 'subgraph') {
+        subgraphStack.push({
+          kind: 'subgraph',
+          line: i + 1,
+          col: event.col,
+          ...(event.name !== undefined ? { name: event.name } : {}),
+          rawLine: line,
+        });
+      } else if (subgraphStack.length > 0) {
+        subgraphStack.pop();
+      }
+    }
+
+    inDirective = lineState.inDirective;
+    inAccDescr = lineState.inAccDescr;
+  }
+
+  const unclosedBlocks: ErDiagramBlockEntry[] = activeEntityBlock
+    ? [...subgraphStack, activeEntityBlock.entry]
+    : [...subgraphStack];
+
+  return {
+    unclosedBlocks,
+    ...(nestedBraceInEntity ? { nestedBraceInEntity } : {}),
+    lineContexts,
+  };
+}
+
+/**
+ * Scans a single ER diagram line in `INITIAL` state (sharing the same token, crow's-foot, quote,
+ * directive, and keyword rules as `scanErDiagramStructure`) to find an inline entity block span
+ * with non-whitespace content between its opening `{` and matching `}` (or EOL if unclosed).
+ *
+ * Returns `undefined` for crow's-foot lines (`||--o{`), `accDescr {`, full-line comments, or
+ * empty `{}` blocks.
+ */
+export function findInlineEntityBlockSpan(line: string): InlineEntityBlockSpan | undefined {
+  if (isCommentRawLine(line)) {
+    return undefined;
+  }
+
+  const lineState: ErInitialScanState = {
+    pos: 0,
+    inDirective: false,
+    inAccDescr: false,
+    lastEntityToken: undefined,
+  };
+
+  while (lineState.pos < line.length) {
+    const event = advanceErInitialUntilEvent(line, lineState);
+    if (!event) {
+      return undefined;
+    }
+    if (event.kind !== 'open-entity') {
+      continue;
+    }
+
+    const openIdx = event.openIdx;
+    let extraBraceDepth = 0;
+    let inDoubleQuote = false;
+    let inBacktick = false;
+    let hasContent = false;
+    let closeIdx = line.length;
+
+    while (lineState.pos < line.length) {
+      const ch = line[lineState.pos];
+
+      if (inDoubleQuote) {
+        if (ch === '"') {
+          inDoubleQuote = false;
+        }
+        lineState.pos++;
+        continue;
+      }
+
+      if (inBacktick) {
+        if (ch === '`') {
+          inBacktick = false;
+        }
+        lineState.pos++;
+        continue;
+      }
+
+      if (ch === '%' && line[lineState.pos + 1] === '%') {
+        if (line[lineState.pos + 2] === '{') {
+          const directiveEnd = line.indexOf('}%%', lineState.pos + 3);
+          if (directiveEnd === -1) {
+            lineState.pos = line.length;
+            break;
+          }
+          lineState.pos = directiveEnd + 3;
+          continue;
+        }
+        lineState.pos = line.length;
+        break;
+      }
+
+      if (isErHorizontalSpace(ch)) {
+        lineState.pos++;
+        continue;
+      }
+
+      if (ch === '"') {
+        hasContent = true;
+        inDoubleQuote = true;
+        lineState.pos++;
+        continue;
+      }
+
+      if (ch === '`') {
+        hasContent = true;
+        inBacktick = true;
+        lineState.pos++;
+        continue;
+      }
+
+      if (ch === '{') {
+        hasContent = true;
+        extraBraceDepth++;
+        lineState.pos++;
+        continue;
+      }
+
+      if (ch === '}') {
+        if (extraBraceDepth > 0) {
+          extraBraceDepth--;
+          lineState.pos++;
+          continue;
+        }
+        closeIdx = lineState.pos;
+        lineState.pos++;
+        break;
+      }
+
+      hasContent = true;
+      lineState.pos++;
+    }
+
+    if (hasContent) {
+      return { openIdx, closeIdx };
+    }
+  }
+
+  return undefined;
 }
 
 const CLASS_HEADER_DIRECTION_RE =
