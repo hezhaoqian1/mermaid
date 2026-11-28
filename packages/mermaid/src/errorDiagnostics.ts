@@ -131,6 +131,47 @@ export interface StateDiagramStructure {
   unclosedStateQuoteLine?: number;
 }
 
+export interface GanttTaskEntry {
+  /** 1-based raw line of the task declaration */
+  line: number;
+  /** 0-based column index of the task's metadata delimiter `:` */
+  colonIdx: number;
+  /** Effective task ID (explicit ID or auto-generated `taskN`) */
+  id: string;
+  /** Whether the task explicitly declared a 3-field ID */
+  hasExplicitId: boolean;
+}
+
+export interface GanttLineContext {
+  /** Whether the line starts inside an open `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Whether the line starts inside an open `%%{ ... }%%` directive */
+  inDirective: boolean;
+  /** Most recently declared task prior to this line, if any */
+  prevTask?: GanttTaskEntry;
+}
+
+export interface GanttDiagramStructure {
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: GanttLineContext[];
+  /** Final effective diagram-wide `dateFormat` value (`''` if unset) */
+  lastDateFormat: string;
+  /** 1-based raw line numbers of all `excludes` declarations */
+  excludesLines: number[];
+  /** Parsed task declarations in source order */
+  tasks: GanttTaskEntry[];
+  /** Explicit task ID mapped to 1-based raw line number */
+  explicitTaskIds: Map<string, number>;
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** 1-based raw line of an unclosed `click ... href "` reaching EOF, if any */
+  unclosedClickHrefLine?: number;
+  /** 1-based raw line of an unclosed `click ... call <name>` (missing `(`) reaching EOF, if any */
+  unclosedClickCallLine?: number;
+  /** 1-based raw line of an unclosed `click ... call <name>(...` (missing `)`) reaching EOF, if any */
+  unclosedClickArgsLine?: number;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -1001,6 +1042,25 @@ export function isStateDiagram(diagramType?: string, headerLine?: string): boole
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^statediagram(?:-v2)?(?:td|tb|bt|rl|lr)?(?=[\s;]|%%|$)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid Gantt diagram (`gantt`). Guards strictly against `diagramType === 'error'` and
+ * unrelated prefixes.
+ */
+export function isGanttDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'gantt') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^gantt(?:$|[\s:;：-]|diagram\b|chart\b|td\b|lr\b|_v2\b)/i.test(cleaned);
   }
   return false;
 }
@@ -9843,6 +9903,292 @@ const detectStateSyntaxMistakes = (
   return undefined;
 };
 
+const GANTT_EXACT_TASK_TAGS = new Set(['active', 'done', 'crit', 'milestone', 'vert']);
+const GANTT_DATEFORMAT_LINE_RE = /^\s*dateformat[\t\r ]+([^\n#;]+)/i;
+const GANTT_EXCLUDES_LINE_RE = /^\s*excludes[\t\r ]+([^\n#;]+)/i;
+const GANTT_NON_TASK_KEYWORD_RE =
+  /^\s*(?:gantt(?:\s|$)|inclusiveenddates(?:\s|$)|topaxis(?:\s|$)|(?:axisformat|tickinterval|includes|todaymarker|weekday|weekend|title|section|accdescription)[\t\r ]+|acctitle\s*:|accdescr\s*:)/i;
+const GANTT_ACCDESCR_OPEN_RE = /^\s*accdescr\s*{/i;
+const GANTT_CLICK_START_RE = /^\s*click[\t\r ]+\S+/i;
+
+const scanGanttClickRemainder = (
+  text: string,
+  startPos: number,
+  lineNumber: number
+): { kind: 'href' | 'call' | 'args'; line: number } | undefined => {
+  let pos = startPos;
+  while (pos < text.length) {
+    while (pos < text.length && (text.charAt(pos) === ' ' || text.charAt(pos) === '\t')) {
+      pos++;
+    }
+    if (pos >= text.length) {
+      break;
+    }
+    if (text.charAt(pos) === '%' && text.charAt(pos + 1) === '%') {
+      break;
+    }
+    if (
+      matchAsciiCaseInsensitiveAt(text, pos, 'href') &&
+      (text.charAt(pos + 4) === ' ' || text.charAt(pos + 4) === '\t')
+    ) {
+      let q = pos + 4;
+      while (q < text.length && (text.charAt(q) === ' ' || text.charAt(q) === '\t')) {
+        q++;
+      }
+      if (text.charAt(q) === '"') {
+        const closeQuote = text.indexOf('"', q + 1);
+        if (closeQuote === -1) {
+          return { kind: 'href', line: lineNumber };
+        }
+        pos = closeQuote + 1;
+        continue;
+      }
+      pos = q;
+      continue;
+    }
+    if (
+      matchAsciiCaseInsensitiveAt(text, pos, 'call') &&
+      (text.charAt(pos + 4) === ' ' || text.charAt(pos + 4) === '\t')
+    ) {
+      const openParen = text.indexOf('(', pos + 5);
+      if (openParen === -1) {
+        return { kind: 'call', line: lineNumber };
+      }
+      const closeParen = text.indexOf(')', openParen + 1);
+      if (closeParen === -1) {
+        return { kind: 'args', line: lineNumber };
+      }
+      pos = closeParen + 1;
+      continue;
+    }
+    // Skip unrecognized token linearly to preserve strict O(N) progress
+    while (pos < text.length && text.charAt(pos) !== ' ' && text.charAt(pos) !== '\t') {
+      pos++;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Performs a single-pass O(N) structural scan of a Mermaid Gantt diagram (`gantt`) to track
+ * diagram-wide `dateFormat`, `excludes` lines, task declarations & explicit IDs, `accDescr { ... }`
+ * blocks, `%%{ ... }%%` directives, and unclosed `click` lexer states.
+ */
+export function scanGanttDiagramStructure(
+  rawLines: readonly string[],
+  startLineIndex = 0
+): GanttDiagramStructure {
+  const safeStart = Number.isFinite(startLineIndex)
+    ? Math.max(0, Math.min(Math.floor(startLineIndex), rawLines.length))
+    : 0;
+
+  const lineContexts: GanttLineContext[] = [];
+  for (let i = 0; i < safeStart; i++) {
+    lineContexts.push({ inAccDescr: false, inDirective: false });
+  }
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let accDescrOpenLine: number | undefined;
+  let clickState: { kind: 'href' | 'call' | 'args'; line: number } | undefined;
+  let lastDateFormat = '';
+  const excludesLines: number[] = [];
+  const tasks: GanttTaskEntry[] = [];
+  const explicitTaskIds = new Map<string, number>();
+  let lastTask: GanttTaskEntry | undefined;
+  let autoTaskCnt = 0;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const lineNumber = i + 1;
+
+    lineContexts.push({
+      inAccDescr,
+      inDirective,
+      ...(lastTask ? { prevTask: lastTask } : {}),
+    });
+
+    let sliceStart = 0;
+
+    if (inDirective) {
+      const closeDir = line.indexOf('}%%');
+      if (closeDir === -1) {
+        continue;
+      }
+      inDirective = false;
+      sliceStart = closeDir + 3;
+    }
+
+    if (inAccDescr) {
+      const closeAcc = line.indexOf('}', sliceStart);
+      if (closeAcc === -1) {
+        continue;
+      }
+      inAccDescr = false;
+      accDescrOpenLine = undefined;
+      sliceStart = closeAcc + 1;
+    }
+
+    if (clickState) {
+      if (clickState.kind === 'href') {
+        const closeQuote = line.indexOf('"', sliceStart);
+        if (closeQuote === -1) {
+          continue;
+        }
+        const remainder = line.slice(closeQuote + 1);
+        clickState = scanGanttClickRemainder(remainder, 0, clickState.line);
+        continue;
+      }
+      if (clickState.kind === 'call') {
+        const openParen = line.indexOf('(', sliceStart);
+        if (openParen === -1) {
+          continue;
+        }
+        const closeParen = line.indexOf(')', openParen + 1);
+        if (closeParen === -1) {
+          clickState = { kind: 'args', line: clickState.line };
+          continue;
+        }
+        const remainder = line.slice(closeParen + 1);
+        clickState = scanGanttClickRemainder(remainder, 0, clickState.line);
+        continue;
+      }
+      // clickState.kind === 'args'
+      const closeParen = line.indexOf(')', sliceStart);
+      if (closeParen === -1) {
+        continue;
+      }
+      const remainder = line.slice(closeParen + 1);
+      clickState = scanGanttClickRemainder(remainder, 0, clickState.line);
+      continue;
+    }
+
+    const segment = sliceStart === 0 ? line : line.slice(sliceStart);
+
+    // Handle inline/multi-line `%%{...}%%` directives linearly
+    let effective = segment;
+    if (segment.includes('%%{')) {
+      let cleaned = '';
+      let scanPos = 0;
+      while (scanPos < segment.length) {
+        const openDir = segment.indexOf('%%{', scanPos);
+        if (openDir === -1) {
+          cleaned += segment.slice(scanPos);
+          break;
+        }
+        cleaned += segment.slice(scanPos, openDir);
+        const closeDir = segment.indexOf('}%%', openDir + 3);
+        if (closeDir === -1) {
+          inDirective = true;
+          break;
+        }
+        scanPos = closeDir + 3;
+      }
+      effective = cleaned;
+    }
+
+    const trimmed = effective.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('%%')) {
+      continue;
+    }
+
+    const accOpen = GANTT_ACCDESCR_OPEN_RE.exec(effective);
+    if (accOpen) {
+      const closeAcc = effective.indexOf('}', accOpen[0].length);
+      if (closeAcc === -1) {
+        inAccDescr = true;
+        accDescrOpenLine = lineNumber;
+      }
+      continue;
+    }
+
+    const dfMatch = GANTT_DATEFORMAT_LINE_RE.exec(effective);
+    if (dfMatch) {
+      lastDateFormat = dfMatch[1].trim();
+      continue;
+    }
+
+    if (GANTT_EXCLUDES_LINE_RE.test(effective)) {
+      excludesLines.push(lineNumber);
+      continue;
+    }
+
+    if (GANTT_NON_TASK_KEYWORD_RE.test(effective)) {
+      continue;
+    }
+
+    const clickStart = GANTT_CLICK_START_RE.exec(effective);
+    if (clickStart) {
+      clickState = scanGanttClickRemainder(effective, clickStart[0].length, lineNumber);
+      continue;
+    }
+
+    // Parse valid task metadata lines (`<non-empty taskTxt> : <metadata>`)
+    const colonIdx = effective.indexOf(':');
+    if (colonIdx <= 0) {
+      continue;
+    }
+    const taskName = effective.slice(0, colonIdx).trim();
+    if (taskName.length === 0) {
+      continue;
+    }
+    const rawColonIdx = sliceStart === 0 && !segment.includes('%%{') ? colonIdx : line.indexOf(':');
+    let metaEnd = effective.length;
+    for (let k = colonIdx + 1; k < effective.length; k++) {
+      const ch = effective.charAt(k);
+      if (ch === '#' || ch === ';') {
+        metaEnd = k;
+        break;
+      }
+    }
+    const rawMeta = effective.slice(colonIdx + 1, metaEnd);
+    if (rawMeta.trim().length === 0) {
+      continue;
+    }
+
+    const parts = rawMeta.split(',');
+    let fieldStart = 0;
+    while (fieldStart < parts.length && GANTT_EXACT_TASK_TAGS.has(parts[fieldStart].trim())) {
+      fieldStart++;
+    }
+    const fields: string[] = [];
+    for (let k = fieldStart; k < parts.length; k++) {
+      fields.push(parts[k].trim());
+    }
+    if (fields.length === 0 || fields.length > 3 || (fields.length === 1 && fields[0] === '')) {
+      continue;
+    }
+
+    const hasExplicitId = fields.length === 3 && fields[0].length > 0;
+    const id = hasExplicitId ? fields[0] : `task${++autoTaskCnt}`;
+    const entry: GanttTaskEntry = {
+      line: lineNumber,
+      colonIdx: rawColonIdx >= 0 ? rawColonIdx : colonIdx,
+      id,
+      hasExplicitId,
+    };
+    tasks.push(entry);
+    if (hasExplicitId) {
+      explicitTaskIds.set(id, lineNumber);
+    }
+    lastTask = entry;
+  }
+
+  return {
+    lineContexts,
+    lastDateFormat,
+    excludesLines,
+    tasks,
+    explicitTaskIds,
+    ...(inAccDescr && accDescrOpenLine !== undefined
+      ? { unclosedAccDescrLine: accDescrOpenLine }
+      : {}),
+    ...(clickState?.kind === 'href' ? { unclosedClickHrefLine: clickState.line } : {}),
+    ...(clickState?.kind === 'call' ? { unclosedClickCallLine: clickState.line } : {}),
+    ...(clickState?.kind === 'args' ? { unclosedClickArgsLine: clickState.line } : {}),
+  };
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -9911,19 +10257,24 @@ export function buildErrorDiagnostic(
   const isClass = isClassDiagram(options?.diagramType, headerLine);
   const isEr = isErDiagram(options?.diagramType, headerLine);
   const isState = isStateDiagram(options?.diagramType, headerLine);
+  const isGantt = isGanttDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
+  const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
   const isStateStatementBoundary =
     Array.isArray(stateJisonHash?.expected) && stateJisonHash.expected.includes("'HIDE_EMPTY'");
+  const isGanttStatementBoundary =
+    Array.isArray(ganttJisonHash?.expected) && ganttJisonHash.expected.includes("'dateFormat'");
   const advanceLookahead =
     isClass ||
     isEr ||
     (isState &&
       isStateStatementBoundary &&
       !rawStateTextHasNewline &&
-      rawStateToken !== 'STRUCT_STOP');
+      rawStateToken !== 'STRUCT_STOP') ||
+    (isGantt && isGanttStatementBoundary);
   const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(

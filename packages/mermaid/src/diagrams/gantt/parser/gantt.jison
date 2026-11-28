@@ -138,7 +138,7 @@ weekend
 statement
   : dateFormat {yy.setDateFormat($1.substr(11));$$=$1.substr(11);}
   | inclusiveEndDates {yy.enableInclusiveEndDates();$$=$1.substr(18);}
-  | topAxis {yy.TopAxis();$$=$1.substr(8);}
+  | topAxis {yy.enableTopAxis();$$=$1.substr(8);}
   | axisFormat {yy.setAxisFormat($1.substr(11));$$=$1.substr(11);}
   | tickInterval {yy.setTickInterval($1.substr(13));$$=$1.substr(13);}
   | excludes {yy.setExcludes($1.substr(9));$$=$1.substr(9);}
@@ -152,7 +152,7 @@ statement
   | acc_descr_multiline_value { $$=$1.trim();yy.setAccDescription($$); }
   | section { yy.addSection($1.substr(8));$$=$1.substr(8); }
   | clickStatement
-  | taskTxt taskData {yy.addTask($1,$2);$$='task';}
+  | taskTxt taskData {yy.addTask($1,$2,@2);$$='task';}
   ;
 
 

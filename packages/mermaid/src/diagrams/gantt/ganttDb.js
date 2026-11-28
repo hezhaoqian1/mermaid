@@ -6,6 +6,7 @@ import dayjsAdvancedFormat from 'dayjs/plugin/advancedFormat.js';
 import { log } from '../../logger.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 import utils from '../../utils.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 
 import {
   setAccTitle,
@@ -43,6 +44,7 @@ let weekend = 'saturday';
 
 // The serial order of the task in the script
 let lastOrder = 0;
+let tasksCompiled = false;
 
 export const clear = function () {
   sections = [];
@@ -53,6 +55,8 @@ export const clear = function () {
   lastTask = undefined;
   lastTaskID = undefined;
   rawTasks = [];
+  taskDb = Object.create(null);
+  tasksCompiled = false;
   dateFormat = '';
   axisFormat = '';
   displayMode = '';
@@ -100,10 +104,12 @@ export const getTodayMarker = function () {
 
 export const setDateFormat = function (txt) {
   dateFormat = txt;
+  tasksCompiled = false;
 };
 
 export const enableInclusiveEndDates = function () {
   inclusiveEndDates = true;
+  tasksCompiled = false;
 };
 
 export const endDatesAreInclusive = function () {
@@ -140,6 +146,7 @@ const mergeTokens = (existing, txt) => {
 
 export const setIncludes = function (txt) {
   includes = mergeTokens(includes, txt);
+  tasksCompiled = false;
 };
 
 export const getIncludes = function () {
@@ -147,6 +154,7 @@ export const getIncludes = function () {
 };
 export const setExcludes = function (txt) {
   excludes = mergeTokens(excludes, txt);
+  tasksCompiled = false;
 };
 
 export const getExcludes = function () {
@@ -167,6 +175,9 @@ export const getSections = function () {
 };
 
 export const getTasks = function () {
+  if (tasksCompiled) {
+    return tasks;
+  }
   let allItemsProcessed = compileTasks();
   const maxDepth = 10;
   let iterationCount = 0;
@@ -176,8 +187,13 @@ export const getTasks = function () {
   }
 
   tasks = rawTasks;
+  tasksCompiled = true;
 
   return tasks;
+};
+
+export const validate = function () {
+  getTasks();
 };
 
 export const isInvalidDate = function (date, dateFormat, excludes, includes) {
@@ -210,6 +226,7 @@ export const getWeekday = function () {
 
 export const setWeekend = function (startDay) {
   weekend = startDay;
+  tasksCompiled = false;
 };
 
 /**
@@ -265,11 +282,22 @@ const checkTaskDates = function (task, dateFormat, excludes, includes) {
  * `renderEndTime` may be `null` if `startTime` is newer than `endTime`.
  * @throws {Error} If a valid end time cannot be found after 10,000 iterations.
  */
+const MAX_FIX_TASK_DATE_ITERATIONS = 100_000;
+
 const fixTaskDates = function (startTime, endTime, dateFormat, excludes, includes) {
+  if (!startTime.isValid() || !endTime.isValid()) {
+    return [endTime, null];
+  }
   let invalid = false;
   let renderEndTime = null;
   const maxEndTime = endTime.add(10000, 'd');
+  let iterations = 0;
   while (startTime <= endTime) {
+    if (++iterations > MAX_FIX_TASK_DATE_ITERATIONS) {
+      throw new Error(
+        'Failed to find a valid date that was not excluded by `excludes` after 10,000 iterations.'
+      );
+    }
     if (!invalid) {
       renderEndTime = endTime.toDate();
     }
@@ -484,7 +512,20 @@ const parseId = function (idStr) {
 // endDate
 // length
 
-const compileData = function (prevTask, dataStr) {
+const formatTaskErrorLabel = (taskName) => {
+  const trimmed = typeof taskName === 'string' ? taskName.trim() : '';
+  return trimmed ? ` "${trimmed}"` : '';
+};
+
+const throwTaskError = (message, loc) => {
+  const err = new Error(message);
+  if (loc) {
+    registerDiagnosticLocation(err, loc);
+  }
+  throw err;
+};
+
+const compileData = function (prevTask, dataStr, taskName, loc) {
   let ds;
 
   if (dataStr.substr(0, 1) === ':') {
@@ -504,9 +545,23 @@ const compileData = function (prevTask, dataStr) {
     data[i] = data[i].trim();
   }
 
+  const taskLabel = formatTaskErrorLabel(taskName);
+  if (data.length === 0 || (data.length === 1 && data[0] === '')) {
+    throwTaskError(
+      `Invalid Gantt task${taskLabel}: missing start date and duration after tags (expected e.g. 'Task :done, 2026-01-01, 3d').`,
+      loc
+    );
+  }
+
   let endTimeData = '';
   switch (data.length) {
     case 1:
+      if (!prevTask) {
+        throwTaskError(
+          `Invalid Gantt task${taskLabel}: the first task cannot omit a start date (expected e.g. 'Task :2026-01-01, 3d').`,
+          loc
+        );
+      }
       task.id = parseId();
       task.startTime = prevTask.endTime;
       endTimeData = data[0];
@@ -522,6 +577,10 @@ const compileData = function (prevTask, dataStr) {
       endTimeData = data[2];
       break;
     default:
+      throwTaskError(
+        `Invalid Gantt task${taskLabel}: expected 1 to 3 comma-separated fields after tags (optional id, start date, duration), but got ${data.length}.`,
+        loc
+      );
   }
 
   if (endTimeData) {
@@ -533,7 +592,7 @@ const compileData = function (prevTask, dataStr) {
   return task;
 };
 
-const parseData = function (prevTaskId, dataStr) {
+const parseData = function (prevTaskId, dataStr, taskName, loc) {
   let ds;
   if (dataStr.substr(0, 1) === ':') {
     ds = dataStr.substr(1, dataStr.length);
@@ -552,8 +611,22 @@ const parseData = function (prevTaskId, dataStr) {
     data[i] = data[i].trim();
   }
 
+  const taskLabel = formatTaskErrorLabel(taskName);
+  if (data.length === 0 || (data.length === 1 && data[0] === '')) {
+    throwTaskError(
+      `Invalid Gantt task${taskLabel}: missing start date and duration after tags (expected e.g. 'Task :done, 2026-01-01, 3d').`,
+      loc
+    );
+  }
+
   switch (data.length) {
     case 1:
+      if (prevTaskId === undefined) {
+        throwTaskError(
+          `Invalid Gantt task${taskLabel}: the first task cannot omit a start date (expected e.g. 'Task :2026-01-01, 3d').`,
+          loc
+        );
+      }
       task.id = parseId();
       task.startTime = {
         type: 'prevTaskEnd',
@@ -584,6 +657,10 @@ const parseData = function (prevTaskId, dataStr) {
       };
       break;
     default:
+      throwTaskError(
+        `Invalid Gantt task${taskLabel}: expected 1 to 3 comma-separated fields after tags (optional id, start date, duration), but got ${data.length}.`,
+        loc
+      );
   }
 
   return task;
@@ -592,8 +669,9 @@ const parseData = function (prevTaskId, dataStr) {
 let lastTask;
 let lastTaskID;
 let rawTasks = [];
-const taskDb = {};
-export const addTask = function (descr, data) {
+let taskDb = Object.create(null);
+export const addTask = function (descr, data, loc) {
+  tasksCompiled = false;
   const rawTask = {
     section: currentSection,
     type: currentSection,
@@ -603,8 +681,9 @@ export const addTask = function (descr, data) {
     raw: { data: data },
     task: descr,
     classes: [],
+    loc,
   };
-  const taskInfo = parseData(lastTaskID, data);
+  const taskInfo = parseData(lastTaskID, data, descr, loc);
   rawTask.raw.startTime = taskInfo.startTime;
   rawTask.raw.endTime = taskInfo.endTime;
   rawTask.id = taskInfo.id;
@@ -634,7 +713,8 @@ export const findTaskById = function (id) {
   return rawTasks[pos];
 };
 
-export const addTaskOrg = function (descr, data) {
+export const addTaskOrg = function (descr, data, loc) {
+  tasksCompiled = false;
   const newTask = {
     section: currentSection,
     type: currentSection,
@@ -642,7 +722,7 @@ export const addTaskOrg = function (descr, data) {
     task: descr,
     classes: [],
   };
-  const taskInfo = compileData(lastTask, data);
+  const taskInfo = compileData(lastTask, data, descr, loc);
   newTask.startTime = taskInfo.startTime;
   newTask.endTime = taskInfo.endTime;
   newTask.id = taskInfo.id;
@@ -658,10 +738,22 @@ export const addTaskOrg = function (descr, data) {
 const compileTasks = function () {
   const compileTask = function (pos) {
     const task = rawTasks[pos];
+    if (!task.raw.startTime || !task.raw.endTime) {
+      throwTaskError(
+        `Invalid Gantt task${formatTaskErrorLabel(task.task)}: missing start date or duration.`,
+        task.loc
+      );
+    }
     let startTime = '';
     switch (rawTasks[pos].raw.startTime.type) {
       case 'prevTaskEnd': {
         const prevTask = findTaskById(task.prevTaskId);
+        if (!prevTask) {
+          throwTaskError(
+            `Invalid Gantt task${formatTaskErrorLabel(task.task)}: the first task cannot omit a start date (expected e.g. 'Task :2026-01-01, 3d').`,
+            task.loc
+          );
+        }
         task.startTime = prevTask.endTime;
         break;
       }
@@ -696,7 +788,14 @@ const compileTasks = function () {
 
   let allProcessed = true;
   for (const [i, rawTask] of rawTasks.entries()) {
-    compileTask(i);
+    try {
+      compileTask(i);
+    } catch (err) {
+      if (rawTask.loc && err && typeof err === 'object') {
+        registerDiagnosticLocation(err, rawTask.loc);
+      }
+      throw err;
+    }
 
     allProcessed = allProcessed && rawTask.processed;
   }
@@ -849,6 +948,7 @@ export default {
   addSection,
   getSections,
   getTasks,
+  validate,
   addTask,
   findTaskById,
   addTaskOrg,
@@ -874,9 +974,12 @@ export default {
  */
 function getTaskTags(data, task, tags) {
   let matchFound = true;
-  while (matchFound) {
+  while (matchFound && data.length > 0) {
     matchFound = false;
     tags.forEach(function (t) {
+      if (data.length === 0 || typeof data[0] !== 'string') {
+        return;
+      }
       const pattern = '^\\s*' + t + '\\s*$';
       const regex = new RegExp(pattern);
       if (data[0].match(regex)) {
