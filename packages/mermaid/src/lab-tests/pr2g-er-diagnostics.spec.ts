@@ -1,4 +1,4 @@
-// cspell:ignore accdescr backticked classdef erdiagram fullwidth jison unquoted varchar
+// cspell:ignore accdescr acctitle backticked classdef erdiagram fullwidth intid jison lookback relspec unprefixed unquoted varchar
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import type {
@@ -12,6 +12,7 @@ import type {
 import {
   buildErrorDiagnostic,
   findInlineEntityBlockSpan,
+  getVisualColumnWidth,
   isErDiagram,
   scanErDiagramStructure,
 } from '../errorDiagnostics.js';
@@ -998,6 +999,1508 @@ describe('PR #2G-1 erDiagram Diagnostics Infrastructure & Crow-Foot-Safe Block S
       const result = await mermaidAPI.parse(validErDiagram);
       expect(result).toBeTruthy();
       expect(result.diagramType).toBe('er');
+    });
+  });
+
+  describe('7. Top 5 erDiagram Common Mistakes & Round-Trip Try Verification', () => {
+    it('diagnoses ER_UNCLOSED_BLOCK for unclosed entities, stranded lines, and subgraphs', async () => {
+      const eofInput = ['erDiagram', '  CUSTOMER {', '    int id PK', '    string name'].join('\n');
+      const eofEntityErr = await captureParseError(eofInput);
+      const eofEntityDiag = assertValidDiagnostic(
+        eofEntityErr.diagnostic,
+        eofInput,
+        'er-unclosed-entity-eof'
+      );
+      expect(eofEntityDiag.code).toBe('ER_UNCLOSED_BLOCK');
+      expect(eofEntityDiag.line).toBe(2);
+      expect(eofEntityDiag.column).toBe(3);
+      expect(eofEntityDiag.visualColumn).toBe(3);
+      expect(eofEntityDiag.sourceLine).toBe('  CUSTOMER {');
+      expect(eofEntityDiag.hint).toBeTruthy();
+      expect(eofEntityDiag.suggestion).toBe('}');
+      expect(eofEntityDiag.formatted).toContain('Try:');
+      expect(eofEntityDiag.formatted).toContain('}');
+
+      const strandedCases: readonly { name: string; lines: readonly string[] }[] = [
+        {
+          name: 'stranded-relationship',
+          lines: ['  ORDER ||--o{ LINE_ITEM : contains'],
+        },
+        {
+          name: 'stranded-invalid-arrow',
+          lines: ['  ORDER --> LINE_ITEM : has'],
+        },
+        {
+          name: 'stranded-direction-lr',
+          lines: ['  direction LR'],
+        },
+        {
+          name: 'stranded-subgraph-bare',
+          lines: ['  subgraph G'],
+        },
+        {
+          name: 'stranded-subgraph-titled',
+          lines: ['  subgraph G [Core]'],
+        },
+        {
+          name: 'stranded-acctitle',
+          lines: ['  accTitle: Orders'],
+        },
+        {
+          name: 'stranded-classdef',
+          lines: ['  classDef c fill:#f9f;'],
+        },
+        {
+          name: 'stranded-next-entity-block',
+          lines: ['  ORDER {', '    int oid PK', '  }'],
+        },
+      ];
+
+      for (const tc of strandedCases) {
+        const input = ['erDiagram', '  CUSTOMER {', '    int id PK', ...tc.lines].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, tc.name);
+
+        expect(diag.code, `${tc.name} should fire ER_UNCLOSED_BLOCK`).toBe('ER_UNCLOSED_BLOCK');
+        expect(diag.code).not.toBe('ER_INVALID_ATTRIBUTE_SYNTAX');
+        expect(diag.line).toBe(2);
+        expect(diag.column).toBe(3);
+        expect(diag.visualColumn).toBe(3);
+        expect(diag.sourceLine).toBe('  CUSTOMER {');
+        expect(diag.hint).toBeTruthy();
+        expect(diag.suggestion).toBe('}');
+        expect(diag.formatted).toContain('Try:');
+      }
+
+      // Directly exercise the non-EOF stranded top-level guard on `direction LR` and `subgraph G`.
+      for (const line of ['  direction LR', '  subgraph G']) {
+        const syntheticRaw = ['erDiagram', '  CUSTOMER {', '    int id PK', line].join('\n');
+        const syntheticDiag = buildErrorDiagnostic(
+          new Error('Parse error on line 4:'),
+          syntheticRaw,
+          { diagramType: 'er' }
+        );
+        expect(syntheticDiag.code).toBe('ER_UNCLOSED_BLOCK');
+        expect(syntheticDiag.line).toBe(2);
+        expect(syntheticDiag.column).toBe(3);
+        expect(syntheticDiag.suggestion).toBe('}');
+      }
+
+      const unclosedSubgraphInput = [
+        'erDiagram',
+        '  subgraph Core',
+        '    CUSTOMER {',
+        '      int id PK',
+        '    }',
+      ].join('\n');
+      const subgraphErr = await captureParseError(unclosedSubgraphInput);
+      const subgraphDiag = assertValidDiagnostic(
+        subgraphErr.diagnostic,
+        unclosedSubgraphInput,
+        'er-unclosed-subgraph-eof'
+      );
+      expect(subgraphDiag.code).toBe('ER_UNCLOSED_BLOCK');
+      expect(subgraphDiag.line).toBe(2);
+      expect(subgraphDiag.column).toBe(3);
+      expect(subgraphDiag.visualColumn).toBe(3);
+      expect(subgraphDiag.sourceLine).toBe('  subgraph Core');
+      expect(subgraphDiag.hint).toBeTruthy();
+      expect(subgraphDiag.suggestion).toBe('end');
+      expect(subgraphDiag.formatted).toContain('Try:');
+      expect(subgraphDiag.formatted).toContain('end');
+    });
+
+    it('diagnoses ER_ATTR_SPACE_SEPARATED_KEYS variants and zero-FP exemptions', async () => {
+      interface SpaceKeyCase {
+        name: string;
+        input: string;
+        expectedLine: number;
+        expectedColumn?: number;
+        expectedSuggestion?: string;
+        expectedSuggestionPattern?: RegExp;
+      }
+
+      const positiveCases: readonly SpaceKeyCase[] = [
+        {
+          name: 'two-keys-pk-fk',
+          input: ['erDiagram', '  ORDER_ITEM {', '    int order_id PK FK', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedColumn: 21,
+          expectedSuggestion: 'int order_id PK, FK',
+        },
+        {
+          name: 'mixed-comma-and-space-pk-comma-fk-uk',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK,FK UK', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestionPattern: /^int id PK,\s*FK,\s*UK$/,
+        },
+        {
+          name: 'mixed-space-and-comma-pk-fk-comma-uk',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK FK,UK', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestionPattern: /^int id PK,\s*FK,\s*UK$/,
+        },
+        {
+          name: 'space-separated-keys-with-trailing-semicolon',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK FK;', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int id PK, FK',
+        },
+        {
+          name: 'inline-entity-space-separated-keys',
+          input: ['erDiagram', '  CUSTOMER { int id PK FK }'].join('\n'),
+          expectedLine: 2,
+          expectedColumn: 24,
+          expectedSuggestion: 'CUSTOMER { int id PK, FK }',
+        },
+      ];
+
+      for (const tc of positiveCases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+
+        expect(diag.code, `${tc.name} code mismatch`).toBe('ER_ATTR_SPACE_SEPARATED_KEYS');
+        expect(diag.line).toBe(tc.expectedLine);
+        if (tc.expectedColumn !== undefined) {
+          expect(diag.column).toBe(tc.expectedColumn);
+          expect(diag.visualColumn).toBe(tc.expectedColumn);
+        }
+        expect(diag.hint).toBeTruthy();
+        expect(diag.suggestion).toBeDefined();
+        if (tc.expectedSuggestion !== undefined) {
+          expect(diag.suggestion).toBe(tc.expectedSuggestion);
+        }
+        if (tc.expectedSuggestionPattern !== undefined) {
+          expect(diag.suggestion).toMatch(tc.expectedSuggestionPattern);
+        }
+        expect(diag.suggestion!.endsWith(';')).toBe(false);
+        expect(diag.formatted).toContain('Try:');
+        expect(diag.formatted).toContain(diag.suggestion!);
+      }
+
+      // `string pk` throws in Jison (case-insensitive ATTRIBUTE_KEY) and must not misfire.
+      const reservedKeyNameInput = ['erDiagram', '  CUSTOMER {', '    string pk', '  }'].join('\n');
+      const reservedKeyErr = await captureParseError(reservedKeyNameInput);
+      const reservedKeyDiag = assertValidDiagnostic(
+        reservedKeyErr.diagnostic,
+        reservedKeyNameInput,
+        'er-string-pk-zero-fp'
+      );
+      expect(reservedKeyDiag.line).toBe(3);
+      expect(reservedKeyDiag.code).not.toBe('ER_ATTR_SPACE_SEPARATED_KEYS');
+      expect(reservedKeyDiag.code).not.toBe('ER_INVALID_ATTRIBUTE_SYNTAX');
+
+      // Valid comma-separated keys, multi-attribute lines, and comments must not misfire.
+      const validKeyLookbacks: readonly string[] = [
+        '    int id PK, FK',
+        '    int id PK,FK',
+        '    int id PK , UK',
+        '    int pk_id PK',
+        '    string `pk`',
+        '    int id PK "PK FK"',
+        '    int id PK string name',
+      ];
+      for (const validAttr of validKeyLookbacks) {
+        const raw = ['erDiagram', '  CUSTOMER {', validAttr, '    string @bad', '  }'].join('\n');
+        const err = await captureParseError(raw);
+        const diag = assertValidDiagnostic(err.diagnostic, raw, `key-fp-${validAttr}`);
+        expect(diag.line).toBe(4);
+        expect(diag.code).not.toBe('ER_ATTR_SPACE_SEPARATED_KEYS');
+      }
+    });
+
+    it('diagnoses ER_INVALID_ATTRIBUTE_SYNTAX sub-cases, compound, and zero-FP', async () => {
+      interface InvalidAttrCase {
+        name: string;
+        input: string;
+        expectedLine: number;
+        expectedSuggestion: string;
+      }
+
+      const attrCases: readonly InvalidAttrCase[] = [
+        {
+          name: '3a-colon-swaps-name-and-type',
+          input: ['erDiagram', '  CUSTOMER {', '    id: int PK', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int id PK',
+        },
+        {
+          name: '3a-colon-keeps-common-er-type-int',
+          input: ['erDiagram', '  CUSTOMER {', '    int: id', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int id',
+        },
+        {
+          name: '3a-colon-keeps-common-er-type-string',
+          input: ['erDiagram', '  CUSTOMER {', '    string: name', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'string name',
+        },
+        {
+          name: '3b-trailing-semicolon',
+          input: ['erDiagram', '  CUSTOMER {', '    int id;', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int id',
+        },
+        {
+          name: '3c-angle-bracket-generic',
+          input: ['erDiagram', '  CUSTOMER {', '    List<string> tags', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'List~string~ tags',
+        },
+        {
+          name: '3d-space-inside-type-parens',
+          input: ['erDiagram', '  PRODUCT {', '    decimal(10, 2) price', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'decimal(10,2) price',
+        },
+        {
+          name: '3e-leading-plus-visibility',
+          input: ['erDiagram', '  CUSTOMER {', '    +int id', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int id',
+        },
+        {
+          name: '3e-leading-minus-visibility',
+          input: ['erDiagram', '  CUSTOMER {', '    -string secret', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'string secret',
+        },
+        {
+          name: '3e-leading-hash-visibility',
+          input: ['erDiagram', '  CUSTOMER {', '    #int age', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int age',
+        },
+        {
+          name: '3e-leading-tilde-visibility',
+          input: ['erDiagram', '  CUSTOMER {', '    ~string tag', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'string tag',
+        },
+        {
+          name: 'compound-visibility-colon-space-keys-semicolon',
+          input: ['erDiagram', '  CUSTOMER {', '    +id: int PK FK;', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'int id PK, FK',
+        },
+        {
+          name: 'compound-colon-and-angle-generic',
+          input: ['erDiagram', '  CUSTOMER {', '    items: List<string>', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'List~string~ items',
+        },
+        {
+          name: 'compound-colon-and-paren-space',
+          input: ['erDiagram', '  PRODUCT {', '    price: decimal(10, 2)', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedSuggestion: 'decimal(10,2) price',
+        },
+        {
+          name: 'inline-entity-colon-attribute',
+          input: ['erDiagram', '  CUSTOMER { id: int PK }'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER { int id PK }',
+        },
+      ];
+
+      for (const tc of attrCases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+
+        expect(diag.code, `${tc.name} code mismatch`).toBe('ER_INVALID_ATTRIBUTE_SYNTAX');
+        expect(diag.line).toBe(tc.expectedLine);
+        expect(diag.hint).toBeTruthy();
+        expect(diag.suggestion).toBe(tc.expectedSuggestion);
+        expect(diag.formatted).toContain('Try:');
+        expect(diag.formatted).toContain(tc.expectedSuggestion);
+      }
+
+      // `save(int id)` must never produce a mangled suggestion like `save(intid)`.
+      const saveMethodRaw = ['erDiagram', '  CUSTOMER {', '    save(int id)', '  }'].join('\n');
+      const directSaveDiag = buildErrorDiagnostic(
+        new Error('Parse error on line 3:'),
+        saveMethodRaw,
+        { diagramType: 'er' }
+      );
+      expect(directSaveDiag.code).not.toBe('ER_INVALID_ATTRIBUTE_SYNTAX');
+      expect(directSaveDiag.suggestion).not.toBe('save(intid)');
+
+      const saveLookbackInput = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    save(int id)',
+        '    string @bad',
+        '  }',
+      ].join('\n');
+      const saveLookbackErr = await captureParseError(saveLookbackInput);
+      const saveLookbackDiag = assertValidDiagnostic(
+        saveLookbackErr.diagnostic,
+        saveLookbackInput,
+        'er-save-method-lookback'
+      );
+      expect(saveLookbackDiag.line).toBe(4);
+      expect(saveLookbackDiag.code).not.toBe('ER_INVALID_ATTRIBUTE_SYNTAX');
+      expect(saveLookbackDiag.suggestion).not.toBe('save(intid)');
+
+      const saveSemiInput = ['erDiagram', '  CUSTOMER {', '    save(int id);', '  }'].join('\n');
+      const saveSemiErr = await captureParseError(saveSemiInput);
+      const saveSemiDiag = assertValidDiagnostic(
+        saveSemiErr.diagnostic,
+        saveSemiInput,
+        'er-save-method-semicolon'
+      );
+      expect(saveSemiDiag.suggestion ?? '').not.toContain('intid');
+
+      // Valid ER attribute forms must not misfire on lookback.
+      const validAttrLookbacks: readonly string[] = [
+        '    varchar(255) name',
+        '    public.geometry(point,4326) loc',
+        '    string[] readers',
+        '    string? alias',
+        '    type~T~ val',
+        '    Map~a:b~ field',
+        '    string *title',
+        '    string `ns:field`',
+        '    string url "https://a:80;x=1"',
+        '    string name,',
+      ];
+      for (const validAttr of validAttrLookbacks) {
+        const raw = ['erDiagram', '  CUSTOMER {', validAttr, '    string @bad', '  }'].join('\n');
+        const err = await captureParseError(raw);
+        const diag = assertValidDiagnostic(err.diagnostic, raw, `attr-fp-${validAttr}`);
+        expect(diag.line).toBe(4);
+        expect(diag.code).not.toBe('ER_INVALID_ATTRIBUTE_SYNTAX');
+        expect(diag.code).not.toBe('ER_ATTR_SPACE_SEPARATED_KEYS');
+      }
+    });
+
+    it('diagnoses ER_INVALID_ARROW variants, pipe labels, ratios, and zero-FP', async () => {
+      interface InvalidArrowCase {
+        name: string;
+        input: string;
+        expectedLine: number;
+        expectedSuggestion?: string;
+        allowedSuggestions?: readonly string[];
+      }
+
+      const arrowCases: readonly InvalidArrowCase[] = [
+        {
+          name: 'flowchart-solid-arrow',
+          input: ['erDiagram', '  ORDER --> LINE_ITEM : contains'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'ORDER ||--o{ LINE_ITEM : contains',
+        },
+        {
+          name: 'single-dash-arrow',
+          input: ['erDiagram', '  CUSTOMER -> ORDER : places'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : places',
+        },
+        {
+          name: 'thick-arrow',
+          input: ['erDiagram', '  CUSTOMER ==> ORDER : places'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : places',
+        },
+        {
+          name: 'dotted-flowchart-arrow',
+          input: ['erDiagram', '  CUSTOMER -.-> ORDER : places'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||..o{ ORDER : places',
+        },
+        {
+          name: 'bidirectional-arrow',
+          input: ['erDiagram', '  CUSTOMER <--> ORDER : links'].join('\n'),
+          expectedLine: 2,
+          allowedSuggestions: [
+            'CUSTOMER }o--o{ ORDER : links',
+            'CUSTOMER ||--|| ORDER : links',
+            'CUSTOMER ||--o{ ORDER : links',
+          ],
+        },
+        {
+          name: 'flowchart-pipe-single-word-label',
+          input: ['erDiagram', '  CUSTOMER -->|places| ORDER'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : places',
+        },
+        {
+          name: 'flowchart-pipe-multi-word-label',
+          input: ['erDiagram', '  CUSTOMER -->|places order| ORDER'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : "places order"',
+        },
+        {
+          name: 'invalid-arrow-with-trailing-empty-colon',
+          input: ['erDiagram', '  CUSTOMER --> ORDER :'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : ""',
+        },
+        {
+          name: 'cardinality-ratio-1-to-n',
+          input: ['erDiagram', '  CUSTOMER 1:N ORDER'].join('\n'),
+          expectedLine: 2,
+          allowedSuggestions: [
+            'CUSTOMER ||--o{ ORDER : relates_to',
+            'CUSTOMER ||--|{ ORDER : relates_to',
+          ],
+        },
+        {
+          name: 'cardinality-ratio-0-dot-dot-1',
+          input: ['erDiagram', '  CUSTOMER 0..1 ORDER'].join('\n'),
+          expectedLine: 2,
+          allowedSuggestions: [
+            'CUSTOMER |o..|| ORDER : relates_to',
+            'CUSTOMER |o--|| ORDER : relates_to',
+            'CUSTOMER ||..o| ORDER : relates_to',
+            'CUSTOMER ||--o| ORDER : relates_to',
+          ],
+        },
+        {
+          name: 'cardinality-ratio-1-dot-dot-star',
+          input: ['erDiagram', '  CUSTOMER 1..* ORDER'].join('\n'),
+          expectedLine: 2,
+          allowedSuggestions: [
+            'CUSTOMER ||--o{ ORDER : relates_to',
+            'CUSTOMER ||..o{ ORDER : relates_to',
+            'CUSTOMER ||--|{ ORDER : relates_to',
+            'CUSTOMER ||..|{ ORDER : relates_to',
+          ],
+        },
+        {
+          name: 'cjk-fullwidth-arrow-and-colon-defers-from-fullwidth',
+          input: ['erDiagram', '  客户 ——> 订单 ： 下单'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: '客户 ||--o{ 订单 : 下单',
+        },
+      ];
+
+      for (const tc of arrowCases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+
+        expect(diag.code, `${tc.name} code mismatch`).toBe('ER_INVALID_ARROW');
+        expect(diag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line).toBe(tc.expectedLine);
+        expect(diag.hint).toBeTruthy();
+        expect(diag.suggestion).toBeDefined();
+        if (tc.expectedSuggestion !== undefined) {
+          expect(diag.suggestion).toBe(tc.expectedSuggestion);
+        }
+        if (tc.allowedSuggestions !== undefined) {
+          expect(tc.allowedSuggestions).toContain(diag.suggestion);
+        }
+        expect(diag.formatted).toContain('Try:');
+        expect(diag.formatted).toContain(diag.suggestion!);
+      }
+
+      // Valid numeric relationship specs (`1..1`, `1--1`) missing a role emit ER_MISSING_ROLE_LABEL.
+      for (const validNumericRel of [
+        { line: '  CUSTOMER 1..1 ORDER', suggestion: 'CUSTOMER 1..1 ORDER : relates_to' },
+        { line: '  CUSTOMER 1--1 ORDER', suggestion: 'CUSTOMER 1--1 ORDER : relates_to' },
+      ]) {
+        const input = ['erDiagram', validNumericRel.line].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, validNumericRel.line);
+        expect(diag.code).toBe('ER_MISSING_ROLE_LABEL');
+        expect(diag.code).not.toBe('ER_INVALID_ARROW');
+        expect(diag.suggestion).toBe(validNumericRel.suggestion);
+      }
+
+      // Exempt lines with dashes, dots, or arrows in titles/roles must not emit ER_INVALID_ARROW.
+      const nonFpArrowInputs: readonly { name: string; input: string }[] = [
+        {
+          name: 'standalone-double-dash-entity-lookback',
+          input: ['erDiagram', '  A--B', '  CUSTOMER ||--o{'].join('\n'),
+        },
+        {
+          name: 'standalone-double-dot-entity-lookback',
+          input: ['erDiagram', '  A..B', '  CUSTOMER ||--o{'].join('\n'),
+        },
+        {
+          name: 'quoted-arrow-in-role-lookback',
+          input: ['erDiagram', '  A ||--o{ B : "a --> b"', '  CUSTOMER ||--o{'].join('\n'),
+        },
+        {
+          name: 'acctitle-arrow-lookback',
+          input: ['erDiagram', '  accTitle: A -> B', '  CUSTOMER ||--o{'].join('\n'),
+        },
+        {
+          name: 'subgraph-title-arrow-non-fp',
+          input: ['erDiagram', '  subgraph G [A -> B]', '    CUSTOMER', '  end'].join('\n'),
+        },
+      ];
+      for (const tc of nonFpArrowInputs) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+        expect(diag.code, `${tc.name} must not emit ER_INVALID_ARROW`).not.toBe('ER_INVALID_ARROW');
+      }
+    });
+
+    it('diagnoses ER_MISSING_ROLE_LABEL for missing, empty, and unprefixed roles', async () => {
+      interface MissingRoleCase {
+        name: string;
+        input: string;
+        expectedLine: number;
+        expectedSuggestion: string;
+      }
+
+      const missingRoleCases: readonly MissingRoleCase[] = [
+        {
+          name: 'a-missing-role-crows-foot',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : relates_to',
+        },
+        {
+          name: 'a-missing-role-numeric-1-dot-dot-1',
+          input: ['erDiagram', '  CUSTOMER 1..1 ORDER'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER 1..1 ORDER : relates_to',
+        },
+        {
+          name: 'a-missing-role-word-cardinality-one',
+          input: ['erDiagram', '  CUSTOMER one--o{ ORDER'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER one--o{ ORDER : relates_to',
+        },
+        {
+          name: 'a-missing-role-with-class-shorthands',
+          input: ['erDiagram', '  CUSTOMER:::c1 ||--o{ ORDER:::c2'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER:::c1 ||--o{ ORDER:::c2 : relates_to',
+        },
+        {
+          name: 'b-trailing-empty-colon',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER :'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : ""',
+        },
+        {
+          name: 'c-unprefixed-single-word-role',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER places'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : places',
+        },
+        {
+          name: 'c-unprefixed-multi-word-role',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER places order'].join('\n'),
+          expectedLine: 2,
+          expectedSuggestion: 'CUSTOMER ||--o{ ORDER : "places order"',
+        },
+      ];
+
+      for (const tc of missingRoleCases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+
+        expect(diag.code, `${tc.name} code mismatch`).toBe('ER_MISSING_ROLE_LABEL');
+        expect(diag.line).toBe(tc.expectedLine);
+        expect(diag.hint).toBeTruthy();
+        expect(diag.suggestion).toBe(tc.expectedSuggestion);
+        expect(diag.formatted).toContain('Try:');
+        expect(diag.formatted).toContain(tc.expectedSuggestion);
+      }
+
+      // Zero-FP: incomplete relationship, alias-in-relationship, and non-empty numeric role.
+      const zeroFpMissingRole: readonly { name: string; input: string }[] = [
+        {
+          name: 'incomplete-missing-entity-b',
+          input: ['erDiagram', '  CUSTOMER ||--o{'].join('\n'),
+        },
+        {
+          name: 'illegal-alias-in-relationship',
+          input: ['erDiagram', '  CUSTOMER["Cust"] ||--o{ ORDER : places'].join('\n'),
+        },
+        {
+          name: 'numeric-role-after-colon',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER : 123'].join('\n'),
+        },
+      ];
+      for (const tc of zeroFpMissingRole) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+        expect(diag.code, `${tc.name} must not emit ER_MISSING_ROLE_LABEL`).not.toBe(
+          'ER_MISSING_ROLE_LABEL'
+        );
+      }
+    });
+
+    it('round-trips Try suggestions cleanly across all 5 ER detectors and CJK', async () => {
+      interface RoundTripLineFix {
+        name: string;
+        input: string;
+        expectedCode: string;
+      }
+
+      const replaceLineFixes: readonly RoundTripLineFix[] = [
+        // ER_ATTR_SPACE_SEPARATED_KEYS
+        {
+          name: 'rt-attr-pk-fk',
+          input: ['erDiagram', '  ORDER_ITEM {', '    int order_id PK FK', '  }'].join('\n'),
+          expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        },
+        {
+          name: 'rt-attr-pk-comma-fk-uk',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK,FK UK', '  }'].join('\n'),
+          expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        },
+        {
+          name: 'rt-attr-pk-fk-comma-uk',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK FK,UK', '  }'].join('\n'),
+          expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        },
+        {
+          name: 'rt-attr-pk-fk-semi',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK FK;', '  }'].join('\n'),
+          expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        },
+        {
+          name: 'rt-attr-inline-pk-fk',
+          input: ['erDiagram', '  CUSTOMER { int id PK FK }'].join('\n'),
+          expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        },
+        // ER_INVALID_ATTRIBUTE_SYNTAX
+        {
+          name: 'rt-attr-colon-swap',
+          input: ['erDiagram', '  CUSTOMER {', '    id: int PK', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-colon-no-swap',
+          input: ['erDiagram', '  CUSTOMER {', '    string: name', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-semicolon',
+          input: ['erDiagram', '  CUSTOMER {', '    int id;', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-generic',
+          input: ['erDiagram', '  CUSTOMER {', '    List<string> tags', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-decimal-space',
+          input: ['erDiagram', '  PRODUCT {', '    decimal(10, 2) price', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-visibility-plus',
+          input: ['erDiagram', '  CUSTOMER {', '    +int id', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-visibility-tilde',
+          input: ['erDiagram', '  CUSTOMER {', '    ~string tag', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-compound',
+          input: ['erDiagram', '  CUSTOMER {', '    +id: int PK FK;', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-compound-generic',
+          input: ['erDiagram', '  CUSTOMER {', '    items: List<string>', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-compound-paren-space',
+          input: ['erDiagram', '  PRODUCT {', '    price: decimal(10, 2)', '  }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        {
+          name: 'rt-attr-inline-colon',
+          input: ['erDiagram', '  CUSTOMER { id: int PK }'].join('\n'),
+          expectedCode: 'ER_INVALID_ATTRIBUTE_SYNTAX',
+        },
+        // ER_INVALID_ARROW
+        {
+          name: 'rt-arrow-solid',
+          input: ['erDiagram', '  ORDER --> LINE_ITEM : contains'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-dotted',
+          input: ['erDiagram', '  CUSTOMER -.-> ORDER : places'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-bidirectional',
+          input: ['erDiagram', '  CUSTOMER <--> ORDER : links'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-pipe-multi-word',
+          input: ['erDiagram', '  CUSTOMER -->|places order| ORDER'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-empty-colon',
+          input: ['erDiagram', '  CUSTOMER --> ORDER :'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-ratio-1-n',
+          input: ['erDiagram', '  CUSTOMER 1:N ORDER'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-ratio-0-1',
+          input: ['erDiagram', '  CUSTOMER 0..1 ORDER'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-ratio-1-star',
+          input: ['erDiagram', '  CUSTOMER 1..* ORDER'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        {
+          name: 'rt-arrow-cjk-fullwidth',
+          input: ['erDiagram', '  客户 ——> 订单 ： 下单'].join('\n'),
+          expectedCode: 'ER_INVALID_ARROW',
+        },
+        // ER_MISSING_ROLE_LABEL
+        {
+          name: 'rt-role-missing',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER'].join('\n'),
+          expectedCode: 'ER_MISSING_ROLE_LABEL',
+        },
+        {
+          name: 'rt-role-numeric-1-dot-dot-1',
+          input: ['erDiagram', '  CUSTOMER 1..1 ORDER'].join('\n'),
+          expectedCode: 'ER_MISSING_ROLE_LABEL',
+        },
+        {
+          name: 'rt-role-word-one',
+          input: ['erDiagram', '  CUSTOMER one--o{ ORDER'].join('\n'),
+          expectedCode: 'ER_MISSING_ROLE_LABEL',
+        },
+        {
+          name: 'rt-role-class-shorthands',
+          input: ['erDiagram', '  CUSTOMER:::c1 ||--o{ ORDER:::c2'].join('\n'),
+          expectedCode: 'ER_MISSING_ROLE_LABEL',
+        },
+        {
+          name: 'rt-role-empty-colon',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER :'].join('\n'),
+          expectedCode: 'ER_MISSING_ROLE_LABEL',
+        },
+        {
+          name: 'rt-role-unprefixed-multi-word',
+          input: ['erDiagram', '  CUSTOMER ||--o{ ORDER places order'].join('\n'),
+          expectedCode: 'ER_MISSING_ROLE_LABEL',
+        },
+        // FULLWIDTH_PUNCTUATION ER cases
+        {
+          name: 'rt-fw-cjk-colon',
+          input: ['erDiagram', '    客户（甲） ||--o{ 订单 ： 下单'].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'rt-fw-multiline-key-comma',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK，FK', '  }'].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'rt-fw-inline-key-comma',
+          input: ['erDiagram', '  CUSTOMER { int id PK，FK }'].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'rt-fw-smart-quotes',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK “主键”', '  }'].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'rt-fw-subgraph-brackets',
+          input: ['erDiagram', '  subgraph Core 【核心】', '    CUSTOMER', '  end'].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'rt-fw-entity-mismatched-bracket',
+          input: ['erDiagram', '  CUSTOMER["客户"】'].join('\n'),
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+      ];
+
+      for (const tc of replaceLineFixes) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+        expect(diag.code, `${tc.name} code mismatch`).toBe(tc.expectedCode);
+        expect(diag.suggestion, `Expected suggestion for ${tc.name}`).toBeDefined();
+
+        const lines = tc.input.split('\n');
+        const targetIdx = diag.line - 1;
+        const indent = /^\s*/.exec(lines[targetIdx])?.[0] ?? '';
+        lines[targetIdx] = `${indent}${diag.suggestion!}`;
+
+        const parsed = await mermaidAPI.parse(lines.join('\n'));
+        expect(parsed, `Round-trip parse failed for ${tc.name}`).toBeTruthy();
+        expect(parsed.diagramType).toBe('er');
+      }
+
+      // ER_UNCLOSED_BLOCK round-trip fixes (entity EOF, entity stranded, subgraph EOF).
+      const unclosedEntity = ['erDiagram', '  CUSTOMER {', '    int id PK'].join('\n');
+      const unclosedEntityErr = await captureParseError(unclosedEntity);
+      const unclosedEntityDiag = assertValidDiagnostic(
+        unclosedEntityErr.diagnostic,
+        unclosedEntity,
+        'rt-unclosed-entity-eof'
+      );
+      expect(unclosedEntityDiag.code).toBe('ER_UNCLOSED_BLOCK');
+      expect(unclosedEntityDiag.suggestion).toBe('}');
+      const parsedEntity = await mermaidAPI.parse(
+        `${unclosedEntity}\n  ${unclosedEntityDiag.suggestion!}`
+      );
+      expect(parsedEntity).toBeTruthy();
+      expect(parsedEntity.diagramType).toBe('er');
+
+      const strandedEntityLines = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    int id PK',
+        '  ORDER ||--o{ LINE_ITEM : contains',
+      ];
+      const strandedEntityInput = strandedEntityLines.join('\n');
+      const strandedErr = await captureParseError(strandedEntityInput);
+      const strandedDiag = assertValidDiagnostic(
+        strandedErr.diagnostic,
+        strandedEntityInput,
+        'rt-unclosed-entity-stranded'
+      );
+      expect(strandedDiag.code).toBe('ER_UNCLOSED_BLOCK');
+      expect(strandedDiag.suggestion).toBe('}');
+      const fixedStranded = [
+        ...strandedEntityLines.slice(0, 3),
+        `  ${strandedDiag.suggestion!}`,
+        ...strandedEntityLines.slice(3),
+      ].join('\n');
+      const parsedStranded = await mermaidAPI.parse(fixedStranded);
+      expect(parsedStranded).toBeTruthy();
+      expect(parsedStranded.diagramType).toBe('er');
+
+      const unclosedSubgraph = [
+        'erDiagram',
+        '  subgraph Core',
+        '    CUSTOMER {',
+        '      int id PK',
+        '    }',
+      ].join('\n');
+      const unclosedSubgraphErr = await captureParseError(unclosedSubgraph);
+      const unclosedSubgraphDiag = assertValidDiagnostic(
+        unclosedSubgraphErr.diagnostic,
+        unclosedSubgraph,
+        'rt-unclosed-subgraph-eof'
+      );
+      expect(unclosedSubgraphDiag.code).toBe('ER_UNCLOSED_BLOCK');
+      expect(unclosedSubgraphDiag.suggestion).toBe('end');
+      const parsedSubgraph = await mermaidAPI.parse(
+        `${unclosedSubgraph}\n  ${unclosedSubgraphDiag.suggestion!}`
+      );
+      expect(parsedSubgraph).toBeTruthy();
+      expect(parsedSubgraph.diagramType).toBe('er');
+    });
+  });
+
+  describe('8. ER CJK Full-Width Punctuation & Grammar-Safe Guards', () => {
+    it('pinpoints full-width colon in CJK relationship skipping valid parens', async () => {
+      const input = ['erDiagram', '    客户（甲） ||--o{ 订单 ： 下单'].join('\n');
+      const err = await captureParseError(input);
+      const diag = assertValidDiagnostic(err.diagnostic, input, 'er-cjk-colon-skip-parens');
+
+      expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diag.line).toBe(2);
+      expect(diag.column).toBe(21);
+      expect(diag.visualColumn).toBe(28);
+      expect(diag.pointer.indexOf('^')).toBe(27);
+      expect(diag.hint).toContain("line 2, col 21: full-width '：' -> use ':'");
+      expect(diag.hint).not.toContain('（');
+      expect(diag.hint).not.toContain('）');
+      expect(diag.suggestion).toBe('客户（甲） ||--o{ 订单 : 下单');
+      expect(diag.formatted).toContain('Try:');
+
+      const fixed = ['erDiagram', `    ${diag.suggestion!}`].join('\n');
+      const parsed = await mermaidAPI.parse(fixed);
+      expect(parsed).toBeTruthy();
+      expect(parsed.diagramType).toBe('er');
+    });
+
+    it('fixes full-width key commas and smart quotes in ER entity blocks', async () => {
+      interface EntityFullwidthCase {
+        name: string;
+        input: string;
+        expectedLine: number;
+        expectedColumn: number;
+        expectedSuggestion: string;
+      }
+
+      const cases: readonly EntityFullwidthCase[] = [
+        {
+          name: 'multiline-entity-key-comma',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK，FK', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedColumn: 14,
+          expectedSuggestion: 'int id PK,FK',
+        },
+        {
+          name: 'inline-entity-key-comma',
+          input: ['erDiagram', '  CUSTOMER { int id PK，FK }'].join('\n'),
+          expectedLine: 2,
+          expectedColumn: 23,
+          expectedSuggestion: 'CUSTOMER { int id PK,FK }',
+        },
+        {
+          name: 'entity-comment-smart-quotes',
+          input: ['erDiagram', '  CUSTOMER {', '    int id PK “主键”', '  }'].join('\n'),
+          expectedLine: 3,
+          expectedColumn: 15,
+          expectedSuggestion: 'int id PK "主键"',
+        },
+      ];
+
+      for (const tc of cases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+
+        expect(diag.code, `${tc.name} code mismatch`).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line).toBe(tc.expectedLine);
+        expect(diag.column).toBe(tc.expectedColumn);
+        expect(diag.visualColumn).toBe(tc.expectedColumn);
+        expect(diag.suggestion).toBe(tc.expectedSuggestion);
+        expect(diag.formatted).toContain('Try:');
+
+        const lines = tc.input.split('\n');
+        const indent = /^\s*/.exec(lines[tc.expectedLine - 1])?.[0] ?? '';
+        lines[tc.expectedLine - 1] = `${indent}${diag.suggestion!}`;
+        const parsed = await mermaidAPI.parse(lines.join('\n'));
+        expect(parsed).toBeTruthy();
+        expect(parsed.diagramType).toBe('er');
+      }
+    });
+
+    it('fixes full-width commas on ER style and classDef lines and round-trips', async () => {
+      // In erDiagram.jison `<style>`, non-ASCII `，` is consumed by STYLE_TEXT; verify both
+      // direct diagnostic scanning and real parse-error neighborhood scanning.
+      const styleRaw = ['erDiagram', '  style CUSTOMER fill:#f9f，stroke:#333'].join('\n');
+      const directStyleDiag = buildErrorDiagnostic(new Error('Parse error on line 2:'), styleRaw, {
+        diagramType: 'er',
+      });
+      expect(directStyleDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(directStyleDiag.line).toBe(2);
+      expect(directStyleDiag.column).toBe(27);
+      expect(directStyleDiag.visualColumn).toBe(27);
+      expect(directStyleDiag.suggestion).toBe('style CUSTOMER fill:#f9f,stroke:#333');
+      const parsedStyle = await mermaidAPI.parse(
+        ['erDiagram', '  CUSTOMER', `  ${directStyleDiag.suggestion!}`].join('\n')
+      );
+      expect(parsedStyle).toBeTruthy();
+      expect(parsedStyle.diagramType).toBe('er');
+
+      const styleNeighborInput = [
+        'erDiagram',
+        '  CUSTOMER',
+        '  style CUSTOMER fill:#f9f，stroke:#333',
+        '  CUSTOMER ||--o{',
+      ].join('\n');
+      const styleNeighborErr = await captureParseError(styleNeighborInput);
+      const styleNeighborDiag = assertValidDiagnostic(
+        styleNeighborErr.diagnostic,
+        styleNeighborInput,
+        'er-style-fullwidth-neighbor'
+      );
+      expect(styleNeighborDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(styleNeighborDiag.line).toBe(3);
+      expect(styleNeighborDiag.column).toBe(27);
+      expect(styleNeighborDiag.visualColumn).toBe(27);
+      expect(styleNeighborDiag.suggestion).toBe('style CUSTOMER fill:#f9f,stroke:#333');
+
+      const classDefRaw = ['erDiagram', '  classDef c fill:#f9f，color:red'].join('\n');
+      const classDefDiag = buildErrorDiagnostic(new Error('Parse error on line 2:'), classDefRaw, {
+        diagramType: 'er',
+      });
+      expect(classDefDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(classDefDiag.line).toBe(2);
+      expect(classDefDiag.column).toBe(23);
+      expect(classDefDiag.visualColumn).toBe(23);
+      expect(classDefDiag.suggestion).toBe('classDef c fill:#f9f,color:red');
+      const parsedClassDef = await mermaidAPI.parse(
+        ['erDiagram', `  ${classDefDiag.suggestion!}`].join('\n')
+      );
+      expect(parsedClassDef).toBeTruthy();
+      expect(parsedClassDef.diagramType).toBe('er');
+
+      const classShorthandInput = [
+        'erDiagram',
+        '  classDef c1 fill:#f9f',
+        '  classDef c2 stroke:#333',
+        '  CUSTOMER:::c1，c2',
+        '  CUSTOMER ||--o{',
+      ].join('\n');
+      const classShorthandErr = await captureParseError(classShorthandInput);
+      const classShorthandDiag = assertValidDiagnostic(
+        classShorthandErr.diagnostic,
+        classShorthandInput,
+        'er-class-shorthand-fullwidth-comma'
+      );
+      expect(classShorthandDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(classShorthandDiag.line).toBe(4);
+      expect(classShorthandDiag.column).toBe(16);
+      expect(classShorthandDiag.visualColumn).toBe(16);
+      expect(classShorthandDiag.suggestion).toBe('CUSTOMER:::c1,c2');
+      const parsedClassShorthand = await mermaidAPI.parse(
+        [
+          'erDiagram',
+          '  classDef c1 fill:#f9f',
+          '  classDef c2 stroke:#333',
+          `  ${classShorthandDiag.suggestion!}`,
+        ].join('\n')
+      );
+      expect(parsedClassShorthand).toBeTruthy();
+      expect(parsedClassShorthand.diagramType).toBe('er');
+    });
+
+    it('handles full-width brackets safely in ER relationships and subgraphs', async () => {
+      // Relationship line: entity aliases `[...]` are illegal here, so `【`/`】` must NOT convert.
+      // Because erDiagram.jison needs no newline between statements, `CUSTOMER【`, `"客户"`, and
+      // `】 ||--o{ ORDER : places` parse validly alone; verify direct, neighborhood, and error paths.
+      const relRaw = ['erDiagram', '  CUSTOMER【"客户"】 ||--o{ ORDER : places'].join('\n');
+      const directRelDiag = buildErrorDiagnostic(new Error('Parse error on line 2:'), relRaw, {
+        diagramType: 'er',
+      });
+      expect(directRelDiag.line).toBe(2);
+      expect(directRelDiag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+      expect(directRelDiag.suggestion ?? '').not.toContain('CUSTOMER["客户"]');
+
+      const relNeighborInput = [
+        'erDiagram',
+        '  CUSTOMER【"客户"】 ||--o{ ORDER : places',
+        '  CUSTOMER ||--o{',
+      ].join('\n');
+      const relNeighborErr = await captureParseError(relNeighborInput);
+      const relNeighborDiag = assertValidDiagnostic(
+        relNeighborErr.diagnostic,
+        relNeighborInput,
+        'er-rel-fullwidth-brackets-neighbor'
+      );
+      expect(relNeighborDiag.line).toBe(3);
+      expect(relNeighborDiag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+      expect(relNeighborDiag.suggestion ?? '').not.toContain('CUSTOMER["客户"]');
+
+      const relMissingRoleInput = ['erDiagram', '  CUSTOMER【"客户"】 ||--o{ ORDER'].join('\n');
+      const relMissingRoleErr = await captureParseError(relMissingRoleInput);
+      const relMissingRoleDiag = assertValidDiagnostic(
+        relMissingRoleErr.diagnostic,
+        relMissingRoleInput,
+        'er-rel-fullwidth-brackets-missing-role'
+      );
+      expect(relMissingRoleDiag.line).toBe(2);
+      expect(relMissingRoleDiag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+      expect(relMissingRoleDiag.suggestion ?? '').not.toContain('CUSTOMER["客户"]');
+
+      // Subgraph header: `【`/`】` converts cleanly to `[...]` and parses cleanly.
+      const subgraphBracketInput = [
+        'erDiagram',
+        '  subgraph Core 【核心】',
+        '    CUSTOMER',
+        '  end',
+      ].join('\n');
+      const subgraphBracketErr = await captureParseError(subgraphBracketInput);
+      const subgraphBracketDiag = assertValidDiagnostic(
+        subgraphBracketErr.diagnostic,
+        subgraphBracketInput,
+        'er-subgraph-fullwidth-brackets'
+      );
+      expect(subgraphBracketDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(subgraphBracketDiag.line).toBe(2);
+      expect(subgraphBracketDiag.column).toBe(17);
+      expect(subgraphBracketDiag.visualColumn).toBe(17);
+      expect(subgraphBracketDiag.suggestion).toBe('subgraph Core [核心]');
+      const fixedSubgraph = [
+        'erDiagram',
+        `  ${subgraphBracketDiag.suggestion!}`,
+        '    CUSTOMER',
+        '  end',
+      ].join('\n');
+      const parsedSubgraph = await mermaidAPI.parse(fixedSubgraph);
+      expect(parsedSubgraph).toBeTruthy();
+      expect(parsedSubgraph.diagramType).toBe('er');
+
+      // Standalone entity alias brackets: mismatched `[` + `】` throws in Jison directly, while
+      // `CUSTOMER【"客户"】` (which parses as 3 entities alone) is verified directly & via lookback.
+      const mismatchedEntityInput = ['erDiagram', '  CUSTOMER["客户"】'].join('\n');
+      const mismatchedEntityErr = await captureParseError(mismatchedEntityInput);
+      const mismatchedEntityDiag = assertValidDiagnostic(
+        mismatchedEntityErr.diagnostic,
+        mismatchedEntityInput,
+        'er-entity-mismatched-fullwidth-bracket'
+      );
+      expect(mismatchedEntityDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(mismatchedEntityDiag.line).toBe(2);
+      expect(mismatchedEntityDiag.column).toBe(16);
+      expect(mismatchedEntityDiag.visualColumn).toBe(18);
+      expect(mismatchedEntityDiag.suggestion).toBe('CUSTOMER["客户"]');
+      const parsedMismatchedEntity = await mermaidAPI.parse(
+        ['erDiagram', `  ${mismatchedEntityDiag.suggestion!}`].join('\n')
+      );
+      expect(parsedMismatchedEntity).toBeTruthy();
+      expect(parsedMismatchedEntity.diagramType).toBe('er');
+
+      const entityBracketRaw = ['erDiagram', '  CUSTOMER【"客户"】'].join('\n');
+      const directEntityDiag = buildErrorDiagnostic(
+        new Error('Parse error on line 2:'),
+        entityBracketRaw,
+        { diagramType: 'er' }
+      );
+      expect(directEntityDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(directEntityDiag.line).toBe(2);
+      expect(directEntityDiag.column).toBe(11);
+      expect(directEntityDiag.visualColumn).toBe(11);
+      expect(directEntityDiag.suggestion).toBe('CUSTOMER["客户"]');
+      const parsedEntity = await mermaidAPI.parse(
+        ['erDiagram', `  ${directEntityDiag.suggestion!}`].join('\n')
+      );
+      expect(parsedEntity).toBeTruthy();
+      expect(parsedEntity.diagramType).toBe('er');
+
+      const entityNeighborInput = ['erDiagram', '  CUSTOMER【"客户"】', '  CUSTOMER ||--o{'].join(
+        '\n'
+      );
+      const entityNeighborErr = await captureParseError(entityNeighborInput);
+      const entityNeighborDiag = assertValidDiagnostic(
+        entityNeighborErr.diagnostic,
+        entityNeighborInput,
+        'er-entity-fullwidth-brackets-neighbor'
+      );
+      expect(entityNeighborDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(entityNeighborDiag.line).toBe(2);
+      expect(entityNeighborDiag.column).toBe(11);
+      expect(entityNeighborDiag.visualColumn).toBe(11);
+      expect(entityNeighborDiag.suggestion).toBe('CUSTOMER["客户"]');
+
+      // Valid CJK bracket entity `订单【VIP】` (without `"..."`) must not misfire on lookback.
+      const validBracketInput = ['erDiagram', '  订单【VIP】', '  CUSTOMER ||--o{'].join('\n');
+      const validBracketErr = await captureParseError(validBracketInput);
+      const validBracketDiag = assertValidDiagnostic(
+        validBracketErr.diagnostic,
+        validBracketInput,
+        'er-valid-cjk-brackets-zero-fp'
+      );
+      expect(validBracketDiag.line).toBe(3);
+      expect(validBracketDiag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+    });
+
+    it('has zero false positives on CJK attributes, accDescr, quotes, and roles', async () => {
+      const exemptCases: readonly { name: string; input: string; expectedLine: number }[] = [
+        {
+          name: 'cjk-comma-in-attribute-name-same-block',
+          input: [
+            'erDiagram',
+            '  CUSTOMER {',
+            '    string 姓名，昵称',
+            '    string @bad',
+            '  }',
+          ].join('\n'),
+          expectedLine: 4,
+        },
+        {
+          name: 'cjk-comma-in-attribute-name-body-scan',
+          input: [
+            'erDiagram',
+            '  CUSTOMER {',
+            '    int id PK',
+            '    string 姓名，昵称',
+            '  }',
+            '  CUSTOMER ||--o{',
+          ].join('\n'),
+          expectedLine: 6,
+        },
+        {
+          name: 'single-line-accdescr-brace-block',
+          input: ['erDiagram', '  accDescr { 描述：测试 }', '  CUSTOMER ||--o{'].join('\n'),
+          expectedLine: 3,
+        },
+        {
+          name: 'multiline-accdescr-block',
+          input: [
+            'erDiagram',
+            '  accDescr {',
+            '    描述：测试',
+            '    订单（主表）',
+            '  }',
+            '  CUSTOMER ||--o{',
+          ].join('\n'),
+          expectedLine: 6,
+        },
+        {
+          name: 'single-line-acctitle-and-accdescr',
+          input: [
+            'erDiagram',
+            '  accTitle: 订单标题：测试',
+            '  accDescr: 订单描述：测试',
+            '  CUSTOMER ||--o{',
+          ].join('\n'),
+          expectedLine: 4,
+        },
+        {
+          name: 'post-colon-cjk-role-punctuation',
+          input: [
+            'erDiagram',
+            '  CUSTOMER',
+            '  客户 ||--o{ 订单 : 下单（线上），测试',
+            '  CUSTOMER ||--o{',
+          ].join('\n'),
+          expectedLine: 4,
+        },
+        {
+          name: 'backticked-cjk-attribute-comma',
+          input: [
+            'erDiagram',
+            '  CUSTOMER {',
+            '    int id PK',
+            '    string `姓名，昵称`',
+            '    string @bad',
+            '  }',
+          ].join('\n'),
+          expectedLine: 5,
+        },
+        {
+          name: 'double-quoted-attribute-comment-cjk',
+          input: [
+            'erDiagram',
+            '  CUSTOMER {',
+            '    string name "说明：测试，备注"',
+            '    string @bad',
+            '  }',
+          ].join('\n'),
+          expectedLine: 4,
+        },
+      ];
+
+      for (const tc of exemptCases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.name);
+        expect(diag.line).toBe(tc.expectedLine);
+        expect(diag.code, `${tc.name} must not emit FULLWIDTH_PUNCTUATION`).not.toBe(
+          'FULLWIDTH_PUNCTUATION'
+        );
+      }
+
+      // Unclosed opening line `accDescr { 描述：测试` must not be flagged as FULLWIDTH_PUNCTUATION.
+      const unclosedAccDescrRaw = ['erDiagram', '  accDescr { 描述：测试'].join('\n');
+      const unclosedAccDescrDiag = buildErrorDiagnostic(
+        new Error('Parse error on line 2:'),
+        unclosedAccDescrRaw,
+        { diagramType: 'er' }
+      );
+      expect(unclosedAccDescrDiag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+    });
+  });
+
+  describe('9. Flagship Port 16473 Comparison Fixtures (Blueprint Part 3)', () => {
+    interface Port16473ErFixture {
+      id: string;
+      input: string;
+      expectedCode: string;
+      expectedLine: number;
+      expectedColumn: number;
+      expectedVisualColumn: number;
+      expectedSuggestion: string;
+    }
+
+    const fixtures: readonly Port16473ErFixture[] = [
+      {
+        id: '13-er-missing-role-label',
+        input: [
+          '---',
+          'title: E-Commerce Schema',
+          '---',
+          'erDiagram',
+          '    CUSTOMER {',
+          '        int id PK',
+          '        string email UK',
+          '    }',
+          '    CUSTOMER ||--o{ ORDER',
+        ].join('\n'),
+        expectedCode: 'ER_MISSING_ROLE_LABEL',
+        expectedLine: 9,
+        expectedColumn: 26,
+        expectedVisualColumn: 26,
+        expectedSuggestion: 'CUSTOMER ||--o{ ORDER : relates_to',
+      },
+      {
+        id: '14-er-invalid-arrow',
+        input: [
+          'erDiagram',
+          '    CUSTOMER ||--o{ ORDER : places',
+          '    ORDER --> LINE_ITEM : contains',
+        ].join('\n'),
+        expectedCode: 'ER_INVALID_ARROW',
+        expectedLine: 3,
+        expectedColumn: 11,
+        expectedVisualColumn: 11,
+        expectedSuggestion: 'ORDER ||--o{ LINE_ITEM : contains',
+      },
+      {
+        id: '15-er-attr-space-separated-keys',
+        input: [
+          'erDiagram',
+          '    ORDER_ITEM {',
+          '        int order_id PK FK',
+          '        int product_id PK, FK',
+          '        int quantity',
+          '    }',
+        ].join('\n'),
+        expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        expectedLine: 3,
+        expectedColumn: 25,
+        expectedVisualColumn: 25,
+        expectedSuggestion: 'int order_id PK, FK',
+      },
+      {
+        id: '16-er-cjk-fullwidth',
+        input: ['erDiagram', '    客户（甲） ||--o{ 订单 ： 下单'].join('\n'),
+        expectedCode: 'FULLWIDTH_PUNCTUATION',
+        expectedLine: 2,
+        expectedColumn: 21,
+        expectedVisualColumn: 28,
+        expectedSuggestion: '客户（甲） ||--o{ 订单 : 下单',
+      },
+    ];
+
+    for (const fixture of fixtures) {
+      it(`matches exact contract and round-trips cleanly for fixture ${fixture.id}`, async () => {
+        const err = await captureParseError(fixture.input);
+        const diag = assertValidDiagnostic(err.diagnostic, fixture.input, fixture.id);
+
+        expect(diag.code).toBe(fixture.expectedCode);
+        expect(diag.line).toBe(fixture.expectedLine);
+        expect(diag.column).toBe(fixture.expectedColumn);
+        expect(diag.visualColumn).toBe(fixture.expectedVisualColumn);
+        expect(diag.pointer.indexOf('^')).toBe(fixture.expectedVisualColumn - 1);
+        expect(diag.suggestion).toBe(fixture.expectedSuggestion);
+        expect(diag.suggestion!.length).toBeLessThanOrEqual(68);
+        expect(getVisualColumnWidth(diag.suggestion!)).toBeLessThanOrEqual(68);
+        expect(diag.formatted).toContain('Try:');
+        expect(diag.formatted).toContain(fixture.expectedSuggestion);
+
+        const lines = fixture.input.split('\n');
+        const targetIdx = fixture.expectedLine - 1;
+        const indent = /^\s*/.exec(lines[targetIdx])?.[0] ?? '';
+        lines[targetIdx] = `${indent}${diag.suggestion!}`;
+        const parsed = await mermaidAPI.parse(lines.join('\n'));
+        expect(parsed).toBeTruthy();
+        expect(parsed.diagramType).toBe('er');
+      });
+    }
+  });
+
+  describe('10. 50KB+ Adversarial O(N) Probes for PR #2G-2 ER Detectors', () => {
+    it('runs 50KB+ adversarial ER Part 2 detector probes in <250ms with bounded output', () => {
+      // Warm up JIT once.
+      buildErrorDiagnostic(new Error('Parse error on line 2:'), 'erDiagram\n  A --> B : x', {
+        diagramType: 'er',
+      });
+
+      const manyKeysPayload = `${'PK, '.repeat(6_500)}${'PK '.repeat(8_500)}FK`;
+      const arrowBurstPayload = `${'--> '.repeat(6_500)}${'||--o{ '.repeat(3_600)}`;
+      const strandedPadLines = Array.from(
+        { length: 1_000 },
+        (_, idx) => `    string attr_${String(idx).padStart(4, '0')} "${'x'.repeat(28)}"`
+      );
+      const unclosedStrandedLines = [
+        'erDiagram',
+        '  CUSTOMER {',
+        ...strandedPadLines,
+        '  ORDER ||--o{ LINE_ITEM : contains',
+      ];
+      const unclosedStrandedRaw = unclosedStrandedLines.join('\n');
+
+      interface AdversarialErProbe {
+        name: string;
+        raw: string;
+        errorLine: number;
+        expectedCode?: string;
+        expectedLine?: number;
+        expectedSuggestion?: string;
+      }
+
+      const probes: readonly AdversarialErProbe[] = [
+        {
+          name: '50kb-attr-many-keys',
+          raw: `erDiagram\n  CUSTOMER {\n    int id ${manyKeysPayload}\n  }`,
+          errorLine: 3,
+          expectedCode: 'ER_ATTR_SPACE_SEPARATED_KEYS',
+        },
+        {
+          name: '50kb-attr-unclosed-angles-parens',
+          raw: `erDiagram\n  CUSTOMER {\n    Type${'<('.repeat(25_000)} name\n  }`,
+          errorLine: 3,
+        },
+        {
+          name: '50kb-invalid-arrow-burst',
+          raw: `erDiagram\n  CUSTOMER ${arrowBurstPayload}ORDER : has`,
+          errorLine: 2,
+        },
+        {
+          name: '50kb-er-fullwidth-burst',
+          raw: `erDiagram\n  style CUSTOMER ${'，：'.repeat(25_000)}`,
+          errorLine: 2,
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: '50kb-er-entity-fullwidth-commas',
+          raw: `erDiagram\n  CUSTOMER {\n    int id ${'PK，'.repeat(17_000)}FK\n  }`,
+          errorLine: 3,
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: '50kb-unclosed-entity-stranded',
+          raw: unclosedStrandedRaw,
+          errorLine: unclosedStrandedLines.length,
+          expectedCode: 'ER_UNCLOSED_BLOCK',
+          expectedLine: 2,
+          expectedSuggestion: '}',
+        },
+      ];
+
+      for (const probe of probes) {
+        expect(probe.raw.length, `${probe.name} should be >= 50KB`).toBeGreaterThanOrEqual(50_000);
+
+        const started = performance.now();
+        const diag = buildErrorDiagnostic(
+          new Error(`Parse error on line ${probe.errorLine}:`),
+          probe.raw,
+          { diagramType: 'er' }
+        );
+        const elapsedMs = performance.now() - started;
+
+        expect(elapsedMs, `Exceeded 250ms budget for ${probe.name}`).toBeLessThan(250);
+        expect(Number.isFinite(diag.line), `Invalid line for ${probe.name}`).toBe(true);
+        expect(diag.line).toBeGreaterThanOrEqual(1);
+        if (probe.expectedCode !== undefined) {
+          expect(diag.code, `Unexpected code for ${probe.name}`).toBe(probe.expectedCode);
+        }
+        if (probe.expectedLine !== undefined) {
+          expect(diag.line, `Unexpected line for ${probe.name}`).toBe(probe.expectedLine);
+        }
+        if (probe.expectedSuggestion !== undefined) {
+          expect(diag.suggestion, `Unexpected suggestion for ${probe.name}`).toBe(
+            probe.expectedSuggestion
+          );
+        }
+        expect(
+          (diag.hint ?? '').length,
+          `Unbounded hint length for ${probe.name}`
+        ).toBeLessThanOrEqual(500);
+        expect(
+          (diag.suggestion ?? '').length,
+          `Unbounded suggestion length for ${probe.name}`
+        ).toBeLessThanOrEqual(160);
+      }
     });
   });
 });
