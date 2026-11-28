@@ -113,14 +113,33 @@ export const draw = async function (text: string, id: string, _version: string, 
         return;
       }
 
-      const a = document.createElementNS('http://www.w3.org/2000/svg', 'a');
       const cleanedUrl = linkInfo.url.replace(/^"+|"+$/g, ''); // remove leading/trailing quotes
-      a.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', cleanedUrl);
-      a.setAttribute('target', '_blank');
-      if (linkInfo.tooltip) {
-        const tooltip = linkInfo.tooltip.replace(/^"+|"+$/g, '');
-        a.setAttribute('title', tooltip);
-        matchedElem.setAttribute('title', tooltip);
+      const formattedUrl = utils.formatUrl(cleanedUrl, config);
+      const isBlockedUrl =
+        !formattedUrl ||
+        (config.securityLevel !== 'loose' &&
+          formattedUrl === 'about:blank' &&
+          cleanedUrl.trim().toLowerCase() !== 'about:blank');
+      const rawTooltip = linkInfo.tooltip ? linkInfo.tooltip.replace(/^"+|"+$/g, '') : undefined;
+      if (isBlockedUrl) {
+        if (rawTooltip) {
+          matchedElem.setAttribute('title', rawTooltip);
+        }
+        return;
+      }
+
+      const a = document.createElementNS('http://www.w3.org/2000/svg', 'a');
+      a.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', formattedUrl);
+      const target = config.securityLevel === 'sandbox' ? '_top' : '_blank';
+      a.setAttribute('target', target);
+      if (target === '_blank') {
+        a.setAttribute('rel', 'noopener');
+      }
+      if (rawTooltip) {
+        // Store raw text in SVG title attribute (not an HTML sink) to avoid double-encoding
+        // entities or dropping `<...` text; hover tooltip HTML is sanitized strictly in stateDb.
+        a.setAttribute('title', rawTooltip);
+        matchedElem.setAttribute('title', rawTooltip);
       }
 
       parent.replaceChild(a, matchedElem);

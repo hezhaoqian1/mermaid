@@ -62,6 +62,23 @@ export interface ClassDiagramStructure {
   lineContexts: ClassDiagramLineContext[];
 }
 
+export interface DiagnosticLocation {
+  first_line?: number;
+  last_line?: number;
+  first_column?: number;
+  last_column?: number;
+}
+
+const diagnosticLocations = new WeakMap<object, DiagnosticLocation>();
+
+/**
+ * Registers source coordinates for a semantic error without attaching a synthetic `error.hash`
+ * property (preserving the D-011 downstream contract for errors that do not carry a Jison hash).
+ */
+export function registerDiagnosticLocation(error: object, loc: DiagnosticLocation): void {
+  diagnosticLocations.set(error, loc);
+}
+
 interface JisonLocationLike {
   first_line?: unknown;
   last_line?: unknown;
@@ -177,15 +194,22 @@ const KNOWN_DIAGRAM_KEYWORDS = [
 ] as const;
 
 const isWideCharCode = (code: number): boolean =>
+  (code >= 0x2e80 && code <= 0x2fdf) ||
   (code >= 0x3000 && code <= 0x9fff) ||
   (code >= 0xac00 && code <= 0xd7af) ||
   (code >= 0xf900 && code <= 0xfaff) ||
-  (code >= 0xff00 && code <= 0xffef);
+  (code >= 0xfe10 && code <= 0xfe19) ||
+  (code >= 0xfe30 && code <= 0xfe6b) ||
+  (code >= 0xff01 && code <= 0xff60) ||
+  (code >= 0xffe0 && code <= 0xffe6) ||
+  (code >= 0x20000 && code <= 0x2fffd) ||
+  (code >= 0x30000 && code <= 0x3fffd);
 
 /**
- * Returns the monospace display column width of a string.
- * CJK/Fullwidth ranges (`U+3000-U+9FFF`, `U+AC00-U+D7AF`, `U+F900-U+FAFF`, `U+FF00-U+FFEF`)
- * count as width 2; ASCII and emoji code points count as width 1.
+ * Returns the monospace display column width of a string using UAX #11 East Asian
+ * Wide/Full-width ranges (CJK Unified/Compatibility/Supplementary Extensions, Hangul,
+ * and full-width forms, excluding half-width Katakana/Hangul) as width 2; ASCII,
+ * half-width, and emoji code points count as width 1.
  */
 export function getVisualColumnWidth(str: string): number {
   let width = 0;
@@ -275,7 +299,11 @@ const extractRawErrorMessage = (error: unknown): string => {
       return (error as { message: string }).message;
     }
   }
-  return String(error);
+  try {
+    return String(error);
+  } catch {
+    return Object.prototype.toString.call(error);
+  }
 };
 
 const extractJisonHash = (error: unknown): JisonHashLike | undefined => {
@@ -505,9 +533,11 @@ const extractParserPosition = (
   message: string,
   cleanedText: string | undefined
 ): ExtractedParserPosition => {
-  // 1. Jison `hash.loc` (1-based lines, 0-based columns)
+  // 1. Jison `hash.loc` or registered semantic location (1-based lines, 0-based columns)
   const hash = extractJisonHash(error);
-  const loc = hash?.loc;
+  const loc =
+    hash?.loc ??
+    (error !== null && typeof error === 'object' ? diagnosticLocations.get(error) : undefined);
   const locLine = toPositiveIntOrUndefined(loc?.first_line);
   if (locLine !== undefined) {
     const rawFirstCol =
@@ -845,6 +875,7 @@ const scanLineForFullwidth = (
   const lastBraceClose = isFlowchart ? line.lastIndexOf('}') : -1;
   const lastPipe = isFlowchart ? line.lastIndexOf('|') : -1;
 
+  const allowSingleQuotes = !isFlowchart && !isSequence;
   let inDoubleQuote = false;
   let inSingleQuote = false;
   let bracketDepth = 0;
@@ -868,7 +899,7 @@ const scanLineForFullwidth = (
       inDoubleQuote = !inDoubleQuote;
       continue;
     }
-    if (ch === "'" && !inDoubleQuote) {
+    if (allowSingleQuotes && ch === "'" && !inDoubleQuote) {
       inSingleQuote = !inSingleQuote;
       continue;
     }
@@ -2464,14 +2495,22 @@ export function attachFrontmatterYamlDiagnostic<T>(
   line: number,
   column: number
 ): T {
-  if (error === null || typeof error !== 'object') {
+  if (error === null || typeof error !== 'object' || !Object.isExtensible(error)) {
     return error;
   }
-  const normalizedRaw = normalizeNewlines(rawText ?? '');
-  const rawLines = normalizedRaw.split('\n');
-  const message = extractRawErrorMessage(error);
-  const diagnostic = buildFrontmatterYamlDiagnostic(message, rawLines, line, column);
-  (error as { diagnostic?: MermaidErrorDiagnostic }).diagnostic = diagnostic;
+  try {
+    const target = error as { diagnostic?: MermaidErrorDiagnostic };
+    if (target.diagnostic) {
+      return error;
+    }
+    const normalizedRaw = normalizeNewlines(rawText ?? '');
+    const rawLines = normalizedRaw.split('\n');
+    const message = extractRawErrorMessage(error);
+    const diagnostic = buildFrontmatterYamlDiagnostic(message, rawLines, line, column);
+    target.diagnostic = diagnostic;
+  } catch {
+    // Never replace or mask the caller's original error if diagnostic attachment fails.
+  }
   return error;
 }
 
@@ -2484,13 +2523,17 @@ export function attachErrorDiagnostic<T>(
   rawText: string,
   options?: BuildErrorDiagnosticOptions
 ): T {
-  if (error === null || typeof error !== 'object') {
+  if (error === null || typeof error !== 'object' || !Object.isExtensible(error)) {
     return error;
   }
-  const target = error as { diagnostic?: MermaidErrorDiagnostic };
-  if (target.diagnostic) {
-    return error;
+  try {
+    const target = error as { diagnostic?: MermaidErrorDiagnostic };
+    if (target.diagnostic) {
+      return error;
+    }
+    target.diagnostic = buildErrorDiagnostic(error, rawText, options);
+  } catch {
+    // Never replace or mask the caller's original error if diagnostic attachment fails.
   }
-  target.diagnostic = buildErrorDiagnostic(error, rawText, options);
   return error;
 }

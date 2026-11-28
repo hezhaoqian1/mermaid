@@ -71,7 +71,7 @@ async function addHtmlSpan(
   }
 
   const bbox = await fastdom.measure(() => div.node()!.getBoundingClientRect());
-  if (bbox.width === width) {
+  if (width !== Number.POSITIVE_INFINITY && bbox.width >= width) {
     div.style('display', 'table');
     div.style('white-space', 'break-spaces');
     div.style('width', width + 'px');

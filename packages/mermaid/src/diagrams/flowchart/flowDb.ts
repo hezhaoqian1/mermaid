@@ -7,7 +7,7 @@ import { isValidShape, type ShapeID } from '../../rendering-util/rendering-eleme
 import { getStepDuration, isStepEdge } from '../../rendering-util/edgeStep.js';
 import type { Edge, Node } from '../../rendering-util/types.js';
 import type { EdgeMetaData, NodeMetaData } from '../../types.js';
-import utils, { getEdgeId } from '../../utils.js';
+import utils, { getEdgeId, splitCallbackArgs } from '../../utils.js';
 import { validateGridPlacementCoordinates } from '../../utils/gridPlacement.js';
 import common from '../common/common.js';
 import {
@@ -594,17 +594,7 @@ You have to call mermaid.initialize.`
     }
     let argList: string[] = [];
     if (typeof functionArgs === 'string') {
-      /* Splits functionArgs by ',', ignoring all ',' in double quoted strings */
-      argList = functionArgs.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/);
-      for (let i = 0; i < argList.length; i++) {
-        let item = argList[i].trim();
-        /* Removes all double quotes at the start and end of an argument */
-        /* This preserves all starting and ending whitespace inside */
-        if (item.startsWith('"') && item.endsWith('"')) {
-          item = item.substr(1, item.length - 2);
-        }
-        argList[i] = item;
-      }
+      argList = splitCallbackArgs(functionArgs);
     }
 
     /* if no arguments passed into callback, default to passing in id */
@@ -722,7 +712,12 @@ You have to call mermaid.initialize.`
           .text(el.attr('title'))
           .style('left', window.scrollX + rect.left + (rect.right - rect.left) / 2 + 'px')
           .style('top', window.scrollY + rect.bottom + 'px');
-        tooltipElem.html(DOMPurify.sanitize(title));
+        tooltipElem.html(
+          DOMPurify.sanitize(title, {
+            ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'br', 'code', 'span'],
+            ALLOWED_ATTR: [],
+          })
+        );
         el.classed('hover', true);
       })
       .on('mouseout', (e: MouseEvent) => {
@@ -777,26 +772,25 @@ You have to call mermaid.initialize.`
       id = undefined;
     }
 
-    const uniq = (a: any[]) => {
-      const prims: any = { boolean: {}, number: {}, string: {} };
-      const objs: any[] = [];
-
+    const uniq = (a: unknown[]) => {
+      const seen = new Set<unknown>();
       let dir: string | undefined;
 
-      const nodeList = a.filter(function (item) {
-        const type = typeof item;
-        if (item.stmt && item.stmt === 'dir') {
-          dir = item.value;
+      const nodeList = a.filter((item): item is string => {
+        if (typeof item === 'object' && item !== null && 'stmt' in item && item.stmt === 'dir') {
+          if ('value' in item && typeof item.value === 'string') {
+            dir = item.value;
+          }
           return false;
         }
-        if (item.trim() === '') {
+        if (typeof item !== 'string' || item.trim() === '') {
           return false;
         }
-        if (type in prims) {
-          return prims[type].hasOwnProperty(item) ? false : (prims[type][item] = true);
-        } else {
-          return objs.includes(item) ? false : objs.push(item);
+        if (seen.has(item)) {
+          return false;
         }
+        seen.add(item);
+        return true;
       });
       return { nodeList, dir };
     };

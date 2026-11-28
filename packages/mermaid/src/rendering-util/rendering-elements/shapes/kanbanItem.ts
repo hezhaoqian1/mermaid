@@ -5,6 +5,7 @@ import { createRoundedRectPathD } from './roundedRectPath.js';
 import { userNodeOverrides, styles2String } from './handDrawnShapeStyles.js';
 import rough from 'roughjs';
 import type { D3Selection } from '../../../types.js';
+import { formatUrl } from '../../../utils.js';
 
 const colorFromPriority = (priority: NonNullable<KanbanNode['priority']>) => {
   switch (priority) {
@@ -44,12 +45,25 @@ export async function kanbanItem<T extends SVGGraphicsElement>(
   let link;
 
   if ('ticket' in kanbanNode && kanbanNode.ticket && config?.kanban?.ticketBaseUrl) {
-    ticketUrl = config?.kanban?.ticketBaseUrl.replace('#TICKET#', kanbanNode.ticket);
-    link = shapeSvg
-      .insert<SVGAElement>('svg:a', ':first-child')
-      .attr('class', 'kanban-ticket-link')
-      .attr('xlink:href', ticketUrl)
-      .attr('target', '_blank');
+    const rawTicketUrl = config.kanban.ticketBaseUrl.replace('#TICKET#', kanbanNode.ticket);
+    const formattedTicketUrl = formatUrl(rawTicketUrl, config);
+    const isBlockedUrl =
+      !formattedTicketUrl ||
+      (config.securityLevel !== 'loose' &&
+        formattedTicketUrl === 'about:blank' &&
+        rawTicketUrl.trim().toLowerCase() !== 'about:blank');
+    if (!isBlockedUrl) {
+      ticketUrl = formattedTicketUrl;
+      const target = config.securityLevel === 'sandbox' ? '_top' : '_blank';
+      link = shapeSvg
+        .insert<SVGAElement>('svg:a', ':first-child')
+        .attr('class', 'kanban-ticket-link')
+        .attr('xlink:href', ticketUrl)
+        .attr('target', target);
+      if (target === '_blank') {
+        link.attr('rel', 'noopener');
+      }
+    }
   }
 
   const options = {

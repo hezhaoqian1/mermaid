@@ -1589,7 +1589,7 @@ async function getMaxMessageWidthPerActor(
 const getRequiredPopupWidth = function (actor) {
   let requiredPopupWidth = 0;
   const textFont = actorFont(conf);
-  for (const key in actor.links) {
+  for (const key of Object.keys(actor.links ?? {})) {
     const labelDimensions = utils.calculateTextDimensions(key, textFont);
     const labelWidth = labelDimensions.width + 2 * conf.wrapPadding + 2 * conf.boxMargin;
     if (requiredPopupWidth < labelWidth) {

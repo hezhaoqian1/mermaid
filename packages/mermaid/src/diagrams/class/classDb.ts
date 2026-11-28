@@ -2,7 +2,7 @@ import { select } from 'd3';
 import { log } from '../../logger.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 import common from '../common/common.js';
-import utils, { getEdgeId } from '../../utils.js';
+import utils, { getEdgeId, splitCallbackArgs } from '../../utils.js';
 import {
   setAccTitle,
   getAccTitle,
@@ -457,17 +457,7 @@ export class ClassDB implements DiagramDB {
     if (this.classes.has(id)) {
       let argList: string[] = [];
       if (typeof functionArgs === 'string') {
-        /* Splits functionArgs by ',', ignoring all ',' in double quoted strings */
-        argList = functionArgs.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/);
-        for (let i = 0; i < argList.length; i++) {
-          let item = argList[i].trim();
-          /* Removes all double quotes at the start and end of an argument */
-          /* This preserves all starting and ending whitespace inside */
-          if (item.startsWith('"') && item.endsWith('"')) {
-            item = item.substr(1, item.length - 2);
-          }
-          argList[i] = item;
-        }
+        argList = splitCallbackArgs(functionArgs);
       }
 
       /* if no arguments passed into callback, default to passing in id */
@@ -540,7 +530,12 @@ export class ClassDB implements DiagramDB {
         const rect = (event.currentTarget as Element).getBoundingClientRect();
         tooltipElem.transition().duration(200).style('opacity', '.9');
         tooltipElem
-          .html(DOMPurify.sanitize(title))
+          .html(
+            DOMPurify.sanitize(title, {
+              ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'br', 'code', 'span'],
+              ALLOWED_ATTR: [],
+            })
+          )
           .style('left', `${window.scrollX + rect.left + rect.width / 2}px`)
           .style('top', `${window.scrollY + rect.bottom + 4}px`);
 

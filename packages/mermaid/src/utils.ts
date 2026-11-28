@@ -321,6 +321,37 @@ export const runFunc = (functionName: string, ...params: unknown[]) => {
 };
 
 /**
+ * Splits comma-separated `click` callback arguments in strictly O(N) time,
+ * ignoring commas inside double-quoted strings, trimming each argument, and
+ * unwrapping one matching outer pair of double quotes while preserving inner whitespace.
+ */
+export function splitCallbackArgs(functionArgs: string): string[] {
+  const args: string[] = [];
+  let inDoubleQuote = false;
+  let start = 0;
+
+  const pushArg = (raw: string) => {
+    let item = raw.trim();
+    if (item.length >= 2 && item.startsWith('"') && item.endsWith('"')) {
+      item = item.slice(1, -1);
+    }
+    args.push(item);
+  };
+
+  for (let i = 0; i < functionArgs.length; i++) {
+    const ch = functionArgs[i];
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+    } else if (ch === ',' && !inDoubleQuote) {
+      pushArg(functionArgs.slice(start, i));
+      start = i + 1;
+    }
+  }
+  pushArg(functionArgs.slice(start));
+  return args;
+}
+
+/**
  * Finds the distance between two points using the Distance Formula
  *
  * @param p1 - The first point
@@ -848,7 +879,11 @@ export function getErrorMessage(error: unknown): string {
   ) {
     return (error as { message: string }).message;
   }
-  return String(error);
+  try {
+    return String(error);
+  } catch {
+    return Object.prototype.toString.call(error);
+  }
 }
 
 /**
@@ -930,6 +965,7 @@ export default {
   generateId,
   random,
   runFunc,
+  splitCallbackArgs,
   entityDecode,
   insertTitle,
   isLabelCoordinateInPath,

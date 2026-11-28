@@ -675,7 +675,12 @@ export class StateDB {
         tooltipElem
           .style('left', window.scrollX + rect.left + (rect.right - rect.left) / 2 + 'px')
           .style('top', window.scrollY + rect.bottom + 'px');
-        tooltipElem.html(DOMPurify.sanitize(title));
+        tooltipElem.html(
+          DOMPurify.sanitize(title, {
+            ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'br', 'code', 'span'],
+            ALLOWED_ATTR: [],
+          })
+        );
         el.classed('hover', true);
       })
       .on('mouseout', (e: MouseEvent) => {

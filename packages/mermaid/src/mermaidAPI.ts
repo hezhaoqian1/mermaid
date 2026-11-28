@@ -29,7 +29,7 @@ import type { DiagramCode, DiagramMetadata, DiagramStyleClassDef } from './diagr
 import { Diagram } from './Diagram.js';
 import { attachErrorDiagnostic } from './errorDiagnostics.js';
 import type { DiagnosticError } from './errorDiagnostics.js';
-import { evaluate } from './diagrams/common/common.js';
+import { evaluate, removeScript } from './diagrams/common/common.js';
 import errorRenderer from './diagrams/error/errorRenderer.js';
 import { attachFunctions } from './interactionDb.js';
 import { log, setLogLevel } from './logger.js';
@@ -73,6 +73,46 @@ const IFRAME_NOT_SUPPORTED_MSG = 'The "iframe" tag is not supported by your brow
 // DOMPurify settings for svgCode
 const DOMPURIFY_TAGS = ['foreignobject'];
 const DOMPURIFY_ATTR = ['dominant-baseline'];
+
+let sandboxTargetHookInstalled = false;
+let preserveSandboxAnchorTopTarget = false;
+const sandboxTopTargetAnchors = new WeakSet<Element>();
+
+const ensureSandboxTargetHook = (): void => {
+  if (sandboxTargetHookInstalled) {
+    return;
+  }
+  // Ensure common.ts's DOMPurify hooks are installed first so our sandbox afterSanitizeAttributes
+  // hook always runs after them and strips arbitrary non-_top target attributes in sandbox mode.
+  removeScript('');
+  sandboxTargetHookInstalled = true;
+  DOMPurify.addHook('beforeSanitizeAttributes', (node) => {
+    if (
+      preserveSandboxAnchorTopTarget &&
+      node.tagName?.toLowerCase() === 'a' &&
+      node.getAttribute('target') === '_top'
+    ) {
+      sandboxTopTargetAnchors.add(node);
+    }
+  });
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (!preserveSandboxAnchorTopTarget) {
+      return;
+    }
+    if (sandboxTopTargetAnchors.has(node)) {
+      sandboxTopTargetAnchors.delete(node);
+      if (node.hasAttribute('href') || node.hasAttribute('xlink:href')) {
+        node.setAttribute('target', '_top');
+      } else {
+        node.removeAttribute('target');
+      }
+      return;
+    }
+    if (node.hasAttribute('target')) {
+      node.removeAttribute('target');
+    }
+  });
+};
 
 const isLineTerminatorCode = (code: number): boolean =>
   code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
@@ -810,12 +850,24 @@ const renderDiagram = async function (
       code = cleanUpSvgCode(code, isSandboxed, evaluate(config.arrowMarkerAbsolute));
 
       if (!isLooseSecurityLevel) {
-        // Sanitize the svgCode using DOMPurify for both strict and sandbox security levels
-        code = DOMPurify.sanitize(code, {
-          ADD_TAGS: DOMPURIFY_TAGS,
-          ADD_ATTR: DOMPURIFY_ATTR,
-          HTML_INTEGRATION_POINTS: { foreignobject: true },
-        });
+        // Sanitize the svgCode using DOMPurify for both strict and sandbox security levels.
+        // In sandbox mode, preserve `target="_top"` strictly on <a> elements with a surviving
+        // href/xlink:href (for `allow-top-navigation-by-user-activation`) without globally
+        // allowlisting `target` on <form>/<area> or arbitrary target values.
+        const prevPreserve = preserveSandboxAnchorTopTarget;
+        if (isSandboxed) {
+          ensureSandboxTargetHook();
+          preserveSandboxAnchorTopTarget = true;
+        }
+        try {
+          code = DOMPurify.sanitize(code, {
+            ADD_TAGS: DOMPURIFY_TAGS,
+            ADD_ATTR: DOMPURIFY_ATTR,
+            HTML_INTEGRATION_POINTS: { foreignobject: true },
+          });
+        } finally {
+          preserveSandboxAnchorTopTarget = prevPreserve;
+        }
       }
 
       if (isSandboxed) {

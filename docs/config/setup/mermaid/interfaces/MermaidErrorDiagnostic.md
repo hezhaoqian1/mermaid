@@ -34,7 +34,7 @@ Defined in: [packages/mermaid/src/errorDiagnostics.ts:8](https://github.com/merm
 
 > `optional` **diagramType**: `string`
 
-Defined in: [packages/mermaid/src/errorDiagnostics.ts:15](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L15)
+Defined in: [packages/mermaid/src/errorDiagnostics.ts:17](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L17)
 
 ---
 
@@ -58,7 +58,7 @@ Defined in: [packages/mermaid/src/errorDiagnostics.ts:10](https://github.com/mer
 
 > **formatted**: `string`
 
-Defined in: [packages/mermaid/src/errorDiagnostics.ts:16](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L16)
+Defined in: [packages/mermaid/src/errorDiagnostics.ts:18](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L18)
 
 ---
 
@@ -99,6 +99,16 @@ Defined in: [packages/mermaid/src/errorDiagnostics.ts:13](https://github.com/mer
 > **sourceLine**: `string`
 
 Defined in: [packages/mermaid/src/errorDiagnostics.ts:12](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L12)
+
+---
+
+### suggestion?
+
+> `optional` **suggestion**: `string`
+
+Defined in: [packages/mermaid/src/errorDiagnostics.ts:16](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L16)
+
+Ready-to-copy corrected source line when a concrete fix can be generated.
 
 ---
 

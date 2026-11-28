@@ -111,13 +111,18 @@ export const drawPopup = function (elem, actor, minMenuWidth, textAttrs, forceMe
   rectElem.attr('height', rectData.height);
   rectElem.attr('rx', rectData.rx);
   rectElem.attr('ry', rectData.ry);
-  if (links != null) {
+  if (links != null && typeof links === 'object') {
+    const securityLevel = configApi.getConfig().securityLevel;
+    const linkTarget = securityLevel === 'sandbox' ? '_top' : '_blank';
     var linkY = 20;
-    for (let key in links) {
-      var linkElem = g.append('a');
-      var sanitizedLink = sanitizeUrl(links[key]);
+    for (const [key, rawLink] of Object.entries(links)) {
+      const linkElem = g.append('a');
+      const sanitizedLink = sanitizeUrl(typeof rawLink === 'string' ? rawLink : '');
       linkElem.attr('xlink:href', sanitizedLink);
-      linkElem.attr('target', '_blank');
+      linkElem.attr('target', linkTarget);
+      if (securityLevel === 'loose' && linkTarget === '_blank') {
+        linkElem.attr('rel', 'noopener');
+      }
 
       _drawMenuItemTextCandidateFunc(textAttrs)(
         key,
@@ -429,7 +434,7 @@ const drawActorTypeParticipant = function (elem, actor, conf, isFooter, diagramI
 
   const rect = svgDrawCommon.getNoteRect();
   var cssclass = 'actor';
-  if (actor.properties?.class) {
+  if (typeof actor.properties?.class === 'string' && actor.properties.class) {
     cssclass = actor.properties.class;
   } else {
     rect.fill = '#eaeaea';
@@ -465,7 +470,7 @@ const drawActorTypeParticipant = function (elem, actor, conf, isFooter, diagramI
 
   actor.rectData = rect;
 
-  if (actor.properties?.icon) {
+  if (typeof actor.properties?.icon === 'string' && actor.properties.icon) {
     const iconSrc = actor.properties.icon.trim();
     if (iconSrc.charAt(0) === '@') {
       svgDrawCommon.drawEmbeddedImage(g, rect.x + rect.width - 20, rect.y + 10, iconSrc.substr(1));
@@ -554,7 +559,7 @@ const drawActorTypeCollections = function (elem, actor, conf, isFooter, diagramI
 
   const rect = svgDrawCommon.getNoteRect();
   var cssclass = 'actor';
-  if (actor.properties?.class) {
+  if (typeof actor.properties?.class === 'string' && actor.properties.class) {
     cssclass = actor.properties.class;
   } else {
     rect.fill = '#eaeaea';
@@ -600,7 +605,7 @@ const drawActorTypeCollections = function (elem, actor, conf, isFooter, diagramI
     stackedRect.style('fill', paletteColor(bkgColorArray, actorCount));
   }
 
-  if (actor.properties?.icon) {
+  if (typeof actor.properties?.icon === 'string' && actor.properties.icon) {
     const iconSrc = actor.properties.icon.trim();
     if (iconSrc.charAt(0) === '@') {
       svgDrawCommon.drawEmbeddedImage(g, rect.x + rect.width - 20, rect.y + 10, iconSrc.substr(1));
@@ -679,7 +684,7 @@ const drawActorTypeQueue = function (elem, actor, conf, isFooter, diagramId, act
 
   const rect = svgDrawCommon.getNoteRect();
   let cssclass = 'actor';
-  if (actor.properties?.class) {
+  if (typeof actor.properties?.class === 'string' && actor.properties.class) {
     cssclass = actor.properties.class;
   } else {
     rect.fill = '#eaeaea';
@@ -737,7 +742,7 @@ const drawActorTypeQueue = function (elem, actor, conf, isFooter, diagramId, act
     cylinderArc.style('fill', paletteColor(bkgColorArray, actorCount));
   }
 
-  if (actor.properties?.icon) {
+  if (typeof actor.properties?.icon === 'string' && actor.properties.icon) {
     const iconSrc = actor.properties.icon.trim();
     const iconX = rect.x + rect.width - 20;
     const iconY = rect.y + 10;
@@ -1039,7 +1044,7 @@ const drawActorTypeDatabase = function (elem, actor, conf, isFooter, diagramId, 
   const rect = svgDrawCommon.getNoteRect();
 
   let cssclass = 'actor';
-  if (actor.properties?.class) {
+  if (typeof actor.properties?.class === 'string' && actor.properties.class) {
     cssclass = actor.properties.class;
   } else {
     rect.fill = '#eaeaea';

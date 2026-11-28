@@ -10,7 +10,7 @@
 
 # Interface: DiagnosticError
 
-Defined in: [packages/mermaid/src/errorDiagnostics.ts:19](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L19)
+Defined in: [packages/mermaid/src/errorDiagnostics.ts:21](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L21)
 
 ## Extends
 
@@ -34,7 +34,7 @@ Defined in: node_modules/.pnpm/typescript\@5.7.3/node_modules/typescript/lib/lib
 
 > `optional` **diagnostic**: [`MermaidErrorDiagnostic`](MermaidErrorDiagnostic.md)
 
-Defined in: [packages/mermaid/src/errorDiagnostics.ts:20](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L20)
+Defined in: [packages/mermaid/src/errorDiagnostics.ts:22](https://github.com/mermaid-js/mermaid/blob/master/packages/mermaid/src/errorDiagnostics.ts#L22)
 
 ---
 

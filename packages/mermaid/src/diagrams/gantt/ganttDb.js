@@ -751,17 +751,7 @@ const setClickFun = function (id, functionName, functionArgs) {
 
   let argList = [];
   if (typeof functionArgs === 'string') {
-    /* Splits functionArgs by ',', ignoring all ',' in double quoted strings */
-    argList = functionArgs.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/);
-    for (let i = 0; i < argList.length; i++) {
-      let item = argList[i].trim();
-      /* Removes all double quotes at the start and end of an argument */
-      /* This preserves all starting and ending whitespace inside */
-      if (item.startsWith('"') && item.endsWith('"')) {
-        item = item.substr(1, item.length - 2);
-      }
-      argList[i] = item;
-    }
+    argList = utils.splitCallbackArgs(functionArgs);
   }
 
   /* if no arguments passed into callback, default to passing in id */

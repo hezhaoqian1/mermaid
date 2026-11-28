@@ -29,6 +29,60 @@ export function splitLineToWords(text: string): string[] {
   return wordsWithSpaces;
 }
 
+function findFittingPrefixLength(
+  characters: readonly string[],
+  start: number,
+  type: MarkdownWordType,
+  checkFit: CheckFitFunction
+): number {
+  const remaining = characters.length - start;
+  if (remaining <= 0) {
+    return 0;
+  }
+  // If even the first grapheme does not fit, split 1 grapheme anyway.
+  if (!checkFit([{ content: characters[start], type }])) {
+    return 1;
+  }
+  if (remaining === 1) {
+    return 1;
+  }
+
+  // Exponential search to bound prefix length in O(log k) without slicing huge prefixes.
+  let low = 1;
+  let high = 2;
+  while (
+    high < remaining &&
+    checkFit([{ content: characters.slice(start, start + high).join(''), type }])
+  ) {
+    low = high;
+    high *= 2;
+  }
+
+  if (high >= remaining) {
+    if (checkFit([{ content: characters.slice(start).join(''), type }])) {
+      return remaining;
+    }
+    high = remaining - 1;
+  } else {
+    high -= 1;
+  }
+
+  // Binary search in [low + 1, high]: `low` fits and `high + 1` does not fit.
+  let left = low + 1;
+  let right = high;
+  let best = low;
+  while (left <= right) {
+    const mid = (left + right) >>> 1;
+    if (checkFit([{ content: characters.slice(start, start + mid).join(''), type }])) {
+      best = mid;
+      left = mid + 1;
+    } else {
+      right = mid - 1;
+    }
+  }
+  return best;
+}
+
 /**
  * Splits a word into two parts, the first part fits the width and the remaining part.
  * @param checkFit - Function to check if word fits
@@ -40,34 +94,17 @@ export function splitWordToFitWidth(
   word: MarkdownWord
 ): [MarkdownWord, MarkdownWord] {
   const characters = splitTextToChars(word.content);
-  return splitWordToFitWidthRecursion(checkFit, [], characters, word.type);
-}
-
-function splitWordToFitWidthRecursion(
-  checkFit: CheckFitFunction,
-  usedChars: string[],
-  remainingChars: string[],
-  type: MarkdownWordType
-): [MarkdownWord, MarkdownWord] {
-  if (remainingChars.length === 0) {
+  const { type } = word;
+  if (characters.length === 0) {
     return [
-      { content: usedChars.join(''), type },
+      { content: '', type },
       { content: '', type },
     ];
   }
-  const [nextChar, ...rest] = remainingChars;
-  const newWord = [...usedChars, nextChar];
-  if (checkFit([{ content: newWord.join(''), type }])) {
-    return splitWordToFitWidthRecursion(checkFit, newWord, rest, type);
-  }
-  if (usedChars.length === 0 && nextChar) {
-    // If the first character does not fit, split it anyway
-    usedChars.push(nextChar);
-    remainingChars.shift();
-  }
+  const fitLen = findFittingPrefixLength(characters, 0, type, checkFit);
   return [
-    { content: usedChars.join(''), type },
-    { content: remainingChars.join(''), type },
+    { content: characters.slice(0, fitLen).join(''), type },
+    { content: characters.slice(fitLen).join(''), type },
   ];
 }
 
@@ -84,52 +121,137 @@ export function splitLineToFitWidth(
   if (line.some(({ content }) => content.includes('\n'))) {
     throw new Error('splitLineToFitWidth does not support newlines in the line');
   }
-  return splitLineToFitWidthRecursion(line, checkFit);
-}
 
-function splitLineToFitWidthRecursion(
-  words: MarkdownWord[],
-  checkFit: CheckFitFunction,
-  lines: MarkdownLine[] = [],
-  newLine: MarkdownLine = []
-): MarkdownLine[] {
-  // Return if there is nothing left to split
-  if (words.length === 0) {
-    // If there is a new line, add it to the lines
-    if (newLine.length > 0) {
-      lines.push(newLine);
+  const lines: MarkdownLine[] = [];
+  let index = 0;
+  let pendingWord: MarkdownWord | undefined;
+
+  interface StreamUnit {
+    tokenEnd: number;
+    nextWord: MarkdownWord;
+    nextIndex: number;
+  }
+
+  const readNextUnit = (
+    state: { pending: MarkdownWord | undefined; idx: number },
+    out: MarkdownWord[]
+  ): StreamUnit => {
+    let joiner = '';
+    const peek = state.pending ?? line[state.idx];
+    if (peek?.content === ' ') {
+      joiner = ' ';
+      if (state.pending !== undefined) {
+        state.pending = undefined;
+      } else {
+        state.idx++;
+      }
     }
-    return lines.length > 0 ? lines : [];
-  }
-  let joiner = '';
-  if (words[0].content === ' ') {
-    joiner = ' ';
-    words.shift();
-  }
-  const nextWord: MarkdownWord = words.shift() ?? { content: ' ', type: 'normal' };
-  const lineWithNextWord: MarkdownLine = [...newLine];
-  if (joiner !== '') {
-    lineWithNextWord.push({ content: joiner, type: 'normal' });
-  }
-  lineWithNextWord.push(nextWord);
 
-  if (checkFit(lineWithNextWord)) {
-    // nextWord fits, so we can add it to the new line and continue
-    return splitLineToFitWidthRecursion(words, checkFit, lines, lineWithNextWord);
-  }
-
-  // nextWord doesn't fit, so we need to split it
-  if (newLine.length > 0) {
-    // There was text in newLine, so add it to lines and push nextWord back into words.
-    lines.push(newLine);
-    words.unshift(nextWord);
-  } else if (nextWord.content) {
-    // There was no text in newLine, so we need to split nextWord
-    const [line, rest] = splitWordToFitWidth(checkFit, nextWord);
-    lines.push([line]);
-    if (rest.content) {
-      words.unshift(rest);
+    let nextWord: MarkdownWord;
+    if (state.pending !== undefined) {
+      nextWord = state.pending;
+      state.pending = undefined;
+    } else if (state.idx < line.length) {
+      nextWord = line[state.idx++];
+    } else {
+      nextWord = { content: ' ', type: 'normal' };
     }
+
+    if (joiner !== '') {
+      out.push({ content: joiner, type: 'normal' });
+    }
+    out.push(nextWord);
+    return {
+      tokenEnd: out.length,
+      nextWord,
+      nextIndex: state.idx,
+    };
+  };
+
+  while (pendingWord !== undefined || index < line.length) {
+    const cursor = { pending: pendingWord, idx: index };
+    const candidate: MarkdownWord[] = [];
+    const firstUnit = readNextUnit(cursor, candidate);
+
+    if (!checkFit(candidate)) {
+      pendingWord = undefined;
+      index = firstUnit.nextIndex;
+      if (firstUnit.nextWord.content) {
+        const characters = splitTextToChars(firstUnit.nextWord.content);
+        let charOffset = 0;
+        while (charOffset < characters.length) {
+          const fitLen = findFittingPrefixLength(
+            characters,
+            charOffset,
+            firstUnit.nextWord.type,
+            checkFit
+          );
+          if (charOffset > 0 && charOffset + fitLen === characters.length) {
+            pendingWord = {
+              content: characters.slice(charOffset).join(''),
+              type: firstUnit.nextWord.type,
+            };
+            break;
+          }
+          lines.push([
+            {
+              content: characters.slice(charOffset, charOffset + fitLen).join(''),
+              type: firstUnit.nextWord.type,
+            },
+          ]);
+          charOffset += fitLen;
+        }
+      }
+      continue;
+    }
+
+    // Exponential + binary search over logical units to bound checkFit calls to O(log k) per line.
+    const units: StreamUnit[] = [firstUnit];
+    let low = 1;
+    let target = 2;
+    let reachedEnd = cursor.pending === undefined && cursor.idx >= line.length;
+    let overflowed = false;
+
+    while (!reachedEnd) {
+      while (units.length < target && (cursor.pending !== undefined || cursor.idx < line.length)) {
+        units.push(readNextUnit(cursor, candidate));
+      }
+      if (checkFit(candidate)) {
+        low = units.length;
+        reachedEnd = cursor.pending === undefined && cursor.idx >= line.length;
+        target *= 2;
+      } else {
+        overflowed = true;
+        break;
+      }
+    }
+
+    if (!overflowed) {
+      lines.push(candidate);
+      pendingWord = undefined;
+      index = line.length;
+      break;
+    }
+
+    let left = low + 1;
+    let right = units.length - 1;
+    let best = low;
+    while (left <= right) {
+      const mid = (left + right) >>> 1;
+      if (checkFit(candidate.slice(0, units[mid - 1].tokenEnd))) {
+        best = mid;
+        left = mid + 1;
+      } else {
+        right = mid - 1;
+      }
+    }
+
+    lines.push(candidate.slice(0, units[best - 1].tokenEnd));
+    // Re-queue the failing unit's word (without its dropped joiner space) for the next line.
+    const failingUnit = units[best];
+    pendingWord = failingUnit.nextWord;
+    index = failingUnit.nextIndex;
   }
-  return splitLineToFitWidthRecursion(words, checkFit, lines);
+
+  return lines;
 }

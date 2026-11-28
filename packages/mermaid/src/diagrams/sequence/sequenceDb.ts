@@ -1,4 +1,5 @@
 import { getConfig } from '../../diagram-api/diagramAPI.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 import * as yaml from 'js-yaml';
 import type { DiagramDB } from '../../diagram-api/types.js';
 import { log } from '../../logger.js';
@@ -15,6 +16,8 @@ import {
 } from '../common/commonDb.js';
 import type { Actor, AddMessageParams, Box, Message, Note } from './types.js';
 import type { ParticipantMetaData } from '../../types.js';
+
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 interface SequenceLoc {
   first_line: number;
@@ -300,7 +303,7 @@ export class SequenceDB implements DiagramDB {
         const resolvedLoc: SequenceLoc = loc ?? {
           first_line: 1,
           last_line: 1,
-          first_column: 0,
+          first_column: 1,
           last_column: 1,
         };
         const error = new Error(
@@ -480,7 +483,7 @@ export class SequenceDB implements DiagramDB {
       let sanitizedText = sanitizeText(text.text, getConfig());
       sanitizedText = sanitizedText.replace(/&equals;/g, '=');
       sanitizedText = sanitizedText.replace(/&amp;/g, '&');
-      const links = JSON.parse(sanitizedText);
+      const links: unknown = JSON.parse(sanitizedText);
       // add the deserialized text to the actor's links field.
       this.insertLinks(actor, links);
     } catch (e) {
@@ -500,6 +503,9 @@ export class SequenceDB implements DiagramDB {
       const label = sanitizedText.slice(0, sep - 1).trim();
       const link = sanitizedText.slice(sep + 1).trim();
 
+      if (DANGEROUS_OBJECT_KEYS.has(label)) {
+        return;
+      }
       links[label] = link;
       // add the deserialized text to the actor's links field.
       this.insertLinks(actor, links);
@@ -508,13 +514,16 @@ export class SequenceDB implements DiagramDB {
     }
   }
 
-  private insertLinks(actor: Actor, links: Record<string, string>) {
-    if (actor.links == null) {
-      actor.links = links;
-    } else {
-      for (const key in links) {
-        actor.links[key] = links[key];
+  private insertLinks(actor: Actor, links: unknown) {
+    if (typeof links !== 'object' || links === null || Array.isArray(links)) {
+      return;
+    }
+    for (const [key, value] of Object.entries(links)) {
+      if (DANGEROUS_OBJECT_KEYS.has(key) || typeof value !== 'string') {
+        continue;
       }
+      actor.links ??= {};
+      actor.links[key] = value;
     }
   }
 
@@ -524,7 +533,7 @@ export class SequenceDB implements DiagramDB {
     // JSON.parse the text
     try {
       const sanitizedText = sanitizeText(text.text, getConfig());
-      const properties: Record<string, unknown> = JSON.parse(sanitizedText);
+      const properties: unknown = JSON.parse(sanitizedText);
       // add the deserialized text to the actor's property field.
       this.insertProperties(actor, properties);
     } catch (e) {
@@ -532,13 +541,16 @@ export class SequenceDB implements DiagramDB {
     }
   }
 
-  private insertProperties(actor: Actor, properties: Record<string, unknown>) {
-    if (actor.properties == null) {
-      actor.properties = properties;
-    } else {
-      for (const key in properties) {
-        actor.properties[key] = properties[key];
+  private insertProperties(actor: Actor, properties: unknown) {
+    if (typeof properties !== 'object' || properties === null || Array.isArray(properties)) {
+      return;
+    }
+    for (const [key, value] of Object.entries(properties)) {
+      if (DANGEROUS_OBJECT_KEYS.has(key)) {
+        continue;
       }
+      actor.properties ??= {};
+      actor.properties[key] = value;
     }
   }
 
@@ -554,14 +566,18 @@ export class SequenceDB implements DiagramDB {
     // JSON.parse the text
     try {
       const text = elem.innerHTML;
-      const details = JSON.parse(text);
+      const details: unknown = JSON.parse(text);
+      if (typeof details !== 'object' || details === null || Array.isArray(details)) {
+        return;
+      }
+      const record = details as { properties?: unknown; links?: unknown };
       // add the deserialized text to the actor's property field.
-      if (details.properties) {
-        this.insertProperties(actor, details.properties);
+      if (record.properties) {
+        this.insertProperties(actor, record.properties);
       }
 
-      if (details.links) {
-        this.insertLinks(actor, details.links);
+      if (record.links) {
+        this.insertLinks(actor, record.links);
       }
     } catch (e) {
       log.error('error while parsing actor details text', e);
@@ -569,7 +585,7 @@ export class SequenceDB implements DiagramDB {
   }
 
   public getActorProperty(actor: Actor, key: string) {
-    if (actor?.properties !== undefined) {
+    if (actor?.properties != null && Object.hasOwn(actor.properties, key)) {
       return actor.properties[key];
     }
 
@@ -605,15 +621,9 @@ export class SequenceDB implements DiagramDB {
           if (this.state.records.actors.has(param.actor)) {
             const error = new Error(
               "It is not possible to have actors with the same id, even if one is destroyed before the next is created. Use 'AS' aliases to simulate the behavior"
-            ) as Error & { hash?: SequenceErrorHash };
+            );
             if (param.loc) {
-              error.hash = {
-                text: String(param.actor ?? ''),
-                token: 'ACTOR',
-                line: String(param.loc.first_line),
-                loc: param.loc,
-                expected: ["'UNIQUE_PARTICIPANT'"],
-              };
+              registerDiagnosticLocation(error, param.loc);
             }
             throw error;
           }
@@ -668,15 +678,9 @@ export class SequenceDB implements DiagramDB {
                 'The created participant ' +
                   createdName +
                   ' does not have an associated creating message after its declaration. Please check the sequence diagram.'
-              ) as Error & { hash?: SequenceErrorHash };
+              );
               if (param.loc) {
-                error.hash = {
-                  text: String(param.to ?? ''),
-                  token: 'ACTOR',
-                  line: String(param.loc.first_line),
-                  loc: param.loc,
-                  expected: [`'${createdName}'`],
-                };
+                registerDiagnosticLocation(error, param.loc);
               }
               throw error;
             } else {
@@ -692,15 +696,9 @@ export class SequenceDB implements DiagramDB {
                 'The destroyed participant ' +
                   destroyedName +
                   ' does not have an associated destroying message after its declaration. Please check the sequence diagram.'
-              ) as Error & { hash?: SequenceErrorHash };
+              );
               if (param.loc) {
-                error.hash = {
-                  text: String(param.to ?? ''),
-                  token: 'ACTOR',
-                  line: String(param.loc.first_line),
-                  loc: param.loc,
-                  expected: [`'${destroyedName}'`],
-                };
+                registerDiagnosticLocation(error, param.loc);
               }
               throw error;
             } else {
