@@ -130,6 +130,8 @@ const FULLWIDTH_RULES: readonly FullwidthRule[] = [
   { token: '）', ascii: ')' },
   { token: '【', ascii: '[' },
   { token: '】', ascii: ']' },
+  { token: '｛', ascii: '{' },
+  { token: '｝', ascii: '}' },
   { token: '“', ascii: '"' },
   { token: '”', ascii: '"' },
   { token: '‘', ascii: "'" },
@@ -531,7 +533,8 @@ const extractCaretColumnFromMessage = (
 const extractParserPosition = (
   error: unknown,
   message: string,
-  cleanedText: string | undefined
+  cleanedText: string | undefined,
+  advanceJisonLookaheadLine = false
 ): ExtractedParserPosition => {
   // 1. Jison `hash.loc` or registered semantic location (1-based lines, 0-based columns)
   const hash = extractJisonHash(error);
@@ -553,6 +556,60 @@ const extractParserPosition = (
       loc.last_column >= 0
         ? Math.floor(loc.last_column) + 1
         : undefined;
+
+    // Jison attaches the previously shifted token's location as `hash.loc`, while `hash.line`
+    // (0-based lexer line) and `hash.text` (matched token text) describe the rejected lookahead
+    // token. In `classDiagram`, `<namespace-body>` newlines and skipped `<class-body>` `\n`
+    // leave `hash.loc.first_line` on the prior line, so advance to the offending token line.
+    if (
+      advanceJisonLookaheadLine &&
+      hash?.loc &&
+      typeof hash.line === 'number' &&
+      Number.isFinite(hash.line) &&
+      hash.line >= 0
+    ) {
+      const tokenLine = Math.floor(hash.line) + 1;
+      const trimmedToken = typeof hash.text === 'string' ? hash.text.trim() : '';
+      if (
+        tokenLine > locLine &&
+        trimmedToken.length > 0 &&
+        !trimmedToken.includes('\n') &&
+        !trimmedToken.includes('\r')
+      ) {
+        if (cleanedText !== undefined) {
+          const cleanedLines = normalizeNewlines(cleanedText).split('\n');
+          if (tokenLine <= cleanedLines.length) {
+            const tokenLineText = cleanedLines[tokenLine - 1] ?? '';
+            const tokenColIdx = tokenLineText.indexOf(trimmedToken);
+            if (tokenColIdx !== -1) {
+              return {
+                cleanedLine: tokenLine,
+                column: tokenColIdx + 1,
+                endLine: tokenLine,
+                endColumn: tokenColIdx + trimmedToken.length + 1,
+                hasExplicitPosition: true,
+              };
+            }
+            if (endLine === tokenLine && loc?.last_column === 0) {
+              return {
+                cleanedLine: tokenLine,
+                column: 1,
+                endLine: tokenLine,
+                hasExplicitPosition: true,
+              };
+            }
+          }
+        } else if (endLine === tokenLine && loc?.last_column === 0) {
+          return {
+            cleanedLine: tokenLine,
+            column: 1,
+            endLine: tokenLine,
+            hasExplicitPosition: true,
+          };
+        }
+      }
+    }
+
     return {
       cleanedLine: locLine,
       column: rawFirstCol,
@@ -842,12 +899,34 @@ const hasFreeTextDeclarations = (diagramType: string | undefined, headerLine: st
 const isSequenceCommentRawLine = (line: string): boolean =>
   isCommentRawLine(line) || line.trimStart().startsWith('#');
 
+const isClassKeywordDelimiter = (ch: string | undefined): boolean =>
+  ch === undefined || ch === ' ' || ch === '\t' || ch === '`' || ch === '{';
+
+const isIdentifierCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f ||
+  code === 0x2d ||
+  code >= 0x80;
+
+interface FullwidthScanOptions {
+  isFlowchart: boolean;
+  isSequence: boolean;
+  isClass: boolean;
+  stopAtAsciiColon: boolean;
+  skipFreeTextDecl: boolean;
+  classLineContexts?: readonly ClassDiagramLineContext[];
+}
+
 /**
  * Scans a single raw line for full-width punctuation outside ASCII quoted strings.
  * Skips free-text declarations (`participant`, `actor`, `create`, block headers, `title`,
- * `section`), stops at the first ASCII `:` in colon-delimited diagrams, and skips full-width
- * punctuation inside balanced ASCII `[...]`, `(...)`, `{...}`, and `|...|` labels in flowcharts
- * so valid CJK node/edge text (including CJK quotes) never masks a real syntax error.
+ * `section`), stops at the first ASCII `:` in colon-delimited and class diagrams (while
+ * skipping `:::`/`::` and `style`/`classDef` lines), skips class/accDescr bodies, backtick
+ * names, generic `~...~` spans, and `click ... call` arguments in class diagrams, and skips
+ * full-width punctuation inside balanced ASCII `[...]`, `(...)`, `{...}`, and `|...|` labels
+ * in flowcharts so valid CJK text never masks a real syntax error.
  *
  * Emits a clean English-default multi-line hint listing one issue per line (capped at
  * `MAX_FULLWIDTH_ISSUES_PER_LINE`) together with a ready-to-copy corrected `suggestion` line.
@@ -855,29 +934,47 @@ const isSequenceCommentRawLine = (line: string): boolean =>
 const scanLineForFullwidth = (
   line: string,
   lineNumber: number,
-  isFlowchart: boolean,
-  isSequence: boolean,
-  stopAtAsciiColon: boolean,
-  skipFreeTextDecl: boolean
+  options: FullwidthScanOptions
 ): DiagnosticMistakeMatch | undefined => {
-  if (isSequence ? isSequenceCommentRawLine(line) : isCommentRawLine(line)) {
+  if (options.isSequence ? isSequenceCommentRawLine(line) : isCommentRawLine(line)) {
     return undefined;
   }
-  if (isSequence && SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)) {
+  if (options.isSequence && SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)) {
     return undefined;
   }
-  if (!isSequence && skipFreeTextDecl && NON_SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)) {
+  if (
+    !options.isSequence &&
+    options.skipFreeTextDecl &&
+    NON_SEQUENCE_FREE_TEXT_DECLARATION_RE.test(line)
+  ) {
     return undefined;
+  }
+  if (options.isClass) {
+    const context = options.classLineContexts?.[lineNumber - 1];
+    if (context?.inClassBody || context?.inAccDescr) {
+      return undefined;
+    }
   }
 
-  const lastBracketClose = isFlowchart ? line.lastIndexOf(']') : -1;
-  const lastParenClose = isFlowchart ? line.lastIndexOf(')') : -1;
-  const lastBraceClose = isFlowchart ? line.lastIndexOf('}') : -1;
-  const lastPipe = isFlowchart ? line.lastIndexOf('|') : -1;
+  const isClassStyleLine = options.isClass && /^\s*(?:style|classDef)(?=\s|$)/.test(line);
+  const isClassClickLine = options.isClass && /^\s*click(?=\s|$)/.test(line);
+  const stopAtSingleColon = options.stopAtAsciiColon || (options.isClass && !isClassStyleLine);
 
-  const allowSingleQuotes = !isFlowchart && !isSequence;
+  const lastBracketClose = options.isFlowchart ? line.lastIndexOf(']') : -1;
+  const lastParenClose = options.isFlowchart ? line.lastIndexOf(')') : -1;
+  const lastBraceClose = options.isFlowchart ? line.lastIndexOf('}') : -1;
+  const lastPipe = options.isFlowchart ? line.lastIndexOf('|') : -1;
+  const lastBacktick = options.isClass ? line.lastIndexOf('`') : -1;
+  const lastTilde = options.isClass ? line.lastIndexOf('~') : -1;
+  const lastClickParenClose = isClassClickLine ? line.lastIndexOf(')') : -1;
+
+  const allowSingleQuotes = !options.isFlowchart && !options.isSequence && !options.isClass;
   let inDoubleQuote = false;
   let inSingleQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  let pendingClassOrAccDescr = false;
+  let seenClickCall = false;
   let bracketDepth = 0;
   let parenDepth = 0;
   let braceDepth = 0;
@@ -891,8 +988,20 @@ const scanLineForFullwidth = (
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
-    if (ch === '\\' && (inDoubleQuote || inSingleQuote)) {
+    if (!options.isClass && ch === '\\' && (inDoubleQuote || inSingleQuote)) {
       i++;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
       continue;
     }
     if (ch === '"' && !inSingleQuote) {
@@ -906,16 +1015,85 @@ const scanLineForFullwidth = (
     if (inDoubleQuote || inSingleQuote) {
       continue;
     }
+    if (options.isClass) {
+      if (ch === '`' && lastBacktick > i) {
+        inBacktick = true;
+        continue;
+      }
+      if (ch === '~' && lastTilde > i) {
+        inTilde = true;
+        continue;
+      }
+      if (isClassClickLine) {
+        if (
+          !seenClickCall &&
+          ch === 'c' &&
+          (i === 0 || !isIdentifierCharCode(line.charCodeAt(i - 1))) &&
+          line.startsWith('call', i) &&
+          (line[i + 4] === ' ' || line[i + 4] === '\t')
+        ) {
+          seenClickCall = true;
+          i += 3;
+          continue;
+        }
+        if (seenClickCall && ch === '(') {
+          seenClickCall = false;
+          if (lastClickParenClose > i) {
+            const closeParen = line.indexOf(')', i + 1);
+            if (closeParen !== -1) {
+              i = closeParen;
+              continue;
+            }
+          }
+        }
+      }
+      if (ch === '{') {
+        if (pendingClassOrAccDescr) {
+          break;
+        }
+        pendingClassOrAccDescr = false;
+        continue;
+      }
+      if (ch === '}') {
+        pendingClassOrAccDescr = false;
+        continue;
+      }
+      if (i === 0 || !isIdentifierCharCode(line.charCodeAt(i - 1))) {
+        if (ch === 'c' && line.startsWith('class', i) && isClassKeywordDelimiter(line[i + 5])) {
+          pendingClassOrAccDescr = true;
+          i += 4;
+          continue;
+        }
+        if (
+          (ch === 'a' || ch === 'A') &&
+          line.slice(i, i + 8).toLowerCase() === 'accdescr' &&
+          (i + 8 >= line.length || !isIdentifierCharCode(line.charCodeAt(i + 8)))
+        ) {
+          pendingClassOrAccDescr = true;
+          i += 7;
+          continue;
+        }
+        if (ch === 'n' && line.startsWith('namespace', i) && isClassKeywordDelimiter(line[i + 9])) {
+          pendingClassOrAccDescr = false;
+          i += 8;
+          continue;
+        }
+      }
+    }
     if (ch === '%' && line[i + 1] === '%') {
       break;
     }
-    if (isSequence && ch === '#') {
+    if (options.isSequence && ch === '#') {
       break;
     }
-    if (stopAtAsciiColon && ch === ':') {
+    if (stopAtSingleColon && ch === ':') {
+      if (options.isClass && line[i + 1] === ':') {
+        i += line[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
       break;
     }
-    if (isFlowchart) {
+    if (options.isFlowchart) {
       if (ch === '[' && lastBracketClose > i) {
         bracketDepth++;
         continue;
@@ -968,8 +1146,15 @@ const scanLineForFullwidth = (
           copiedFrom = i + rule.token.length;
         }
         i += rule.token.length - 1;
-        if (stopAtAsciiColon && rule.ascii === ':') {
-          stopScanningAfterColon = true;
+        if (stopAtSingleColon && rule.ascii === ':') {
+          const isClassColonRun =
+            options.isClass &&
+            (line[i + 1] === ':' ||
+              line[i + 1] === '：' ||
+              (i > 0 && (line[i - 1] === ':' || line[i - 1] === '：')));
+          if (!isClassColonRun) {
+            stopScanningAfterColon = true;
+          }
         }
         break;
       }
@@ -1005,10 +1190,7 @@ const detectFullwidthInNeighborhood = (
   rawLines: readonly string[],
   mappedLine: number,
   bodyStartIdx: number,
-  isFlowchart: boolean,
-  isSequence: boolean,
-  stopAtAsciiColon: boolean,
-  skipFreeTextDecl: boolean
+  options: FullwidthScanOptions
 ): DiagnosticMistakeMatch | undefined => {
   const primaryIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
   const candidateIndices = [primaryIdx];
@@ -1016,14 +1198,7 @@ const detectFullwidthInNeighborhood = (
     candidateIndices.push(primaryIdx - 1);
   }
   for (const idx of candidateIndices) {
-    const hit = scanLineForFullwidth(
-      rawLines[idx] ?? '',
-      idx + 1,
-      isFlowchart,
-      isSequence,
-      stopAtAsciiColon,
-      skipFreeTextDecl
-    );
+    const hit = scanLineForFullwidth(rawLines[idx] ?? '', idx + 1, options);
     if (hit) {
       return hit;
     }
@@ -1035,24 +1210,14 @@ const detectFullwidthInBody = (
   rawLines: readonly string[],
   mappedLine: number,
   bodyStartIdx: number,
-  isFlowchart: boolean,
-  isSequence: boolean,
-  stopAtAsciiColon: boolean,
-  skipFreeTextDecl: boolean
+  options: FullwidthScanOptions
 ): DiagnosticMistakeMatch | undefined => {
   const primaryIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
   for (let idx = bodyStartIdx; idx < rawLines.length; idx++) {
     if (idx === primaryIdx || idx === primaryIdx - 1) {
       continue;
     }
-    const hit = scanLineForFullwidth(
-      rawLines[idx],
-      idx + 1,
-      isFlowchart,
-      isSequence,
-      stopAtAsciiColon,
-      skipFreeTextDecl
-    );
+    const hit = scanLineForFullwidth(rawLines[idx], idx + 1, options);
     if (hit) {
       return hit;
     }
@@ -1780,17 +1945,6 @@ interface ClassBlockStackFrame {
   extraBraceDepth: number;
 }
 
-const isClassKeywordDelimiter = (ch: string | undefined): boolean =>
-  ch === undefined || ch === ' ' || ch === '\t' || ch === '`' || ch === '{';
-
-const isIdentifierCharCode = (code: number): boolean =>
-  (code >= 0x30 && code <= 0x39) ||
-  (code >= 0x41 && code <= 0x5a) ||
-  (code >= 0x61 && code <= 0x7a) ||
-  code === 0x5f ||
-  code === 0x2d ||
-  code >= 0x80;
-
 const matchAccDirectiveAt = (
   line: string,
   pos: number
@@ -2150,6 +2304,1276 @@ export function scanClassDiagramStructure(
   };
 }
 
+const CLASS_HEADER_DIRECTION_RE =
+  /^(\s*)(classdiagram(?:-v2)?)(?:(\s+)(?:direction\s+)?)?(td|tb|bt|rl|lr)(?=[\s;]|%%|$)/i;
+const CLASS_FORGOTTEN_BRACE_NEXT_BLOCK_RE = /^\s*(?:class|namespace)(?=[\s`{]|$)/;
+const CLASS_NON_RELATION_LINE_RE =
+  /^\s*(?:class|namespace|note|style|classDef|click|callback|link|cssClass|direction|accTitle|accDescr)(?=[\s:`{]|$)/;
+const CLASS_GENERIC_EXEMPT_LINE_RE =
+  /^\s*(?:style|classDef|direction|accTitle|accDescr|click|callback|link|cssClass)(?=[\s:]|$)/;
+const CLASS_NOTE_POS_RE =
+  /^(\s*)(note)\s+((?:right|left)\s+of|over)\s+(`[^`]+`(?:~[^~]*~)?|[^\s",:~]+(?:~[^~]*~)?)(.*)$/i;
+const CLASS_NOTE_FOR_RE =
+  /^(\s*)(note)(\s+)(for)\s+(`[^`]+`(?:~[^~]*~)?|[^\s":~]+(?:~[^~]*~)?)(.*)$/i;
+const CLASS_NOTE_STANDALONE_RE = /^(\s*)(note)(\s*:\s*|\s+)(.*)$/i;
+const CLASS_RELATION_START_RE =
+  /^(?:<\|--|--\|>|<\|\.\.|\.\.\|>|<-->|<\.\.>|-->|<--|\.\.>|<\.\.|\*--|--\*|o--|--o|\(\)--|--\(\)|--|\.\.)/;
+const QUOTED_NOTE_TEXT_RE = /^\s*"[^"]*"\s*$/;
+const EXACT_QUOTED_NOTE_TEXT_RE = /^"[^"]*"$/;
+
+const truncateDisplay = (text: string, maxLen: number): string =>
+  text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
+
+const stripClassTrailingComment = (line: string): string => {
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  const lastBacktick = line.lastIndexOf('`');
+  const lastTilde = line.lastIndexOf('~');
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '~' && lastTilde > i) {
+      inTilde = true;
+      continue;
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      if (line[i + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', i + 3);
+        if (directiveEnd !== -1) {
+          i = directiveEnd + 2;
+          continue;
+        }
+      }
+      return line.slice(0, i);
+    }
+  }
+  return line;
+};
+
+const findClassKeywordColumn = (line: string): number => {
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      if (line[i + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', i + 3);
+        if (directiveEnd === -1) {
+          break;
+        }
+        i = directiveEnd + 2;
+        continue;
+      }
+      break;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      continue;
+    }
+    if (
+      ch === 'c' &&
+      (i === 0 || !isIdentifierCharCode(line.charCodeAt(i - 1))) &&
+      line.startsWith('class', i) &&
+      isClassKeywordDelimiter(line[i + 5])
+    ) {
+      return i + 1;
+    }
+  }
+  return 1;
+};
+
+const findClassHeaderDirection = (
+  headerLine: string,
+  headerLineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  let offset = 0;
+  while (offset < headerLine.length) {
+    let scan = offset;
+    while (scan < headerLine.length && (headerLine[scan] === ' ' || headerLine[scan] === '\t')) {
+      scan++;
+    }
+    if (!headerLine.startsWith('%%{', scan)) {
+      break;
+    }
+    const end = headerLine.indexOf('}%%', scan + 3);
+    if (end === -1) {
+      break;
+    }
+    offset = end + 3;
+  }
+
+  const candidate = offset > 0 ? headerLine.slice(offset) : headerLine;
+  const match = CLASS_HEADER_DIRECTION_RE.exec(candidate);
+  if (!match) {
+    return undefined;
+  }
+
+  const headerKeyword = match[2];
+  const rawDirection = match[4].toUpperCase();
+  const canonicalDirection = rawDirection === 'TD' ? 'TB' : rawDirection;
+  const column = offset + match[1].length + headerKeyword.length + (match[3]?.length ?? 0) + 1;
+  const hint =
+    rawDirection === 'TD'
+      ? `Class diagrams do not accept a direction on the header line (and use 'TB' instead of 'TD'). Put 'direction TB' on the next line after '${headerKeyword}'.`
+      : `Class diagrams do not accept a direction on the header line. Put 'direction ${canonicalDirection}' on the next line after '${headerKeyword}'.`;
+
+  return {
+    code: 'CLASS_HEADER_DIRECTION',
+    line: headerLineNumber,
+    column,
+    hint,
+    suggestion: `direction ${canonicalDirection}`,
+  };
+};
+
+const buildClassNestedBraceFromStructure = (
+  nested: NonNullable<ClassDiagramStructure['nestedBraceInClass']>,
+  structure: ClassDiagramStructure,
+  rawLines: readonly string[]
+): DiagnosticMistakeMatch => {
+  const namePart = nested.className ? ` ${truncateDisplay(nested.className, 40)}` : '';
+
+  if (
+    nested.line !== nested.classLine &&
+    CLASS_FORGOTTEN_BRACE_NEXT_BLOCK_RE.test(nested.rawLine)
+  ) {
+    const matchingBlock = structure.unclosedBlocks.find(
+      (entry) =>
+        entry.kind === 'class' && entry.line === nested.classLine && entry.name === nested.className
+    );
+    const classCol =
+      matchingBlock?.col ?? findClassKeywordColumn(rawLines[nested.classLine - 1] ?? '');
+    return {
+      code: 'CLASS_UNCLOSED_BRACE',
+      line: nested.classLine,
+      column: classCol,
+      hint: `Unclosed 'class${namePart}' block opened on line ${nested.classLine} (missing '}' before line ${nested.line}). Add a matching '}' line to close it.`,
+      suggestion: '}',
+    };
+  }
+
+  let suggestion: string | undefined;
+  if (nested.line !== nested.classLine && nested.rawLine.length <= MAX_SUGGESTION_LENGTH) {
+    const stripped = nested.rawLine.slice(0, nested.col - 1).trim();
+    if (stripped.length > 0) {
+      suggestion = stripped;
+    }
+  }
+  return {
+    code: 'CLASS_NESTED_BRACE_IN_CLASS',
+    line: nested.line,
+    column: nested.col,
+    hint: `Nested '{' is not allowed inside 'class${namePart}' (opened on line ${nested.classLine}). Class members can only declare signatures, not method bodies '{ ... }'.`,
+    suggestion,
+  };
+};
+
+const buildClassNestedBraceDiagnostic = (
+  structure: ClassDiagramStructure,
+  rawLines: readonly string[],
+  mappedLine: number,
+  baseColumn: number
+): DiagnosticMistakeMatch | undefined => {
+  const line = rawLines[mappedLine - 1] ?? '';
+  const nested = structure.nestedBraceInClass;
+  if (nested && (nested.line <= mappedLine || !line.includes('{'))) {
+    return buildClassNestedBraceFromStructure(nested, structure, rawLines);
+  }
+  const fromCol = line.indexOf('{', Math.max(0, baseColumn - 1));
+  const braceIdx = fromCol !== -1 ? fromCol : line.indexOf('{');
+  if (braceIdx !== -1) {
+    return {
+      code: 'CLASS_NESTED_BRACE_IN_CLASS',
+      line: mappedLine,
+      column: braceIdx + 1,
+      hint: "Nested '{' is not allowed inside a 'class' body. Class members can only declare signatures, not method bodies '{ ... }'.",
+    };
+  }
+  return nested ? buildClassNestedBraceFromStructure(nested, structure, rawLines) : undefined;
+};
+
+const buildClassUnclosedBraceDiagnostic = (
+  structure: ClassDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const unclosed = structure.unclosedBlocks.at(-1);
+  if (!unclosed) {
+    return undefined;
+  }
+  const namePart = unclosed.name ? ` ${truncateDisplay(unclosed.name, 40)}` : '';
+  const label = `${unclosed.kind}${namePart}`;
+  return {
+    code: 'CLASS_UNCLOSED_BRACE',
+    line: unclosed.line,
+    column: unclosed.col,
+    hint: `Unclosed '${label}' block opened on line ${unclosed.line}. Add a matching '}' line to close it.`,
+    suggestion: '}',
+  };
+};
+
+const isArrowBoundary = (ch: string | undefined): boolean =>
+  ch === undefined || ch === ' ' || ch === '\t' || ch === '"';
+
+const matchSingleDashArrowAt = (
+  line: string,
+  i: number
+): { found: string; replacement: string } | undefined => {
+  const ch = line[i];
+  const prev = i > 0 ? line[i - 1] : undefined;
+
+  if (ch === '<') {
+    if (line.startsWith('<|-|>', i)) {
+      return { found: '<|-|>', replacement: '<|--|>' };
+    }
+    if (line.startsWith('<|.|>', i)) {
+      return { found: '<|.|>', replacement: '<|..|>' };
+    }
+    if (line.startsWith('<|-', i) && line[i + 3] !== '-') {
+      return { found: '<|-', replacement: '<|--' };
+    }
+    if (line.startsWith('<|.', i) && line[i + 3] !== '.') {
+      return { found: '<|.', replacement: '<|..' };
+    }
+    if (line.startsWith('<->', i)) {
+      return { found: '<->', replacement: '<-->' };
+    }
+    if (line.startsWith('<.>', i)) {
+      return { found: '<.>', replacement: '<..>' };
+    }
+    if (line.startsWith('<-', i) && line[i + 2] !== '-') {
+      return { found: '<-', replacement: '<--' };
+    }
+    if (line.startsWith('<.', i) && line[i + 2] !== '.') {
+      return { found: '<.', replacement: '<..' };
+    }
+    return undefined;
+  }
+
+  if (ch === '-' && prev !== '-') {
+    if (line.startsWith('-|>', i)) {
+      return { found: '-|>', replacement: '--|>' };
+    }
+    if (line.startsWith('-()', i)) {
+      return { found: '-()', replacement: '--()' };
+    }
+    if (line.startsWith('->', i)) {
+      return { found: '->', replacement: '-->' };
+    }
+    if (line.startsWith('-*', i)) {
+      return { found: '-*', replacement: '--*' };
+    }
+    if (line.startsWith('-o', i) && isArrowBoundary(prev) && isArrowBoundary(line[i + 2])) {
+      return { found: '-o', replacement: '--o' };
+    }
+    return undefined;
+  }
+
+  if (ch === '.' && prev !== '.') {
+    if (line.startsWith('.|>', i)) {
+      return { found: '.|>', replacement: '..|>' };
+    }
+    if (line.startsWith('.()', i)) {
+      return { found: '.()', replacement: '..()' };
+    }
+    if (line.startsWith('.>', i)) {
+      return { found: '.>', replacement: '..>' };
+    }
+    if (line.startsWith('.*', i)) {
+      return { found: '.*', replacement: '..*' };
+    }
+    if (line.startsWith('.o', i) && isArrowBoundary(prev) && isArrowBoundary(line[i + 2])) {
+      return { found: '.o', replacement: '..o' };
+    }
+    return undefined;
+  }
+
+  if (ch === '*') {
+    if (line.startsWith('*-', i) && line[i + 2] !== '-') {
+      return { found: '*-', replacement: '*--' };
+    }
+    if (line.startsWith('*.', i) && line[i + 2] !== '.') {
+      return { found: '*.', replacement: '*..' };
+    }
+    return undefined;
+  }
+
+  if (ch === '(') {
+    if (line.startsWith('()-', i) && line[i + 3] !== '-') {
+      return { found: '()-', replacement: '()--' };
+    }
+    if (line.startsWith('().', i) && line[i + 3] !== '.') {
+      return { found: '().', replacement: '()..' };
+    }
+    return undefined;
+  }
+
+  if (ch === 'o' && isArrowBoundary(prev)) {
+    if (line.startsWith('o-o', i) && isArrowBoundary(line[i + 3])) {
+      return { found: 'o-o', replacement: 'o--o' };
+    }
+    if (line.startsWith('o.o', i) && isArrowBoundary(line[i + 3])) {
+      return { found: 'o.o', replacement: 'o..o' };
+    }
+    if (line.startsWith('o-', i) && line[i + 2] !== '-' && isArrowBoundary(line[i + 2])) {
+      return { found: 'o-', replacement: 'o--' };
+    }
+    if (line.startsWith('o.', i) && line[i + 2] !== '.' && isArrowBoundary(line[i + 2])) {
+      return { found: 'o.', replacement: 'o..' };
+    }
+  }
+
+  return undefined;
+};
+
+const findClassSingleDashArrowMatch = (
+  line: string
+): { index: number; found: string; replacement: string } | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  let inAnnotation = false;
+  const lastBacktick = line.lastIndexOf('`');
+  const lastTilde = line.lastIndexOf('~');
+  const lastAnnotationEnd = line.lastIndexOf('>>');
+
+  let firstMatch: { index: number; found: string; replacement: string } | undefined;
+  let stopIdx = line.length;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
+      continue;
+    }
+    if (inAnnotation) {
+      if (ch === '>' && line[i + 1] === '>') {
+        inAnnotation = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '~' && lastTilde > i) {
+      inTilde = true;
+      continue;
+    }
+    if (ch === '<' && line[i + 1] === '<' && lastAnnotationEnd > i + 1) {
+      inAnnotation = true;
+      i++;
+      continue;
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      if (line[i + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', i + 3);
+        if (directiveEnd !== -1) {
+          i = directiveEnd + 2;
+          continue;
+        }
+      }
+      stopIdx = i;
+      break;
+    }
+    if (ch === '{') {
+      stopIdx = i;
+      break;
+    }
+    if (ch === ':') {
+      if (line[i + 1] === ':') {
+        i += line[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      stopIdx = i;
+      break;
+    }
+
+    if (!firstMatch) {
+      const matched = matchSingleDashArrowAt(line, i);
+      if (matched) {
+        firstMatch = { index: i, found: matched.found, replacement: matched.replacement };
+        i += matched.found.length - 1;
+      }
+    }
+  }
+
+  if (!firstMatch) {
+    return undefined;
+  }
+  const beforeArrow = line.slice(0, firstMatch.index).trim();
+  const afterArrow = line.slice(firstMatch.index + firstMatch.found.length, stopIdx).trim();
+  if (beforeArrow.length === 0 || afterArrow.length === 0) {
+    return undefined;
+  }
+  return firstMatch;
+};
+
+const findClassSingleDashArrow = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const match = findClassSingleDashArrowMatch(line);
+  if (!match) {
+    return undefined;
+  }
+  const suggestion =
+    line.length <= MAX_SUGGESTION_LENGTH
+      ? `${line.slice(0, match.index)}${match.replacement}${line.slice(match.index + match.found.length)}`
+      : undefined;
+  return {
+    code: 'CLASS_SINGLE_DASH_ARROW',
+    line: lineNumber,
+    column: match.index + 1,
+    hint: `Class diagram relationships require two dashes or dots ('--', '..'). Did you mean '${match.replacement}' instead of '${match.found}'?`,
+    suggestion,
+  };
+};
+
+const findClassNamespaceRelation = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  let inAnnotation = false;
+  const lastDoubleQuote = line.lastIndexOf('"');
+  const lastBacktick = line.lastIndexOf('`');
+  const lastTilde = line.lastIndexOf('~');
+  const lastAnnotationEnd = line.lastIndexOf('>>');
+
+  let arrowRange: { start: number; end: number } | undefined;
+  let stopIdx = line.length;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
+      continue;
+    }
+    if (inAnnotation) {
+      if (ch === '>' && line[i + 1] === '>') {
+        inAnnotation = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '"' && lastDoubleQuote > i) {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '~' && lastTilde > i) {
+      inTilde = true;
+      continue;
+    }
+    if (ch === '<' && line[i + 1] === '<' && lastAnnotationEnd > i + 1) {
+      inAnnotation = true;
+      i++;
+      continue;
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      if (line[i + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', i + 3);
+        if (directiveEnd !== -1) {
+          i = directiveEnd + 2;
+          continue;
+        }
+      }
+      stopIdx = i;
+      break;
+    }
+    if (ch === '{') {
+      stopIdx = i;
+      break;
+    }
+    if (ch === ':') {
+      if (line[i + 1] === ':') {
+        i += line[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      stopIdx = i;
+      break;
+    }
+
+    if (!arrowRange) {
+      if ((ch === '-' && line[i + 1] === '-') || (ch === '.' && line[i + 1] === '.')) {
+        let arrowStart = i;
+        let arrowEnd = i + 2;
+        while (arrowEnd < line.length && line[arrowEnd] === ch) {
+          arrowEnd++;
+        }
+        if (arrowStart >= 2 && line[arrowStart - 2] === '<' && line[arrowStart - 1] === '|') {
+          arrowStart -= 2;
+        } else if (
+          arrowStart >= 2 &&
+          line[arrowStart - 2] === '(' &&
+          line[arrowStart - 1] === ')'
+        ) {
+          arrowStart -= 2;
+        } else if (
+          arrowStart >= 1 &&
+          (line[arrowStart - 1] === '<' || line[arrowStart - 1] === '*')
+        ) {
+          arrowStart -= 1;
+        } else if (
+          arrowStart >= 1 &&
+          line[arrowStart - 1] === 'o' &&
+          isArrowBoundary(arrowStart >= 2 ? line[arrowStart - 2] : undefined)
+        ) {
+          arrowStart -= 1;
+        }
+
+        if (line.startsWith('|>', arrowEnd)) {
+          arrowEnd += 2;
+        } else if (line.startsWith('()', arrowEnd)) {
+          arrowEnd += 2;
+        } else if (line[arrowEnd] === '>' || line[arrowEnd] === '*') {
+          arrowEnd += 1;
+        } else if (line[arrowEnd] === 'o' && isArrowBoundary(line[arrowEnd + 1])) {
+          arrowEnd += 1;
+        }
+
+        arrowRange = { start: arrowStart, end: arrowEnd };
+        i = arrowEnd - 1;
+      } else {
+        const singleMatch = matchSingleDashArrowAt(line, i);
+        if (singleMatch) {
+          arrowRange = { start: i, end: i + singleMatch.found.length };
+          i += singleMatch.found.length - 1;
+        }
+      }
+    }
+  }
+
+  if (!arrowRange) {
+    return undefined;
+  }
+  const beforeArrow = line.slice(0, arrowRange.start).trim();
+  const afterArrow = line.slice(arrowRange.end, stopIdx).trim();
+  if (beforeArrow.length === 0 || afterArrow.length === 0) {
+    return undefined;
+  }
+
+  const displayRelation = truncateDisplay(stripClassTrailingComment(line).trim(), 50);
+  return {
+    code: 'CLASS_NAMESPACE_RELATION',
+    line: lineNumber,
+    column: arrowRange.start + 1,
+    hint: `Relationships cannot be declared inside a 'namespace' block. Move '${displayRelation}' outside the closing '}' of the namespace.`,
+  };
+};
+
+const isGenericTypeStartCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f ||
+  code === 0x3f ||
+  code >= 0x80;
+
+const isGenericInnerCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f ||
+  code === 0x2e ||
+  code === 0x2c ||
+  code === 0x3f ||
+  code === 0x20 ||
+  code === 0x09 ||
+  code === 0x3c ||
+  code === 0x3e ||
+  code === 0x5b ||
+  code === 0x5d ||
+  code === 0x26 ||
+  code === 0x7c ||
+  code === 0x7e ||
+  code === 0x2d ||
+  code >= 0x80;
+
+const isValidGenericInner = (text: string): boolean => {
+  for (let i = 0; i < text.length; i++) {
+    if (!isGenericInnerCharCode(text.charCodeAt(i))) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isValidPostGenericBoundary = (line: string, afterIdx: number): boolean => {
+  if (afterIdx >= line.length) {
+    return true;
+  }
+  const ch = line[afterIdx];
+  if (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '{' ||
+    ch === '}' ||
+    ch === '[' ||
+    ch === ':' ||
+    ch === '%' ||
+    ch === ';' ||
+    ch === '-' ||
+    ch === '.' ||
+    ch === '<' ||
+    ch === '*' ||
+    ch === '('
+  ) {
+    return true;
+  }
+  if (ch === 'o' || ch === 'O') {
+    const next = line[afterIdx + 1];
+    return next === '-' || next === '.';
+  }
+  return false;
+};
+
+const normalizeInnerGenericTildes = (inner: string): string | undefined => {
+  if (!inner.includes('~')) {
+    return inner;
+  }
+  let out = '';
+  let inInnerTilde = false;
+  let innerLen = 0;
+  for (const ch of inner) {
+    if (ch === '~') {
+      if (!inInnerTilde) {
+        inInnerTilde = true;
+        innerLen = 0;
+        out += '<';
+      } else {
+        if (innerLen === 0) {
+          return undefined;
+        }
+        inInnerTilde = false;
+        out += '>';
+      }
+    } else {
+      if (inInnerTilde) {
+        innerLen++;
+      }
+      out += ch;
+    }
+  }
+  return inInnerTilde ? undefined : out;
+};
+
+const findClassGenericAngleBrackets = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (!line.includes('<') || !line.includes('>')) {
+    return undefined;
+  }
+  if (CLASS_GENERIC_EXEMPT_LINE_RE.test(line)) {
+    return undefined;
+  }
+
+  const angleStack: number[] = [];
+  const spans: { openIdx: number; closeIdx: number }[] = [];
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  let inAnnotation = false;
+  const lastBacktick = line.lastIndexOf('`');
+  const lastTilde = line.lastIndexOf('~');
+  const lastAnnotationEnd = line.lastIndexOf('>>');
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
+      continue;
+    }
+    if (inAnnotation) {
+      if (ch === '>' && line[i + 1] === '>') {
+        inAnnotation = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '~' && lastTilde > i) {
+      inTilde = true;
+      continue;
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      if (line[i + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', i + 3);
+        if (directiveEnd !== -1) {
+          i = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (ch === '{') {
+      break;
+    }
+    if (ch === ':') {
+      if (line[i + 1] === ':') {
+        i += line[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+
+    if (ch === '<' && line[i + 1] === '<' && angleStack.length === 0 && lastAnnotationEnd > i + 1) {
+      inAnnotation = true;
+      i++;
+      continue;
+    }
+
+    if (ch === '<') {
+      const prevOk =
+        i > 0 &&
+        (line[i - 1] === '`' || isIdentifierCharCode(line.charCodeAt(i - 1))) &&
+        !(line[i - 1] === '-' && i >= 2 && line[i - 2] === '-');
+      if (prevOk) {
+        let nextIdx = i + 1;
+        while (nextIdx < line.length && (line[nextIdx] === ' ' || line[nextIdx] === '\t')) {
+          nextIdx++;
+        }
+        if (nextIdx < line.length && isGenericTypeStartCode(line.charCodeAt(nextIdx))) {
+          angleStack.push(i);
+        }
+      }
+      continue;
+    }
+
+    if (ch === '>' && angleStack.length > 0) {
+      const openIdx = angleStack.pop();
+      if (openIdx !== undefined && angleStack.length === 0) {
+        const inner = line.slice(openIdx + 1, i);
+        const trimmedInner = inner.trim();
+        if (
+          trimmedInner.length > 0 &&
+          !trimmedInner.includes('--') &&
+          !trimmedInner.includes('..') &&
+          !trimmedInner.endsWith('-') &&
+          !trimmedInner.endsWith('.') &&
+          !trimmedInner.endsWith('|') &&
+          isValidGenericInner(trimmedInner) &&
+          isValidPostGenericBoundary(line, i + 1)
+        ) {
+          spans.push({ openIdx, closeIdx: i });
+        }
+      }
+    }
+  }
+
+  if (spans.length === 0) {
+    return undefined;
+  }
+
+  const firstSpan = spans[0];
+  let idStart = firstSpan.openIdx;
+  if (idStart > 0 && line[idStart - 1] === '`') {
+    const openTick = line.lastIndexOf('`', idStart - 2);
+    if (openTick !== -1) {
+      idStart = openTick;
+    }
+  } else {
+    while (
+      idStart > 0 &&
+      (line[idStart - 1] === '.' || isIdentifierCharCode(line.charCodeAt(idStart - 1)))
+    ) {
+      idStart--;
+    }
+  }
+  const baseId = line.slice(idStart, firstSpan.openIdx);
+  const rawFirstInner = line.slice(firstSpan.openIdx + 1, firstSpan.closeIdx);
+  const normalizedFirstInner = normalizeInnerGenericTildes(rawFirstInner);
+  const fixedToken =
+    normalizedFirstInner !== undefined ? `${baseId}~${normalizedFirstInner}~` : undefined;
+  const displayFixedToken = fixedToken ? truncateDisplay(fixedToken, 40) : undefined;
+
+  let suggestion: string | undefined;
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    let out = '';
+    let cursor = 0;
+    let allNormalized = true;
+    for (const span of spans) {
+      const normalizedInner = normalizeInnerGenericTildes(
+        line.slice(span.openIdx + 1, span.closeIdx)
+      );
+      if (normalizedInner === undefined) {
+        allNormalized = false;
+        break;
+      }
+      out += `${line.slice(cursor, span.openIdx)}~${normalizedInner}~`;
+      cursor = span.closeIdx + 1;
+    }
+    if (allNormalized) {
+      out += line.slice(cursor);
+      suggestion = out;
+    }
+  }
+
+  return {
+    code: 'CLASS_GENERIC_ANGLE_BRACKETS',
+    line: lineNumber,
+    column: firstSpan.openIdx + 1,
+    hint: displayFixedToken
+      ? `Mermaid class diagrams use '~T~' instead of '<T>' for generic types. Did you mean '${displayFixedToken}'?`
+      : "Mermaid class diagrams use '~T~' instead of '<T>' for generic types.",
+    suggestion,
+  };
+};
+
+const unwrapNoteText = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed.at(-1);
+    if (
+      (first === '"' && last === '"' && !trimmed.slice(1, -1).includes('"')) ||
+      (first === "'" && last === "'")
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  if (trimmed.startsWith('"') && !trimmed.slice(1).includes('"')) {
+    return trimmed.slice(1).trim();
+  }
+  return trimmed;
+};
+
+const findClassUnquotedNote = (
+  line: string,
+  lineNumber: number,
+  inNamespaceBody: boolean
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+
+  // 1. Sequence-style note: `note right of Animal: Can fly`, `note over Animal: Can fly`, `note over A, B: Shared`
+  const posMatch = CLASS_NOTE_POS_RE.exec(code);
+  if (posMatch) {
+    const keyword = posMatch[2];
+    const position = posMatch[3].replace(/\s+/g, ' ').toLowerCase();
+    const target = posMatch[4];
+    const afterTarget = posMatch[5];
+    const trimmedAfter = afterTarget.trimStart();
+
+    // Ensure a valid delimiter separates target from what follows (empty, `,`, `:`, or whitespace).
+    const startsWithComma = trimmedAfter.startsWith(',');
+    const startsWithColon = trimmedAfter.startsWith(':');
+    const startsWithWhitespace = afterTarget.startsWith(' ') || afterTarget.startsWith('\t');
+    if (afterTarget.length > 0 && !startsWithComma && !startsWithColon && !startsWithWhitespace) {
+      return undefined;
+    }
+
+    if (startsWithComma) {
+      const colonIdx = trimmedAfter.indexOf(':');
+      const rawText = colonIdx !== -1 ? trimmedAfter.slice(colonIdx + 1) : '';
+      if (keyword !== 'note' && !inNamespaceBody) {
+        return undefined;
+      }
+      const cleanText = unwrapNoteText(rawText);
+      const noteText = cleanText.length > 0 ? cleanText : 'Note text';
+      const displayText = truncateDisplay(noteText, 40);
+      const posCol = code.indexOf(posMatch[3], posMatch[1].length + keyword.length) + 1;
+      const suggestion =
+        code.length <= MAX_SUGGESTION_LENGTH && !cleanText.includes('"')
+          ? `note "${noteText}"`
+          : undefined;
+      return {
+        code: 'CLASS_UNQUOTED_NOTE',
+        line: lineNumber,
+        column: posCol,
+        hint: `Class diagram notes attach to one class ('note for <Class> "<text>"') or stand alone ('note "<text>"') instead of 'note ${position} ...'. Did you mean 'note "${displayText}"'?`,
+        suggestion,
+      };
+    }
+
+    const rawRest = startsWithColon ? trimmedAfter.slice(1) : afterTarget;
+    if (
+      keyword !== 'note' &&
+      !inNamespaceBody &&
+      (startsWithColon || !QUOTED_NOTE_TEXT_RE.test(rawRest))
+    ) {
+      return undefined;
+    }
+    const cleanText = unwrapNoteText(rawRest);
+    const noteText = cleanText.length > 0 ? cleanText : 'Note text';
+    const displayTarget = truncateDisplay(target, 40);
+    const displayText = truncateDisplay(noteText, 40);
+    const posCol = code.indexOf(posMatch[3], posMatch[1].length + keyword.length) + 1;
+    const suggestion =
+      code.length <= MAX_SUGGESTION_LENGTH && !cleanText.includes('"')
+        ? `note for ${target} "${noteText}"`
+        : undefined;
+    return {
+      code: 'CLASS_UNQUOTED_NOTE',
+      line: lineNumber,
+      column: posCol,
+      hint: `Class diagram notes use 'note for <Class> "<text>"' instead of 'note ${position} ...'. Did you mean 'note for ${displayTarget} "${displayText}"'?`,
+      suggestion,
+    };
+  }
+
+  // 2. Targeted note: `note for <Class> ...`
+  const forMatch = CLASS_NOTE_FOR_RE.exec(code);
+  if (forMatch) {
+    const keyword = forMatch[2];
+    const spaceAfterNote = forMatch[3];
+    const forKeyword = forMatch[4];
+    const target = forMatch[5];
+    const rest = forMatch[6];
+    const isExactKeyword = keyword === 'note' && forKeyword === 'for';
+    const isValidQuotedRest = QUOTED_NOTE_TEXT_RE.test(rest);
+
+    if (isExactKeyword && spaceAfterNote === ' ' && isValidQuotedRest) {
+      return undefined;
+    }
+    if (keyword !== 'note' && !inNamespaceBody && !isValidQuotedRest) {
+      return undefined;
+    }
+
+    const prefixBeforeRest = code.length - rest.length;
+    const displayTarget = truncateDisplay(target, 40);
+    const trimmedRest = rest.trim();
+
+    if (trimmedRest.length === 0) {
+      return {
+        code: 'CLASS_UNQUOTED_NOTE',
+        line: lineNumber,
+        column: prefixBeforeRest + 1,
+        hint: `Class diagram notes require double-quoted text after the class name. Did you mean 'note for ${displayTarget} "Note text"'?`,
+        suggestion:
+          code.length <= MAX_SUGGESTION_LENGTH ? `note for ${target} "Note text"` : undefined,
+      };
+    }
+
+    if (trimmedRest.startsWith(':')) {
+      const colonOffset = rest.indexOf(':');
+      const cleanText = unwrapNoteText(rest.slice(colonOffset + 1));
+      const noteText = cleanText.length > 0 ? cleanText : 'Note text';
+      const displayText = truncateDisplay(noteText, 40);
+      const suggestion =
+        code.length <= MAX_SUGGESTION_LENGTH && !cleanText.includes('"')
+          ? `note for ${target} "${noteText}"`
+          : undefined;
+      return {
+        code: 'CLASS_UNQUOTED_NOTE',
+        line: lineNumber,
+        column: prefixBeforeRest + colonOffset + 1,
+        hint: `Class diagram notes do not use ':' and require double-quoted text. Did you mean 'note for ${displayTarget} "${displayText}"'?`,
+        suggestion,
+      };
+    }
+
+    const cleanText = unwrapNoteText(trimmedRest);
+    const noteText = cleanText.length > 0 ? cleanText : 'Note text';
+    const displayText = truncateDisplay(noteText, 40);
+    const suggestion =
+      code.length <= MAX_SUGGESTION_LENGTH && !cleanText.includes('"')
+        ? `note for ${target} "${noteText}"`
+        : undefined;
+
+    let column: number;
+    let hint: string;
+    if (!isExactKeyword && isValidQuotedRest) {
+      column =
+        keyword !== 'note'
+          ? forMatch[1].length + 1
+          : forMatch[1].length + keyword.length + spaceAfterNote.length + 1;
+      hint = `Class diagram note keywords are case-sensitive ('note for'). Did you mean 'note for ${displayTarget} "${displayText}"'?`;
+    } else if (isExactKeyword && spaceAfterNote !== ' ' && isValidQuotedRest) {
+      column = forMatch[1].length + keyword.length + 1;
+      hint = `Class diagram 'note for' must have a single space between 'note' and 'for'. Did you mean 'note for ${displayTarget} "${displayText}"'?`;
+    } else {
+      const leadingRestSpaces = rest.length - rest.trimStart().length;
+      column = prefixBeforeRest + leadingRestSpaces + 1;
+      hint = `Class diagram note text must be wrapped in double quotes. Did you mean 'note for ${displayTarget} "${displayText}"'?`;
+    }
+
+    return {
+      code: 'CLASS_UNQUOTED_NOTE',
+      line: lineNumber,
+      column,
+      hint,
+      suggestion,
+    };
+  }
+
+  // 3. Standalone note: `note ...`
+  const standaloneMatch = CLASS_NOTE_STANDALONE_RE.exec(code);
+  if (standaloneMatch) {
+    const keyword = standaloneMatch[2];
+    const delimiter = standaloneMatch[3];
+    const rawRest = standaloneMatch[4];
+    const rest = rawRest.trim();
+    const hasColon = delimiter.includes(':');
+    const isExactQuoted = EXACT_QUOTED_NOTE_TEXT_RE.test(rest);
+
+    if (keyword === 'note' && !hasColon && isExactQuoted) {
+      return undefined;
+    }
+    if (keyword !== 'note' && !inNamespaceBody && (hasColon || !isExactQuoted)) {
+      return undefined;
+    }
+    if (CLASS_RELATION_START_RE.test(rest)) {
+      return undefined;
+    }
+
+    const cleanText = unwrapNoteText(rest);
+    const noteText = cleanText.length > 0 ? cleanText : 'Note text';
+    const displayText = truncateDisplay(noteText, 40);
+    const suggestion =
+      code.length <= MAX_SUGGESTION_LENGTH && !cleanText.includes('"')
+        ? `note "${noteText}"`
+        : undefined;
+
+    let column: number;
+    let hint: string;
+    if (keyword !== 'note' && !hasColon && isExactQuoted) {
+      column = standaloneMatch[1].length + 1;
+      hint = `Class diagram note keywords are case-sensitive ('note'). Did you mean 'note "${displayText}"'?`;
+    } else if (hasColon) {
+      column = standaloneMatch[1].length + keyword.length + delimiter.indexOf(':') + 1;
+      hint = `Class diagram notes do not use ':' and require double-quoted text. Did you mean 'note "${displayText}"'?`;
+    } else {
+      const leadingRestSpaces = rawRest.length - rawRest.trimStart().length;
+      column =
+        standaloneMatch[1].length + keyword.length + delimiter.length + leadingRestSpaces + 1;
+      hint = `Class diagram note text must be wrapped in double quotes. Did you mean 'note "${displayText}"'?`;
+    }
+
+    return {
+      code: 'CLASS_UNQUOTED_NOTE',
+      line: lineNumber,
+      column,
+      hint,
+      suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+const detectClassSyntaxMistakes = (
+  error: unknown,
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  isEofError: boolean,
+  hasExplicitPosition: boolean,
+  structure: ClassDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawToken = extractJisonHash(error)?.token;
+  const jisonToken = typeof rawToken === 'string' ? rawToken : undefined;
+  const isEofInStruct = jisonToken === 'EOF_IN_STRUCT' || /got 'eof_in_struct'/i.test(message);
+  const isOpenInStruct = jisonToken === 'OPEN_IN_STRUCT' || /got 'open_in_struct'/i.test(message);
+
+  // Priority 1: Direction placed on the `classDiagram` header line
+  const headerDirection = findClassHeaderDirection(rawLines[headerIdx] ?? '', headerIdx + 1);
+  if (headerDirection) {
+    return headerDirection;
+  }
+
+  // Priority 2: Nested `{` inside an open `class` body (or forgotten `}` before next block)
+  if (isOpenInStruct) {
+    const nestedBrace = buildClassNestedBraceDiagnostic(
+      structure,
+      rawLines,
+      mappedLine,
+      baseColumn
+    );
+    if (nestedBrace) {
+      return nestedBrace;
+    }
+  }
+
+  // Priority 3: Unclosed `class` / `namespace` block at EOF
+  if (isEofError || isEofInStruct) {
+    const unclosedBrace = buildClassUnclosedBraceDiagnostic(structure);
+    if (unclosedBrace) {
+      return unclosedBrace;
+    }
+  }
+
+  // Priority 4: Line-local syntax mistake detectors on error line and its predecessor
+  const bodyStartIdx = headerIdx + 1;
+  if (bodyStartIdx < rawLines.length) {
+    const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+    const candidateIndices =
+      targetIdx - 1 >= bodyStartIdx ? [targetIdx, targetIdx - 1] : [targetIdx];
+
+    for (const idx of candidateIndices) {
+      const line = rawLines[idx] ?? '';
+      if (isCommentRawLine(line)) {
+        continue;
+      }
+      const context = structure.lineContexts[idx];
+      if (context?.inClassBody || context?.inAccDescr) {
+        continue;
+      }
+      const lineNumber = idx + 1;
+      const inNamespaceBody = Boolean(context?.inNamespaceBody);
+
+      if (inNamespaceBody) {
+        const namespaceRelation = findClassNamespaceRelation(line, lineNumber);
+        if (namespaceRelation) {
+          return namespaceRelation;
+        }
+      }
+
+      const genericAngle = findClassGenericAngleBrackets(line, lineNumber);
+      if (genericAngle) {
+        return genericAngle;
+      }
+
+      const unquotedNote = findClassUnquotedNote(line, lineNumber, inNamespaceBody);
+      if (unquotedNote) {
+        return unquotedNote;
+      }
+
+      if (!inNamespaceBody) {
+        const singleDash = findClassSingleDashArrow(line, lineNumber);
+        if (singleDash) {
+          return singleDash;
+        }
+      }
+    }
+  }
+
+  // Priority 5: Synthetic-error structural fallbacks (only when no Jison hash token is present)
+  if (jisonToken === undefined) {
+    if (
+      structure.nestedBraceInClass &&
+      (structure.nestedBraceInClass.line === mappedLine ||
+        structure.nestedBraceInClass.line === mappedLine - 1)
+    ) {
+      return buildClassNestedBraceFromStructure(structure.nestedBraceInClass, structure, rawLines);
+    }
+
+    const innermostUnclosed = structure.unclosedBlocks.at(-1);
+    if (
+      innermostUnclosed &&
+      (!hasExplicitPosition ||
+        mappedLine >= rawLines.length ||
+        innermostUnclosed.line === mappedLine)
+    ) {
+      return buildClassUnclosedBraceDiagnostic(structure);
+    }
+  }
+
+  return undefined;
+};
+
 const normalizeSuggestion = (
   candidate: string | undefined,
   preserveLeadingIndent = false
@@ -2324,8 +3748,10 @@ export function buildErrorDiagnostic(
   }
 
   // 3. Map parser position (Jison / Langium / Chevrotain) back to exact raw-source coordinates
-  const parsedPos = extractParserPosition(error, message, options?.cleanedText);
   const headerIdx = findFirstDiagramHeaderLineIndex(rawLines, frontmatterLineOffset);
+  const headerLine = rawLines[headerIdx] ?? '';
+  const isClass = isClassDiagram(options?.diagramType, headerLine);
+  const parsedPos = extractParserPosition(error, message, options?.cleanedText, isClass);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
         parsedPos.cleanedLine,
@@ -2373,12 +3799,20 @@ export function buildErrorDiagnostic(
     });
   }
 
-  const headerLine = rawLines[headerIdx] ?? '';
   const isFlowchart = isFlowchartDiagram(options?.diagramType, headerLine);
   const isSequence = isSequenceDiagram(options?.diagramType, headerLine);
+  const classStructure = isClass ? scanClassDiagramStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
+  const fullwidthOptions: FullwidthScanOptions = {
+    isFlowchart,
+    isSequence,
+    isClass,
+    stopAtAsciiColon,
+    skipFreeTextDecl,
+    classLineContexts: classStructure?.lineContexts,
+  };
 
   // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`)
   const domainMistake =
@@ -2411,10 +3845,7 @@ export function buildErrorDiagnostic(
     rawLines,
     baseLine,
     headerIdx,
-    isFlowchart,
-    isSequence,
-    stopAtAsciiColon,
-    skipFreeTextDecl
+    fullwidthOptions
   );
   if (localFullwidthMistake) {
     return finalizeDiagnostic({
@@ -2429,12 +3860,24 @@ export function buildErrorDiagnostic(
     });
   }
 
-  // 7. Diagram-family syntax mistake detectors (Flowchart PR #2B, Sequence PR #2C; PR #2D plugs rest)
+  // 7. Diagram-family syntax mistake detectors (Flowchart PR #2B, Sequence PR #2C, Class PR #2F)
   let syntaxMistake: DiagnosticMistakeMatch | undefined;
   if (isFlowchart) {
     syntaxMistake = detectFlowchartSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
   } else if (isSequence) {
     syntaxMistake = detectSequenceSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
+  } else if (isClass && classStructure) {
+    syntaxMistake = detectClassSyntaxMistakes(
+      error,
+      message,
+      rawLines,
+      baseLine,
+      baseColumn,
+      headerIdx,
+      isEofError,
+      parsedPos.hasExplicitPosition,
+      classStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -2456,10 +3899,7 @@ export function buildErrorDiagnostic(
     rawLines,
     baseLine,
     headerIdx,
-    isFlowchart,
-    isSequence,
-    stopAtAsciiColon,
-    skipFreeTextDecl
+    fullwidthOptions
   );
   if (bodyFullwidthMistake) {
     return finalizeDiagnostic({
