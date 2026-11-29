@@ -742,4 +742,610 @@ describe('PR #2T-1: C4 Diagram Diagnostics Foundation', () => {
       }
     });
   });
+
+  describe('PR #2T-2: Audit regressions, zero-FP CJK fullwidth, and 18 C4 syntax mistake classes', () => {
+    it('P1 #1 regression: does not blame a later swallowed macro for an earlier Rel typo', async () => {
+      const code = [
+        'C4Context',
+        '  Person(a, "Alice")',
+        '  System(bankSys, "Bank")',
+        '  Rel(a, bankSy, "Uses")',
+        '  Person(c, Charlie)',
+        '  System(d, "DB")',
+      ].join('\n');
+      const { diagnostic } = await renderAndCaptureError(code, 'p1-1-later-swallow');
+      expect(diagnostic.code).toBe('C4_UNKNOWN_REL_ENDPOINT');
+      expect(diagnostic.line).toBe(4);
+      expect(diagnostic.column).toBe(10);
+      expect(diagnostic.hint).toContain("Did you mean 'bankSys'?");
+    });
+
+    it('P1 #2 regression: preserves leading %%{init:{}}%% directive on header errors and aligns caret', async () => {
+      const code1 = `%%{init:{}}%% C4Context %% note\n  Person(a, "A")`;
+      const res1 = await parseAndCaptureError(code1);
+      expect(res1.diagnostic.code).toBe('C4_HEADER_SYNTAX');
+      expect(res1.diagnostic.line).toBe(1);
+      expect(res1.diagnostic.column).toBe(25);
+      expect(res1.diagnostic.suggestion).toBe('%%{init:{}}%% C4Context');
+      await applySuggestionAndVerifyParse(code1, res1.diagnostic.line, res1.diagnostic.suggestion);
+
+      const code2 = `%%{init:{}}%% C4Context direction LR\n  Person(a, "A")`;
+      const res2 = await parseAndCaptureError(code2);
+      expect(res2.diagnostic.code).toBe('C4_DIRECTION_NOT_SUPPORTED');
+      expect(res2.diagnostic.line).toBe(1);
+      expect(res2.diagnostic.column).toBe(25);
+      expect(res2.diagnostic.suggestion).toBe('%%{init:{}}%% C4Context');
+      await applySuggestionAndVerifyParse(code2, res2.diagnostic.line, res2.diagnostic.suggestion);
+    });
+
+    it('P1 #3 regression: maps exact raw column and emits Try: on body lines with %%{init:{}}%%', async () => {
+      const code = [
+        'C4Context',
+        '  Person(a, "A")',
+        '  System(bankingSys, "Bank")',
+        '  %%{init:{}}%% Rel(a, bankingSystem, "Uses")',
+      ].join('\n');
+      const { diagnostic } = await renderAndCaptureError(code, 'p1-3-body-directive');
+      expect(diagnostic.code).toBe('C4_UNKNOWN_REL_ENDPOINT');
+      expect(diagnostic.line).toBe(4);
+      expect(diagnostic.column).toBe(24);
+      expect(diagnostic.suggestion).toBe('%%{init:{}}%% Rel(a, bankingSys, "Uses")');
+      await applySuggestionAndVerifyRender(
+        code,
+        diagnostic.line,
+        diagnostic.suggestion,
+        'p1-3-body-directive'
+      );
+    });
+
+    it('P2 #1 regression: preserves valid full-width parens inside quoted CJK labels during swallow repair', async () => {
+      const code = [
+        'C4Context',
+        '  Person(a， “客户（VIP）”)',
+        '  System(b, "B")',
+        '  Rel(a, b, "Uses")',
+      ].join('\n');
+      const { diagnostic } = await renderAndCaptureError(code, 'p2-1-cjk-parens');
+      expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagnostic.line).toBe(2);
+      expect(diagnostic.suggestion).toBe('Person(a, "客户（VIP）")');
+      await applySuggestionAndVerifyRender(
+        code,
+        diagnostic.line,
+        diagnostic.suggestion,
+        'p2-1-cjk-parens'
+      );
+    });
+
+    it('P2 #2 regression: rejects typo-d non-C4 headers hijacked by c4Detector.ts', () => {
+      expect(isC4Diagram('c4', 'flowchar TD')).toBe(false);
+      expect(isC4Diagram('c4', 'sequenceDiagrm')).toBe(false);
+      expect(isC4Diagram('c4', 'Architecture')).toBe(false);
+      expect(isC4Diagram('c4', 'C4Context')).toBe(true);
+      expect(isC4Diagram('c4', 'direction LR')).toBe(true);
+    });
+
+    it('Flagship compare-68: zero-FP CJK valid lines + exact fullwidth caret shift on Rel(客户， 核心系统， “使用”)', async () => {
+      const code = [
+        'C4Context',
+        '  title 核心银行系统上下文（v2）',
+        '  Person(客户, "个人客户（VIP）", "持有个人账户")',
+        '  System(核心系统, "核心银行系统", $描述="账务与支付")',
+        '  Rel(客户， 核心系统， “使用”)',
+      ].join('\n');
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagnostic.line).toBe(5);
+      expect(diagnostic.column).toBe(9);
+      expect(diagnostic.visualColumn).toBe(11);
+      expect(diagnostic.suggestion).toBe('Rel(客户, 核心系统, "使用")');
+      await applySuggestionAndVerifyRender(
+        code,
+        diagnostic.line,
+        diagnostic.suggestion,
+        'flagship-68-cjk'
+      );
+    });
+
+    it('Zero-FP CJK: never flags valid CJK/fullwidth lines even when placed AFTER an earlier parse error', async () => {
+      const code = [
+        'C4Context',
+        '  Person()',
+        '  　Person(用户（1）, “客户”, "说明")',
+        '  System(系统, "核心（生产）", $描述="支持：全角，标点")',
+      ].join('\n');
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('C4_EMPTY_ARGS');
+      expect(diagnostic.line).toBe(2);
+    });
+
+    it.each([
+      [
+        'fullwidth parens & comma on Person',
+        `C4Context\n  Person（客户， "个人客户"）`,
+        'Person(客户, "个人客户")',
+      ],
+      [
+        'fullwidth closing paren & brace on System_Boundary',
+        `C4Context\n  System_Boundary(b1, "银行"）｛\n    System(s1, "核心")\n  }`,
+        'System_Boundary(b1, "银行"){',
+      ],
+      [
+        'fullwidth dollar & equals on UpdateLayoutConfig',
+        `C4Context\n  Person(a, "A")\n  UpdateLayoutConfig(＄c4ShapeInRow＝"2")`,
+        'UpdateLayoutConfig($c4ShapeInRow="2")',
+      ],
+      [
+        'fullwidth colon on accTitle',
+        `C4Context\n  accTitle：核心银行\n  Person(a, "A")`,
+        'accTitle:核心银行',
+      ],
+      [
+        'fullwidth closing brace on boundary end',
+        `C4Context\n  Boundary(b1, "银行") {\n    System(s1, "核心")\n  ｝`,
+        '}',
+      ],
+    ])('detects & repairs C4 fullwidth punctuation: %s', async (_name, code, expectedFix) => {
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagnostic.suggestion).toBe(expectedFix);
+      await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+    });
+
+    it('Flagship compare-66: C4_UNQUOTED_LAST_ARG turns cryptic got "1" into quoted Try:', async () => {
+      const code = [
+        'C4Context',
+        '  Person(customer, "Banking Customer")',
+        '  System(banking, "Internet Banking")',
+        '  Rel(customer, banking, Uses)',
+      ].join('\n');
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('C4_UNQUOTED_LAST_ARG');
+      expect(diagnostic.line).toBe(4);
+      expect(diagnostic.column).toBe(26);
+      expect(diagnostic.suggestion).toBe('Rel(customer, banking, "Uses")');
+      await applySuggestionAndVerifyRender(
+        code,
+        diagnostic.line,
+        diagnostic.suggestion,
+        'flagship-66-unquoted'
+      );
+    });
+
+    it('C4_UNQUOTED_LAST_ARG fixes Boundary unquoted label drift', async () => {
+      const code = [
+        'C4Context',
+        '  System_Boundary(b1, Bank) {',
+        '    System(s1, "Core")',
+        '  }',
+      ].join('\n');
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('C4_UNQUOTED_LAST_ARG');
+      expect(diagnostic.line).toBe(2);
+      expect(diagnostic.suggestion).toBe('System_Boundary(b1, "Bank") {');
+      await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+    });
+
+    it('Flagship compare-67: C4_KV_UNQUOTED_VALUE repairs UpdateLayoutConfig($c4ShapeInRow=2, $c4BoundaryInRow=1)', async () => {
+      const code = [
+        'C4Context',
+        '  Person(customer, "Customer")',
+        '  System(banking, "Banking")',
+        '  UpdateLayoutConfig($c4ShapeInRow=2, $c4BoundaryInRow=1)',
+      ].join('\n');
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('C4_KV_UNQUOTED_VALUE');
+      expect(diagnostic.line).toBe(4);
+      expect(diagnostic.column).toBe(36);
+      expect(diagnostic.suggestion).toBe(
+        'UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")'
+      );
+      await applySuggestionAndVerifyRender(
+        code,
+        diagnostic.line,
+        diagnostic.suggestion,
+        'flagship-67-kv'
+      );
+    });
+
+    it.each([
+      [
+        'C4_KV_EMPTY_VALUE ($descr="")',
+        `C4Context\n  Person(a, "A", $descr="")`,
+        'C4_KV_EMPTY_VALUE',
+        2,
+        undefined,
+      ],
+      [
+        'C4_KV_MISSING_EQUALS ($tags "v1")',
+        `C4Context\n  Person(a, "A", $tags "v1")`,
+        'C4_KV_MISSING_EQUALS',
+        2,
+        undefined,
+      ],
+      [
+        'C4_KV_MISSING_DOLLAR (c4ShapeInRow="2")',
+        `C4Context\n  Person(a, "A")\n  UpdateLayoutConfig(c4ShapeInRow="2")`,
+        'C4_KV_MISSING_DOLLAR',
+        3,
+        'UpdateLayoutConfig($c4ShapeInRow="2")',
+      ],
+      [
+        'C4_UNSUPPORTED_PLANTUML_MACRO (AddElementTag)',
+        `C4Context\n  AddElementTag("v1", $bgColor="#ccc")\n  Person(a, "A")`,
+        'C4_UNSUPPORTED_PLANTUML_MACRO',
+        2,
+        undefined,
+      ],
+      [
+        'C4_UNSUPPORTED_PLANTUML_MACRO (!include)',
+        `C4Context\n  !include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml\n  Person(a, "A")`,
+        'C4_UNSUPPORTED_PLANTUML_MACRO',
+        2,
+        undefined,
+      ],
+      [
+        'C4_UNSUPPORTED_PLANTUML_MACRO (BiRel_R -> BiRel)',
+        `C4Context\n  Person(a, "A")\n  System(b, "B")\n  BiRel_R(a, b, "Uses")`,
+        'C4_UNSUPPORTED_PLANTUML_MACRO',
+        4,
+        'BiRel(a, b, "Uses")',
+      ],
+      [
+        'C4_MACRO_CASE_OR_TYPO (updateElementStyle docs typo)',
+        `C4Context\n  Person(a, "A")\n  updateElementStyle(a, $bgColor="red")`,
+        'C4_MACRO_CASE_OR_TYPO',
+        3,
+        'UpdateElementStyle(a, $bgColor="red")',
+      ],
+      [
+        'C4_MACRO_CASE_OR_TYPO (DeploymentNode missing underscore)',
+        `C4Deployment\n  DeploymentNode(n1, "AWS") {\n    Container(c1, "API")\n  }`,
+        'C4_MACRO_CASE_OR_TYPO',
+        2,
+        'Deployment_Node(n1, "AWS") {',
+      ],
+      [
+        'C4_MACRO_CASE_OR_TYPO (Systm typo)',
+        `C4Context\n  Systm(s1, "Bank")`,
+        'C4_MACRO_CASE_OR_TYPO',
+        2,
+        'System(s1, "Bank")',
+      ],
+      [
+        'C4_SPACE_BEFORE_PAREN',
+        `C4Context\n  Person (a, "Alice")`,
+        'C4_SPACE_BEFORE_PAREN',
+        2,
+        'Person(a, "Alice")',
+      ],
+      ['C4_EMPTY_ARGS', `C4Context\n  Person()`, 'C4_EMPTY_ARGS', 2, undefined],
+      [
+        'C4_SINGLE_QUOTES',
+        `C4Context\n  Person(a, 'Alice')`,
+        'C4_SINGLE_QUOTES',
+        2,
+        'Person(a, "Alice")',
+      ],
+      [
+        'C4_ESCAPED_QUOTE',
+        `C4Context\n  Person(a, "Say \\"Hello\\"")`,
+        'C4_ESCAPED_QUOTE',
+        2,
+        'Person(a, "Say \'Hello\'")',
+      ],
+      ['C4_UNCLOSED_QUOTE', `C4Context\n  Person(a, "Alice)`, 'C4_UNCLOSED_QUOTE', 2, undefined],
+      [
+        'C4_UNCLOSED_PAREN',
+        `C4Context\n  Person(a, "Alice"`,
+        'C4_UNCLOSED_PAREN',
+        2,
+        'Person(a, "Alice")',
+      ],
+      [
+        'C4_TRAILING_SPACE_IN_ARGS',
+        `C4Context\n  Person(a, "Alice", )`,
+        'C4_TRAILING_SPACE_IN_ARGS',
+        2,
+        'Person(a, "Alice")',
+      ],
+      [
+        'C4_MULTILINE_MACRO_CALL',
+        `C4Context\n  Person(\n    a,\n    "Alice"\n  )`,
+        'C4_MULTILINE_MACRO_CALL',
+        2,
+        undefined,
+      ],
+      [
+        'C4_MISSING_COMMA',
+        `C4Context\n  Person(a "Alice")`,
+        'C4_MISSING_COMMA',
+        2,
+        'Person(a, "Alice")',
+      ],
+      [
+        'C4_UNCLOSED_BOUNDARY',
+        `C4Context\n  Boundary(b1, "Bank") {\n    System(s1, "Core")`,
+        'C4_UNCLOSED_BOUNDARY',
+        2,
+        undefined,
+      ],
+      [
+        'C4_EMPTY_BOUNDARY',
+        `C4Context\n  Boundary(b1, "Bank") {\n  }`,
+        'C4_EMPTY_BOUNDARY',
+        2,
+        undefined,
+      ],
+      [
+        'C4_EXTRA_CLOSING_BRACE',
+        `C4Context\n  Person(a, "Alice")\n  }`,
+        'C4_EXTRA_CLOSING_BRACE',
+        3,
+        undefined,
+      ],
+      [
+        'C4_BOUNDARY_MISSING_BRACE',
+        `C4Context\n  System_Boundary(b1, "Bank")\n    System(s1, "Core")\n  }`,
+        'C4_BOUNDARY_MISSING_BRACE',
+        2,
+        'System_Boundary(b1, "Bank") {',
+      ],
+      [
+        'C4_END_KEYWORD_NOT_SUPPORTED',
+        `C4Context\n  Boundary(b1, "Bank") {\n    System(s1, "Core")\n  end`,
+        'C4_END_KEYWORD_NOT_SUPPORTED',
+        4,
+        '}',
+      ],
+      [
+        'C4_SINGLE_LINE_BOUNDARY',
+        `C4Context\n  Boundary(b1, "Bank") { System(s1, "Core") }`,
+        'C4_SINGLE_LINE_BOUNDARY',
+        2,
+        undefined,
+      ],
+      [
+        'C4_TITLE_FIRST_IN_BOUNDARY',
+        `C4Context\n  Boundary(b1, "Bank") {\n    title Inner\n    System(s1, "Core")\n  }`,
+        'C4_TITLE_FIRST_IN_BOUNDARY',
+        3,
+        undefined,
+      ],
+      [
+        'C4_TITLE_SYNTAX (colon)',
+        `C4Context\n  title: Banking Context\n  Person(a, "Alice")`,
+        'C4_TITLE_SYNTAX',
+        2,
+        'title Banking Context',
+      ],
+      [
+        'C4_TITLE_SYNTAX (semicolon)',
+        `C4Context\n  title Banking; Context\n  Person(a, "Alice")`,
+        'C4_TITLE_SYNTAX',
+        2,
+        undefined,
+      ],
+      [
+        'C4_ACCDESCR_SYNTAX (empty accTitle:)',
+        `C4Context\n  accTitle:`,
+        'C4_ACCDESCR_SYNTAX',
+        2,
+        undefined,
+      ],
+      [
+        'C4_ACCDESCR_SYNTAX (empty accDescr { })',
+        `C4Context\n  accDescr { }\n  Person(a, "Alice")`,
+        'C4_ACCDESCR_SYNTAX',
+        2,
+        undefined,
+      ],
+      [
+        'C4_ACCDESCR_SYNTAX (unclosed accDescr {)',
+        `C4Context\n  accDescr {\n    Some description`,
+        'C4_ACCDESCR_SYNTAX',
+        2,
+        undefined,
+      ],
+      [
+        'C4_INLINE_COMMENT (non-last line)',
+        `C4Context\n  Person(a, "Alice") %% comment\n  System(b, "Bank")`,
+        'C4_INLINE_COMMENT',
+        2,
+        'Person(a, "Alice")',
+      ],
+      [
+        'C4_TRAILING_SEMICOLON',
+        `C4Context\n  Person(a, "Alice");`,
+        'C4_TRAILING_SEMICOLON',
+        2,
+        'Person(a, "Alice")',
+      ],
+      [
+        'C4_MULTIPLE_STATEMENTS_ON_LINE',
+        `C4Context\n  Person(a, "Alice") Person(b, "Bob")`,
+        'C4_MULTIPLE_STATEMENTS_ON_LINE',
+        2,
+        undefined,
+      ],
+      [
+        'C4_FLOWCHART_ARROW',
+        `C4Context\n  Person(a, "Alice")\n  System(b, "Bank")\n  a -->|Uses| b`,
+        'C4_FLOWCHART_ARROW',
+        4,
+        'Rel(a, b, "Uses")',
+      ],
+    ])(
+      'diagnoses %s cleanly',
+      async (_label, code, expectedCode, expectedLine, expectedSuggestion) => {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe(expectedCode);
+        expect(diagnostic.line).toBe(expectedLine);
+        if (expectedSuggestion !== undefined) {
+          expect(diagnostic.suggestion).toBe(expectedSuggestion);
+          await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+        }
+      }
+    );
+
+    it('Round-1 audit regressions: mixed fullwidth, Windows paths, inline directives, case-insensitive title, CJK arrows, and 40KB O(N) guards', async () => {
+      // P1 #2a: `Person(a, "Alice"）；` -> FULLWIDTH_PUNCTUATION with clean Try: `Person(a, "Alice")`
+      {
+        const code = `C4Context\n  Person(a, "Alice"）；`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagnostic.suggestion).toBe('Person(a, "Alice")');
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // P1 #2b: `Person(a, “Hello, world”)` -> FULLWIDTH_PUNCTUATION with clean Try: `Person(a, "Hello, world")`
+      {
+        const code = `C4Context\n  Person(a, “Hello, world”)`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagnostic.suggestion).toBe('Person(a, "Hello, world")');
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // P1 #2c: `UpdateLayoutConfig($c4ShapeInRow=2， $c4BoundaryInRow=1)` never merges two attributes into one string
+      {
+        const code = `C4Context\n  Person(a, "A")\n  UpdateLayoutConfig($c4ShapeInRow=2， $c4BoundaryInRow=1)`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('C4_KV_UNQUOTED_VALUE');
+        expect(diagnostic.suggestion).toBeUndefined();
+      }
+
+      // P1 #1b: multiline `accDescr ｛\n  描述\n｝` reports line 2 col 12
+      {
+        const code = `C4Context\n  accDescr ｛\n    描述\n  }\n  Person(a, "A")`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.column).toBe(12);
+        expect(diagnostic.suggestion).toBe('accDescr {');
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // P1 #3: Valid Windows backslash-terminated strings `"C:\Users\"` are NOT flagged as C4_ESCAPED_QUOTE
+      {
+        const code1 = `C4Context\n  Person(a, "C:\\Users\\");`;
+        const res1 = await parseAndCaptureError(code1);
+        expect(res1.diagnostic.code).toBe('C4_TRAILING_SEMICOLON');
+        expect(res1.diagnostic.suggestion).toBe('Person(a, "C:\\Users\\")');
+        await applySuggestionAndVerifyParse(
+          code1,
+          res1.diagnostic.line,
+          res1.diagnostic.suggestion
+        );
+
+        const code2 = `C4Context\n  Person(a, "C:\\Users\\", Bob)`;
+        const res2 = await parseAndCaptureError(code2);
+        expect(res2.diagnostic.code).toBe('C4_UNQUOTED_LAST_ARG');
+        expect(res2.diagnostic.suggestion).toBe('Person(a, "C:\\Users\\", "Bob")');
+        await applySuggestionAndVerifyParse(
+          code2,
+          res2.diagnostic.line,
+          res2.diagnostic.suggestion
+        );
+      }
+
+      // P1 #4: `rawColOf` skips `%%{init:...}%%` and P1a/P1g preserve leading directives in Try:
+      {
+        const code1 = `C4Context\n  Boundary(b, "B") {\n    System(s, "S")\n  %%{init:{"end":1}}%%  end`;
+        const res1 = await parseAndCaptureError(code1);
+        expect(res1.diagnostic.code).toBe('C4_END_KEYWORD_NOT_SUPPORTED');
+        expect(res1.diagnostic.line).toBe(4);
+        expect(res1.diagnostic.column).toBe(25);
+        expect(res1.diagnostic.suggestion).toBe('%%{init:{"end":1}}%%  }');
+        await applySuggestionAndVerifyParse(
+          code1,
+          res1.diagnostic.line,
+          res1.diagnostic.suggestion
+        );
+
+        const code2 = `C4Context\n  %%{init:{"title":":x"}}%%  title: My Title\n  Person(a, "A")`;
+        const res2 = await parseAndCaptureError(code2);
+        expect(res2.diagnostic.code).toBe('C4_TITLE_SYNTAX');
+        expect(res2.diagnostic.line).toBe(2);
+        expect(res2.diagnostic.suggestion).toBe('%%{init:{"title":":x"}}%%  title My Title');
+        await applySuggestionAndVerifyParse(
+          code2,
+          res2.diagnostic.line,
+          res2.diagnostic.suggestion
+        );
+      }
+
+      // P2 #1 & P2 #2: mixed-case `TiTle`, CJK flowchart arrow `客户 --> 核心`, fullwidth semicolon `Person(a, "Alice")；`
+      {
+        const code1 = `C4Context\n  TiTle My Title\n  Person(a, "A")`;
+        const res1 = await parseAndCaptureError(code1);
+        expect(res1.diagnostic.code).toBe('C4_TITLE_SYNTAX');
+        expect(res1.diagnostic.suggestion).toBe('title My Title');
+        await applySuggestionAndVerifyParse(
+          code1,
+          res1.diagnostic.line,
+          res1.diagnostic.suggestion
+        );
+
+        const code2 = `C4Context\n  Person(客户, "客户")\n  System(核心, "核心")\n  客户 --> 核心`;
+        const res2 = await parseAndCaptureError(code2);
+        expect(res2.diagnostic.code).toBe('C4_FLOWCHART_ARROW');
+        expect(res2.diagnostic.suggestion).toBe('Rel(客户, 核心, "Uses")');
+        await applySuggestionAndVerifyRender(
+          code2,
+          res2.diagnostic.line,
+          res2.diagnostic.suggestion,
+          'p2-cjk-arrow'
+        );
+
+        const code3 = `C4Context\n  Person(a, "Alice")；`;
+        const res3 = await parseAndCaptureError(code3);
+        expect(res3.diagnostic.code).toBe('C4_TRAILING_SEMICOLON');
+        expect(res3.diagnostic.suggestion).toBe('Person(a, "Alice")');
+        await applySuggestionAndVerifyParse(
+          code3,
+          res3.diagnostic.line,
+          res3.diagnostic.suggestion
+        );
+      }
+    });
+
+    it('keeps 50KB adversarial syntax/CJK payloads strictly O(N) (< 50ms)', () => {
+      const payloads: readonly { code: string; err: Error }[] = [
+        {
+          code: `C4Context\n  UpdateLayoutConfig(${'$k=1, '.repeat(4000)}$x=2)`,
+          err: new Error("Parse error on line 2: got '1'"),
+        },
+        {
+          code: `C4Context\n  Person(a, ${"'x', ".repeat(6000)}'y')`,
+          err: new Error("Parse error on line 2: got '1'"),
+        },
+        {
+          code: `C4Context\n  Rel(a${'， b'.repeat(10000)})`,
+          err: new Error("Parse error on line 2: got '1'"),
+        },
+        {
+          code: `C4Context\n  Person(a, "${'\\"'.repeat(15000)}")`,
+          err: new Error("Parse error on line 2: got '1'"),
+        },
+        // Audit P1 #1a stress guard: 2,000 swallowed macros (~40KB) + Rel missing_node
+        {
+          code: `C4Context\n${Array.from({ length: 2000 }, (_, i) => `  Person(p${i}, Bob)`).join('\n')}\n  Rel(p0, missing_node, "Uses")`,
+          err: new Error('C4 rel "p0" -> "missing_node" references an unknown shape or boundary'),
+        },
+        // Audit P1 #1b stress guard: earlier syntax error + 1,500 unfixable full-width lines (~30KB)
+        {
+          code: `C4Context\n  @@@BAD_TOKEN@@@\n${Array.from({ length: 1500 }, (_, i) => `  Person(p${i}， Bob)`).join('\n')}`,
+          err: new Error("Parse error on line 2: Unexpected '@'"),
+        },
+      ];
+      for (const { code, err } of payloads) {
+        const start = performance.now();
+        const diag = buildErrorDiagnostic(err, code, { diagramType: 'c4' });
+        const elapsed = performance.now() - start;
+        expect(diag).toBeDefined();
+        expect(elapsed).toBeLessThan(50);
+      }
+    });
+  });
 });

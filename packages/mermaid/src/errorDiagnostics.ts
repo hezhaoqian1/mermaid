@@ -630,6 +630,7 @@ export interface C4SwallowedMacro {
   swallowedArgText: string;
   swallowedArgStartLine: number;
   swallowedArgStartCol: number;
+  swallowedEndLine: number;
   hasFullwidthInSwallowed: boolean;
   isBoundary: boolean;
 }
@@ -694,6 +695,10 @@ export interface C4DiagramStructure {
   headerKind?: 'C4Context' | 'C4Container' | 'C4Component' | 'C4Dynamic' | 'C4Deployment';
   /** Present when an inline `%%` comment on the header line swallowed the required newline */
   headerInlineCommentCol?: number;
+  /** Present when an inline `%%` comment on a body statement swallowed the required newline */
+  statementInlineComment?: { line: number; col: number };
+  /** Present when a boundary macro was followed by a non-`{` token on the next line */
+  missingBoundaryBrace?: { macro: string; line: number; col: number };
   /** First `.*direction\s+(TB|BT|RL|LR)[^\n]*` match in `INITIAL` state */
   directionDirective?: { line: number; col: number; dir: string };
   /** True when a bare `%%` followed by a whitespace-only blank line precedes the header */
@@ -2486,6 +2491,9 @@ export function isC4Diagram(diagramType?: string, headerLine?: string): boolean 
       ) {
         return false;
       }
+      if (dt === 'c4') {
+        return /^(?:c4|ｃ４|Ｃ４|direction[\t ]+(?:tb|bt|rl|lr))/i.test(cleaned);
+      }
     }
     if (dt.length === 0) {
       return C4_HEADER_FALLBACK_RE.test(cleaned);
@@ -3375,6 +3383,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.blockStructure.headerIdx,
       options.blockStructure
+    );
+  }
+  if (options.isC4 && options.c4Structure) {
+    return scanC4LineForFullwidth(
+      options.c4RawLines ?? [],
+      line,
+      lineNumber,
+      options.c4Structure.headerIdx,
+      options.c4Structure
     );
   }
   if (options.isC4) {
@@ -36221,7 +36238,15 @@ const C4_MACRO_SPECS: readonly C4MacroSpec[] = [
 ];
 
 const C4_MACRO_BY_FIRST_CHAR = new Map<string, C4MacroSpec[]>();
+const C4_MACRO_BY_LOWER = new Map<string, C4MacroSpec>();
+const C4_MACRO_NAMES: string[] = [];
+const C4_BOUNDARY_MACRO_NAMES = new Set<string>();
 for (const spec of C4_MACRO_SPECS) {
+  C4_MACRO_NAMES.push(spec.name);
+  C4_MACRO_BY_LOWER.set(spec.name.toLowerCase(), spec);
+  if (spec.category === 'boundary') {
+    C4_BOUNDARY_MACRO_NAMES.add(spec.name);
+  }
   const first = spec.name.charAt(0);
   const bucket = C4_MACRO_BY_FIRST_CHAR.get(first);
   if (bucket) {
@@ -36230,6 +36255,260 @@ for (const spec of C4_MACRO_SPECS) {
     C4_MACRO_BY_FIRST_CHAR.set(first, [spec]);
   }
 }
+
+const C4_MACRO_ALIASES = new Map<string, string>(
+  [
+    ...C4_MACRO_SPECS.filter((s) => s.name.includes('_')).map((s): [string, string] => [
+      s.name.replaceAll('_', ''),
+      s.name,
+    ]),
+    ['Rel_Index', 'RelIndex'],
+    ['UpdateLayout', 'UpdateLayoutConfig'],
+    ['UpdateElement', 'UpdateElementStyle'],
+    ['UpdateRel', 'UpdateRelStyle'],
+  ].map(([alias, canonical]): [string, string] => [alias.toLowerCase(), canonical])
+);
+
+const C4_PLANTUML_MACROS = new Map<string, { hint: string; replacementMacro?: string }>(
+  (
+    [
+      [
+        'AddElementTag',
+        {
+          hint: 'PlantUML\'s \'AddElementTag(...)\' is not supported in Mermaid C4. Use UpdateElementStyle(alias, $bgColor="...", $fontColor="...", $borderColor="...") instead.',
+        },
+      ],
+      [
+        'AddRelTag',
+        {
+          hint: 'PlantUML\'s \'AddRelTag(...)\' is not supported in Mermaid C4. Use UpdateRelStyle(from, to, $textColor="...", $lineColor="...") instead.',
+        },
+      ],
+      [
+        'AddBoundaryTag',
+        {
+          hint: 'PlantUML\'s \'AddBoundaryTag(...)\' is not supported in Mermaid C4. Use UpdateElementStyle(boundaryAlias, $bgColor="...", $borderColor="...") instead.',
+        },
+      ],
+      [
+        'AddPersonTag',
+        {
+          hint: "PlantUML's 'AddPersonTag(...)' is not supported in Mermaid C4. Use UpdateElementStyle(...) instead.",
+        },
+      ],
+      [
+        'AddSystemTag',
+        {
+          hint: "PlantUML's 'AddSystemTag(...)' is not supported in Mermaid C4. Use UpdateElementStyle(...) instead.",
+        },
+      ],
+      [
+        'AddContainerTag',
+        {
+          hint: "PlantUML's 'AddContainerTag(...)' is not supported in Mermaid C4. Use UpdateElementStyle(...) instead.",
+        },
+      ],
+      [
+        'AddComponentTag',
+        {
+          hint: "PlantUML's 'AddComponentTag(...)' is not supported in Mermaid C4. Use UpdateElementStyle(...) instead.",
+        },
+      ],
+      [
+        'SHOW_LEGEND',
+        {
+          hint: "PlantUML's 'SHOW_LEGEND()' is not supported in Mermaid C4. Remove this line.",
+        },
+      ],
+      [
+        'LAYOUT_WITH_LEGEND',
+        {
+          hint: 'PlantUML\'s \'LAYOUT_WITH_LEGEND()\' is not supported in Mermaid C4. Use UpdateLayoutConfig($c4ShapeInRow="...", $c4BoundaryInRow="...") or remove this line.',
+        },
+      ],
+      [
+        'LAYOUT_TOP_DOWN',
+        {
+          hint: 'PlantUML\'s \'LAYOUT_TOP_DOWN()\' is not supported in Mermaid C4. Use UpdateLayoutConfig($c4ShapeInRow="...", $c4BoundaryInRow="...") instead.',
+        },
+      ],
+      [
+        'LAYOUT_LEFT_RIGHT',
+        {
+          hint: 'PlantUML\'s \'LAYOUT_LEFT_RIGHT()\' is not supported in Mermaid C4. Use UpdateLayoutConfig($c4ShapeInRow="...", $c4BoundaryInRow="...") instead.',
+        },
+      ],
+      [
+        'LAYOUT_LANDSCAPE',
+        {
+          hint: 'PlantUML\'s \'LAYOUT_LANDSCAPE()\' is not supported in Mermaid C4. Use UpdateLayoutConfig($c4ShapeInRow="...", $c4BoundaryInRow="...") instead.',
+        },
+      ],
+      [
+        'LAYOUT_AS_SKETCH',
+        {
+          hint: "PlantUML's 'LAYOUT_AS_SKETCH()' is not supported in Mermaid C4. Use Mermaid's hand-drawn look ('config: { look: handDrawn }') instead.",
+        },
+      ],
+      [
+        'HIDE_STEREOTYPE',
+        {
+          hint: "PlantUML's 'HIDE_STEREOTYPE()' is not supported in Mermaid C4. Remove this line.",
+        },
+      ],
+      [
+        'WITHOUT_PROPERTY_HEADER',
+        {
+          hint: "PlantUML's 'WithoutPropertyHeader()' is not supported in Mermaid C4. Remove this line.",
+        },
+      ],
+      [
+        'AddProperty',
+        {
+          hint: "PlantUML's 'AddProperty(...)' is not supported in Mermaid C4. Include details in the element's description argument instead.",
+        },
+      ],
+      [
+        'SetPropertyHeader',
+        {
+          hint: "PlantUML's 'SetPropertyHeader(...)' is not supported in Mermaid C4. Remove this line.",
+        },
+      ],
+      [
+        'Rel_Neighbor',
+        {
+          hint: "PlantUML's 'Rel_Neighbor(...)' is not supported in Mermaid C4. Use 'Rel(...)' (or Rel_Right / Rel_Left) instead.",
+          replacementMacro: 'Rel',
+        },
+      ],
+      [
+        'Rel_N',
+        {
+          hint: "PlantUML's 'Rel_N(...)' is not supported in Mermaid C4. Use 'Rel(...)' instead.",
+          replacementMacro: 'Rel',
+        },
+      ],
+      [
+        'BiRel_U',
+        {
+          hint: "PlantUML's 'BiRel_U(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_D',
+        {
+          hint: "PlantUML's 'BiRel_D(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_L',
+        {
+          hint: "PlantUML's 'BiRel_L(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_R',
+        {
+          hint: "PlantUML's 'BiRel_R(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_Up',
+        {
+          hint: "PlantUML's 'BiRel_Up(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_Down',
+        {
+          hint: "PlantUML's 'BiRel_Down(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_Left',
+        {
+          hint: "PlantUML's 'BiRel_Left(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_Right',
+        {
+          hint: "PlantUML's 'BiRel_Right(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_Back',
+        {
+          hint: "PlantUML's 'BiRel_Back(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'BiRel_Neighbor',
+        {
+          hint: "PlantUML's 'BiRel_Neighbor(...)' is not supported in Mermaid C4. Use 'BiRel(...)' instead.",
+          replacementMacro: 'BiRel',
+        },
+      ],
+      [
+        'Lay_D',
+        {
+          hint: "PlantUML's 'Lay_D(...)' is not supported in Mermaid C4. Use UpdateLayoutConfig(...) or Rel_Down(...) instead.",
+        },
+      ],
+      [
+        'Lay_U',
+        {
+          hint: "PlantUML's 'Lay_U(...)' is not supported in Mermaid C4. Use UpdateLayoutConfig(...) or Rel_Up(...) instead.",
+        },
+      ],
+      [
+        'Lay_L',
+        {
+          hint: "PlantUML's 'Lay_L(...)' is not supported in Mermaid C4. Use UpdateLayoutConfig(...) or Rel_Left(...) instead.",
+        },
+      ],
+      [
+        'Lay_R',
+        {
+          hint: "PlantUML's 'Lay_R(...)' is not supported in Mermaid C4. Use UpdateLayoutConfig(...) or Rel_Right(...) instead.",
+        },
+      ],
+    ] as [string, { hint: string; replacementMacro?: string }][]
+  ).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+const C4_KNOWN_KV_KEYS = new Set<string>(
+  [
+    'c4ShapeInRow',
+    'c4BoundaryInRow',
+    'bgColor',
+    'fontColor',
+    'borderColor',
+    'shadowing',
+    'shape',
+    'sprite',
+    'tags',
+    'link',
+    'descr',
+    'techn',
+    'type',
+    'textColor',
+    'lineColor',
+    'offsetX',
+    'offsetY',
+    'legendText',
+    'legendSprite',
+  ].map((k) => k.toLowerCase())
+);
 
 const C4_PROTOTYPE_SHAPE_KEYS = new Set<string>(['constructor', '__proto__']);
 const C4_BOUNDARY_TEXT_OVERWRITE_KEYS = new Set<string>(['label', 'type', 'descr']);
@@ -36284,6 +36563,8 @@ const hasC4FullwidthPunctuation = (text: string): boolean => {
 interface C4StreamLine {
   rawIdx: number;
   text: string;
+  /** Lazy 0-based raw column map present ONLY on lines where inline `%%{...}%%` directives were stripped */
+  rawIdxOf?: number[];
 }
 
 interface C4ParsedArg {
@@ -36335,6 +36616,8 @@ const scanC4Core = (
 
   let headerKind: C4CanonicalHeader | undefined;
   let headerInlineCommentCol: number | undefined;
+  let statementInlineComment: { line: number; col: number } | undefined;
+  let missingBoundaryBrace: { macro: string; line: number; col: number } | undefined;
   let directionDirective: { line: number; col: number; dir: string } | undefined;
   let hasBareCommentBlankBeforeHeader = false;
   let bareCommentBeforeHeaderLine: number | undefined;
@@ -36403,6 +36686,7 @@ const scanC4Core = (
     const rawLine = getRawLine(rawIdx);
     const ctx = lineContexts[rawIdx];
     let text = rawLine;
+    let rawIdxOf: number[] | undefined;
 
     if (inDirective) {
       ctx.inDirective = true;
@@ -36411,13 +36695,21 @@ const scanC4Core = (
         text = '';
       } else {
         inDirective = false;
-        text = text.slice(closeDir + 3);
-        if (text.includes('%%{')) {
-          text = stripInlineDirectivesLinear(text);
-          if (text.includes('%%{')) {
+        const tailStart = closeDir + 3;
+        const tail = text.slice(tailStart);
+        if (tail.includes('%%{')) {
+          const stripped = stripReqInlineDirectivesWithMap(tail, tailStart);
+          text = stripped.text;
+          rawIdxOf = stripped.rawIdxOf;
+          const unclosed = text.indexOf('%%{');
+          if (unclosed !== -1) {
             inDirective = true;
-            text = text.slice(0, text.indexOf('%%{'));
+            text = text.slice(0, unclosed);
+            rawIdxOf = rawIdxOf.slice(0, unclosed);
           }
+        } else {
+          text = tail;
+          rawIdxOf = Array.from({ length: tail.length }, (_, k) => tailStart + k);
         }
       }
     } else if (text.includes('%%{')) {
@@ -36428,15 +36720,18 @@ const scanC4Core = (
         inDirective = true;
         text = text.slice(0, openIdx);
       } else {
-        const stripped = stripInlineDirectivesLinear(text);
-        if (stripped.trim().length === 0) {
+        const stripped = stripReqInlineDirectivesWithMap(text, 0);
+        if (stripped.text.trim().length === 0) {
           ctx.inDirective = true;
         }
-        if (stripped.includes('%%{')) {
+        const unclosed = stripped.text.indexOf('%%{');
+        if (unclosed !== -1) {
           inDirective = true;
-          text = stripped.slice(0, stripped.indexOf('%%{'));
+          text = stripped.text.slice(0, unclosed);
+          rawIdxOf = stripped.rawIdxOf.slice(0, unclosed);
         } else {
-          text = stripped;
+          text = stripped.text;
+          rawIdxOf = stripped.rawIdxOf;
         }
       }
     }
@@ -36476,6 +36771,9 @@ const scanC4Core = (
       // `trimStart()` strips leading whitespace on the very first surviving line
       if (wsEnd > 0) {
         text = text.slice(wsEnd);
+        if (rawIdxOf !== undefined) {
+          rawIdxOf = rawIdxOf.slice(wsEnd);
+        }
       }
     } else if (
       sawBarePctBeforeHeader &&
@@ -36487,10 +36785,11 @@ const scanC4Core = (
       bareCommentBeforeHeaderLine = barePctRawLine;
     }
 
-    streamLines.push({ rawIdx, text });
+    streamLines.push({ rawIdx, text, rawIdxOf });
   }
 
   const recordFirstError = (line: number, col: number): void => {
+    validStatementLines.delete(line);
     firstError ??= { line, col: Math.max(1, col) };
   };
 
@@ -36527,15 +36826,25 @@ const scanC4Core = (
       ? streamLines[li].rawIdx + 1
       : (streamLines[lineCount - 1]?.rawIdx ?? safeHeaderIdx) + 1;
 
-  // Compute 1-based column in raw line (accounting for `trimStart()` on streamLines[0])
-  const curRawCol = (colInStream: number): number => {
-    if (li >= lineCount) {
+  // Compute 1-based column in raw line (accounting for inline directives and `trimStart()` on streamLines[0])
+  const curRawCol = (colInStream: number, lineIdx = li): number => {
+    if (lineIdx >= lineCount) {
       return 1;
     }
-    if (li === 0) {
-      const rawLine = getRawLine(streamLines[0].rawIdx);
-      const streamLen = streamLines[0].text.length;
-      if (rawLine.length > streamLen && rawLine.endsWith(streamLines[0].text)) {
+    const entry = streamLines[lineIdx];
+    if (entry.rawIdxOf !== undefined) {
+      if (colInStream < entry.rawIdxOf.length) {
+        return entry.rawIdxOf[colInStream] + 1;
+      }
+      if (entry.rawIdxOf.length > 0) {
+        return entry.rawIdxOf[entry.rawIdxOf.length - 1] + 2;
+      }
+      return getRawLine(entry.rawIdx).length + 1;
+    }
+    if (lineIdx === 0) {
+      const rawLine = getRawLine(entry.rawIdx);
+      const streamLen = entry.text.length;
+      if (rawLine.length > streamLen && rawLine.endsWith(entry.text)) {
         return rawLine.length - streamLen + colInStream + 1;
       }
     }
@@ -36598,6 +36907,7 @@ const scanC4Core = (
   const getPhase = (): C4ParsePhase => phase;
   let failed = false;
   let lastNewlineSwallowedByHeaderComment = false;
+  let pendingBodyInlineComment: { line: number; col: number } | undefined;
 
   const setBoundaryDepthForLine = (rawIdx: number): void => {
     if (rawIdx >= 0 && rawIdx < lineContexts.length) {
@@ -37127,8 +37437,9 @@ const scanC4Core = (
       }
 
       // 7. Rule 80: `<attribute>[^,]+` — swallows everything (including `)` and `\n`) until next `,` or EOF!
+      const swStreamLi = li;
+      const swStreamCi = ci;
       const swLine = curRawLine();
-      const swCol = curRawCol(ci);
       const swChunks: string[] = [];
       let crossedNewline = false;
       let hitParen = false;
@@ -37154,6 +37465,7 @@ const scanC4Core = (
         li++;
         ci = 0;
       }
+      const swEndLine = curRawLine();
       const rawSwallowed = swChunks.join('');
       let leadingArgWs = 0;
       while (
@@ -37162,7 +37474,7 @@ const scanC4Core = (
       ) {
         leadingArgWs++;
       }
-      const trimmedArgCol = swCol + leadingArgWs;
+      const trimmedArgCol = curRawCol(swStreamCi + leadingArgWs, swStreamLi);
       if (hitParen || crossedNewline) {
         hadSwallow = true;
         // Record only the line-1 portion (trimmed) for diagnostics; keep full info O(1)
@@ -37175,6 +37487,7 @@ const scanC4Core = (
           swallowedArgText: firstLinePortion,
           swallowedArgStartLine: swLine,
           swallowedArgStartCol: trimmedArgCol,
+          swallowedEndLine: swEndLine,
           hasFullwidthInSwallowed: hasC4FullwidthPunctuation(firstLinePortion),
           isBoundary: spec.category === 'boundary',
         });
@@ -37210,6 +37523,20 @@ const scanC4Core = (
       recordFirstError(tokLine, tokCol);
       return false;
     }
+
+    const activeBodyInlineComment = pendingBodyInlineComment;
+    if (kind === 'NEWLINE') {
+      pendingBodyInlineComment = undefined;
+    }
+
+    const recordSyntaxRejection = (line: number, col: number): false => {
+      if (activeBodyInlineComment !== undefined && kind !== 'NEWLINE' && kind !== 'EOF') {
+        statementInlineComment ??= activeBodyInlineComment;
+        validStatementLines.delete(activeBodyInlineComment.line);
+      }
+      recordFirstError(line, col);
+      return false;
+    };
 
     switch (phase) {
       case 'EXPECT_HEADER':
@@ -37331,8 +37658,7 @@ const scanC4Core = (
         if (kind === 'RBRACE' && unmatchedClosingBrace === undefined) {
           unmatchedClosingBrace = { line: tokLine, col: tokCol };
         }
-        recordFirstError(tokLine, tokCol);
-        return false;
+        return recordSyntaxRejection(tokLine, tokCol);
 
       case 'TOP_AFTER_DIAGRAM_NL':
         if (kind === 'OTHER_STMT') {
@@ -37377,8 +37703,7 @@ const scanC4Core = (
           const top = boundaryFrames[boundaryFrames.length - 1];
           emptyBoundary = { macro: top.macro, line: top.line, col: top.col, closeLine: tokLine };
         }
-        recordFirstError(tokLine, tokCol);
-        return false;
+        return recordSyntaxRejection(tokLine, tokCol);
 
       case 'AFTER_BOUNDARY_NL':
         if (kind === 'LBRACE') {
@@ -37386,8 +37711,12 @@ const scanC4Core = (
           validStatementLines.add(tokLine);
           return true;
         }
-        recordFirstError(tokLine, tokCol);
-        return false;
+        if (missingBoundaryBrace === undefined && boundaryFrames.length > 0) {
+          const top = boundaryFrames[boundaryFrames.length - 1];
+          missingBoundaryBrace = { macro: top.macro, line: top.line, col: top.col };
+          validStatementLines.delete(top.line);
+        }
+        return recordSyntaxRejection(tokLine, tokCol);
 
       case 'AFTER_BOUNDARY_NL_LBRACE':
         if (kind === 'NEWLINE') {
@@ -37439,8 +37768,7 @@ const scanC4Core = (
           phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_DIAGRAM' : 'TOP_AFTER_DIAGRAM';
           return true;
         }
-        recordFirstError(tokLine, tokCol);
-        return false;
+        return recordSyntaxRejection(tokLine, tokCol);
 
       case 'IN_BOUNDARY_AFTER_DIAGRAM_NL':
         if (kind === 'OTHER_STMT') {
@@ -37741,9 +38069,17 @@ const scanC4Core = (
     // Rule 13: `%%(?!\{)*[^\n]*(\r?\n?)+` — skips to EOL AND consecutive empty lines (length 0),
     // stopping at the first line with `length > 0` (including space-only blank lines)!
     if (ch === '%' && lineStr.charAt(ci + 1) === '%') {
-      if (getPhase() === 'EXPECT_HEADER_NL') {
+      const curP = getPhase();
+      if (curP === 'EXPECT_HEADER_NL') {
         headerInlineCommentCol = tokCol;
         lastNewlineSwallowedByHeaderComment = true;
+      } else if (
+        curP === 'TOP_AFTER_DIAGRAM' ||
+        curP === 'IN_BOUNDARY_AFTER_DIAGRAM' ||
+        curP === 'TOP_AFTER_OTHER' ||
+        curP === 'AFTER_BOUNDARY_LBRACE_SAME_LINE'
+      ) {
+        pendingBodyInlineComment = { line: tokLine, col: tokCol };
       }
       li++;
       ci = 0;
@@ -37840,6 +38176,8 @@ const scanC4Core = (
     headerIdx: safeHeaderIdx,
     headerKind,
     headerInlineCommentCol,
+    statementInlineComment,
+    missingBoundaryBrace,
     directionDirective,
     hasBareCommentBlankBeforeHeader,
     bareCommentBeforeHeaderLine,
@@ -37914,7 +38252,7 @@ export function simulatePatchedC4(
     return false;
   }
   const sim = scanC4Core(rawLines, headerIdx, replaceLine - 1, replacementText);
-  if (!sim.valid) {
+  if (!sim.valid || sim.swallowedMacros.length > 0) {
     return false;
   }
   if (checkRuntime && hasC4RuntimeErrors(sim)) {
@@ -37990,19 +38328,36 @@ const tryRepairSwallowedC4ArgLine = (
     }
   }
   // If the swallowed argument contains full-width commas (`，`) splitting multiple args, normalize `，`/`“”`/`（）`
+  // strictly tracking quoted spans so valid CJK full-width parens/commas INSIDE quotes (e.g. `"客户（VIP）"`) stay intact!
   if (hasC4FullwidthPunctuation(rawArgSlice) || closeFwParen === closeIdx) {
-    const normalized = rawLine
-      .slice(startIdx)
-      .replaceAll('，', ',')
-      .replaceAll('“', '"')
-      .replaceAll('”', '"')
-      .replaceAll('「', '"')
-      .replaceAll('」', '"')
-      .replaceAll('（', '(')
-      .replaceAll('）', ')')
-      .replaceAll('｛', '{');
+    const tail = rawLine.slice(startIdx);
+    let out = '';
+    let inQ = false;
+    for (let i = 0; i < tail.length; i++) {
+      const ch = tail.charAt(i);
+      if (ch === '"') {
+        inQ = !inQ;
+        out += ch;
+      } else if (ch === '“' || ch === '「') {
+        inQ = true;
+        out += '"';
+      } else if (ch === '”' || ch === '」') {
+        inQ = false;
+        out += '"';
+      } else if (!inQ && ch === '，') {
+        out += ',';
+      } else if (!inQ && ch === '（') {
+        out += '(';
+      } else if (!inQ && ch === '）') {
+        out += ')';
+      } else if (!inQ && ch === '｛') {
+        out += '{';
+      } else {
+        out += ch;
+      }
+    }
     return {
-      patched: `${rawLine.slice(0, startIdx)}${normalized}`,
+      patched: `${rawLine.slice(0, startIdx)}${out}`,
       isFullwidthFix: true,
     };
   }
@@ -38031,9 +38386,16 @@ const detectC4DomainErrors = (
     const rawLine = rawLines[dir.line - 1] ?? '';
     let suggestion: string | undefined;
     if (dir.line === headerIdx + 1) {
-      const lead = /^\s*(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)\b/.exec(rawLine);
+      const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(rawLine);
+      const lead = /^(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)\b/.exec(hRest);
       if (lead) {
-        suggestion = formatC4Suggestion(rawLines, headerIdx, dir.line, lead[1], true);
+        suggestion = formatC4Suggestion(
+          rawLines,
+          headerIdx,
+          dir.line,
+          `${hPrefix.trimStart()}${lead[1]}`,
+          true
+        );
       }
     }
     return {
@@ -38051,35 +38413,80 @@ const detectC4DomainErrors = (
   if (relMatch) {
     const msgFrom = relMatch[1];
     const msgTo = relMatch[2];
+    const matchedRel = structure.rels.find((r) => r.from === msgFrom && r.to === msgTo);
+    const fromKnown =
+      msgFrom === 'global' ||
+      structure.declaredShapes.has(msgFrom) ||
+      structure.declaredBoundaries.has(msgFrom);
+    const missingAlias = fromKnown ? msgTo : msgFrom;
 
-    // Priority 1: Rule 80 `[^,]+` swallowed `)` + `\n` on an earlier macro, eating a shape declaration!
-    if (structure.swallowedMacros.length > 0) {
-      const sw = structure.swallowedMacros[0];
-      const swRawLine = rawLines[sw.swallowedArgStartLine - 1] ?? '';
-      const repaired = tryRepairSwallowedC4ArgLine(swRawLine, sw.swallowedArgStartCol);
-      const suggestion = repaired
-        ? formatC4Suggestion(rawLines, headerIdx, sw.swallowedArgStartLine, repaired.patched, true)
-        : undefined;
-      if (repaired?.isFullwidthFix) {
+    // Priority 1: Rule 80 `[^,]+` swallowed `)` + `\n` on an earlier macro, eating the declaration
+    // of `missingAlias`! Pre-filter in O(N) total across disjoint swallowed line spans and cap
+    // full-document `scanC4Core` verification to a tiny constant so adversarial 40KB payloads stay O(N).
+    if (structure.swallowedMacros.length > 0 && missingAlias.length > 0) {
+      let verifiedCandidates = 0;
+      for (const sw of structure.swallowedMacros) {
+        const spanEnd = Math.min(sw.swallowedEndLine, rawLines.length);
+        let mentionsMissing = false;
+        for (let ln = sw.swallowedArgStartLine; ln <= spanEnd; ln++) {
+          if ((rawLines[ln - 1] ?? '').includes(missingAlias)) {
+            mentionsMissing = true;
+            break;
+          }
+        }
+        if (!mentionsMissing) {
+          continue;
+        }
+        const swRawLine = rawLines[sw.swallowedArgStartLine - 1] ?? '';
+        const repaired = tryRepairSwallowedC4ArgLine(swRawLine, sw.swallowedArgStartCol);
+        let accountsForMissing = false;
+        if (repaired !== undefined) {
+          if (verifiedCandidates >= 3) {
+            break;
+          }
+          verifiedCandidates++;
+          const sim = scanC4Core(
+            rawLines,
+            headerIdx,
+            sw.swallowedArgStartLine - 1,
+            repaired.patched
+          );
+          accountsForMissing =
+            sim.declaredShapes.has(missingAlias) || sim.declaredBoundaries.has(missingAlias);
+        } else {
+          const relLineNum = matchedRel?.line ?? rawLines.length + 1;
+          accountsForMissing = sw.startLine < relLineNum;
+        }
+        if (!accountsForMissing) {
+          continue;
+        }
+        const suggestion = repaired
+          ? formatC4Suggestion(
+              rawLines,
+              headerIdx,
+              sw.swallowedArgStartLine,
+              repaired.patched,
+              true
+            )
+          : undefined;
+        if (repaired?.isFullwidthFix) {
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: sw.swallowedArgStartLine,
+            column: sw.swallowedArgStartCol,
+            hint: `Full-width punctuation inside '${sw.macro}(...)' prevented the argument from closing and swallowed the next line, causing '${truncateHintExcerpt(msgFrom, 24)}' -> '${truncateHintExcerpt(msgTo, 24)}' to miss a declaration. Use ASCII quotes ("...") and commas (,).`,
+            suggestion,
+          };
+        }
         return {
-          code: 'FULLWIDTH_PUNCTUATION',
+          code: 'C4_UNQUOTED_LAST_ARG',
           line: sw.swallowedArgStartLine,
           column: sw.swallowedArgStartCol,
-          hint: `Full-width punctuation inside '${sw.macro}(...)' prevented the argument from closing and swallowed the next line, causing '${truncateHintExcerpt(msgFrom, 24)}' -> '${truncateHintExcerpt(msgTo, 24)}' to miss a declaration. Use ASCII quotes ("...") and commas (,).`,
+          hint: `Unquoted final argument in '${sw.macro}(...)' swallowed ')' and the following line (which prevented '${truncateHintExcerpt(missingAlias, 24)}' from being declared). Wrap the argument in double quotes ("...").`,
           suggestion,
         };
       }
-      return {
-        code: 'C4_UNQUOTED_LAST_ARG',
-        line: sw.swallowedArgStartLine,
-        column: sw.swallowedArgStartCol,
-        hint: `Unquoted final argument in '${sw.macro}(...)' swallowed ')' and the following line (which prevented a later element from being declared). Wrap the argument in double quotes ("...").`,
-        suggestion,
-      };
     }
-
-    // Locate the matching relationship in document order
-    const matchedRel = structure.rels.find((r) => r.from === msgFrom && r.to === msgTo);
 
     // Priority 2: Named `$key="val"` passed into required `from` or `to` slot (`"[object Object]"`)
     if (matchedRel && (matchedRel.fromIsNamedObj || matchedRel.toIsNamedObj)) {
@@ -38094,11 +38501,6 @@ const detectC4DomainErrors = (
     }
 
     // Priority 3: True unknown endpoint (`from` or `to`)
-    const fromKnown =
-      msgFrom === 'global' ||
-      structure.declaredShapes.has(msgFrom) ||
-      structure.declaredBoundaries.has(msgFrom);
-    const missingAlias = fromKnown ? msgTo : msgFrom;
     const missingRole = fromKnown ? 'target' : 'source';
     const relLine = matchedRel?.line ?? headerIdx + 1;
     const relCol = matchedRel ? (fromKnown ? matchedRel.toCol : matchedRel.fromCol) : 1;
@@ -38151,14 +38553,12 @@ const detectC4DomainErrors = (
     if (bestId !== undefined && matchedRel !== undefined) {
       const rawLine = rawLines[relLine - 1] ?? '';
       const startIdx = Math.max(0, relCol - 1);
-      if (!rawLine.includes('%%{')) {
-        if (rawLine.startsWith(missingAlias, startIdx)) {
-          const patched = `${rawLine.slice(0, startIdx)}${bestId}${rawLine.slice(startIdx + missingAlias.length)}`;
-          suggestion = formatC4Suggestion(rawLines, headerIdx, relLine, patched, true);
-        } else if (rawLine.startsWith(`"${missingAlias}"`, startIdx)) {
-          const patched = `${rawLine.slice(0, startIdx)}"${bestId}"${rawLine.slice(startIdx + missingAlias.length + 2)}`;
-          suggestion = formatC4Suggestion(rawLines, headerIdx, relLine, patched, true);
-        }
+      if (rawLine.startsWith(missingAlias, startIdx)) {
+        const patched = `${rawLine.slice(0, startIdx)}${bestId}${rawLine.slice(startIdx + missingAlias.length)}`;
+        suggestion = formatC4Suggestion(rawLines, headerIdx, relLine, patched, true);
+      } else if (rawLine.startsWith(`"${missingAlias}"`, startIdx)) {
+        const patched = `${rawLine.slice(0, startIdx)}"${bestId}"${rawLine.slice(startIdx + missingAlias.length + 2)}`;
+        suggestion = formatC4Suggestion(rawLines, headerIdx, relLine, patched, true);
       }
     }
 
@@ -38224,12 +38624,10 @@ const detectC4DomainErrors = (
     const slot = structure.namedArgInRequiredSlot;
     const rawLine = rawLines[slot.line - 1] ?? '';
     let suggestion: string | undefined;
-    if (!rawLine.includes('%%{')) {
-      const idx = Math.max(0, slot.col - 1);
-      if (rawLine.charAt(idx) === '$') {
-        const patched = `${rawLine.slice(0, idx)}"", ${rawLine.slice(idx)}`;
-        suggestion = formatC4Suggestion(rawLines, headerIdx, slot.line, patched, true);
-      }
+    const idx = Math.max(0, slot.col - 1);
+    if (rawLine.charAt(idx) === '$') {
+      const patched = `${rawLine.slice(0, idx)}"", ${rawLine.slice(idx)}`;
+      suggestion = formatC4Suggestion(rawLines, headerIdx, slot.line, patched, true);
     }
     return {
       code: 'C4_NAMED_ARG_IN_REQUIRED_SLOT',
@@ -38274,14 +38672,655 @@ const detectC4DomainErrors = (
   return undefined;
 };
 
+const isC4BoundaryMacroLine = (line: string): boolean => {
+  const clean = line.includes('%%{') ? stripInlineDirectivesLinear(line) : line;
+  const trimmed = clean.trimStart();
+  const lead = /^([A-Z_a-z]\w*)/.exec(trimmed)?.[1];
+  return lead !== undefined && C4_BOUNDARY_MACRO_NAMES.has(lead);
+};
+
+const isC4SingleLineValid = (
+  line: string,
+  isBoundaryLine = false,
+  isClosingBrace = false,
+  isOpenBrace = false,
+  isAccDescrOpen = false
+): boolean => {
+  if (isAccDescrOpen) {
+    const sim = scanC4Core(['C4Context', line, '  desc', '}'], 0);
+    return sim.valid && sim.swallowedMacros.length === 0;
+  }
+  if (isClosingBrace) {
+    const sim = scanC4Core(['C4Context', 'Boundary(_b, "B") {', '  System(_p, "P")', line], 0);
+    return sim.valid && sim.swallowedMacros.length === 0;
+  }
+  if (isOpenBrace) {
+    const sim = scanC4Core(['C4Context', 'Boundary(_b, "B")', line, '  System(_p, "P")', '}'], 0);
+    return sim.valid && sim.swallowedMacros.length === 0;
+  }
+  if (isBoundaryLine) {
+    const probe = line.trimEnd().endsWith('{')
+      ? ['C4Context', line, '  System(_p, "P")', '}']
+      : ['C4Context', line, '{', '  System(_p, "P")', '}'];
+    const sim = scanC4Core(probe, 0);
+    return sim.valid && sim.swallowedMacros.length === 0;
+  }
+  const sim = scanC4Core(['C4Context', line], 0);
+  return sim.valid && sim.swallowedMacros.length === 0;
+};
+
+/**
+ * Zero-FP full-width / CJK punctuation scanner for Mermaid C4 diagrams.
+ * Respects all positions that PASS live `c4Diagram.jison` (`U+3000` in `INITIAL`, inside
+ * `title`/`accDescription`/`accTitle:`/`accDescr:`/`accDescr {`/`%%`/`"..."`/`$key="..."`,
+ * CJK `$key` names, and non-last unquoted args before ASCII `,`) and gates every detection
+ * on O(L) live-parity `isC4SingleLineValid` before running full-diagram `formatC4Suggestion`.
+ */
+const scanC4LineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: C4DiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1) {
+    return undefined;
+  }
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inString || ctx?.inAccDescr) {
+    return undefined;
+  }
+  const trimmed = line.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // Mathematical zero-FP guarantee: if this line ALREADY parses cleanly on its own without
+  // any Rule 80 swallow, never flag it as a full-width punctuation error!
+  const origIsBoundary = isC4BoundaryMacroLine(line);
+  const origIsClosingBrace = trimmed === '}';
+  const origIsOpenBrace = trimmed === '{';
+  const origIsAccDescrOpen = /^accDescr[\t \u3000]*{$/.test(trimmed);
+  if (
+    isC4SingleLineValid(
+      line,
+      origIsBoundary,
+      origIsClosingBrace,
+      origIsOpenBrace,
+      origIsAccDescrOpen
+    )
+  ) {
+    return undefined;
+  }
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const replacements: { idx: number; len: number; replacement: string }[] = [];
+  const canRebuild = line.length <= MAX_SUGGESTION_LENGTH && !line.includes('%%{');
+  const recordIssue = (idx: number, token: string, ascii: string): void => {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: idx + 1, token, ascii });
+    }
+    if (canRebuild) {
+      replacements.push({ idx, len: token.length, replacement: ascii });
+    }
+  };
+
+  // Case 1: Standalone full-width closing/opening brace (`｝` / `｛`)
+  if (trimmed === '｝') {
+    const braceIdx = line.indexOf('｝');
+    recordIssue(braceIdx, '｝', '}');
+  } else if (trimmed === '｛') {
+    const braceIdx = line.indexOf('｛');
+    recordIssue(braceIdx, '｛', '{');
+  } else if (/^[\t \u3000]*acc(?:Title|Descr)[\t \u3000]*[：｛]/.test(line)) {
+    // Case 2: `accTitle：...`, `accDescr：...`, `accDescr ｛ ... ｝` (single-line or multi-line opener)
+    let p = 0;
+    while (p < line.length && isC4HorizontalWsCode(line.charCodeAt(p))) {
+      p++;
+    }
+    const isAccDescr = line.startsWith('accDescr', p);
+    p += 8;
+    while (p < line.length && isC4HorizontalWsCode(line.charCodeAt(p))) {
+      p++;
+    }
+    const delim = line.charAt(p);
+    if (delim === '：') {
+      recordIssue(p, '：', ':');
+    } else if (isAccDescr && delim === '｛') {
+      recordIssue(p, '｛', '{');
+      const closeBrace = line.lastIndexOf('｝');
+      if (closeBrace > p) {
+        recordIssue(closeBrace, '｝', '}');
+      }
+    }
+  } else {
+    // Case 3: C4 macro call (`Person(...)`, `Rel(...)`, `System_Boundary(...) {`, `UpdateLayoutConfig(...)`, etc.)
+    let p = 0;
+    while (p < line.length && isC4HorizontalWsCode(line.charCodeAt(p))) {
+      p++;
+    }
+    let matchedSpec: C4MacroSpec | undefined;
+    const candidates = C4_MACRO_BY_FIRST_CHAR.get(line.charAt(p));
+    if (candidates !== undefined) {
+      for (const spec of candidates) {
+        const endPos = p + spec.name.length;
+        if (
+          line.startsWith(spec.name, p) &&
+          (endPos >= line.length || !isC4WordCharCode(line.charCodeAt(endPos)))
+        ) {
+          matchedSpec = spec;
+          break;
+        }
+      }
+    }
+    if (matchedSpec !== undefined) {
+      const openIdx = p + matchedSpec.name.length;
+      const openCh = line.charAt(openIdx);
+      if (openCh === '(' || openCh === '（') {
+        if (openCh === '（') {
+          recordIssue(openIdx, '（', '(');
+        }
+        const argsStart = openIdx + 1;
+        const lastAsciiQuote = line.lastIndexOf('"');
+        let tailPos = line.length - 1;
+        while (tailPos > argsStart && isC4HorizontalWsCode(line.charCodeAt(tailPos))) {
+          tailPos--;
+        }
+        // Handle trailing fullwidth semicolon (`Person(a, "Alice"）；`) after closing paren
+        let trailingFwSemiIdx = -1;
+        if (tailPos > argsStart && line.charAt(tailPos) === '；') {
+          trailingFwSemiIdx = tailPos;
+          tailPos--;
+          while (tailPos > argsStart && isC4HorizontalWsCode(line.charCodeAt(tailPos))) {
+            tailPos--;
+          }
+        }
+        let trailingBraceIdx = -1;
+        if (
+          tailPos > argsStart &&
+          (line.charAt(tailPos) === '{' || line.charAt(tailPos) === '｛')
+        ) {
+          trailingBraceIdx = tailPos;
+          tailPos--;
+          while (tailPos > argsStart && isC4HorizontalWsCode(line.charCodeAt(tailPos))) {
+            tailPos--;
+          }
+        }
+        const closingParenIdx =
+          tailPos >= argsStart && (line.charAt(tailPos) === ')' || line.charAt(tailPos) === '）')
+            ? tailPos
+            : -1;
+        const argsEnd = closingParenIdx !== -1 ? closingParenIdx : line.length;
+        const lastAsciiComma = argsEnd > argsStart ? line.lastIndexOf(',', argsEnd - 1) : -1;
+        const lastCloseCurly =
+          argsEnd > argsStart
+            ? Math.max(line.lastIndexOf('”', argsEnd - 1), line.lastIndexOf('」', argsEnd - 1))
+            : -1;
+
+        // Pre-scan outside ASCII quotes to check if fullwidth structural delimiters (`，`/`＄`/`＝`/`（`/`）`) exist
+        let hasStructuralFw =
+          openCh === '（' || (closingParenIdx !== -1 && line.charAt(closingParenIdx) === '）');
+        if (!hasStructuralFw) {
+          let tmpInQ = false;
+          for (let k = argsStart; k < argsEnd; k++) {
+            const c = line.charAt(k);
+            if (c === '"') {
+              tmpInQ = !tmpInQ;
+              continue;
+            }
+            if (!tmpInQ && (c === '，' || c === '＄' || c === '＝')) {
+              hasStructuralFw = true;
+              break;
+            }
+          }
+        }
+
+        let inAsciiQuote = false;
+        let inCurlyQuote = false;
+        let afterEquals = false;
+
+        for (let i = argsStart; i < argsEnd; i++) {
+          const ch = line.charAt(i);
+          if (inAsciiQuote) {
+            if (ch === '"') {
+              inAsciiQuote = false;
+              afterEquals = false;
+            } else if ((ch === '”' || ch === '」') && lastAsciiQuote <= i) {
+              recordIssue(i, ch, '"');
+              inAsciiQuote = false;
+              afterEquals = false;
+            }
+            continue;
+          }
+          if (inCurlyQuote) {
+            if (ch === '”' || ch === '」') {
+              recordIssue(i, ch, '"');
+              inCurlyQuote = false;
+              afterEquals = false;
+            } else if (ch === '"') {
+              inCurlyQuote = false;
+              afterEquals = false;
+            }
+            continue;
+          }
+          if (ch === '"') {
+            inAsciiQuote = true;
+            continue;
+          }
+          if (ch === ',') {
+            afterEquals = false;
+            continue;
+          }
+          if (ch === '=') {
+            afterEquals = true;
+            continue;
+          }
+          if (ch === '，') {
+            recordIssue(i, '，', ',');
+            afterEquals = false;
+            continue;
+          }
+          if (ch === '＄') {
+            recordIssue(i, '＄', '$');
+            continue;
+          }
+          if (ch === '＝') {
+            recordIssue(i, '＝', '=');
+            afterEquals = true;
+            continue;
+          }
+          if (ch === '“' || ch === '「') {
+            if (
+              afterEquals ||
+              i > lastAsciiComma ||
+              hasStructuralFw ||
+              lastCloseCurly > lastAsciiComma
+            ) {
+              recordIssue(i, ch, '"');
+              inCurlyQuote = true;
+            }
+            continue;
+          }
+          if (ch === '”' || ch === '」') {
+            if (afterEquals || i > lastAsciiComma || hasStructuralFw) {
+              recordIssue(i, ch, '"');
+            }
+            continue;
+          }
+        }
+
+        if (closingParenIdx !== -1 && line.charAt(closingParenIdx) === '）') {
+          recordIssue(closingParenIdx, '）', ')');
+        }
+        if (trailingBraceIdx !== -1 && line.charAt(trailingBraceIdx) === '｛') {
+          recordIssue(trailingBraceIdx, '｛', '{');
+        }
+        if (trailingFwSemiIdx !== -1 && issues.length > 0) {
+          recordIssue(trailingFwSemiIdx, '；', '');
+        }
+      }
+    }
+  }
+
+  if (issues.length === 0 || !canRebuild) {
+    return undefined;
+  }
+
+  let rebuilt = '';
+  let copiedFrom = 0;
+  for (const r of replacements) {
+    rebuilt += line.slice(copiedFrom, r.idx) + r.replacement;
+    copiedFrom = r.idx + r.len;
+  }
+  rebuilt += line.slice(copiedFrom);
+
+  const rebuiltTrim = rebuilt.trim();
+  const rebuiltIsBoundary = isC4BoundaryMacroLine(rebuilt);
+  const rebuiltIsClosingBrace = rebuiltTrim === '}';
+  const rebuiltIsOpenBrace = rebuiltTrim === '{';
+  const rebuiltIsAccDescrOpen = /^accDescr[\t \u3000]*{$/.test(rebuiltTrim);
+
+  // Strictly O(L) single-line gate FIRST so Step 8 body scans NEVER run O(N^2) full-document
+  // simulations on unfixable full-width lines!
+  if (
+    !isC4SingleLineValid(
+      rebuilt,
+      rebuiltIsBoundary,
+      rebuiltIsClosingBrace,
+      rebuiltIsOpenBrace,
+      rebuiltIsAccDescrOpen
+    )
+  ) {
+    return undefined;
+  }
+
+  const suggestion =
+    formatC4Suggestion(rawLines, headerIdx, lineNumber, rebuilt, true) ??
+    formatC4Suggestion(rawLines, headerIdx, lineNumber, rebuilt, false);
+
+  const issueLines = issues.map((issue) =>
+    issue.ascii.length === 0
+      ? `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> remove`
+      : `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+interface C4KvInspectResult {
+  kind: 'unquoted_value' | 'empty_value' | 'missing_equals' | 'missing_dollar';
+  col: number;
+  key: string;
+  rawValue?: string;
+  rebuiltLine?: string;
+}
+
+const inspectC4MacroKvArgs = (
+  clean: string,
+  argsStart: number,
+  argsEnd: number
+): C4KvInspectResult | undefined => {
+  // Single-pass O(L) scan inside `( ... )` outside `"..."`
+  let inQ = false;
+  let unquotedFirstCol = -1;
+  let unquotedFirstKey = '';
+  let unquotedFirstVal = '';
+  let unquotedRebuilt = '';
+  let unquotedCopiedFrom = 0;
+
+  let missingDollarFirstCol = -1;
+  let missingDollarFirstKey = '';
+  let missingDollarRebuilt = '';
+  let missingDollarCopiedFrom = 0;
+
+  let i = argsStart;
+  while (i < argsEnd) {
+    const ch = clean.charAt(i);
+    if (ch === '"') {
+      inQ = !inQ;
+      i++;
+      continue;
+    }
+    if (inQ) {
+      i++;
+      continue;
+    }
+    if (ch === '$') {
+      const dollarIdx = i;
+      let p = i + 1;
+      while (
+        p < argsEnd &&
+        clean.charAt(p) !== '=' &&
+        clean.charAt(p) !== ',' &&
+        clean.charAt(p) !== '"' &&
+        clean.charAt(p) !== ')'
+      ) {
+        p++;
+      }
+      const key = clean.slice(dollarIdx + 1, p).trim();
+      if (p >= argsEnd || clean.charAt(p) !== '=') {
+        return {
+          kind: 'missing_equals',
+          col: dollarIdx + 1,
+          key,
+        };
+      }
+      let vStart = p + 1;
+      while (vStart < argsEnd && clean.charCodeAt(vStart) === 0x20) {
+        vStart++;
+      }
+      if (vStart >= argsEnd) {
+        return {
+          kind: 'unquoted_value',
+          col: p + 1,
+          key,
+        };
+      }
+      const vCh = clean.charAt(vStart);
+      if (vCh === '"') {
+        if (clean.charAt(vStart + 1) === '"') {
+          return {
+            kind: 'empty_value',
+            col: dollarIdx + 1,
+            key,
+          };
+        }
+        const closeQ = clean.indexOf('"', vStart + 1);
+        i = closeQ !== -1 && closeQ < argsEnd ? closeQ + 1 : argsEnd;
+        continue;
+      }
+      // Unquoted or single-quoted `$key=value`! Stop at `,`, `，`, or `$` so we never merge two attributes!
+      let vEnd = vStart;
+      if (vCh === "'") {
+        const closeSq = clean.indexOf("'", vStart + 1);
+        vEnd = closeSq !== -1 && closeSq < argsEnd ? closeSq + 1 : argsEnd;
+      } else {
+        while (
+          vEnd < argsEnd &&
+          clean.charAt(vEnd) !== ',' &&
+          clean.charAt(vEnd) !== '，' &&
+          clean.charAt(vEnd) !== '$'
+        ) {
+          vEnd++;
+        }
+      }
+      const rawVal = clean.slice(vStart, vEnd).trim();
+      if (rawVal.length > 0 && !rawVal.includes('"')) {
+        const unwrapped =
+          rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2
+            ? rawVal.slice(1, -1)
+            : rawVal;
+        if (unwrapped.length > 0) {
+          if (unquotedFirstCol === -1) {
+            unquotedFirstCol = vStart + 1;
+            unquotedFirstKey = key;
+            unquotedFirstVal = rawVal;
+          }
+          unquotedRebuilt += `${clean.slice(unquotedCopiedFrom, vStart)}"${unwrapped}"`;
+          unquotedCopiedFrom = vEnd;
+        }
+      } else if (unquotedFirstCol === -1) {
+        unquotedFirstCol = vStart + 1;
+        unquotedFirstKey = key;
+        unquotedFirstVal = rawVal;
+      }
+      i = vEnd;
+      continue;
+    }
+
+    // Check known C4 named-attribute key missing leading `$` (e.g. `c4ShapeInRow="2"`, `bgColor="red"`)
+    if (
+      (i === argsStart ||
+        clean.charAt(i - 1) === ',' ||
+        isC4HorizontalWsCode(clean.charCodeAt(i - 1))) &&
+      isC4WordCharCode(clean.charCodeAt(i))
+    ) {
+      let wEnd = i;
+      while (wEnd < argsEnd && isC4WordCharCode(clean.charCodeAt(wEnd))) {
+        wEnd++;
+      }
+      let eqPos = wEnd;
+      while (eqPos < argsEnd && clean.charCodeAt(eqPos) === 0x20) {
+        eqPos++;
+      }
+      if (eqPos < argsEnd && clean.charAt(eqPos) === '=') {
+        const keyWord = clean.slice(i, wEnd);
+        if (C4_KNOWN_KV_KEYS.has(keyWord.toLowerCase())) {
+          if (missingDollarFirstCol === -1) {
+            missingDollarFirstCol = i + 1;
+            missingDollarFirstKey = keyWord;
+          }
+          missingDollarRebuilt += `${clean.slice(missingDollarCopiedFrom, i)}$${keyWord}`;
+          missingDollarCopiedFrom = wEnd;
+          i = eqPos + 1;
+          continue;
+        }
+      }
+      i = wEnd;
+      continue;
+    }
+
+    i++;
+  }
+
+  if (unquotedFirstCol !== -1) {
+    return {
+      kind: 'unquoted_value',
+      col: unquotedFirstCol,
+      key: unquotedFirstKey,
+      rawValue: unquotedFirstVal,
+      rebuiltLine:
+        unquotedCopiedFrom > 0 ? `${unquotedRebuilt}${clean.slice(unquotedCopiedFrom)}` : undefined,
+    };
+  }
+  if (missingDollarFirstCol !== -1) {
+    return {
+      kind: 'missing_dollar',
+      col: missingDollarFirstCol,
+      key: missingDollarFirstKey,
+      rebuiltLine: `${missingDollarRebuilt}${clean.slice(missingDollarCopiedFrom)}`,
+    };
+  }
+  return undefined;
+};
+
+const inspectC4QuotesInArgs = (
+  clean: string,
+  argsStart: number,
+  argsEnd: number
+): { kind: 'single_quotes' | 'escaped_quote'; col: number; rebuiltLine?: string } | undefined => {
+  // 1. Check interior backslash-escaped double quote `\"` inside `"..."` while preserving valid
+  // backslash-terminated strings like `"C:\Users\"` (where `\"` is followed by `,`, `)`, or argsEnd).
+  if (clean.includes('\\"')) {
+    let inDq = false;
+    let firstEscCol = -1;
+    let escRebuilt = '';
+    let escCopiedFrom = 0;
+    let i = argsStart;
+    while (i < argsEnd) {
+      const ch = clean.charAt(i);
+      if (inDq) {
+        if (ch === '\\' && i + 1 < argsEnd && clean.charAt(i + 1) === '"') {
+          let look = i + 2;
+          while (look < argsEnd && clean.charCodeAt(look) === 0x20) {
+            look++;
+          }
+          const nextCh = look < argsEnd ? clean.charAt(look) : '';
+          const isValidClosingBackslashQuote =
+            look >= argsEnd ||
+            nextCh === ',' ||
+            nextCh === ')' ||
+            (look > i + 2 && (nextCh === '"' || nextCh === '$'));
+          if (isValidClosingBackslashQuote) {
+            inDq = false;
+            i += 2;
+            continue;
+          }
+          if (firstEscCol === -1) {
+            firstEscCol = i + 1;
+          }
+          escRebuilt += `${clean.slice(escCopiedFrom, i)}'`;
+          escCopiedFrom = i + 2;
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          inDq = false;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inDq = true;
+      }
+      i++;
+    }
+    if (firstEscCol !== -1) {
+      return {
+        kind: 'escaped_quote',
+        col: firstEscCol,
+        rebuiltLine: `${escRebuilt}${clean.slice(escCopiedFrom)}`,
+      };
+    }
+  }
+  // Check single-quoted arguments `'...'` outside `"..."`
+  let inDq = false;
+  let firstCol = -1;
+  let rebuilt = '';
+  let copiedFrom = 0;
+  let i = argsStart;
+  while (i < argsEnd) {
+    const ch = clean.charAt(i);
+    if (ch === '"') {
+      inDq = !inDq;
+      i++;
+      continue;
+    }
+    if (inDq) {
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      // Must be at start of an argument (preceded by `(`, `,`, `=`, or spaces after them)
+      let prev = i - 1;
+      while (prev >= argsStart && clean.charCodeAt(prev) === 0x20) {
+        prev--;
+      }
+      const atArgStart =
+        prev < argsStart ||
+        clean.charAt(prev) === ',' ||
+        clean.charAt(prev) === '=' ||
+        clean.charAt(prev) === '(';
+      if (atArgStart) {
+        const closeSq = clean.indexOf("'", i + 1);
+        if (closeSq !== -1 && closeSq < argsEnd) {
+          const inner = clean.slice(i + 1, closeSq);
+          if (!inner.includes('"')) {
+            if (firstCol === -1) {
+              firstCol = i + 1;
+            }
+            rebuilt += `${clean.slice(copiedFrom, i)}"${inner}"`;
+            copiedFrom = closeSq + 1;
+            i = closeSq + 1;
+            continue;
+          }
+        }
+      }
+    }
+    i++;
+  }
+  if (firstCol !== -1) {
+    return {
+      kind: 'single_quotes',
+      col: firstCol,
+      rebuiltLine: `${rebuilt}${clean.slice(copiedFrom)}`,
+    };
+  }
+  return undefined;
+};
+
 const detectC4SyntaxMistakes = (
   rawLines: readonly string[],
-  _baseLine: number,
+  baseLine: number,
   headerIdx: number,
   isC4EofError: boolean,
   structure: C4DiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
-  // F1: Bare `%%` followed by whitespace-only blank line before header
+  // P0a: Bare `%%` followed by whitespace-only blank line before header
   if (
     structure.hasBareCommentBlankBeforeHeader &&
     structure.bareCommentBeforeHeaderLine !== undefined
@@ -38296,15 +39335,22 @@ const detectC4SyntaxMistakes = (
     };
   }
 
-  // F2: Unsupported `direction TB|BT|RL|LR` on any line (both line-1 runtime and line-2+ parse errors)
+  // P0b: Unsupported `direction TB|BT|RL|LR` on any line (both line-1 runtime and line-2+ parse errors)
   if (structure.directionDirective !== undefined) {
     const dir = structure.directionDirective;
     const rawLine = rawLines[dir.line - 1] ?? '';
     let suggestion: string | undefined;
     if (dir.line === headerIdx + 1) {
-      const lead = /^\s*(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)\b/.exec(rawLine);
+      const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(rawLine);
+      const lead = /^(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)\b/.exec(hRest);
       if (lead) {
-        suggestion = formatC4Suggestion(rawLines, headerIdx, dir.line, lead[1], true);
+        suggestion = formatC4Suggestion(
+          rawLines,
+          headerIdx,
+          dir.line,
+          `${hPrefix.trimStart()}${lead[1]}`,
+          false
+        );
       }
     }
     return {
@@ -38316,7 +39362,7 @@ const detectC4SyntaxMistakes = (
     };
   }
 
-  // F3: Empty C4 diagram body (`C4Context` with no statements)
+  // P0c: Empty C4 diagram body (`C4Context` with no statements)
   if (isC4EofError && structure.isEmptyBody) {
     return {
       code: 'C4_EMPTY_DIAGRAM',
@@ -38326,41 +39372,45 @@ const detectC4SyntaxMistakes = (
     };
   }
 
-  // F4: Malformed C4 header line that passed `c4Detector.ts` (e.g. `C4Context:`, `C4Context：`, `C4Context LR`, `C4ContextDiagram`, `C4Context %% comment`)
+  // P0d: Malformed C4 header line that passed `c4Detector.ts` (preserving leading `%%{init:...}%%`)
   if (
     structure.firstError?.line === headerIdx + 1 ||
     structure.headerInlineCommentCol !== undefined
   ) {
     const rawHeader = rawLines[headerIdx] ?? '';
-    const cleanHeader = rawHeader.includes('%%{')
-      ? stripInlineDirectivesLinear(rawHeader)
-      : rawHeader;
+    const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(rawHeader);
+    const cleanRest = hRest.includes('%%{') ? stripInlineDirectivesLinear(hRest) : hRest;
     const headerMatch =
-      /^(\s*)(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)([\S\s]*)$/.exec(
-        cleanHeader
-      );
+      /^(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)([\S\s]*)$/.exec(cleanRest);
     if (headerMatch) {
-      const leadWs = headerMatch[1];
-      const canonical = headerMatch[2];
-      const rest = headerMatch[3];
+      const canonical = headerMatch[1];
+      const rest = headerMatch[2];
       const restTrim = rest.trim();
+      const preservedPrefix = hPrefix.trimStart();
       if (restTrim.length > 0) {
         if (structure.headerInlineCommentCol !== undefined || restTrim.startsWith('%%')) {
-          const pctCol = rawHeader.indexOf('%%') + 1;
+          const pctIdxInRest = hRest.indexOf('%%');
+          const pctCol =
+            structure.headerInlineCommentCol ??
+            (pctIdxInRest !== -1
+              ? hPrefix.length + pctIdxInRest + 1
+              : hPrefix.length + canonical.length + 1);
           return {
             code: 'C4_HEADER_SYNTAX',
             line: headerIdx + 1,
-            column: pctCol > 0 ? pctCol : leadWs.length + canonical.length + 1,
+            column: pctCol,
             hint: `Inline '%%' comments on the '${canonical}' header line swallow the required line break in C4's lexer. Move the comment onto its own line.`,
-            suggestion: formatC4Suggestion(rawLines, headerIdx, headerIdx + 1, canonical, true),
+            suggestion: formatC4Suggestion(
+              rawLines,
+              headerIdx,
+              headerIdx + 1,
+              `${preservedPrefix}${canonical}`,
+              false
+            ),
           };
         }
         const normalizedRest = normalizeC4HeaderRest(rest);
-        const canonicalIdx = rawHeader.indexOf(canonical);
-        const rawRestCol =
-          canonicalIdx !== -1
-            ? canonicalIdx + canonical.length + 1
-            : leadWs.length + canonical.length + 1;
+        const rawRestCol = hPrefix.length + canonical.length + 1;
         return {
           code: 'C4_HEADER_SYNTAX',
           line: headerIdx + 1,
@@ -38372,13 +39422,708 @@ const detectC4SyntaxMistakes = (
                   rawLines,
                   headerIdx,
                   headerIdx + 1,
-                  `${canonical}${normalizedRest}`,
-                  true
+                  `${preservedPrefix}${canonical}${normalizedRest}`,
+                  false
                 )
               : undefined,
         };
       }
     }
+  }
+
+  // P0d2: Inline `%%` comment on a body statement swallowed the required line break
+  if (structure.statementInlineComment !== undefined) {
+    const ic = structure.statementInlineComment;
+    const rawLine = rawLines[ic.line - 1] ?? '';
+    const cutIdx = Math.max(0, ic.col - 1);
+    const candidate = rawLine.slice(0, cutIdx).trimEnd();
+    return {
+      code: 'C4_INLINE_COMMENT',
+      line: ic.line,
+      column: ic.col,
+      hint: "Inline '%%' comments on the same line as a C4 statement swallow the following line break. Move the comment onto its own line.",
+      suggestion: formatC4Suggestion(rawLines, headerIdx, ic.line, candidate, false),
+    };
+  }
+
+  // P0d3: Boundary macro missing `{` (`System_Boundary(b, "Bank")\n  System(s, "S")\n}`)
+  // Guarded by `swallowedMacros.length === 0` so an unquoted boundary label (`System_Boundary(b, Bank) {`)
+  // is blamed as `C4_UNQUOTED_LAST_ARG` in P0h rather than missing `{`.
+  if (structure.missingBoundaryBrace !== undefined && structure.swallowedMacros.length === 0) {
+    const mb = structure.missingBoundaryBrace;
+    const rawLine = rawLines[mb.line - 1] ?? '';
+    const candidate = !rawLine.includes('%%{') ? `${rawLine.trimEnd()} {` : undefined;
+    return {
+      code: 'C4_BOUNDARY_MISSING_BRACE',
+      line: mb.line,
+      column: Math.max(1, rawLine.trimEnd().length + 1),
+      hint: `Boundary '${mb.macro}(...)' must be followed by '{ ... }' containing its child elements.`,
+      suggestion: formatC4Suggestion(rawLines, headerIdx, mb.line, candidate, false),
+    };
+  }
+
+  // P0e: Unclosed double-quoted string (`"..."` or `$key="...`) reaching EOF
+  if (structure.unclosedString !== undefined) {
+    return {
+      code: 'C4_UNCLOSED_QUOTE',
+      line: structure.unclosedString.line,
+      column: structure.unclosedString.col,
+      hint: structure.unclosedString.isKv
+        ? 'Unclosed double-quoted value in named C4 attribute ($key="..."). Add a matching closing \'"\'.'
+        : "Unclosed double-quoted string in C4 macro. Add a matching closing '\"'.",
+    };
+  }
+
+  // P0f: Unclosed `accDescr { ...` reaching EOF
+  if (structure.unclosedAccDescr !== undefined) {
+    return {
+      code: 'C4_ACCDESCR_SYNTAX',
+      line: structure.unclosedAccDescr.line,
+      column: structure.unclosedAccDescr.col,
+      hint: "Unclosed multi-line 'accDescr { ... }' block. Add a matching closing '}' on its own line.",
+    };
+  }
+
+  // P0g: Empty boundary (`Boundary(...) {\n}`)
+  if (structure.emptyBoundary !== undefined) {
+    const empty = structure.emptyBoundary;
+    return {
+      code: 'C4_EMPTY_BOUNDARY',
+      line: empty.line,
+      column: empty.col,
+      hint: `Boundary '${empty.macro}(...)' is empty (closed on line ${empty.closeLine}). C4 boundaries must contain at least one element (Person, System, Container, Component, or nested Boundary).`,
+    };
+  }
+
+  // P0h: Rule 80 `[^,]+` multi-line swallow causing a parse failure (e.g. unquoted final arg `Rel(a, b, Uses)`,
+  // Boundary drift `System_Boundary(b, Bank) {`, trailing space `Person(a, "A", )`, multiline macro call,
+  // missing comma `Person(a "A")`, single-quoted final arg `Person(a, 'Alice')`, or unclosed paren!)
+  if (structure.swallowedMacros.length > 0) {
+    const sw = structure.swallowedMacros[0];
+    const swLineNum = sw.swallowedArgStartLine;
+    const rawLine = rawLines[swLineNum - 1] ?? '';
+
+    // Check if full-width punctuation on the swallowed line explains & fixes it first!
+    if (sw.hasFullwidthInSwallowed) {
+      const fwMatch = scanC4LineForFullwidth(rawLines, rawLine, swLineNum, headerIdx, structure);
+      if (fwMatch) {
+        return fwMatch;
+      }
+    }
+
+    const startIdx = Math.max(0, sw.swallowedArgStartCol - 1);
+    const tail = rawLine.slice(startIdx);
+    const tailTrim = tail.trim();
+
+    // 1. Trailing comma + space before `)`: `Person(a, "A", )`
+    if (tailTrim.startsWith(')') && startIdx > 0) {
+      let commaIdx = startIdx - 1;
+      while (commaIdx >= 0 && rawLine.charCodeAt(commaIdx) === 0x20) {
+        commaIdx--;
+      }
+      if (commaIdx >= 0 && rawLine.charAt(commaIdx) === ',') {
+        const candidate = !rawLine.includes('%%{')
+          ? `${rawLine.slice(0, commaIdx)}${rawLine.slice(rawLine.indexOf(')', startIdx))}`
+          : undefined;
+        return {
+          code: 'C4_TRAILING_SPACE_IN_ARGS',
+          line: swLineNum,
+          column: commaIdx + 1,
+          hint: `Trailing comma followed by space before ')' in '${sw.macro}(...)' swallows the closing parenthesis. Remove the trailing ', ' before ')'.`,
+          suggestion: formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, false),
+        };
+      }
+    }
+
+    // 2. Multi-line macro call (`Person(\n  a,\n  "A"\n)`) vs unclosed `(` at EOL (`Person(a, "Alice"`)
+    if (tailTrim.length === 0) {
+      let hasFollowingNonBlankLine = false;
+      for (let ln = swLineNum + 1; ln <= rawLines.length; ln++) {
+        if ((rawLines[ln - 1] ?? '').trim().length > 0) {
+          hasFollowingNonBlankLine = true;
+          break;
+        }
+      }
+      const openIdxOnLine = rawLine.indexOf('(');
+      const afterOpenTrim = openIdxOnLine !== -1 ? rawLine.slice(openIdxOnLine + 1).trim() : '';
+      if (!hasFollowingNonBlankLine || (afterOpenTrim.length > 0 && !afterOpenTrim.endsWith(','))) {
+        const candidate = !rawLine.includes('%%{') ? `${rawLine.trimEnd()})` : undefined;
+        return {
+          code: 'C4_UNCLOSED_PAREN',
+          line: swLineNum,
+          column: rawLine.trimEnd().length + 1,
+          hint: `Missing closing ')' on '${sw.macro}(...)' macro call.`,
+          suggestion: formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, false),
+        };
+      }
+      return {
+        code: 'C4_MULTILINE_MACRO_CALL',
+        line: sw.startLine,
+        column: sw.startCol,
+        hint: `C4 macro '${sw.macro}(...)' arguments cannot be split across lines outside of double-quoted strings. Place all arguments on one line.`,
+      };
+    }
+
+    // Find closing `)` on `swLineNum`
+    const closeParenIdx = rawLine.lastIndexOf(')');
+    if (closeParenIdx === -1 || closeParenIdx < startIdx) {
+      // Unclosed `(` on a line with unquoted arg (`Person(a, Alice` with no `)`);
+      // never wrap fullwidth closing delimiters (`）`, `；`, `;`) into adjacent quotes!
+      const candidate =
+        !rawLine.includes('%%{') &&
+        !tailTrim.includes('"') &&
+        !tailTrim.includes('）') &&
+        !tailTrim.includes('；') &&
+        !tailTrim.includes(';')
+          ? `${rawLine.slice(0, startIdx)}"${tailTrim}")`
+          : undefined;
+      return {
+        code: 'C4_UNCLOSED_PAREN',
+        line: swLineNum,
+        column: rawLine.length + 1,
+        hint: `Missing closing ')' in '${sw.macro}(...)'. Note that the final argument must also be wrapped in double quotes ("...").`,
+        suggestion: formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, false),
+      };
+    }
+
+    const argBeforeParen = rawLine.slice(startIdx, closeParenIdx).trim();
+    const afterParen = rawLine.slice(closeParenIdx + 1);
+
+    // 2b. Backslash-escaped double quote (`Person(a, "Say \"Hello\"")`) closed `<string>` early and spilled into Rule 80!
+    const openParenOnSwLine = rawLine.indexOf('(');
+    if (openParenOnSwLine !== -1 && closeParenIdx > openParenOnSwLine) {
+      const quoteErr = inspectC4QuotesInArgs(rawLine, openParenOnSwLine + 1, closeParenIdx);
+      if (quoteErr?.kind === 'escaped_quote') {
+        return {
+          code: 'C4_ESCAPED_QUOTE',
+          line: swLineNum,
+          column: quoteErr.col,
+          hint: 'C4 double-quoted strings do not support backslash-escaped quotes (\\"). Use single quotes or &quot; inside "..." instead.',
+          suggestion: formatC4Suggestion(
+            rawLines,
+            headerIdx,
+            swLineNum,
+            !rawLine.includes('%%{') ? quoteErr.rebuiltLine : undefined,
+            false
+          ),
+        };
+      }
+    }
+
+    // 3. Single-quoted final argument (`Person(a, 'Alice')`)
+    if (
+      argBeforeParen.startsWith("'") &&
+      argBeforeParen.endsWith("'") &&
+      argBeforeParen.length >= 2 &&
+      !argBeforeParen.slice(1, -1).includes('"')
+    ) {
+      const candidate = !rawLine.includes('%%{')
+        ? `${rawLine.slice(0, startIdx)}"${argBeforeParen.slice(1, -1)}")${afterParen}`
+        : undefined;
+      return {
+        code: 'C4_SINGLE_QUOTES',
+        line: swLineNum,
+        column: startIdx + 1,
+        hint: `Single quotes are not supported in C4 macro arguments. Wrap '${truncateHintExcerpt(argBeforeParen.slice(1, -1), 24)}' in double quotes ("...").`,
+        suggestion: formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, false),
+      };
+    }
+
+    // 4. Missing comma after unquoted alias (`Person(a "Alice")`)
+    const missingCommaMatch = /^([^\s"(),]+)([\t ]+)("[\S\s]*")$/.exec(argBeforeParen);
+    if (missingCommaMatch) {
+      const candidate = !rawLine.includes('%%{')
+        ? `${rawLine.slice(0, startIdx)}${missingCommaMatch[1]}, ${missingCommaMatch[3]})${afterParen}`
+        : undefined;
+      return {
+        code: 'C4_MISSING_COMMA',
+        line: swLineNum,
+        column: startIdx + missingCommaMatch[1].length + 1,
+        hint: `Missing comma ',' after unquoted argument '${truncateHintExcerpt(missingCommaMatch[1], 24)}' in '${sw.macro}(...)'. Separate arguments with ','.`,
+        suggestion: formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, false),
+      };
+    }
+
+    // 5. Missing `$` on a named key in final arg (`UpdateLayoutConfig(c4ShapeInRow="2")` or `Person(a, "A", tags="v1")`)
+    if (openParenOnSwLine !== -1 && closeParenIdx > openParenOnSwLine) {
+      const kvErr = inspectC4MacroKvArgs(rawLine, openParenOnSwLine + 1, closeParenIdx);
+      if (kvErr?.kind === 'missing_dollar') {
+        return {
+          code: 'C4_KV_MISSING_DOLLAR',
+          line: swLineNum,
+          column: kvErr.col,
+          hint: `Named attribute '${kvErr.key}=...' in '${sw.macro}(...)' must start with '$'. Write '$${kvErr.key}=...'.`,
+          suggestion: formatC4Suggestion(
+            rawLines,
+            headerIdx,
+            swLineNum,
+            !rawLine.includes('%%{') ? kvErr.rebuiltLine : undefined,
+            false
+          ),
+        };
+      }
+    }
+
+    // 6. Plain unquoted final argument (`Rel(customer, banking, Uses)` / `System_Boundary(b, Bank) {`)
+    const candidate =
+      !rawLine.includes('%%{') && !argBeforeParen.includes('"')
+        ? `${rawLine.slice(0, startIdx)}"${argBeforeParen}")${afterParen}`
+        : undefined;
+    return {
+      code: 'C4_UNQUOTED_LAST_ARG',
+      line: swLineNum,
+      column: startIdx + 1,
+      hint: `Unquoted final argument '${truncateHintExcerpt(argBeforeParen, 28)}' in '${sw.macro}(...)' swallows the closing ')'. Wrap it in double quotes ("...").`,
+      suggestion:
+        formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, true) ??
+        formatC4Suggestion(rawLines, headerIdx, swLineNum, candidate, false),
+    };
+  }
+
+  // P0i: Stray `}` with no matching open boundary
+  if (structure.unmatchedClosingBrace !== undefined) {
+    return {
+      code: 'C4_EXTRA_CLOSING_BRACE',
+      line: structure.unmatchedClosingBrace.line,
+      column: structure.unmatchedClosingBrace.col,
+      hint: "Unexpected closing '}' with no matching open C4 boundary block. Remove the extra '}' or add a matching Boundary(...) { opener.",
+    };
+  }
+
+  // Build deduplicated target lines (`firstError` prioritized over drifted Jison `baseLine`)
+  const targetLines: number[] = [];
+  const addTarget = (ln: number | undefined): void => {
+    if (ln === undefined || ln <= headerIdx + 1 || ln > rawLines.length) {
+      return;
+    }
+    if (!targetLines.includes(ln)) {
+      targetLines.push(ln);
+    }
+  };
+  addTarget(structure.firstError?.line);
+  addTarget(baseLine);
+  addTarget(baseLine - 1);
+  addTarget(baseLine + 1);
+
+  for (const lineNum of targetLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inString || ctx?.inAccDescr) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const hasInlineDirective = rawLine.includes('%%{');
+    const { text: clean, rawIdxOf } = hasInlineDirective
+      ? stripReqInlineDirectivesWithMap(rawLine, 0)
+      : { text: rawLine, rawIdxOf: undefined };
+    const cleanTrim = clean.trim();
+    if (cleanTrim.length === 0) {
+      continue;
+    }
+    const indentLen = clean.length - clean.trimStart().length;
+    const rawColOf = (cleanIdx: number): number => {
+      if (rawIdxOf !== undefined) {
+        if (cleanIdx < rawIdxOf.length) {
+          return rawIdxOf[cleanIdx] + 1;
+        }
+        if (rawIdxOf.length > 0) {
+          return rawIdxOf[rawIdxOf.length - 1] + 2;
+        }
+        return rawLine.length + 1;
+      }
+      return Math.max(1, cleanIdx + 1);
+    };
+    const { prefix: leadingDirPrefix, rest: leadingDirRest } =
+      splitLeadingInlineDirectives(rawLine);
+    const hasMidLineDirective = hasInlineDirective && leadingDirRest.includes('%%{');
+    const preservedPrefix = hasInlineDirective ? leadingDirPrefix.trimStart() : '';
+
+    // P1a: `end` keyword used to close a boundary (`end` -> `}`)
+    if (
+      /^end(?:\s|$)/i.test(cleanTrim) &&
+      (ctx?.boundaryDepth > 0 || structure.unclosedBoundaries.length > 0)
+    ) {
+      const candidate = !hasMidLineDirective ? `${preservedPrefix}}` : undefined;
+      return {
+        code: 'C4_END_KEYWORD_NOT_SUPPORTED',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "C4 boundaries are closed with '}', not 'end'. Replace 'end' with '}'.",
+        suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+      };
+    }
+
+    // P1b: PlantUML `!include` directive
+    if (/^!include\b/i.test(cleanTrim)) {
+      return {
+        code: 'C4_UNSUPPORTED_PLANTUML_MACRO',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "PlantUML '!include' directives are not used in Mermaid C4 diagrams. Remove this line — Mermaid loads C4 macros automatically from the diagram header.",
+      };
+    }
+
+    // P1c: Unsupported C4-PlantUML macro (`AddElementTag`, `SHOW_LEGEND`, `LAYOUT_LEFT_RIGHT`, `BiRel_R`, etc.)
+    const leadingIdentMatch = /^([A-Z_a-z]\w*)(?:([\t ]*)(\())?/.exec(cleanTrim);
+    if (leadingIdentMatch) {
+      const word = leadingIdentMatch[1];
+      const wsBeforeParen = leadingIdentMatch[2] ?? '';
+      const hasParen = leadingIdentMatch[3] === '(';
+      const lowerWord = word.toLowerCase();
+
+      const plantUml = C4_PLANTUML_MACROS.get(lowerWord);
+      if (plantUml !== undefined) {
+        let suggestion: string | undefined;
+        if (plantUml.replacementMacro !== undefined && !rawLine.includes('%%{')) {
+          const candidate = `${clean.slice(0, indentLen)}${plantUml.replacementMacro}${clean.slice(indentLen + word.length)}`;
+          suggestion = formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false);
+        }
+        return {
+          code: 'C4_UNSUPPORTED_PLANTUML_MACRO',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: plantUml.hint,
+          suggestion,
+        };
+      }
+
+      // P1d: Exact known C4 macro checks
+      const exactSpec = C4_MACRO_BY_LOWER.get(lowerWord);
+      if (exactSpec !== undefined && exactSpec.name === word) {
+        // Space between macro name and `(` (`Person (a, "A")`)
+        if (hasParen && wsBeforeParen.length > 0) {
+          const candidate = !rawLine.includes('%%{')
+            ? `${clean.slice(0, indentLen + word.length)}${clean.slice(indentLen + word.length + wsBeforeParen.length)}`
+            : undefined;
+          return {
+            code: 'C4_SPACE_BEFORE_PAREN',
+            line: lineNum,
+            column: rawColOf(indentLen + word.length),
+            hint: `Spaces are not allowed between '${word}' and '('. Write '${word}(...)' without a space before '('.`,
+            suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+
+        // Macro call with `(`
+        if (hasParen) {
+          const openIdx = indentLen + word.length;
+          // Find matching `)` outside `"..."`
+          let closeIdx = -1;
+          let inQ = false;
+          for (let k = openIdx + 1; k < clean.length; k++) {
+            const c = clean.charAt(k);
+            if (c === '"') {
+              inQ = !inQ;
+            } else if (!inQ && c === ')') {
+              closeIdx = k;
+              break;
+            }
+          }
+
+          // Unclosed `(` on macro call (`Person(a, "A"`)
+          if (closeIdx === -1) {
+            const candidate = !rawLine.includes('%%{') ? `${clean.trimEnd()})` : undefined;
+            return {
+              code: 'C4_UNCLOSED_PAREN',
+              line: lineNum,
+              column: rawColOf(clean.trimEnd().length),
+              hint: `Missing closing ')' on '${word}(...)' macro call.`,
+              suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+
+          // Empty args (`Person()`)
+          if (clean.slice(openIdx + 1, closeIdx).trim().length === 0) {
+            return {
+              code: 'C4_EMPTY_ARGS',
+              line: lineNum,
+              column: rawColOf(openIdx + 1),
+              hint: `'${word}()' requires at least one argument (for example, ${
+                exactSpec.category === 'rel'
+                  ? 'Rel(from, to, "Label")'
+                  : exactSpec.category === 'layout'
+                    ? 'UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")'
+                    : `${word}(alias, "Label")`
+              }).`,
+            };
+          }
+
+          // Named `$key=value` issues (`$c4ShapeInRow=2`, `$key=""`, `$key` missing `=`, missing `$`)
+          const kvErr = inspectC4MacroKvArgs(clean, openIdx + 1, closeIdx);
+          if (kvErr !== undefined) {
+            if (kvErr.kind === 'unquoted_value') {
+              return {
+                code: 'C4_KV_UNQUOTED_VALUE',
+                line: lineNum,
+                column: rawColOf(kvErr.col - 1),
+                hint: `Named attribute '$${truncateHintExcerpt(kvErr.key, 24)}=${truncateHintExcerpt(kvErr.rawValue ?? '', 20)}' must wrap its value in double quotes (for example, '$${truncateHintExcerpt(kvErr.key, 24)}="${truncateHintExcerpt((kvErr.rawValue ?? 'value').replaceAll("'", ''), 20)}"').`,
+                suggestion: formatC4Suggestion(
+                  rawLines,
+                  headerIdx,
+                  lineNum,
+                  !rawLine.includes('%%{') ? kvErr.rebuiltLine : undefined,
+                  false
+                ),
+              };
+            }
+            if (kvErr.kind === 'empty_value') {
+              return {
+                code: 'C4_KV_EMPTY_VALUE',
+                line: lineNum,
+                column: rawColOf(kvErr.col - 1),
+                hint: `Named attribute '$${truncateHintExcerpt(kvErr.key, 24)}=""' cannot be empty in C4's lexer. Provide a non-empty value or omit the attribute.`,
+              };
+            }
+            if (kvErr.kind === 'missing_equals') {
+              return {
+                code: 'C4_KV_MISSING_EQUALS',
+                line: lineNum,
+                column: rawColOf(kvErr.col - 1),
+                hint: `Named attribute '$${truncateHintExcerpt(kvErr.key, 24)}' is missing '="value"'. Write '$${truncateHintExcerpt(kvErr.key, 24)}="value"'.`,
+              };
+            }
+            if (kvErr.kind === 'missing_dollar') {
+              return {
+                code: 'C4_KV_MISSING_DOLLAR',
+                line: lineNum,
+                column: rawColOf(kvErr.col - 1),
+                hint: `Named attribute '${kvErr.key}=...' in '${word}(...)' must start with '$'. Write '$${kvErr.key}=...'.`,
+                suggestion: formatC4Suggestion(
+                  rawLines,
+                  headerIdx,
+                  lineNum,
+                  !rawLine.includes('%%{') ? kvErr.rebuiltLine : undefined,
+                  false
+                ),
+              };
+            }
+          }
+
+          // Escaped double quotes (`\"`) or single quotes (`'...'`) inside macro args
+          const quoteErr = inspectC4QuotesInArgs(clean, openIdx + 1, closeIdx);
+          if (quoteErr !== undefined) {
+            return {
+              code: quoteErr.kind === 'escaped_quote' ? 'C4_ESCAPED_QUOTE' : 'C4_SINGLE_QUOTES',
+              line: lineNum,
+              column: rawColOf(quoteErr.col - 1),
+              hint:
+                quoteErr.kind === 'escaped_quote'
+                  ? 'C4 double-quoted strings do not support backslash-escaped quotes (\\"). Use single quotes or &quot; inside "..." instead.'
+                  : 'C4 macro arguments require double quotes ("..."), not single quotes (\'...\').',
+              suggestion: formatC4Suggestion(
+                rawLines,
+                headerIdx,
+                lineNum,
+                !rawLine.includes('%%{') ? quoteErr.rebuiltLine : undefined,
+                false
+              ),
+            };
+          }
+
+          // Inspect what follows `)` on the same line
+          const afterCloseRaw = clean.slice(closeIdx + 1);
+          const afterCloseTrim = afterCloseRaw.trim();
+          const afterCloseOffset =
+            closeIdx + 1 + (afterCloseRaw.length - afterCloseRaw.trimStart().length);
+
+          // Single-line boundary (`Boundary(b, "B") { System(s, "S") }`)
+          if (exactSpec.category === 'boundary' && afterCloseTrim.startsWith('{')) {
+            const afterBrace = afterCloseTrim.slice(1).trim();
+            if (afterBrace.length > 0) {
+              return {
+                code: 'C4_SINGLE_LINE_BOUNDARY',
+                line: lineNum,
+                column: rawColOf(afterCloseOffset + 1),
+                hint: `A line break is required after '{' in '${word}(...) {'. Place boundary elements on separate lines inside '{ ... }'.`,
+              };
+            }
+          }
+
+          // Trailing semicolon (`Person(a, "A");` or fullwidth `Person(a, "A")；`)
+          if (afterCloseTrim === ';' || afterCloseTrim === '；') {
+            const candidate = !rawLine.includes('%%{') ? clean.slice(0, closeIdx + 1) : undefined;
+            return {
+              code: 'C4_TRAILING_SEMICOLON',
+              line: lineNum,
+              column: rawColOf(afterCloseOffset),
+              hint: `Trailing '${afterCloseTrim}' semicolons are not supported in C4 diagrams. Remove the '${afterCloseTrim}'.`,
+              suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+
+          // Inline `%%` comment (`Person(a, "A") %% note` on a non-last line)
+          if (afterCloseTrim.startsWith('%%') && !afterCloseTrim.startsWith('%%{')) {
+            const candidate = !rawLine.includes('%%{') ? clean.slice(0, closeIdx + 1) : undefined;
+            return {
+              code: 'C4_INLINE_COMMENT',
+              line: lineNum,
+              column: rawColOf(afterCloseOffset),
+              hint: "Inline '%%' comments on the same line as a C4 statement swallow the following line break. Move the comment onto its own line.",
+              suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+
+          // Two statements on the same line (`Person(a, "A") Person(b, "B")`)
+          if (afterCloseTrim.length > 0 && afterCloseTrim !== '}' && afterCloseTrim !== '{') {
+            const secondMacro = /^([A-Z_a-z]\w*)\(/.exec(afterCloseTrim)?.[1];
+            if (secondMacro !== undefined && C4_MACRO_BY_LOWER.has(secondMacro.toLowerCase())) {
+              return {
+                code: 'C4_MULTIPLE_STATEMENTS_ON_LINE',
+                line: lineNum,
+                column: rawColOf(afterCloseOffset),
+                hint: `Only one C4 statement is allowed per line. Put '${secondMacro}(...)' on its own line.`,
+              };
+            }
+          }
+
+          // Boundary missing `{` (neither `{` on same line nor `{` on next non-blank line)
+          if (exactSpec.category === 'boundary' && afterCloseTrim.length === 0) {
+            const candidate = !rawLine.includes('%%{') ? `${clean.trimEnd()} {` : undefined;
+            return {
+              code: 'C4_BOUNDARY_MISSING_BRACE',
+              line: lineNum,
+              column: rawColOf(closeIdx + 1),
+              hint: `Boundary '${word}(...)' must be followed by '{ ... }' containing its child elements.`,
+              suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+        }
+      }
+
+      // P1e: Macro case-mismatch, missing-underscore alias, or typo (`updateElementStyle`, `person`, `DeploymentNode`, `Rel_back`, etc.)
+      if (
+        (hasParen || word.includes('_')) &&
+        (exactSpec === undefined || exactSpec.name !== word)
+      ) {
+        let matchedCanonical: string | undefined;
+        if (exactSpec !== undefined && exactSpec.name !== word) {
+          matchedCanonical = exactSpec.name;
+        } else {
+          const aliasTarget = C4_MACRO_ALIASES.get(lowerWord);
+          if (aliasTarget !== undefined) {
+            matchedCanonical = aliasTarget;
+          } else if (hasParen && word.length >= 4) {
+            matchedCanonical = findClosestFromList(word, C4_MACRO_NAMES, 2);
+          }
+        }
+        if (matchedCanonical !== undefined) {
+          const candidate = !rawLine.includes('%%{')
+            ? `${clean.slice(0, indentLen)}${matchedCanonical}${clean.slice(indentLen + word.length)}`
+            : undefined;
+          return {
+            code: 'C4_MACRO_CASE_OR_TYPO',
+            line: lineNum,
+            column: rawColOf(indentLen),
+            hint: `C4 macro names are case-sensitive. Did you mean '${matchedCanonical}' instead of '${truncateHintExcerpt(word, 28)}'?`,
+            suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+      }
+    }
+
+    // P1f: `title` / `accTitle` / `accDescr` placed first inside a boundary (`Boundary(...) {\n  title Foo\n}`)
+    if (
+      ctx?.boundaryDepth > 0 &&
+      /^(?:title\s|accDescription\s|accTitle\s*:|accDescr\s*[:{])/.test(cleanTrim)
+    ) {
+      return {
+        code: 'C4_TITLE_FIRST_IN_BOUNDARY',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "A 'title' or accessibility directive cannot be the first statement inside a C4 boundary. Place 'title' above the boundary (or after at least one element inside it).",
+      };
+    }
+
+    // P1g: `title` syntax errors (`title: Foo`, `TiTle Foo`, `title Foo; bar`, `title Foo #1`)
+    if (/^title(?::|\s|$)/i.test(cleanTrim)) {
+      const colonTitle = /^title(\s*):(\s*)(.*)$/i.exec(cleanTrim);
+      if (colonTitle) {
+        const titleBody = colonTitle[3].trim();
+        const candidate =
+          !hasMidLineDirective &&
+          titleBody.length > 0 &&
+          !titleBody.includes(';') &&
+          !titleBody.includes('#')
+            ? `${preservedPrefix}title ${titleBody}`
+            : undefined;
+        return {
+          code: 'C4_TITLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen + 5 + colonTitle[1].length),
+          hint: "C4 'title' does not use a colon ':'. Write 'title <text>' with a space after 'title'.",
+          suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+        };
+      }
+      if (/^title\s/i.test(cleanTrim) && !cleanTrim.startsWith('title')) {
+        const candidate = !hasMidLineDirective
+          ? `${preservedPrefix}title${cleanTrim.slice(5)}`
+          : undefined;
+        return {
+          code: 'C4_TITLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: "C4 'title' is lowercase. Write 'title <text>'.",
+          suggestion: formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+        };
+      }
+      const badSepIdx = clean.search(/[#;]/);
+      if (badSepIdx !== -1) {
+        return {
+          code: 'C4_TITLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(badSepIdx),
+          hint: `C4 'title' cannot contain '${clean.charAt(badSepIdx)}'. Remove '${clean.charAt(badSepIdx)}' from the title text.`,
+        };
+      }
+    }
+
+    // P1h: Empty `accTitle:` / `accDescr:` or whitespace-only `accDescr { }`
+    if (/^acc(?:Title|Descr)\s*:\s*$/.test(cleanTrim) || /^accDescr\s*{\s*}\s*$/.test(cleanTrim)) {
+      return {
+        code: 'C4_ACCDESCR_SYNTAX',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "Accessibility directive 'accTitle:' / 'accDescr:' / 'accDescr { ... }' cannot be empty. Provide non-empty text or remove the line.",
+      };
+    }
+
+    // P1i: Flowchart-style arrow (`a --> b`, `a -> b`, `a -->|Uses| b`, `a --> b : Uses`, `客户 --> 核心`)
+    const arrowMatch =
+      /^([^\s"(),:;<=>{|}-]+)[\t ]*(?:-->|->|==>|-\.->)[\t ]*(?:\|([^\n\r|]+)\|[\t ]*)?([^\s"(),:;<=>{|}-]+)(?:[\t ]*:[\t ]*([^\n\r]+))?$/.exec(
+        cleanTrim
+      );
+    if (arrowMatch) {
+      const fromId = arrowMatch[1];
+      const pipeLabel = arrowMatch[2]?.trim();
+      const toId = arrowMatch[3];
+      const colonLabel = arrowMatch[4]?.trim();
+      const relLabel = (pipeLabel || colonLabel || 'Uses').replaceAll('"', "'");
+      const candidate = !hasMidLineDirective
+        ? `${preservedPrefix}Rel(${fromId}, ${toId}, "${relLabel}")`
+        : undefined;
+      return {
+        code: 'C4_FLOWCHART_ARROW',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: `Flowchart arrow syntax is not supported in C4 diagrams. Use Rel(${fromId}, ${toId}, "${truncateHintExcerpt(relLabel, 24)}") instead.`,
+        suggestion:
+          formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, true) ??
+          formatC4Suggestion(rawLines, headerIdx, lineNum, candidate, false),
+      };
+    }
+  }
+
+  // P0j: Unclosed boundary `{` at EOF (checked after line-level checks so `end` inside boundary wins!)
+  if (isC4EofError && structure.unclosedBoundaries.length > 0) {
+    const top = structure.unclosedBoundaries[structure.unclosedBoundaries.length - 1];
+    return {
+      code: 'C4_UNCLOSED_BOUNDARY',
+      line: top.line,
+      column: top.col,
+      hint: `Unclosed C4 boundary '${top.macro}(${truncateHintExcerpt(top.alias, 24)}, ...) {'. Add a matching closing '}' at the end of the boundary block.`,
+    };
   }
 
   return undefined;
