@@ -1796,6 +1796,9 @@ interface FullwidthScanOptions {
   isJourney?: boolean;
   journeyStructure?: JourneyDiagramStructure;
   journeyRawLines?: readonly string[];
+  isXyChart?: boolean;
+  xyChartStructure?: XyChartDiagramStructure;
+  xyChartRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2551,6 +2554,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.journeyStructure.headerIdx,
       options.journeyStructure
+    );
+  }
+  if (options.isXyChart && options.xyChartStructure) {
+    return scanXyChartLineForFullwidth(
+      options.xyChartRawLines ?? [],
+      line,
+      lineNumber,
+      options.xyChartStructure.headerIdx,
+      options.xyChartStructure
     );
   }
   if (
@@ -22726,6 +22738,1220 @@ export function simulatePatchedXyChart(
   return scanXyChartCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
 }
 
+const formatXyChartSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined,
+  requirePlot = false
+): string | undefined => {
+  if (!candidate || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const sim = scanXyChartCore(rawLines, headerIdx, lineNumber - 1, candidate);
+  if (!sim.valid || (requirePlot && sim.plotCount === 0)) {
+    return undefined;
+  }
+  return candidate.trim();
+};
+
+const stripXyTrailingComment = (
+  body: string
+): { effective: string; commentTail: string; commentIdx: number } => {
+  let inAsciiQuote = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charAt(i);
+    if (ch === '"') {
+      inAsciiQuote = !inAsciiQuote;
+      continue;
+    }
+    if (!inAsciiQuote && body.startsWith('%%', i) && !body.startsWith('%%{', i)) {
+      const effective = body.slice(0, i).trimEnd();
+      return { effective, commentTail: ` ${body.slice(i).trim()}`, commentIdx: i };
+    }
+  }
+  return { effective: body.trimEnd(), commentTail: '', commentIdx: -1 };
+};
+
+const scanXyChartLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: XyChartDiagramStructure,
+  requirePlot = false
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber < headerIdx + 1) {
+    return undefined;
+  }
+
+  // Case A: Unclosed `accDescr {` — detect full-width `｝` closer (standalone, single-line, or EOL)
+  if (
+    structure.unclosedAccDescrLine !== undefined &&
+    lineNumber >= structure.unclosedAccDescrLine
+  ) {
+    const trimmedEnd = line.trimEnd();
+    let badCloseIdx = -1;
+    const firstFullClose = line.indexOf('｝');
+    if (firstFullClose !== -1 && line.slice(0, firstFullClose).trim().length === 0) {
+      badCloseIdx = firstFullClose;
+    } else if (
+      trimmedEnd.endsWith('｝') &&
+      countCharOccurrences(trimmedEnd, '｝') > countCharOccurrences(trimmedEnd, '｛')
+    ) {
+      badCloseIdx = trimmedEnd.length - 1;
+    }
+    if (badCloseIdx !== -1) {
+      const candidate = `${line.slice(0, badCloseIdx)}}${line.slice(badCloseIdx + 1)}`;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCloseIdx + 1,
+        hint: "Full-width '｝' cannot close an 'accDescr {' block. Use ASCII '}' instead.",
+        suggestion: formatXyChartSuggestion(
+          rawLines,
+          headerIdx,
+          lineNumber,
+          candidate,
+          requirePlot
+        ),
+      };
+    }
+    return undefined;
+  }
+
+  // Protect every valid line (including CJK titles/categories/labels inside ASCII `"..."`)
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr || ctx?.inQuote) {
+    return undefined;
+  }
+
+  const { prefix, rest } = splitLeadingInlineDirectives(line);
+  const trimmed = rest.trimEnd();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // Case B: Failing `xychart` / `xychart-beta` header line with full-width punctuation
+  if (lineNumber === headerIdx + 1) {
+    const headerFullMark =
+      /^(xychart(?:-beta)?)(?:([\t ]+(?:vertical|horizontal)))?([\t ]*)([，：；])(.*)$/i.exec(
+        trimmed
+      );
+    if (headerFullMark) {
+      const orientPart = headerFullMark[2] ? ` ${headerFullMark[2].trim().toLowerCase()}` : '';
+      const badChar = headerFullMark[4];
+      const badCol =
+        prefix.length +
+        headerFullMark[1].length +
+        (headerFullMark[2]?.length ?? 0) +
+        headerFullMark[3].length +
+        1;
+      const tail = headerFullMark[5].trim();
+      const tailIsComment = tail.startsWith('%%') && !tail.startsWith('%%{');
+      const candidate =
+        tail.length === 0 || tailIsComment
+          ? `${prefix}${headerFullMark[1].toLowerCase()}${orientPart}${tail.length > 0 ? ` ${tail}` : ''}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width '${badChar}' is not allowed on the '${headerFullMark[1]}' header line. Remove '${badChar}'.`,
+        suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+  }
+
+  // Case C: `accTitle：` / `accDescr：` / `accDescr｛`
+  const accColon = /^(acctitle|accdescr)([\t ]*)(：)(.*)$/i.exec(trimmed);
+  if (accColon) {
+    const col = prefix.length + accColon[1].length + accColon[2].length + 1;
+    const candidate = `${prefix}${accColon[1]}${accColon[2]}:${accColon[4]}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: `Full-width '：' is not allowed after '${accColon[1]}'. Use ASCII ':' instead.`,
+      suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+  const accOpen = /^(accdescr)([\t ]*)(｛)(.*)$/i.exec(trimmed);
+  if (accOpen) {
+    const col = prefix.length + accOpen[1].length + accOpen[2].length + 1;
+    let tail = accOpen[4];
+    const trimmedTail = tail.trimEnd();
+    if (
+      trimmedTail.endsWith('｝') &&
+      countCharOccurrences(trimmedTail, '｝') > countCharOccurrences(trimmedTail, '｛')
+    ) {
+      tail = `${trimmedTail.slice(0, -1)}}`;
+    }
+    const candidate = `${prefix}${accOpen[1]}${accOpen[2]}{${tail}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: "Full-width '｛' cannot open an 'accDescr' block. Use ASCII '{' instead.",
+      suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Case D: Unified strictly-O(L) outside-ASCII-quotes scan for structural full-width tokens:
+  // `“`/`”` -> `"`, `【`/`［` -> `[`, `】`/`］` -> `]`, `，` -> `,`, `；` -> `;`, `——>`/`—>` -> `-->`,
+  // and keyword-adjacent `：` (`bar：[1, 2]`, `title："Sales"`).
+  // Never flags `（`/`）` so unquoted `title 销售趋势（2026年）` routes cleanly to `XYCHART_UNQUOTED_TEXT`.
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const replacements: { idx: number; len: number; replacement: string }[] = [];
+  const recordHit = (idx: number, token: string, ascii: string, replacement = ascii): void => {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: prefix.length + idx + 1, token, ascii });
+    }
+    replacements.push({ idx, len: token.length, replacement });
+  };
+
+  let inAsciiQuote = false;
+  let inFullwidthQuote = false;
+  let inBracket = false;
+  let scanStart = 0;
+  const lastAsciiQuote = trimmed.lastIndexOf('"');
+
+  // Check leading keyword followed immediately by full-width `：` (`title：`, `x-axis：`, `y-axis：`, `bar：`, `line：`)
+  const kwFullColon = /^(title|x-axis|y-axis|bar|line)([\t ]*)(：)/i.exec(trimmed);
+  if (kwFullColon) {
+    const colonIdx = kwFullColon[1].length + kwFullColon[2].length;
+    const nextCh = trimmed.charAt(colonIdx + 1);
+    const rep =
+      kwFullColon[2].length > 0 || nextCh.length === 0 || isPieHorizontalWs(nextCh) ? '' : ' ';
+    recordHit(colonIdx, '：', ' ', rep);
+    scanStart = colonIdx + 1;
+  }
+
+  for (let i = scanStart; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (inAsciiQuote) {
+      if (ch === '"') {
+        inAsciiQuote = false;
+      } else if (ch === '”' && i > lastAsciiQuote) {
+        // Mixed ASCII opening `"` closed by full-width `”` (no later ASCII `"` on this line)
+        recordHit(i, '”', '"');
+        inAsciiQuote = false;
+      }
+      continue;
+    }
+    if (inFullwidthQuote) {
+      if (ch === '”') {
+        recordHit(i, '”', '"');
+        inFullwidthQuote = false;
+      }
+      continue;
+    }
+    if (trimmed.startsWith('%%', i) && !trimmed.startsWith('%%{', i)) {
+      break;
+    }
+    if (ch === '"') {
+      inAsciiQuote = true;
+      continue;
+    }
+    if (ch === '“') {
+      recordHit(i, '“', '"');
+      inFullwidthQuote = true;
+      continue;
+    }
+    if (ch === '”') {
+      recordHit(i, '”', '"');
+      continue;
+    }
+    if (ch === '[') {
+      inBracket = true;
+      continue;
+    }
+    if (ch === ']') {
+      inBracket = false;
+      continue;
+    }
+    if (ch === '【' || ch === '［') {
+      inBracket = true;
+      recordHit(i, ch, '[');
+      continue;
+    }
+    if (ch === '】' || ch === '］') {
+      inBracket = false;
+      const gluedComment = trimmed.startsWith('%%', i + 1) && !trimmed.startsWith('%%{', i + 1);
+      recordHit(i, ch, ']', gluedComment ? '] ' : ']');
+      continue;
+    }
+    if (ch === '，' && inBracket) {
+      const nextCh = trimmed.charAt(i + 1);
+      const rep = nextCh.length > 0 && !isPieHorizontalWs(nextCh) ? ', ' : ',';
+      recordHit(i, '，', ',', rep);
+      continue;
+    }
+    if (ch === '；' && !inBracket) {
+      // Only flag `；` at statement-separator positions (never inside unquoted CJK title/axis prose)
+      let prevIdx = i - 1;
+      while (prevIdx >= scanStart && isPieHorizontalWs(trimmed.charAt(prevIdx))) {
+        prevIdx--;
+      }
+      const prevCh = prevIdx >= scanStart ? trimmed.charAt(prevIdx) : '';
+      const prevCode = prevCh.length > 0 ? prevCh.charCodeAt(0) : 0;
+      if (
+        prevCh === ']' ||
+        prevCh === '】' ||
+        prevCh === '］' ||
+        prevCh === '"' ||
+        prevCh === '”' ||
+        isXyDigitChar(prevCode)
+      ) {
+        recordHit(i, '；', ';');
+      }
+      continue;
+    }
+    if (ch === '—') {
+      if (trimmed.startsWith('——>', i)) {
+        recordHit(i, '——>', '-->');
+        i += 2;
+        continue;
+      }
+      if (trimmed.startsWith('—>', i)) {
+        recordHit(i, '—>', '-->');
+        i += 1;
+        continue;
+      }
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  let candidate: string | undefined;
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    let rebuilt = '';
+    let copiedFrom = 0;
+    for (const r of replacements) {
+      rebuilt += trimmed.slice(copiedFrom, r.idx) + r.replacement;
+      copiedFrom = r.idx + r.len;
+    }
+    rebuilt += trimmed.slice(copiedFrom);
+    candidate = `${prefix}${rebuilt}`;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+    suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNumber, candidate),
+  };
+};
+
+const detectXyChartDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: XyChartDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!/no plot to render/i.test(message)) {
+    return undefined;
+  }
+
+  if (structure.unclosedAccDescrLine !== undefined) {
+    for (let idx = structure.unclosedAccDescrLine - 1; idx < rawLines.length; idx++) {
+      const hit = scanXyChartLineForFullwidth(
+        rawLines,
+        rawLines[idx],
+        idx + 1,
+        headerIdx,
+        structure,
+        true
+      );
+      if (hit) {
+        return hit;
+      }
+    }
+    const openRaw = rawLines[structure.unclosedAccDescrLine - 1] ?? '';
+    const openCol = Math.max(1, openRaw.indexOf('{') + 1);
+    return {
+      code: 'XYCHART_HEADER_SYNTAX',
+      line: structure.unclosedAccDescrLine,
+      column: openCol,
+      hint: `Unclosed 'accDescr {' block opened on line ${structure.unclosedAccDescrLine} swallowed the rest of the chart (no 'bar' or 'line' plot was parsed). Add a closing '}' on its own line.`,
+    };
+  }
+
+  return {
+    code: 'XYCHART_NO_PLOT',
+    line: headerIdx + 1,
+    column: 1,
+    hint: "XY Chart requires at least one 'bar [...]' or 'line [...]' plot series (for example, 'bar [10, 20, 30]').",
+  };
+};
+
+const findXyOuterBracketSpan = (
+  effective: string,
+  startPos: number
+): { openIdx: number; closeIdx: number } => {
+  let inQuote = false;
+  let openIdx = -1;
+  for (let i = startPos; i < effective.length; i++) {
+    const ch = effective.charAt(i);
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (inQuote) {
+      continue;
+    }
+    if (openIdx === -1 && ch === '[') {
+      openIdx = i;
+    } else if (openIdx !== -1 && ch === ']') {
+      return { openIdx, closeIdx: i };
+    }
+  }
+  return { openIdx, closeIdx: -1 };
+};
+
+const findXyBadRangeArrow = (
+  effective: string,
+  startPos: number
+):
+  | { arrowStart: number; arrowEnd: number; badToken: string; n1Start: number; n2End: number }
+  | undefined => {
+  let inQuote = false;
+  let atBoundary = true;
+  for (let i = startPos; i < effective.length; i++) {
+    const ch = effective.charAt(i);
+    if (ch === '"') {
+      inQuote = !inQuote;
+      atBoundary = !inQuote;
+      continue;
+    }
+    if (inQuote) {
+      continue;
+    }
+    if (ch === '[') {
+      return undefined;
+    }
+    if (isPieHorizontalWs(ch)) {
+      atBoundary = true;
+      continue;
+    }
+    if (!atBoundary) {
+      continue;
+    }
+    const n1End = matchXyNumberEnd(effective, i);
+    if (n1End === -1) {
+      atBoundary = false;
+      continue;
+    }
+    let arrowStart = n1End;
+    while (arrowStart < effective.length && isPieHorizontalWs(effective.charAt(arrowStart))) {
+      arrowStart++;
+    }
+    if (arrowStart >= effective.length) {
+      return undefined;
+    }
+    let arrowEnd = -1;
+    if (effective.startsWith('-->', arrowStart)) {
+      i = arrowStart + 2;
+      atBoundary = true;
+      continue;
+    }
+    if (effective.startsWith('---', arrowStart)) {
+      let d = arrowStart + 3;
+      while (d < effective.length && effective.charAt(d) === '-') {
+        d++;
+      }
+      if (effective.charAt(d) === '>') {
+        arrowEnd = d + 1;
+      }
+    } else if (
+      effective.startsWith('->', arrowStart) ||
+      effective.startsWith('=>', arrowStart) ||
+      effective.startsWith('~>', arrowStart)
+    ) {
+      arrowEnd = arrowStart + 2;
+    } else if (effective.startsWith('...', arrowStart)) {
+      arrowEnd = arrowStart + 3;
+    } else if (effective.startsWith('..', arrowStart)) {
+      arrowEnd = arrowStart + 2;
+    } else if (
+      effective.charAt(arrowStart) === '-' &&
+      arrowStart > n1End &&
+      isPieHorizontalWs(effective.charAt(arrowStart + 1))
+    ) {
+      arrowEnd = arrowStart + 1;
+    } else if (
+      matchXyWordAt(effective, arrowStart, 'to') &&
+      arrowStart > n1End &&
+      isPieHorizontalWs(effective.charAt(arrowStart + 2))
+    ) {
+      arrowEnd = arrowStart + 2;
+    }
+
+    if (arrowEnd !== -1) {
+      let n2Start = arrowEnd;
+      while (n2Start < effective.length && isPieHorizontalWs(effective.charAt(n2Start))) {
+        n2Start++;
+      }
+      const n2End = matchXyNumberEnd(effective, n2Start);
+      if (n2End !== -1) {
+        return {
+          arrowStart,
+          arrowEnd,
+          badToken: effective.slice(arrowStart, arrowEnd),
+          n1Start: i,
+          n2End,
+        };
+      }
+    }
+    i = n1End - 1;
+    atBoundary = false;
+  }
+  return undefined;
+};
+
+const isXyValidUnquotedText = (segment: string, inAxisData: boolean): boolean => {
+  let pos = 0;
+  let consumedAny = false;
+  while (pos < segment.length) {
+    while (pos < segment.length && isPieHorizontalWs(segment.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= segment.length) {
+      break;
+    }
+    const accHit = matchXyAccAt(segment, pos);
+    if (isXyReservedKwAt(segment, pos) || (accHit && accHit.mode !== 'bare')) {
+      return false;
+    }
+    if (inAxisData && matchXyNumberEnd(segment, pos) !== -1) {
+      return false;
+    }
+    const code = segment.charCodeAt(pos);
+    if (isXyAlphaChar(code)) {
+      pos++;
+      while (pos < segment.length && isXyAlphaChar(segment.charCodeAt(pos))) {
+        pos++;
+      }
+      consumedAny = true;
+      continue;
+    }
+    if (isXyDigitChar(code)) {
+      pos++;
+      while (pos < segment.length && isXyDigitChar(segment.charCodeAt(pos))) {
+        pos++;
+      }
+      consumedAny = true;
+      continue;
+    }
+    if (isXyAlphaNumSymbol(segment.charAt(pos))) {
+      pos++;
+      consumedAny = true;
+      continue;
+    }
+    return false;
+  }
+  return consumedAny;
+};
+
+const splitXyCommaItems = (
+  inner: string,
+  baseOffset: number
+): { raw: string; trimmed: string; startIdx: number }[] => {
+  const items: { raw: string; trimmed: string; startIdx: number }[] = [];
+  let inQuote = false;
+  let segStart = 0;
+  for (let i = 0; i <= inner.length; i++) {
+    const ch = i < inner.length ? inner.charAt(i) : ',';
+    if (ch === '"' && i < inner.length) {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (!inQuote && ch === ',') {
+      const raw = inner.slice(segStart, i);
+      const trimmed = raw.trim();
+      const leadWs = raw.length - raw.trimStart().length;
+      items.push({ raw, trimmed, startIdx: baseOffset + segStart + leadWs });
+      segStart = i + 1;
+    }
+  }
+  return items;
+};
+
+const detectXyChartSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: XyChartDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const primaryLine = Math.max(headerLine, Math.min(mappedLine, rawLines.length));
+
+  // P0: Unclosed double-quoted string (`title "Sales\n  bar [1, 2]`)
+  if (structure.unclosedQuoteLine !== undefined) {
+    const qLine = structure.unclosedQuoteLine;
+    const rawQLine = rawLines[qLine - 1] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawQLine);
+    let openCol = 1;
+    let inQ = false;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest.charAt(i) === '"') {
+        if (!inQ) {
+          openCol = prefix.length + i + 1;
+        }
+        inQ = !inQ;
+      }
+    }
+    const candidate = `${prefix}${rest.trimEnd()}"`;
+    return {
+      code: 'XYCHART_UNCLOSED_STRING',
+      line: qLine,
+      column: openCol,
+      hint: `Unclosed double-quoted string opened on line ${qLine}. Add a closing '"' on this line.`,
+      suggestion: formatXyChartSuggestion(rawLines, headerIdx, qLine, candidate),
+    };
+  }
+
+  // P1: Header-line syntax mistakes (`xychartChart`, `xychart-beta-extra`, `xychart-beta:`, `xychart-beta TD`, `landscape`)
+  if (!structure.validStatementLines.has(headerLine)) {
+    const rawHeader = rawLines[headerIdx] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawHeader);
+    const { effective, commentTail } = stripXyTrailingComment(rest);
+
+    const gluedMatch =
+      /^(xychart(?:-beta)?(?:chart|diagram|-extra|-v\d+|-chart|-diagram)|xy[_-]chart(?:-beta)?)\b(.*)$/i.exec(
+        effective
+      );
+    if (gluedMatch) {
+      const tail = gluedMatch[2].trim();
+      const candidate = tail.length === 0 ? `${prefix}xychart-beta${commentTail}` : undefined;
+      return {
+        code: 'XYCHART_HEADER_SYNTAX',
+        line: headerLine,
+        column: prefix.length + 1,
+        hint: `Invalid XY Chart header '${truncateHintExcerpt(gluedMatch[1])}'. Use 'xychart-beta' (optionally followed by 'vertical' or 'horizontal').`,
+        suggestion: formatXyChartSuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+
+    const headerColonMatch =
+      /^(xychart(?:-beta)?)(?:([\t ]+(?:vertical|horizontal)))?([\t ]*):(.*)$/i.exec(effective);
+    if (headerColonMatch) {
+      const baseKw = headerColonMatch[1].toLowerCase();
+      const orientBefore = headerColonMatch[2]?.trim().toLowerCase();
+      const colonCol =
+        prefix.length +
+        headerColonMatch[1].length +
+        (headerColonMatch[2]?.length ?? 0) +
+        headerColonMatch[3].length +
+        1;
+      const tail = headerColonMatch[4].trim();
+      const tailOrient = /^(vertical|horizontal)$/i.exec(tail);
+      let candidate: string | undefined;
+      if (tail.length === 0) {
+        candidate = `${prefix}${baseKw}${orientBefore ? ` ${orientBefore}` : ''}${commentTail}`;
+      } else if (!orientBefore && tailOrient) {
+        candidate = `${prefix}${baseKw} ${tailOrient[1].toLowerCase()}${commentTail}`;
+      }
+      return {
+        code: 'XYCHART_HEADER_SYNTAX',
+        line: headerLine,
+        column: colonCol,
+        hint: `Do not put ':' after '${baseKw}'. Write '${baseKw}' (optionally followed by 'vertical' or 'horizontal').`,
+        suggestion: formatXyChartSuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+
+    const headerBadOrient = /^(xychart(?:-beta)?)([\t ]+)([^\s;]+)(.*)$/i.exec(effective);
+    if (
+      headerBadOrient &&
+      !/^(?:vertical|horizontal|title|x-axis|y-axis|bar|line|acctitle|accdescr)$/i.test(
+        headerBadOrient[3]
+      )
+    ) {
+      const baseKw = headerBadOrient[1].toLowerCase();
+      const badToken = headerBadOrient[3];
+      const badCol = prefix.length + headerBadOrient[1].length + headerBadOrient[2].length + 1;
+      const tail = headerBadOrient[4].trim();
+      let candidate: string | undefined;
+      if (tail.length === 0) {
+        if (/^landscape$/i.test(badToken)) {
+          candidate = `${prefix}${baseKw} horizontal${commentTail}`;
+        } else if (/^portrait$/i.test(badToken)) {
+          candidate = `${prefix}${baseKw} vertical${commentTail}`;
+        } else if (/^(?:lr|rl|td|tb|bt)$/i.test(badToken)) {
+          candidate = `${prefix}${baseKw}${commentTail}`;
+        }
+      }
+      return {
+        code: 'XYCHART_HEADER_SYNTAX',
+        line: headerLine,
+        column: badCol,
+        hint: `Unsupported XY Chart orientation '${truncateHintExcerpt(badToken, 24)}'. Use 'vertical' or 'horizontal' (or omit orientation).`,
+        suggestion: formatXyChartSuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+  }
+
+  const candidateLines: number[] = [primaryLine];
+  if (primaryLine - 1 >= headerLine) {
+    candidateLines.push(primaryLine - 1);
+  }
+  if (structure.firstError && !candidateLines.includes(structure.firstError.line)) {
+    candidateLines.push(structure.firstError.line);
+  }
+
+  for (const lineNum of candidateLines) {
+    if (lineNum < headerLine || structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr || ctx?.inQuote) {
+      continue;
+    }
+
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawLine);
+    const { effective, commentTail } = stripXyTrailingComment(rest);
+    if (effective.length === 0) {
+      continue;
+    }
+
+    // P2: `#` comment instead of `%%`
+    if (effective.startsWith('#')) {
+      const candidate = `${prefix}%% ${effective.slice(1).trimStart()}`;
+      return {
+        code: 'XYCHART_COMMENT_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: "XY Chart comments start with '%%', not '#'. Replace '#' with '%%'.",
+        suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P3: Stray `:` after keyword (`title:`, `x-axis:`, `y-axis:`, `bar:`, `line:`)
+    const strayColon = /^(title|x-axis|y-axis|bar|line)([\t ]*):(.*)$/i.exec(effective);
+    if (strayColon) {
+      const kw = strayColon[1].toLowerCase();
+      const colonCol = prefix.length + strayColon[1].length + strayColon[2].length + 1;
+      const after = strayColon[3].trimStart();
+      const candidate = after.length > 0 ? `${prefix}${kw} ${after}${commentTail}` : undefined;
+      return {
+        code: 'XYCHART_STRAY_COLON',
+        line: lineNum,
+        column: colonCol,
+        hint: `Do not put ':' after '${kw}' in XY Chart diagrams. Separate '${kw}' from its value with a space.`,
+        suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P4: Categorical `[...]` on `y-axis` (`y-axis [Low, High]` or `y-axis "Level" [Low, High]`)
+    if (matchXyWordAt(effective, 0, 'y-axis')) {
+      const { openIdx } = findXyOuterBracketSpan(effective, 6);
+      if (openIdx !== -1) {
+        return {
+          code: 'XYCHART_Y_AXIS_BAND',
+          line: lineNum,
+          column: prefix.length + openIdx + 1,
+          hint: "'y-axis' only accepts a numeric range (e.g. 'y-axis 0 --> 100'), not a category list '[...]'. Put categories on 'x-axis' (use 'xychart-beta horizontal' to display categories vertically).",
+        };
+      }
+    }
+
+    // P5: Wrong range arrow or incomplete numeric range on `x-axis` / `y-axis`
+    const isXAxis = matchXyWordAt(effective, 0, 'x-axis');
+    const isYAxis = matchXyWordAt(effective, 0, 'y-axis');
+    if (isXAxis || isYAxis) {
+      const badArrow = findXyBadRangeArrow(effective, 6);
+      if (badArrow) {
+        const beforeArrow = effective.slice(0, badArrow.arrowStart).trimEnd();
+        const afterArrow = effective.slice(badArrow.arrowEnd).trimStart();
+        const candidate = `${prefix}${beforeArrow} --> ${afterArrow}${commentTail}`;
+        return {
+          code: 'XYCHART_RANGE_ARROW',
+          line: lineNum,
+          column: prefix.length + badArrow.arrowStart + 1,
+          hint: `XY Chart axis ranges must use '-->' (not '${badArrow.badToken}'), for example '0 --> 100'.`,
+          suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // Incomplete numeric range (`y-axis 0`, `x-axis 0`, `y-axis 0 -->`, `y-axis "Rev" 0`)
+      const { openIdx } = findXyOuterBracketSpan(effective, 6);
+      if (openIdx === -1) {
+        let afterTitle = 6;
+        while (afterTitle < effective.length && isPieHorizontalWs(effective.charAt(afterTitle))) {
+          afterTitle++;
+        }
+        if (effective.charAt(afterTitle) === '"') {
+          const closeQ = effective.indexOf('"', afterTitle + 1);
+          if (closeQ !== -1) {
+            afterTitle = closeQ + 1;
+            while (
+              afterTitle < effective.length &&
+              isPieHorizontalWs(effective.charAt(afterTitle))
+            ) {
+              afterTitle++;
+            }
+          }
+        }
+        const n1End = matchXyNumberEnd(effective, afterTitle);
+        if (n1End !== -1) {
+          const afterN1 = effective.slice(n1End).trim();
+          if (afterN1.length === 0 || afterN1 === '-->') {
+            return {
+              code: 'XYCHART_RANGE_ARROW',
+              line: lineNum,
+              column: prefix.length + afterTitle + 1,
+              hint: `Axis range '${truncateHintExcerpt(effective.slice(afterTitle), 24)}' is incomplete. Specify both min and max separated by '-->' (for example, '0 --> 100').`,
+            };
+          }
+        }
+      }
+    }
+
+    // P6: Array syntax errors inside `x-axis [...]`, `bar [...]`, `line [...]`
+    const isBar = matchXyWordAt(effective, 0, 'bar');
+    const isLine = matchXyWordAt(effective, 0, 'line');
+    if (isXAxis || isBar || isLine) {
+      const kw = isXAxis ? 'x-axis' : isBar ? 'bar' : 'line';
+      const kwLen = kw.length;
+      const { openIdx, closeIdx } = findXyOuterBracketSpan(effective, kwLen);
+      if (openIdx !== -1) {
+        // P6a: Unclosed `[` or multi-line `[...]`
+        if (closeIdx === -1) {
+          let hasLaterClose = false;
+          const scanEnd = Math.min(rawLines.length, lineNum + 20);
+          for (let k = lineNum; k < scanEnd; k++) {
+            const nxt = (rawLines[k] ?? '').trim();
+            if (nxt.length === 0 || (nxt.startsWith('%%') && !nxt.startsWith('%%{'))) {
+              continue;
+            }
+            if (
+              /^(?:x-axis|y-axis|bar|line|title|acctitle|accdescr|xychart(?:-beta)?)\b/i.test(nxt)
+            ) {
+              break;
+            }
+            const closePos = nxt.indexOf(']');
+            const openPos = nxt.indexOf('[');
+            if (closePos !== -1 && (openPos === -1 || closePos < openPos)) {
+              hasLaterClose = true;
+              break;
+            }
+          }
+          if (hasLaterClose) {
+            return {
+              code: 'XYCHART_ARRAY_SYNTAX',
+              line: lineNum,
+              column: prefix.length + openIdx + 1,
+              hint: `XY Chart '${kw} [...]' lists must be written on a single line (newlines inside '[...]' are not supported).`,
+            };
+          }
+          const candidate = `${prefix}${effective}]${commentTail}`;
+          return {
+            code: 'XYCHART_ARRAY_SYNTAX',
+            line: lineNum,
+            column: prefix.length + openIdx + 1,
+            hint: `Unclosed '[' in '${kw}' data list. Add a closing ']' on the same line.`,
+            suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        const inner = effective.slice(openIdx + 1, closeIdx);
+        const beforeBracket = effective.slice(kwLen, openIdx).trim();
+        const afterBracket = effective.slice(closeIdx + 1).trim();
+
+        // P6b: Empty array `bar []` / `x-axis []`
+        if (inner.trim().length === 0) {
+          return {
+            code: 'XYCHART_ARRAY_SYNTAX',
+            line: lineNum,
+            column: prefix.length + openIdx + 1,
+            hint: `XY Chart '${kw} []' list cannot be empty. Provide at least one ${isXAxis ? 'category' : 'numeric value'}.`,
+          };
+        }
+
+        // P6c: Trailing comma (`bar [10, 20,]`, `x-axis [jan, feb,]`)
+        const trimmedInner = inner.trimEnd();
+        if (trimmedInner.endsWith(',')) {
+          const commaIdx = openIdx + 1 + trimmedInner.length - 1;
+          const withoutComma = trimmedInner.slice(0, -1).trimEnd();
+          const candidate =
+            withoutComma.length > 0
+              ? `${prefix}${effective.slice(0, openIdx + 1)}${withoutComma}${effective.slice(closeIdx)}${commentTail}`
+              : undefined;
+          return {
+            code: 'XYCHART_ARRAY_SYNTAX',
+            line: lineNum,
+            column: prefix.length + commaIdx + 1,
+            hint: `Remove the trailing comma (',') before ']' in '${kw} [...]'.`,
+            suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        if (isBar || isLine) {
+          const items = splitXyCommaItems(inner, openIdx + 1);
+
+          // P6d: Missing comma between adjacent numbers (`bar [10 20 30]`)
+          if (items.length === 1 && !inner.includes('"')) {
+            const values: string[] = [];
+            let scan = 0;
+            let allNumbers = true;
+            while (scan < inner.length) {
+              while (scan < inner.length && isPieHorizontalWs(inner.charAt(scan))) {
+                scan++;
+              }
+              if (scan >= inner.length) {
+                break;
+              }
+              const nEnd = matchXyNumberEnd(inner, scan);
+              if (nEnd === -1) {
+                allNumbers = false;
+                break;
+              }
+              values.push(inner.slice(scan, nEnd));
+              scan = nEnd;
+            }
+            if (allNumbers && values.length >= 2) {
+              const candidate = `${prefix}${effective.slice(0, openIdx + 1)}${values.join(', ')}${effective.slice(closeIdx)}${commentTail}`;
+              return {
+                code: 'XYCHART_ARRAY_SYNTAX',
+                line: lineNum,
+                column: prefix.length + openIdx + 1,
+                hint: `Separate numeric values in '${kw} [...]' with commas (',').`,
+                suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+          }
+
+          // P6e: Empty item between commas OR non-numeric item inside `bar [...]` / `line [...]`
+          let badNumericItem: { trimmed: string; startIdx: number } | undefined;
+          let canAutoCleanAll = true;
+          const cleanedValues: string[] = [];
+          for (const item of items) {
+            const t = item.trimmed;
+            if (t.length === 0) {
+              return {
+                code: 'XYCHART_ARRAY_SYNTAX',
+                line: lineNum,
+                column: prefix.length + item.startIdx + 1,
+                hint: `Empty item between commas in '${kw} [...]'. Remove the extra comma or provide a numeric value.`,
+              };
+            }
+            const nEnd = matchXyNumberEnd(t, 0);
+            if (nEnd !== -1) {
+              const rem = t.slice(nEnd).trim();
+              if (
+                rem.length === 0 ||
+                (rem.startsWith('"') &&
+                  rem.endsWith('"') &&
+                  rem.length >= 2 &&
+                  !rem.slice(1, -1).includes('"'))
+              ) {
+                cleanedValues.push(t);
+                continue;
+              }
+            }
+            badNumericItem ??= { trimmed: t, startIdx: item.startIdx };
+            // Try stripping quotes (`"20"`), `%` (`20%`), or currency (`$20`, `€20`, `£20`, `¥20`)
+            const stripped =
+              t.startsWith('"') && t.endsWith('"') && t.length > 2
+                ? t.slice(1, -1).trim()
+                : t.endsWith('%')
+                  ? t.slice(0, -1).trim()
+                  : /^[$£¥€]/.test(t)
+                    ? t.slice(1).trim()
+                    : '';
+            const strippedEnd = stripped.length > 0 ? matchXyNumberEnd(stripped, 0) : -1;
+            if (strippedEnd !== -1 && strippedEnd === stripped.length) {
+              cleanedValues.push(stripped);
+            } else {
+              canAutoCleanAll = false;
+            }
+          }
+          if (badNumericItem) {
+            const candidate =
+              canAutoCleanAll && cleanedValues.length > 0
+                ? `${prefix}${effective.slice(0, openIdx + 1)}${cleanedValues.join(', ')}${effective.slice(closeIdx)}${commentTail}`
+                : undefined;
+            return {
+              code: 'XYCHART_ARRAY_SYNTAX',
+              line: lineNum,
+              column: prefix.length + badNumericItem.startIdx + 1,
+              hint: `XY Chart '${kw} [...]' values must be plain numbers (found '${truncateHintExcerpt(badNumericItem.trimmed, 24)}').`,
+              suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        } else if (isXAxis) {
+          // P6f: Unquoted CJK / special chars / reserved keywords / empty `""` inside `x-axis [...]`
+          const items = splitXyCommaItems(inner, openIdx + 1);
+          let firstBadItem:
+            | { trimmed: string; startIdx: number; isEmptyQuote: boolean }
+            | undefined;
+          let canAutoQuoteAll = true;
+          const fixedItems: string[] = [];
+          for (const item of items) {
+            const t = item.trimmed;
+            if (t.length === 0) {
+              return {
+                code: 'XYCHART_ARRAY_SYNTAX',
+                line: lineNum,
+                column: prefix.length + item.startIdx + 1,
+                hint: "Empty item between commas in 'x-axis [...]'. Remove the extra comma or provide a category label.",
+              };
+            }
+            if (t === '""') {
+              firstBadItem ??= { trimmed: t, startIdx: item.startIdx, isEmptyQuote: true };
+              canAutoQuoteAll = false;
+              continue;
+            }
+            if (
+              t.startsWith('"') &&
+              t.endsWith('"') &&
+              t.length > 2 &&
+              !t.slice(1, -1).includes('"')
+            ) {
+              fixedItems.push(t);
+              continue;
+            }
+            if (isXyValidUnquotedText(t, false)) {
+              fixedItems.push(t);
+              continue;
+            }
+            firstBadItem ??= { trimmed: t, startIdx: item.startIdx, isEmptyQuote: false };
+            if (!t.includes('"')) {
+              fixedItems.push(`"${t}"`);
+            } else {
+              canAutoQuoteAll = false;
+            }
+          }
+          if (firstBadItem) {
+            if (firstBadItem.isEmptyQuote) {
+              return {
+                code: 'XYCHART_UNQUOTED_TEXT',
+                line: lineNum,
+                column: prefix.length + firstBadItem.startIdx + 1,
+                hint: `Category labels in 'x-axis [...]' cannot be empty '""'. Provide a non-empty label.`,
+              };
+            }
+            // If the optional axis title before `[` also needs quoting (e.g. `x-axis 月份 [一月, 二月]`), quote it too
+            let fixedPrefix = effective.slice(0, openIdx + 1);
+            if (
+              beforeBracket.length > 0 &&
+              !(
+                beforeBracket.startsWith('"') &&
+                beforeBracket.endsWith('"') &&
+                beforeBracket.length > 2
+              ) &&
+              !isXyValidUnquotedText(beforeBracket, true) &&
+              !beforeBracket.includes('"')
+            ) {
+              fixedPrefix = `${kw} "${beforeBracket}" [`;
+            }
+            const candidate =
+              canAutoQuoteAll && fixedItems.length > 0
+                ? `${prefix}${fixedPrefix}${fixedItems.join(', ')}${effective.slice(closeIdx)}${commentTail}`
+                : undefined;
+            return {
+              code: 'XYCHART_UNQUOTED_TEXT',
+              line: lineNum,
+              column: prefix.length + firstBadItem.startIdx + 1,
+              hint: `Wrap category label '${truncateHintExcerpt(firstBadItem.trimmed, 24)}' in double quotes (XY Chart requires quotes around non-ASCII text, special characters, or reserved keywords).`,
+              suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+
+        // P6g: Unquoted axis/plot title before a valid `[...]` (`x-axis 2024 [jan, feb]`, `x-axis 月份 ["a", "b"]`, `bar 销售额 [1, 2]`)
+        if (
+          beforeBracket.length > 0 &&
+          !(
+            beforeBracket.startsWith('"') &&
+            beforeBracket.endsWith('"') &&
+            beforeBracket.length > 2
+          ) &&
+          !isXyValidUnquotedText(beforeBracket, isXAxis) &&
+          !beforeBracket.includes('"')
+        ) {
+          const titleStart = effective.indexOf(beforeBracket, kwLen);
+          const candidate = `${prefix}${kw} "${beforeBracket}" ${effective.slice(openIdx)}${commentTail}`;
+          return {
+            code: 'XYCHART_UNQUOTED_TEXT',
+            line: lineNum,
+            column: prefix.length + (titleStart !== -1 ? titleStart : kwLen) + 1,
+            hint: `Wrap ${kw} label '${truncateHintExcerpt(beforeBracket, 28)}' in double quotes (use '${kw} "${truncateHintExcerpt(beforeBracket, 20)}" [...]').`,
+            suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // P6h: Stray trailing tokens after `[...]` (`bar [10, 20] extra`), skipping valid next statements / `;`
+        if (
+          afterBracket.length > 0 &&
+          !afterBracket.startsWith(';') &&
+          !matchXyWordAt(afterBracket, 0, 'bar') &&
+          !matchXyWordAt(afterBracket, 0, 'line') &&
+          !matchXyWordAt(afterBracket, 0, 'x-axis') &&
+          !matchXyWordAt(afterBracket, 0, 'y-axis') &&
+          !matchXyWordAt(afterBracket, 0, 'title')
+        ) {
+          const extraIdx = effective.indexOf(afterBracket, closeIdx + 1);
+          return {
+            code: 'XYCHART_ARRAY_SYNTAX',
+            line: lineNum,
+            column: prefix.length + (extraIdx !== -1 ? extraIdx : closeIdx + 1) + 1,
+            hint: `Unexpected text '${truncateHintExcerpt(afterBracket, 24)}' after '${kw} [...]'. Put the next statement on a new line.`,
+          };
+        }
+      }
+    }
+
+    // P7: `XYCHART_UNQUOTED_TEXT` for `title`, `x-axis`, `y-axis` (unquoted CJK, special chars like `(`/`$`, reserved keywords, or empty `""`)
+    const isTitle = matchXyWordAt(effective, 0, 'title');
+    if (isTitle) {
+      const arg = effective.slice(5).trim();
+      if (arg.length === 0) {
+        return {
+          code: 'XYCHART_HEADER_SYNTAX',
+          line: lineNum,
+          column: prefix.length + 1,
+          hint: "XY Chart 'title' requires a title value on the same line (for example, 'title \"Sales Revenue\"').",
+        };
+      }
+      const argIdx = effective.indexOf(arg, 5);
+      if (arg === '""') {
+        return {
+          code: 'XYCHART_UNQUOTED_TEXT',
+          line: lineNum,
+          column: prefix.length + argIdx + 1,
+          hint: "XY Chart 'title' cannot be empty '\"\"'. Provide a non-empty title.",
+        };
+      }
+      if (!arg.includes('"')) {
+        const candidate = `${prefix}title "${arg}"${commentTail}`;
+        return {
+          code: 'XYCHART_UNQUOTED_TEXT',
+          line: lineNum,
+          column: prefix.length + argIdx + 1,
+          hint: `Wrap XY Chart title '${truncateHintExcerpt(arg, 32)}' in double quotes (XY Chart requires quotes around non-ASCII text, punctuation, or reserved keywords).`,
+          suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    if (isXAxis || isYAxis) {
+      const kw = isXAxis ? 'x-axis' : 'y-axis';
+      const arg = effective.slice(6).trim();
+      if (arg.length === 0) {
+        return {
+          code: 'XYCHART_HEADER_SYNTAX',
+          line: lineNum,
+          column: prefix.length + 1,
+          hint: isXAxis
+            ? "XY Chart 'x-axis' requires a title, category list ('[a, b]'), or numeric range ('0 --> 10')."
+            : "XY Chart 'y-axis' requires a title or numeric range (for example, 'y-axis \"Revenue\" 0 --> 100').",
+        };
+      }
+      const argIdx = effective.indexOf(arg, 6);
+      if (arg === '""') {
+        return {
+          code: 'XYCHART_UNQUOTED_TEXT',
+          line: lineNum,
+          column: prefix.length + argIdx + 1,
+          hint: `XY Chart '${kw}' label cannot be empty '""'. Provide a non-empty label or numeric range.`,
+        };
+      }
+      // Check if an unquoted axis title precedes a valid `min --> max` range (`y-axis Revenue (in $) 0 --> 100`)
+      const arrowIdx = effective.indexOf('-->', 6);
+      if (arrowIdx !== -1) {
+        // Walk backwards past horizontal ws & left number of `min --> max`
+        let numEnd = arrowIdx;
+        while (numEnd > 6 && isPieHorizontalWs(effective.charAt(numEnd - 1))) {
+          numEnd--;
+        }
+        let numStart = numEnd;
+        while (
+          numStart > 6 &&
+          (isXyDigitChar(effective.charCodeAt(numStart - 1)) ||
+            effective.charAt(numStart - 1) === '.')
+        ) {
+          numStart--;
+        }
+        if (
+          numStart > 6 &&
+          (effective.charAt(numStart - 1) === '-' || effective.charAt(numStart - 1) === '+')
+        ) {
+          numStart--;
+        }
+        const beforeRange = effective.slice(6, numStart).trim();
+        if (
+          beforeRange.length > 0 &&
+          !beforeRange.includes('"') &&
+          !isXyValidUnquotedText(beforeRange, true)
+        ) {
+          const titleStart = effective.indexOf(beforeRange, 6);
+          const candidate = `${prefix}${kw} "${beforeRange}" ${effective.slice(numStart).trim()}${commentTail}`;
+          return {
+            code: 'XYCHART_UNQUOTED_TEXT',
+            line: lineNum,
+            column: prefix.length + (titleStart !== -1 ? titleStart : 6) + 1,
+            hint: `Wrap ${kw} title '${truncateHintExcerpt(beforeRange, 32)}' in double quotes (XY Chart requires quotes around non-ASCII text, punctuation, or reserved keywords).`,
+            suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      } else if (!arg.includes('"') && !isXyValidUnquotedText(arg, true)) {
+        const candidate = `${prefix}${kw} "${arg}"${commentTail}`;
+        return {
+          code: 'XYCHART_UNQUOTED_TEXT',
+          line: lineNum,
+          column: prefix.length + argIdx + 1,
+          hint: `Wrap ${kw} title '${truncateHintExcerpt(arg, 32)}' in double quotes (XY Chart requires quotes around non-ASCII text, punctuation, or reserved keywords).`,
+          suggestion: formatXyChartSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P8: Duplicate `xychart-beta` in body OR bare `bar` / `line` missing `[...]`
+    if (
+      lineNum > headerLine &&
+      (matchXyWordAt(effective, 0, 'xychart-beta') || matchXyWordAt(effective, 0, 'xychart'))
+    ) {
+      return {
+        code: 'XYCHART_HEADER_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: "Unexpected 'xychart-beta' header after chart statements. Declare 'xychart-beta' once at the top of the diagram.",
+      };
+    }
+
+    if (isBar || isLine) {
+      const kw = isBar ? 'bar' : 'line';
+      return {
+        code: 'XYCHART_ARRAY_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: `XY Chart '${kw}' requires a numeric data array in brackets (for example, '${kw} [10, 20, 30]').`,
+      };
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -22895,6 +24121,7 @@ export function buildErrorDiagnostic(
   const pieStructure = isPie ? scanPieStructure(rawLines, headerIdx) : undefined;
   const timelineStructure = isTimeline ? scanTimelineStructure(rawLines, headerIdx) : undefined;
   const journeyStructure = isJourney ? scanJourneyStructure(rawLines, headerIdx) : undefined;
+  const xyChartStructure = isXyChart ? scanXyChartStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -22916,6 +24143,7 @@ export function buildErrorDiagnostic(
     isPie,
     isTimeline,
     isJourney,
+    isXyChart,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -22932,6 +24160,8 @@ export function buildErrorDiagnostic(
     timelineRawLines: rawLines,
     journeyStructure,
     journeyRawLines: rawLines,
+    xyChartStructure,
+    xyChartRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -22983,6 +24213,9 @@ export function buildErrorDiagnostic(
           headerIdx,
           timelineStructure
         )
+      : undefined) ??
+    (isXyChart && xyChartStructure
+      ? detectXyChartDomainErrors(message, rawLines, headerIdx, xyChartStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -23078,6 +24311,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectTimelineSyntaxMistakes(rawLines, baseLine, headerIdx, timelineStructure);
   } else if (isJourney && journeyStructure) {
     syntaxMistake = detectJourneySyntaxMistakes(rawLines, baseLine, headerIdx, journeyStructure);
+  } else if (isXyChart && xyChartStructure) {
+    syntaxMistake = detectXyChartSyntaxMistakes(rawLines, baseLine, headerIdx, xyChartStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
