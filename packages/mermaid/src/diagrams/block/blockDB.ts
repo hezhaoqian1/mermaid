@@ -2,6 +2,7 @@ import { clone } from 'es-toolkit/compat';
 import * as configApi from '../../config.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 import type { DiagramDB } from '../../diagram-api/types.js';
+import { registerDiagnosticLocation, type DiagnosticLocation } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
 import common from '../common/common.js';
 import { clear as commonClear } from '../common/commonDb.js';
@@ -11,6 +12,8 @@ import type { Block, ClassDef } from './blockTypes.js';
 let blockDatabase = new Map<string, Block>();
 let edgeList: Block[] = [];
 let edgeCount = new Map<string, number>();
+let nodeLocations = new WeakMap<Block, DiagnosticLocation>();
+let columnLocations = new WeakMap<Block, DiagnosticLocation>();
 
 const COLOR_KEYWORD = 'color';
 const FILL_KEYWORD = 'fill';
@@ -132,12 +135,24 @@ const populateBlockDatabase = (_blockList: Block[], parent: Block): void => {
     }
     if (block.type === 'applyStyles') {
       if (block?.stylesStr) {
-        addStyle2Node(block.id, block?.stylesStr);
+        try {
+          addStyle2Node(block.id, block?.stylesStr);
+        } catch (err) {
+          const loc = nodeLocations.get(block);
+          if (loc && err !== null && typeof err === 'object') {
+            registerDiagnosticLocation(err, loc);
+          }
+          throw err;
+        }
       }
       continue;
     }
     if (block.type === 'column-setting') {
       parent.columns = block.columns ?? -1;
+      const loc = nodeLocations.get(block);
+      if (loc) {
+        columnLocations.set(parent, loc);
+      }
     } else if (block.type === 'edge') {
       const count = (edgeCount.get(block.id) ?? 0) + 1;
       edgeCount.set(block.id, count);
@@ -204,6 +219,8 @@ const clear = (): void => {
 
   edgeList = [];
   edgeCount = new Map();
+  nodeLocations = new WeakMap();
+  columnLocations = new WeakMap();
   diagramId = '';
   nextColorIndex = 0;
 };
@@ -363,6 +380,16 @@ export const getClasses = function () {
   return classes;
 };
 
+const registerNodeLoc = (node: Block, loc?: DiagnosticLocation): void => {
+  if (loc) {
+    nodeLocations.set(node, loc);
+  }
+};
+
+const getColumnLoc = (block: Block): DiagnosticLocation | undefined => {
+  return columnLocations.get(block);
+};
+
 const db = {
   getConfig: () => configApi.getConfig().block,
   typeStr2Type: typeStr2Type,
@@ -384,6 +411,8 @@ const db = {
   generateId,
   setDiagramId,
   getDiagramId,
+  registerNodeLoc,
+  getColumnLoc,
 } as const;
 
 export type BlockDB = typeof db & DiagramDB;

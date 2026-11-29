@@ -546,6 +546,75 @@ export interface SankeyDiagramStructure {
   valid: boolean;
 }
 
+export interface BlockDiagramLineContext {
+  /** Line is a full-line `%%...` comment stripped by `cleanupComments` (trimmed length exceeds 2) */
+  isComment: boolean;
+  /** Line starts inside a multi-line `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line starts inside a multi-line `"..."` string literal */
+  inString: boolean;
+  /** Nesting depth of open composite `block` / `block:<id>` containers at line start */
+  compositeDepth: number;
+  /** Whether this line is the diagram header (`block` / `block-beta`) */
+  isHeaderLine: boolean;
+}
+
+export interface BlockCompositeOpen {
+  line: number;
+  col: number;
+  id?: string;
+}
+
+export interface BlockStyleRuntimeError {
+  line: number;
+  col: number;
+  targetId: string;
+  stylesStr: string;
+  isMultiTarget: boolean;
+  /** First 1-based declaration line if `targetId` is declared later in the diagram */
+  declaredLaterLine?: number;
+}
+
+export interface BlockColumnsRuntimeError {
+  line: number;
+  col: number;
+  rawValue: string;
+  numericValue: number;
+  scopeId: string;
+}
+
+export interface BlockDiagramStructure {
+  /** 0-based index of the header line in `rawLines` */
+  headerIdx: number;
+  /** True when a bare `%%` line appears before the diagram header */
+  hasBareCommentBeforeHeader: boolean;
+  bareCommentBeforeHeaderLine?: number;
+  /** First unclosed double-quoted or markdown string reaching EOF */
+  unclosedString?: { line: number; col: number; isMarkdown: boolean };
+  /** Outermost-to-innermost unclosed composite `block` / `block:<id>` openers at EOF */
+  unclosedComposites: BlockCompositeOpen[];
+  /** First stray `end` with no matching open composite block */
+  unmatchedEnd?: { line: number; col: number };
+  /** First empty composite (`block\nend` or `block:id\nend`) */
+  emptyComposite?: { line: number; col: number; endLine: number };
+  /** True when the diagram header is followed by zero statements */
+  isEmptyBody: boolean;
+  /** First runtime `addStyle2Node` failure (`blockDB.ts:64`) in document execution order */
+  styleError?: BlockStyleRuntimeError;
+  /** First runtime `calculateBlockPosition` failure (`layout.ts:15`) on an attached scope */
+  columnsZeroError?: BlockColumnsRuntimeError;
+  /** Map of declared block IDs (including `class`-created IDs) to first 1-based declaration line */
+  declaredIds: Map<string, number>;
+  /** Per-line context indexed by 0-based raw line index */
+  lineContexts: BlockDiagramLineContext[];
+  /** 1-based raw lines whose statements parsed cleanly */
+  validStatementLines: Set<number>;
+  /** First syntax/lex failure coordinate observed by the scanner */
+  firstError?: { line: number; col: number };
+  /** True iff live `block.jison` parses this diagram cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -671,6 +740,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'xychart-beta',
   'xychart',
   'block-beta',
+  'block',
   'packet-beta',
   'kanban',
   'architecture-beta',
@@ -1535,6 +1605,25 @@ const normalizeRequirementHeaderRest = (headerRest: string | undefined): string 
   return undefined;
 };
 
+const BLOCK_EXCLUDED_HEADER_WORD_RE = /^block(?:chain|er|ing|ed|ade|buster|y)\b/i;
+
+const normalizeBlockHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  if (headerRest.includes('%%{') && stripInlineDirectivesLinear(headerRest).trim().length === 0) {
+    return headerRest;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (/^[:;：；]$/.test(trimmed)) {
+    return '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1589,6 +1678,17 @@ const detectUnknownDiagramHeader = (
   const headerRest =
     headerLine.length <= MAX_SUGGESTION_LENGTH ? headerLine.slice(tokenMatch[0].length) : undefined;
 
+  // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
+  // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
+  if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
+    return {
+      code: 'BLOCK_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: "'block:<id>' defines a composite group inside a block diagram, not the diagram header. Start the diagram with 'block-beta' (or 'block') on the first line.",
+    };
+  }
+
   for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
     if (canonical.toLowerCase() === lowerToken && canonical !== token) {
       const normalizedRest =
@@ -1610,7 +1710,9 @@ const detectUnknownDiagramHeader = (
                         ? normalizeSankeyHeaderRest(headerRest)
                         : canonical === 'requirementDiagram'
                           ? normalizeRequirementHeaderRest(headerRest)
-                          : headerRest;
+                          : canonical === 'block' || canonical === 'block-beta'
+                            ? normalizeBlockHeaderRest(headerRest)
+                            : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1638,10 +1740,28 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit block-diagram aliases checked BEFORE fuzzy Levenshtein (`BlockDiagram`, `Block_beta`, `BlockChart`, `Blocks`, etc.)
+  if (
+    /^(?:block[_-](?:beta|diagram|chart)s?|block(?:diagram|chart)s?|blocks)$/i.test(lowerToken) &&
+    lowerToken !== 'block-beta'
+  ) {
+    const normalizedRest = normalizeBlockHeaderRest(headerRest);
+    return {
+      code: 'BLOCK_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Block Diagram header '${displayToken}'. Use 'block-beta' (or 'block') on its own line.`,
+      suggestion: normalizedRest !== undefined ? `block-beta${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
     for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
+      if (canonical === 'block' && BLOCK_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
       if (Math.abs(lowerToken.length - canonical.length) > 2) {
         continue;
       }
@@ -1671,7 +1791,9 @@ const detectUnknownDiagramHeader = (
                         ? normalizeSankeyHeaderRest(headerRest)
                         : bestKeyword === 'requirementDiagram'
                           ? normalizeRequirementHeaderRest(headerRest)
-                          : headerRest;
+                          : bestKeyword === 'block' || bestKeyword === 'block-beta'
+                            ? normalizeBlockHeaderRest(headerRest)
+                            : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -2003,6 +2125,28 @@ export function isRequirementDiagram(diagramType?: string, headerLine?: string):
   return false;
 }
 
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Block Diagram (`block-beta` or `block`). Strictly excludes unrelated English
+ * words (`blockchain`, `blocker`, `blocking`, `blocked`, `blockade`, `blockbuster`, `blocky`)
+ * even when `blockDetector.ts` (`/^\s*block(-beta)?/` without `\b`) matched them as `'block'`.
+ */
+export function isBlockDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (BLOCK_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return /^block(?:$|[\s:;：；-]|(?=%%)|[_-]?(?:beta|diagram|chart)s?\b|s\b)/i.test(cleaned);
+    }
+  }
+  return dt === 'block' || dt === 'block-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -2078,6 +2222,9 @@ interface FullwidthScanOptions {
   isRequirement?: boolean;
   requirementStructure?: RequirementDiagramStructure;
   requirementRawLines?: readonly string[];
+  isBlock?: boolean;
+  blockStructure?: BlockDiagramStructure;
+  blockRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2870,6 +3017,11 @@ const scanLineForFullwidth = (
       options.requirementStructure.headerIdx,
       options.requirementStructure
     );
+  }
+  if (options.isBlock) {
+    // Dedicated zero-FP block-beta full-width scanner is wired in PR #2S-2;
+    // bypass generic scanner because unquoted CJK/full-width NODE_IDs are valid in block-beta.
+    return undefined;
   }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
@@ -31005,7 +31157,7 @@ const findClosestFromList = (
     if (Math.abs(lower.length - item.length) > maxDist) {
       continue;
     }
-    const dist = levenshteinDistance(lower, item);
+    const dist = levenshteinDistance(lower, item.toLowerCase());
     if (dist < bestDist) {
       bestDist = dist;
       best = item;
@@ -32476,6 +32628,1757 @@ const detectRequirementSyntaxMistakes = (
   return undefined;
 };
 
+// ============================================================================
+// Block Diagram (`block-beta` / `block`) Diagnostics Foundation (PR #2S-1)
+// ============================================================================
+
+const BLK_RE_BLOCK_BETA = /block-beta\b/y;
+const BLK_RE_ID_BLOCK = /block:/y;
+const BLK_RE_BLOCK = /block\b/y;
+const BLK_RE_WS = /\s+/y;
+const BLK_RE_COLUMNS_AUTO = /columns\s+auto\b/y;
+const BLK_RE_COLUMNS_NUM = /columns\s+(\d+)/y;
+const BLK_RE_SPACE_NUM = /space:(\d+)/y;
+const BLK_RE_SPACE = /space\b/y;
+const BLK_RE_DEFAULT = /default\b/y;
+const BLK_RE_LINKSTYLE = /linkStyle\b/y;
+const BLK_RE_INTERPOLATE = /interpolate\b/y;
+const BLK_RE_CLASSDEF = /classDef\s+/y;
+const BLK_RE_CLASSDEF_DEFAULT = /DEFAULT\s+/y;
+const BLK_RE_CLASSDEF_ID = /(\w+)\s+/y;
+const BLK_RE_CLASS = /class\s+/y;
+const BLK_RE_STYLE = /style\s+/y;
+// Linearized equivalent of block.jison's `(\w+)+((","\s*\w+)*)` (avoids ReDoS)
+const BLK_RE_ENTITY_IDS = /\w+(?:,\s*\w+)*/y;
+const BLK_RE_REST_OF_LINE = /[^\n]*/y;
+const BLK_RE_ACC_TITLE = /accTitle\s*:\s*/y;
+const BLK_RE_ACC_DESCR = /accDescr\s*:\s*/y;
+const BLK_RE_ACC_DESCR_MULTI = /accDescr\s*{\s*/y;
+const BLK_RE_END = /end\b\s*/y;
+// Exact first-match priority order of block.jison lines 85-122
+const BLK_RE_NODE_DEND = /\(\(\(|\)\)\)|\)\)|}}|}|\(-|-\)|\(\(|]]|\(|]\)|\\]|\/]|\)]|\)|]>|]/y;
+const BLK_RE_NODE_DSTART =
+  /-\)|\(-|\)\)|\)|\(\(\(|\(\(|{{|{|>|\(\[|\(|\[\[|\[\||\[\(|\[\\|\[\/|\[/y;
+const BLK_RE_NODE_ID = /[^\s():<=>[{}-]+/y;
+const BLK_RE_ARROW_DIR_OPEN = /]>\s*\(/y;
+const BLK_RE_ARROW_DIR = /,?\s*(?:right|left|x|y|up|down)\s*/y;
+const BLK_RE_ARROW_DIR_CLOSE = /\)\s*/y;
+const BLK_RE_LINK_DASH = /[<ox]?--+[>ox-]\s*/y;
+const BLK_RE_LINK_EQ = /[<ox]?==+[=>ox]\s*/y;
+const BLK_RE_LINK_DOT = /[<ox]?-?\.+-[>ox]?\s*/y;
+const BLK_RE_START_DASH = /[<ox]?--\s*/y;
+const BLK_RE_START_EQ = /[<ox]?==\s*/y;
+const BLK_RE_START_DOT = /[<ox]?-\.\s*/y;
+const BLK_RE_LLABEL_DASH = /\s*[<ox]?--+[>ox-]\s*/y;
+const BLK_RE_LLABEL_EQ = /\s*[<ox]?==+[=>ox]\s*/y;
+const BLK_RE_LLABEL_DOT = /\s*[<ox]?-?\.+-[>ox]?\s*/y;
+const BLK_RE_SIZE = /:(\d+)/y;
+
+type BlockLexState =
+  | 'INITIAL'
+  | 'NODE'
+  | 'BLOCK_ARROW'
+  | 'ARROW_DIR'
+  | 'LINK_LABEL_STATE'
+  | 'STRING'
+  | 'MD_STRING'
+  | 'CLASSDEF'
+  | 'CLASSDEF_ID'
+  | 'CLASS'
+  | 'CLASS_STYLE'
+  | 'STYLE_STMT'
+  | 'STYLE_DEF'
+  | 'ACC_TITLE'
+  | 'ACC_DESCR'
+  | 'ACC_DESCR_MULTI';
+
+type BlockTokKind =
+  | 'BLOCK_DIAGRAM_KEY'
+  | 'ID_BLOCK'
+  | 'COLUMNS'
+  | 'SPACE_BLOCK'
+  | 'DEFAULT'
+  | 'LINKSTYLE'
+  | 'INTERPOLATE'
+  | 'CLASSDEF'
+  | 'DEFAULT_CLASSDEF_ID'
+  | 'CLASSDEF_ID'
+  | 'CLASSDEF_STYLEOPTS'
+  | 'CLASS'
+  | 'CLASS_ENTITY_IDS'
+  | 'STYLE_CLASS'
+  | 'STYLE'
+  | 'STYLE_ENTITY_IDS'
+  | 'STYLE_DEF_DATA'
+  | 'ACC_TITLE'
+  | 'ACC_TITLE_VALUE'
+  | 'ACC_DESCR'
+  | 'ACC_DESCR_VALUE'
+  | 'ACC_DESCR_MULTI_VALUE'
+  | 'END'
+  | 'NODE_DSTART'
+  | 'NODE_DEND'
+  | 'BLOCK_ARROW_START'
+  | 'BLOCK_ARROW_END'
+  | 'DIR'
+  | 'STR'
+  | 'MD_STR'
+  | 'NODE_ID'
+  | 'LINK'
+  | 'START_LINK'
+  | 'LINK_LABEL'
+  | 'SIZE'
+  | 'EOF'
+  | 'LEX_ERR';
+
+interface BlockToken {
+  kind: BlockTokKind;
+  value: string;
+  line: number;
+  col: number;
+  endLine: number;
+}
+
+type BlockSimStmt =
+  | { kind: 'columns'; line: number; col: number; rawValue: string; value: number }
+  | { kind: 'space'; width: number }
+  | { kind: 'classDef' }
+  | { kind: 'applyClass'; line: number; ids: string }
+  | { kind: 'applyStyles'; line: number; col: number; id: string; stylesStr: string }
+  | { kind: 'node'; line: number; id: string }
+  | { kind: 'composite'; line: number; id: string; children: BlockSimStmt[] };
+
+interface BlockSimScope {
+  id: string;
+  attached: boolean;
+  columns: number;
+  columnsLoc?: { line: number; col: number; rawValue: string };
+  hasRenderedChild: boolean;
+}
+
+const matchSticky = (re: RegExp, buf: string, pos: number): RegExpExecArray | null => {
+  re.lastIndex = pos;
+  return re.exec(buf);
+};
+
+const scanBlockCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): BlockDiagramStructure => {
+  const lineContexts: BlockDiagramLineContext[] = rawLines.map(() => ({
+    isComment: false,
+    inDirective: false,
+    inString: false,
+    compositeDepth: 0,
+    isHeaderLine: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const declaredIds = new Map<string, number>();
+
+  let valid = true;
+  let firstError: { line: number; col: number } | undefined;
+  let hasBareCommentBeforeHeader = false;
+  let bareCommentBeforeHeaderLine: number | undefined;
+  let unclosedString: BlockDiagramStructure['unclosedString'];
+  const unclosedComposites: BlockCompositeOpen[] = [];
+  let unmatchedEnd: { line: number; col: number } | undefined;
+  let emptyComposite: BlockDiagramStructure['emptyComposite'];
+  let isEmptyBody = false;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  // Detect bare `%%` before header (detectType skips it, cleanupComments keeps it -> parse error on line 1)
+  let scanPreStart = 0;
+  if (rawLines.length > 0 && rawLines[0].trim() === '---') {
+    for (let i = 1; i < rawLines.length; i++) {
+      if (rawLines[i].trim() === '---') {
+        scanPreStart = i + 1;
+        break;
+      }
+    }
+  }
+  for (let i = scanPreStart; i < safeStart; i++) {
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    const noDir = rawLineInput.includes('%%{')
+      ? stripInlineDirectivesLinear(rawLineInput)
+      : rawLineInput;
+    if (noDir.trim() === '%%') {
+      hasBareCommentBeforeHeader = true;
+      bareCommentBeforeHeaderLine = i + 1;
+      valid = false;
+      firstError ??= { line: i + 1, col: Math.max(1, rawLineInput.indexOf('%%') + 1) };
+      break;
+    }
+  }
+
+  // O(N) Pre-pass mirroring `preprocess.ts` (`normalizeHtmlTagQuotes`, `removeDirectives`, `cleanupComments`)
+  // + `Diagram.ts` (`encodeEntities(source) + '\n'`).
+  interface ActiveBlockLine {
+    lineNum: number;
+    bufStart: number;
+    bufEnd: number;
+    rawIdxOf?: number[];
+  }
+  const activeLines: ActiveBlockLine[] = [];
+  const bufParts: string[] = [];
+  let bufCursor = 0;
+  let inMultilineDirective = false;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const rawLine =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    lineContexts[i].inDirective = inMultilineDirective;
+
+    let workText =
+      rawLine.includes('<') && rawLine.includes('=') ? normalizeHtmlTagQuotes(rawLine) : rawLine;
+    let workMap: number[] | undefined;
+
+    if (inMultilineDirective) {
+      const closeIdx = workText.indexOf('}%%');
+      if (closeIdx === -1) {
+        continue;
+      }
+      inMultilineDirective = false;
+      const tailStart = closeIdx + 3;
+      workText = workText.slice(tailStart);
+      if (workText.includes('%%{')) {
+        const stripped = stripReqInlineDirectivesWithMap(workText, tailStart);
+        workText = stripped.text;
+        workMap = stripped.rawIdxOf;
+      } else {
+        workMap = [];
+        for (let k = 0; k < workText.length; k++) {
+          workMap.push(tailStart + k);
+        }
+      }
+    } else if (workText.includes('%%{')) {
+      let out = '';
+      const map: number[] = [];
+      for (let k = 0; k < workText.length; k++) {
+        if (workText.startsWith('%%{', k)) {
+          const closeIdx = workText.indexOf('}%%', k + 3);
+          if (closeIdx !== -1) {
+            k = closeIdx + 2;
+            continue;
+          }
+          inMultilineDirective = true;
+          break;
+        }
+        out += workText.charAt(k);
+        map.push(k);
+      }
+      workText = out;
+      workMap = map;
+    }
+
+    // Mirror `cleanupComments`: full-line `%%...` comments with trimmed length > 2 are stripped
+    const trimmedWork = workText.trim();
+    if (trimmedWork.startsWith('%%') && trimmedWork.length > 2) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    // Mirror `encodeEntities`: stripTrailingStyleSemicolon('style' & 'classDef') + `#\w+;`
+    if (workText.includes('#') || workText.includes('style') || workText.includes('classDef')) {
+      const encoded = encodeReqEntitiesLineWithMap(workText, workMap, 0);
+      workText = encoded.text;
+      workMap = encoded.rawIdxOf;
+    }
+
+    const bufStart = bufCursor;
+    const bufEnd = bufStart + workText.length;
+    activeLines.push({
+      lineNum: i + 1,
+      bufStart,
+      bufEnd,
+      rawIdxOf: workMap,
+    });
+    bufParts.push(workText);
+    bufCursor = bufEnd + 1; // +1 for joining '\n'
+  }
+
+  // Mirror `Diagram.ts:81` trailing `'\n'`
+  const cleanedBuf = bufParts.length > 0 ? `${bufParts.join('\n')}\n` : '\n';
+  const bufLen = cleanedBuf.length;
+
+  let pos = 0;
+  let activeIdx = 0;
+  const stateStack: BlockLexState[] = ['INITIAL'];
+
+  const currentState = (): BlockLexState => stateStack[stateStack.length - 1] ?? 'INITIAL';
+  const pushState = (st: BlockLexState): void => {
+    stateStack.push(st);
+  };
+  const popState = (): void => {
+    if (stateStack.length > 1) {
+      stateStack.pop();
+    }
+  };
+
+  const locatePos = (p: number): { line: number; col: number } => {
+    if (activeLines.length === 0) {
+      return { line: safeStart + 1, col: 1 };
+    }
+    while (activeIdx + 1 < activeLines.length && p >= activeLines[activeIdx + 1].bufStart) {
+      activeIdx++;
+    }
+    const al = activeLines[activeIdx];
+    const rel = Math.max(0, Math.min(p - al.bufStart, al.bufEnd - al.bufStart));
+    const rawCol =
+      al.rawIdxOf !== undefined
+        ? (al.rawIdxOf[rel] ?? (rel > 0 ? (al.rawIdxOf[rel - 1] ?? rel - 1) + 1 : 0)) + 1
+        : rel + 1;
+    return { line: al.lineNum, col: rawCol };
+  };
+
+  const peekLineAt = (p: number): number => {
+    if (activeLines.length === 0) {
+      return safeStart + 1;
+    }
+    let idx = activeIdx;
+    while (idx + 1 < activeLines.length && p >= activeLines[idx + 1].bufStart) {
+      idx++;
+    }
+    return activeLines[idx].lineNum;
+  };
+
+  const nextToken = (): BlockToken => {
+    while (true) {
+      const state = currentState();
+      if (pos >= bufLen) {
+        const loc = locatePos(Math.max(0, bufLen - 1));
+        if (state === 'INITIAL') {
+          return { kind: 'EOF', value: '', line: loc.line, col: loc.col, endLine: loc.line };
+        }
+        // Exclusive `%x` states have no `<<EOF>>` rule -> Jison emits numeric `1`!
+        return { kind: 'LEX_ERR', value: '1', line: loc.line, col: loc.col, endLine: loc.line };
+      }
+
+      const startLoc = locatePos(pos);
+
+      if (state === 'STRING') {
+        if (cleanedBuf.charCodeAt(pos) === 0x22) {
+          pos++;
+          popState();
+          continue;
+        }
+        const closeQ = cleanedBuf.indexOf('"', pos);
+        if (closeQ === -1) {
+          unclosedString ??= {
+            line: startLoc.line,
+            col: Math.max(1, startLoc.col - 1),
+            isMarkdown: false,
+          };
+          pos = bufLen;
+          return {
+            kind: 'LEX_ERR',
+            value: '',
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+        const val = cleanedBuf.slice(pos, closeQ);
+        const endLine = peekLineAt(Math.max(pos, closeQ - 1));
+        for (let ln = startLoc.line + 1; ln <= endLine; ln++) {
+          if (ln - 1 >= 0 && ln - 1 < lineContexts.length) {
+            lineContexts[ln - 1].inString = true;
+          }
+        }
+        pos = closeQ;
+        return { kind: 'STR', value: val, line: startLoc.line, col: startLoc.col, endLine };
+      }
+
+      if (state === 'MD_STRING') {
+        if (cleanedBuf.startsWith('`"', pos)) {
+          pos += 2;
+          popState();
+          continue;
+        }
+        let endIdx = pos;
+        while (
+          endIdx < bufLen &&
+          cleanedBuf.charCodeAt(endIdx) !== 0x60 &&
+          cleanedBuf.charCodeAt(endIdx) !== 0x22
+        ) {
+          endIdx++;
+        }
+        if (endIdx > pos) {
+          const val = cleanedBuf.slice(pos, endIdx);
+          const endLine = peekLineAt(endIdx - 1);
+          if (endIdx >= bufLen) {
+            unclosedString ??= {
+              line: startLoc.line,
+              col: Math.max(1, startLoc.col - 2),
+              isMarkdown: true,
+            };
+          }
+          pos = endIdx;
+          return { kind: 'MD_STR', value: val, line: startLoc.line, col: startLoc.col, endLine };
+        }
+        pos++;
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos - 1),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'CLASSDEF') {
+        let m = matchSticky(BLK_RE_CLASSDEF_DEFAULT, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(pos + m[0].length - 1);
+          pos += m[0].length;
+          popState();
+          pushState('CLASSDEF_ID');
+          return {
+            kind: 'DEFAULT_CLASSDEF_ID',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        m = matchSticky(BLK_RE_CLASSDEF_ID, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(pos + m[0].length - 1);
+          pos += m[0].length;
+          popState();
+          pushState('CLASSDEF_ID');
+          return {
+            kind: 'CLASSDEF_ID',
+            value: m[1],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'CLASSDEF_ID') {
+        const m = matchSticky(BLK_RE_REST_OF_LINE, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(Math.max(pos, pos + m[0].length - 1));
+          pos += m[0].length;
+          popState();
+          return {
+            kind: 'CLASSDEF_STYLEOPTS',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: '',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'CLASS') {
+        const m = matchSticky(BLK_RE_ENTITY_IDS, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(pos + m[0].length - 1);
+          pos += m[0].length;
+          popState();
+          pushState('CLASS_STYLE');
+          return {
+            kind: 'CLASS_ENTITY_IDS',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'CLASS_STYLE') {
+        const m = matchSticky(BLK_RE_REST_OF_LINE, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(Math.max(pos, pos + m[0].length - 1));
+          pos += m[0].length;
+          popState();
+          return {
+            kind: 'STYLE_CLASS',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: '',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'STYLE_STMT') {
+        const m = matchSticky(BLK_RE_ENTITY_IDS, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(pos + m[0].length - 1);
+          pos += m[0].length;
+          popState();
+          pushState('STYLE_DEF');
+          return {
+            kind: 'STYLE_ENTITY_IDS',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'STYLE_DEF') {
+        const m = matchSticky(BLK_RE_REST_OF_LINE, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(Math.max(pos, pos + m[0].length - 1));
+          pos += m[0].length;
+          popState();
+          return {
+            kind: 'STYLE_DEF_DATA',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: '',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'ACC_TITLE' || state === 'ACC_DESCR') {
+        const m = matchSticky(BLK_RE_REST_OF_LINE, cleanedBuf, pos);
+        if (m) {
+          const endLine = peekLineAt(Math.max(pos, pos + m[0].length - 1));
+          pos += m[0].length;
+          popState();
+          return {
+            kind: state === 'ACC_TITLE' ? 'ACC_TITLE_VALUE' : 'ACC_DESCR_VALUE',
+            value: m[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: '',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'ACC_DESCR_MULTI') {
+        if (cleanedBuf.charCodeAt(pos) === 0x7d) {
+          pos++;
+          popState();
+          continue;
+        }
+        const closeBrace = cleanedBuf.indexOf('}', pos);
+        const endIdx = closeBrace === -1 ? bufLen : closeBrace;
+        const val = cleanedBuf.slice(pos, endIdx);
+        const endLine = peekLineAt(Math.max(pos, endIdx - 1));
+        pos = endIdx;
+        return {
+          kind: 'ACC_DESCR_MULTI_VALUE',
+          value: val,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+
+      if (state === 'NODE') {
+        const mEnd = matchSticky(BLK_RE_NODE_DEND, cleanedBuf, pos);
+        if (mEnd) {
+          const endLine = peekLineAt(pos + mEnd[0].length - 1);
+          pos += mEnd[0].length;
+          popState();
+          return {
+            kind: 'NODE_DEND',
+            value: mEnd[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        if (cleanedBuf.startsWith('"`', pos)) {
+          pos += 2;
+          pushState('MD_STRING');
+          continue;
+        }
+        if (cleanedBuf.charCodeAt(pos) === 0x22) {
+          pos++;
+          pushState('STRING');
+          continue;
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'BLOCK_ARROW') {
+        if (cleanedBuf.startsWith('"`', pos)) {
+          pos += 2;
+          pushState('MD_STRING');
+          continue;
+        }
+        if (cleanedBuf.charCodeAt(pos) === 0x22) {
+          pos++;
+          pushState('STRING');
+          continue;
+        }
+        const mDirOpen = matchSticky(BLK_RE_ARROW_DIR_OPEN, cleanedBuf, pos);
+        if (mDirOpen) {
+          pos += mDirOpen[0].length;
+          pushState('ARROW_DIR');
+          continue;
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'ARROW_DIR') {
+        const mDir = matchSticky(BLK_RE_ARROW_DIR, cleanedBuf, pos);
+        if (mDir) {
+          const endLine = peekLineAt(pos + mDir[0].length - 1);
+          pos += mDir[0].length;
+          return {
+            kind: 'DIR',
+            value: mDir[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        const mClose = matchSticky(BLK_RE_ARROW_DIR_CLOSE, cleanedBuf, pos);
+        if (mClose) {
+          const endLine = peekLineAt(pos + mClose[0].length - 1);
+          pos += mClose[0].length;
+          popState();
+          popState();
+          return {
+            kind: 'BLOCK_ARROW_END',
+            value: ']>',
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'LINK_LABEL_STATE') {
+        if (cleanedBuf.startsWith('"`', pos)) {
+          pos += 2;
+          pushState('MD_STRING');
+          continue;
+        }
+        if (cleanedBuf.charCodeAt(pos) === 0x22) {
+          pos++;
+          pushState('STRING');
+          return {
+            kind: 'LINK_LABEL',
+            value: '"',
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+        const mLink =
+          matchSticky(BLK_RE_LLABEL_DASH, cleanedBuf, pos) ??
+          matchSticky(BLK_RE_LLABEL_EQ, cleanedBuf, pos) ??
+          matchSticky(BLK_RE_LLABEL_DOT, cleanedBuf, pos);
+        if (mLink) {
+          const endLine = peekLineAt(pos + mLink[0].length - 1);
+          pos += mLink[0].length;
+          popState();
+          return {
+            kind: 'LINK',
+            value: mLink[0],
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine,
+          };
+        }
+        return {
+          kind: 'LEX_ERR',
+          value: cleanedBuf.charAt(pos),
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      // INITIAL state — exact first-match priority order of block.jison lines 39-161!
+      let m = matchSticky(BLK_RE_BLOCK_BETA, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'BLOCK_DIAGRAM_KEY',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_ID_BLOCK, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'ID_BLOCK',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_BLOCK, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'BLOCK_DIAGRAM_KEY',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_WS, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        continue;
+      }
+      m = matchSticky(BLK_RE_COLUMNS_AUTO, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        return {
+          kind: 'COLUMNS',
+          value: 'auto',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_COLUMNS_NUM, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        return {
+          kind: 'COLUMNS',
+          value: m[1],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      if (cleanedBuf.startsWith('"`', pos)) {
+        pos += 2;
+        pushState('MD_STRING');
+        continue;
+      }
+      if (cleanedBuf.charCodeAt(pos) === 0x22) {
+        pos++;
+        pushState('STRING');
+        continue;
+      }
+      m = matchSticky(BLK_RE_SPACE_NUM, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'SPACE_BLOCK',
+          value: m[1],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_SPACE, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'SPACE_BLOCK',
+          value: '1',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_DEFAULT, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'DEFAULT',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_LINKSTYLE, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'LINKSTYLE',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_INTERPOLATE, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'INTERPOLATE',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_CLASSDEF, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        pushState('CLASSDEF');
+        return {
+          kind: 'CLASSDEF',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_CLASS, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        pushState('CLASS');
+        return {
+          kind: 'CLASS',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_STYLE, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        pushState('STYLE_STMT');
+        return {
+          kind: 'STYLE',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_ACC_TITLE, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        pushState('ACC_TITLE');
+        return {
+          kind: 'ACC_TITLE',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_ACC_DESCR, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        pushState('ACC_DESCR');
+        return {
+          kind: 'ACC_DESCR',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_ACC_DESCR_MULTI, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        pushState('ACC_DESCR_MULTI');
+        continue;
+      }
+      m = matchSticky(BLK_RE_END, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        return {
+          kind: 'END',
+          value: 'end',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_NODE_DSTART, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        pushState('NODE');
+        return {
+          kind: 'NODE_DSTART',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      if (cleanedBuf.startsWith('<[', pos)) {
+        pos += 2;
+        pushState('BLOCK_ARROW');
+        return {
+          kind: 'BLOCK_ARROW_START',
+          value: '<[',
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m = matchSticky(BLK_RE_NODE_ID, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'NODE_ID',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      m =
+        matchSticky(BLK_RE_LINK_DASH, cleanedBuf, pos) ??
+        matchSticky(BLK_RE_LINK_EQ, cleanedBuf, pos) ??
+        matchSticky(BLK_RE_LINK_DOT, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        return {
+          kind: 'LINK',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m =
+        matchSticky(BLK_RE_START_DASH, cleanedBuf, pos) ??
+        matchSticky(BLK_RE_START_EQ, cleanedBuf, pos) ??
+        matchSticky(BLK_RE_START_DOT, cleanedBuf, pos);
+      if (m) {
+        const endLine = peekLineAt(pos + m[0].length - 1);
+        pos += m[0].length;
+        pushState('LINK_LABEL_STATE');
+        return {
+          kind: 'START_LINK',
+          value: m[0],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine,
+        };
+      }
+      m = matchSticky(BLK_RE_SIZE, cleanedBuf, pos);
+      if (m) {
+        pos += m[0].length;
+        return {
+          kind: 'SIZE',
+          value: m[1],
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      return {
+        kind: 'LEX_ERR',
+        value: cleanedBuf.charAt(pos),
+        line: startLoc.line,
+        col: startLoc.col,
+        endLine: startLoc.line,
+      };
+    }
+  };
+
+  let curTok: BlockToken = nextToken();
+  const peek = (): BlockToken => curTok;
+  const advance = (): BlockToken => {
+    const prev = curTok;
+    curTok = nextToken();
+    return prev;
+  };
+  const markValidRange = (startLine: number, endLine: number): void => {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      if (ln >= 1 && ln <= rawLines.length) {
+        validStatementLines.add(ln);
+      }
+    }
+  };
+  const failAt = (tok: BlockToken): void => {
+    valid = false;
+    validStatementLines.delete(tok.line);
+    firstError ??= { line: tok.line, col: tok.col };
+  };
+
+  const parseNode = (): { id: string; line: number; endLine: number } | undefined => {
+    const idTok = peek();
+    if (idTok.kind !== 'NODE_ID') {
+      failAt(idTok);
+      return undefined;
+    }
+    advance();
+    let endLine = idTok.endLine;
+    if (peek().kind === 'NODE_DSTART') {
+      advance();
+      if (peek().kind !== 'STR') {
+        failAt(peek());
+        return undefined;
+      }
+      advance();
+      if (peek().kind !== 'NODE_DEND') {
+        failAt(peek());
+        return undefined;
+      }
+      endLine = advance().endLine;
+    } else if (peek().kind === 'BLOCK_ARROW_START') {
+      advance();
+      if (peek().kind !== 'STR') {
+        failAt(peek());
+        return undefined;
+      }
+      advance();
+      if (peek().kind !== 'DIR') {
+        failAt(peek());
+        return undefined;
+      }
+      while (peek().kind === 'DIR') {
+        advance();
+      }
+      if (peek().kind !== 'BLOCK_ARROW_END') {
+        failAt(peek());
+        return undefined;
+      }
+      endLine = advance().endLine;
+    }
+    return { id: idTok.value, line: idTok.line, endLine };
+  };
+
+  const parseLink = (): boolean => {
+    if (peek().kind === 'LINK') {
+      advance();
+      return true;
+    }
+    if (peek().kind === 'START_LINK') {
+      advance();
+      if (peek().kind !== 'LINK_LABEL') {
+        failAt(peek());
+        return false;
+      }
+      advance();
+      if (peek().kind !== 'STR') {
+        failAt(peek());
+        return false;
+      }
+      advance();
+      if (peek().kind !== 'LINK') {
+        failAt(peek());
+        return false;
+      }
+      advance();
+      return true;
+    }
+    return false;
+  };
+
+  const parseNodeStatement = (
+    outStmts: BlockSimStmt[]
+  ): { id?: string; startLine: number; endLine: number } | undefined => {
+    const firstNode = parseNode();
+    if (!firstNode) {
+      return undefined;
+    }
+    let endLine = firstNode.endLine;
+    if (peek().kind === 'SIZE') {
+      endLine = advance().endLine;
+    }
+    let linkCount = 0;
+    let firstId: string | undefined = firstNode.id;
+    let lastRightNode = firstNode;
+
+    while (peek().kind === 'LINK' || peek().kind === 'START_LINK') {
+      if (!parseLink()) {
+        return undefined;
+      }
+      const rightNode = parseNode();
+      if (!rightNode) {
+        return undefined;
+      }
+      linkCount++;
+      firstId = undefined;
+      lastRightNode = rightNode;
+      endLine = rightNode.endLine;
+    }
+
+    if (linkCount === 0) {
+      outStmts.push({ kind: 'node', line: firstNode.line, id: firstNode.id });
+    } else if (linkCount === 1) {
+      outStmts.push({ kind: 'node', line: firstNode.line, id: firstNode.id });
+      outStmts.push({ kind: 'node', line: lastRightNode.line, id: lastRightNode.id });
+    } else {
+      // Mirror block.jison:223-233 left-recursive edge chaining (`A --> B --> C`):
+      // `$1` is the inner 3-element array (`$1.id === undefined`), so only `undefined` and
+      // the final right-hand node enter `blockDatabase` (`A` and `B` are dropped!).
+      outStmts.push({ kind: 'space', width: 1 });
+      outStmts.push({ kind: 'node', line: lastRightNode.line, id: lastRightNode.id });
+    }
+    return { id: firstId, startLine: firstNode.line, endLine };
+  };
+
+  let anonCounter = 0;
+  let compositeDepth = 0;
+  const openStack: BlockCompositeOpen[] = [];
+
+  const parseStatement = (outStmts: BlockSimStmt[]): boolean => {
+    const tok = peek();
+    if (tok.line - 1 >= 0 && tok.line - 1 < lineContexts.length) {
+      lineContexts[tok.line - 1].compositeDepth = compositeDepth;
+    }
+
+    if (tok.kind === 'NODE_ID') {
+      const res = parseNodeStatement(outStmts);
+      if (!res) {
+        return false;
+      }
+      markValidRange(res.startLine, res.endLine);
+      return true;
+    }
+
+    if (tok.kind === 'COLUMNS') {
+      advance();
+      const numeric = tok.value === 'auto' ? -1 : Number.parseInt(tok.value, 10);
+      outStmts.push({
+        kind: 'columns',
+        line: tok.line,
+        col: tok.col,
+        rawValue: tok.value,
+        value: numeric,
+      });
+      markValidRange(tok.line, tok.endLine);
+      return true;
+    }
+
+    if (tok.kind === 'SPACE_BLOCK') {
+      advance();
+      outStmts.push({ kind: 'space', width: Number.parseInt(tok.value, 10) });
+      markValidRange(tok.line, tok.endLine);
+      return true;
+    }
+
+    if (tok.kind === 'CLASSDEF') {
+      advance();
+      if (peek().kind !== 'CLASSDEF_ID') {
+        failAt(peek());
+        return false;
+      }
+      advance();
+      if (peek().kind !== 'CLASSDEF_STYLEOPTS') {
+        failAt(peek());
+        return false;
+      }
+      const optsTok = advance();
+      outStmts.push({ kind: 'classDef' });
+      markValidRange(tok.line, optsTok.endLine);
+      return true;
+    }
+
+    if (tok.kind === 'CLASS') {
+      advance();
+      if (peek().kind !== 'CLASS_ENTITY_IDS') {
+        failAt(peek());
+        return false;
+      }
+      const idsTok = advance();
+      if (peek().kind !== 'STYLE_CLASS') {
+        failAt(peek());
+        return false;
+      }
+      const clsTok = advance();
+      outStmts.push({ kind: 'applyClass', line: idsTok.line, ids: idsTok.value.trim() });
+      markValidRange(tok.line, clsTok.endLine);
+      return true;
+    }
+
+    if (tok.kind === 'STYLE') {
+      advance();
+      if (peek().kind !== 'STYLE_ENTITY_IDS') {
+        failAt(peek());
+        return false;
+      }
+      const idsTok = advance();
+      if (peek().kind !== 'STYLE_DEF_DATA') {
+        failAt(peek());
+        return false;
+      }
+      const defTok = advance();
+      outStmts.push({
+        kind: 'applyStyles',
+        line: idsTok.line,
+        col: idsTok.col,
+        id: idsTok.value.trim(),
+        stylesStr: defTok.value.trim(),
+      });
+      markValidRange(tok.line, defTok.endLine);
+      return true;
+    }
+
+    if (tok.kind === 'ID_BLOCK' || tok.kind === 'BLOCK_DIAGRAM_KEY') {
+      const isNamed = tok.kind === 'ID_BLOCK';
+      advance();
+      let compositeId = `__anon_${anonCounter++}`;
+      let headerEndLine = tok.endLine;
+      if (isNamed) {
+        const headerStmts: BlockSimStmt[] = [];
+        const headRes = parseNodeStatement(headerStmts);
+        if (!headRes) {
+          return false;
+        }
+        if (headRes.id !== undefined) {
+          compositeId = headRes.id;
+        }
+        headerEndLine = headRes.endLine;
+      }
+      markValidRange(tok.line, headerEndLine);
+      openStack.push({
+        line: tok.line,
+        col: tok.col,
+        id: isNamed ? compositeId : undefined,
+      });
+      compositeDepth++;
+
+      if (peek().kind === 'END') {
+        emptyComposite ??= { line: tok.line, col: tok.col, endLine: peek().line };
+        failAt(peek());
+        return false;
+      }
+      if (peek().kind === 'EOF') {
+        failAt(peek());
+        return false;
+      }
+
+      const childStmts: BlockSimStmt[] = [];
+      while (peek().kind !== 'END' && peek().kind !== 'EOF') {
+        if (!parseStatement(childStmts)) {
+          return false;
+        }
+      }
+      if (peek().kind !== 'END') {
+        failAt(peek());
+        return false;
+      }
+      const endTok = advance();
+      compositeDepth--;
+      openStack.pop();
+      markValidRange(endTok.line, endTok.endLine);
+      outStmts.push({
+        kind: 'composite',
+        line: tok.line,
+        id: compositeId,
+        children: childStmts,
+      });
+      return true;
+    }
+
+    if (tok.kind === 'END') {
+      unmatchedEnd ??= { line: tok.line, col: tok.col };
+      failAt(tok);
+      return false;
+    }
+
+    failAt(tok);
+    return false;
+  };
+
+  const rootStmts: BlockSimStmt[] = [];
+  if (valid) {
+    if (peek().kind !== 'BLOCK_DIAGRAM_KEY') {
+      failAt(peek());
+    } else {
+      const hdrTok = advance();
+      if (hdrTok.line - 1 >= 0 && hdrTok.line - 1 < lineContexts.length) {
+        lineContexts[hdrTok.line - 1].isHeaderLine = true;
+      }
+      markValidRange(hdrTok.line, hdrTok.endLine);
+
+      if (peek().kind === 'EOF') {
+        isEmptyBody = true;
+        failAt(peek());
+      } else {
+        while (peek().kind !== 'EOF') {
+          if (!parseStatement(rootStmts)) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  for (const open of openStack) {
+    unclosedComposites.push(open);
+  }
+
+  // Exact 1:1 DB & layout simulation (only runs when parse succeeded, mirroring `setHierarchy` + `layout`)
+  let styleError: BlockStyleRuntimeError | undefined;
+  let columnsZeroError: BlockColumnsRuntimeError | undefined;
+
+  if (valid) {
+    // Pass 1: collect all declared IDs across entire AST (so forward refs are distinguished cleanly)
+    const collectAllIds = (stmts: readonly BlockSimStmt[]): void => {
+      for (const s of stmts) {
+        if (s.kind === 'node') {
+          if (!declaredIds.has(s.id)) {
+            declaredIds.set(s.id, s.line);
+          }
+        } else if (s.kind === 'composite') {
+          if (!s.id.startsWith('__anon_') && !declaredIds.has(s.id)) {
+            declaredIds.set(s.id, s.line);
+          }
+          collectAllIds(s.children);
+        } else if (s.kind === 'applyClass') {
+          for (const rawId of s.ids.split(',')) {
+            const trimmedId = rawId.trim();
+            if (trimmedId.length > 0 && !declaredIds.has(trimmedId)) {
+              declaredIds.set(trimmedId, s.line);
+            }
+          }
+        }
+      }
+    };
+    collectAllIds(rootStmts);
+
+    // Pass 2: execute `populateBlockDatabase` in exact document order
+    const dbSeen = new Set<string>(['root']);
+    const scopesInOrder: BlockSimScope[] = [];
+    const rootScope: BlockSimScope = {
+      id: 'root',
+      attached: true,
+      columns: -1,
+      hasRenderedChild: false,
+    };
+    scopesInOrder.push(rootScope);
+
+    const simulatePopulate = (stmts: readonly BlockSimStmt[], parentScope: BlockSimScope): void => {
+      for (const s of stmts) {
+        if (s.kind === 'classDef') {
+          continue;
+        }
+        if (s.kind === 'applyClass') {
+          for (const rawId of s.ids.split(',')) {
+            const trimmedId = rawId.trim();
+            if (trimmedId.length > 0) {
+              dbSeen.add(trimmedId);
+            }
+          }
+          continue;
+        }
+        if (s.kind === 'applyStyles') {
+          if (s.stylesStr.length > 0 && !dbSeen.has(s.id) && styleError === undefined) {
+            const isMultiTarget = s.id.includes(',');
+            const laterLine = declaredIds.get(s.id);
+            styleError = {
+              line: s.line,
+              col: s.col,
+              targetId: s.id,
+              stylesStr: s.stylesStr,
+              isMultiTarget,
+              declaredLaterLine:
+                laterLine !== undefined && laterLine >= s.line ? laterLine : undefined,
+            };
+          }
+          continue;
+        }
+        if (s.kind === 'columns') {
+          parentScope.columns = s.value;
+          parentScope.columnsLoc = { line: s.line, col: s.col, rawValue: s.rawValue };
+          continue;
+        }
+        if (s.kind === 'space') {
+          if (s.width > 0) {
+            parentScope.hasRenderedChild = true;
+          }
+          continue;
+        }
+        if (s.kind === 'node') {
+          if (!dbSeen.has(s.id)) {
+            dbSeen.add(s.id);
+            parentScope.hasRenderedChild = true;
+          }
+          continue;
+        }
+        if (s.kind === 'composite') {
+          const existed = dbSeen.has(s.id);
+          if (!existed) {
+            dbSeen.add(s.id);
+            parentScope.hasRenderedChild = true;
+          }
+          const childScope: BlockSimScope = {
+            id: s.id,
+            attached: parentScope.attached && !existed,
+            columns: -1,
+            hasRenderedChild: false,
+          };
+          scopesInOrder.push(childScope);
+          simulatePopulate(s.children, childScope);
+        }
+      }
+    };
+
+    simulatePopulate(rootStmts, rootScope);
+
+    // Pass 3: mirror `layoutBlocks` check (`columns === 0 || !Number.isInteger(columns)`)
+    if (styleError === undefined) {
+      for (const scope of scopesInOrder) {
+        if (
+          scope.attached &&
+          scope.hasRenderedChild &&
+          (scope.columns === 0 || !Number.isInteger(scope.columns)) &&
+          scope.columnsLoc !== undefined
+        ) {
+          columnsZeroError = {
+            line: scope.columnsLoc.line,
+            col: scope.columnsLoc.col,
+            rawValue: scope.columnsLoc.rawValue,
+            numericValue: scope.columns,
+            scopeId: scope.id,
+          };
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    headerIdx: safeStart,
+    hasBareCommentBeforeHeader,
+    bareCommentBeforeHeaderLine,
+    unclosedString,
+    unclosedComposites,
+    unmatchedEnd,
+    emptyComposite,
+    isEmptyBody,
+    styleError,
+    columnsZeroError,
+    declaredIds,
+    lineContexts,
+    validStatementLines,
+    firstError,
+    valid,
+  };
+};
+
+/**
+ * Scans a Mermaid Block Diagram (`block-beta` / `block`) in strictly O(N) time with
+ * 1:1 parity against `block.jison`, `blockDB.ts`, and `layout.ts`.
+ */
+export function scanBlockStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): BlockDiagramStructure {
+  return scanBlockCore(rawLines, headerIdx);
+}
+
+/**
+ * Simulates replacing a single 1-based raw line in a Block Diagram without duplicating
+ * the full diagram string. Returns `true` iff the patched diagram parses cleanly (and
+ * optionally passes runtime DB/layout checks when `checkRuntime` is true).
+ */
+export function simulatePatchedBlock(
+  rawLines: readonly string[],
+  headerIdx: number,
+  replaceLine: number,
+  replacementText: string,
+  checkRuntime = false
+): boolean {
+  if (replaceLine < 1 || replaceLine > rawLines.length) {
+    return false;
+  }
+  const sim = scanBlockCore(rawLines, headerIdx, replaceLine - 1, replacementText);
+  if (!sim.valid) {
+    return false;
+  }
+  if (checkRuntime && (sim.styleError !== undefined || sim.columnsZeroError !== undefined)) {
+    return false;
+  }
+  return true;
+}
+
+const formatBlockSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  replaceLine: number,
+  candidateLine: string | undefined,
+  checkRuntime = false
+): string | undefined => {
+  if (candidateLine === undefined) {
+    return undefined;
+  }
+  const trimmed = candidateLine.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const original = rawLines[replaceLine - 1] ?? '';
+  if (trimmed === original.trim()) {
+    return undefined;
+  }
+  if (!simulatePatchedBlock(rawLines, headerIdx, replaceLine, trimmed, checkRuntime)) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+const detectBlockDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: BlockDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `blockDB.ts:64` `addStyle2Node` TypeError (`Cannot set properties of undefined (setting 'styles')`)
+  if (
+    structure.styleError !== undefined &&
+    /cannot set properties of undefined.*styles|setting ["']styles["']|undefined is not an object.*styles|foundblock is undefined|cannot set property ["']styles["']/i.test(
+      message
+    )
+  ) {
+    const err = structure.styleError;
+    const rawLine = rawLines[err.line - 1] ?? '';
+    if (err.isMultiTarget) {
+      return {
+        code: 'BLOCK_STYLE_MULTI_TARGET',
+        line: err.line,
+        column: err.col,
+        hint: `block-beta's 'style' statement only supports a single block ID (multi-target '${truncateHintExcerpt(err.targetId, 32)}' is looked up as one literal ID). Split into separate 'style' lines or use 'classDef' + 'class ${truncateHintExcerpt(err.targetId, 24)} <className>'.`,
+      };
+    }
+    if (err.declaredLaterLine !== undefined) {
+      return {
+        code: 'BLOCK_STYLE_FORWARD_REF',
+        line: err.line,
+        column: err.col,
+        hint: `Block '${truncateHintExcerpt(err.targetId, 32)}' is styled on line ${err.line} before it is declared on line ${err.declaredLaterLine}. Move this 'style' statement after line ${err.declaredLaterLine}.`,
+      };
+    }
+    // Undeclared ID — search style-valid (`\w+`) IDs declared BEFORE `err.line` for closest match
+    const candidates: string[] = [];
+    for (const [id, declLine] of structure.declaredIds) {
+      if (declLine <= err.line && id !== err.targetId && /^\w+$/.test(id)) {
+        candidates.push(id);
+      }
+    }
+    let bestId: string | undefined;
+    const lowerTarget = err.targetId.toLowerCase();
+    for (const c of candidates) {
+      if (c.toLowerCase() === lowerTarget) {
+        bestId = c;
+        break;
+      }
+    }
+    if (bestId === undefined && candidates.length > 0) {
+      bestId = findClosestFromList(err.targetId, candidates, 2);
+    }
+    let suggestion: string | undefined;
+    if (bestId !== undefined) {
+      const startIdx = Math.max(0, err.col - 1);
+      if (rawLine.startsWith(err.targetId, startIdx)) {
+        const patched = `${rawLine.slice(0, startIdx)}${bestId}${rawLine.slice(startIdx + err.targetId.length)}`;
+        suggestion = formatBlockSuggestion(rawLines, headerIdx, err.line, patched, true);
+      }
+    }
+    return {
+      code: 'BLOCK_STYLE_UNDECLARED',
+      line: err.line,
+      column: err.col,
+      hint:
+        bestId !== undefined
+          ? `Block '${truncateHintExcerpt(err.targetId, 32)}' is not declared before this 'style' statement. Did you mean '${bestId}'?`
+          : `Block '${truncateHintExcerpt(err.targetId, 32)}' is not declared before this 'style' statement. Declare '${truncateHintExcerpt(err.targetId, 24)}' before styling it.`,
+      suggestion,
+    };
+  }
+
+  // 2. `layout.ts:15` `calculateBlockPosition` (`Columns must be an integer !== 0.`)
+  if (
+    structure.columnsZeroError !== undefined &&
+    /columns must be an integer !== 0/i.test(message)
+  ) {
+    const err = structure.columnsZeroError;
+    const rawLine = rawLines[err.line - 1] ?? '';
+    const startIdx = Math.max(0, err.col - 1);
+    const colSlice = rawLine.slice(startIdx);
+    const colMatch = /^columns(\s+)(\d+)/.exec(colSlice);
+    const replacementVal = err.numericValue === 0 ? '1' : 'auto';
+    let suggestion: string | undefined;
+    if (colMatch) {
+      const patched = `${rawLine.slice(0, startIdx)}columns${colMatch[1]}${replacementVal}${rawLine.slice(startIdx + colMatch[0].length)}`;
+      suggestion = formatBlockSuggestion(rawLines, headerIdx, err.line, patched, true);
+    }
+    return {
+      code: 'BLOCK_COLUMNS_ZERO',
+      line: err.line,
+      column: err.col,
+      hint:
+        err.numericValue === 0
+          ? "'columns 0' is not allowed — columns must be a positive integer (1, 2, 3, ...) or 'auto'."
+          : `Column count '${truncateHintExcerpt(err.rawValue, 24)}' overflows JavaScript's integer range. Use a positive integer (for example, 'columns 3') or 'columns auto'.`,
+      suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+const detectBlockFoundationHeaderErrors = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  isBlockEofError: boolean,
+  structure: BlockDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // Bare `%%` before header (`detectType` skips it, `cleanupComments` keeps it -> parse error on line 1)
+  if (structure.hasBareCommentBeforeHeader && structure.bareCommentBeforeHeaderLine !== undefined) {
+    const ln = structure.bareCommentBeforeHeaderLine;
+    const raw = rawLines[ln - 1] ?? '';
+    return {
+      code: 'BLOCK_HEADER_SYNTAX',
+      line: ln,
+      column: Math.max(1, raw.indexOf('%%') + 1),
+      hint: "A bare '%%' line before 'block-beta' is not stripped by Mermaid's comment preprocessor and causes a syntax error. Remove it or add text after '%% '.",
+    };
+  }
+
+  // Empty diagram body (`block-beta` with no blocks or statements)
+  if (isBlockEofError && structure.isEmptyBody) {
+    return {
+      code: 'BLOCK_EMPTY_DIAGRAM',
+      line: headerIdx + 1,
+      column: 1,
+      hint: 'This block diagram has no blocks or statements after the header. Add at least one block (for example, \'A["Start"]\').',
+    };
+  }
+
+  // Header-line syntax errors ONLY when the scanner actually failed on the header line itself
+  // (avoids hijacking body errors on valid `block-beta;`, `block-beta：`, `block-beta；` headers!)
+  if (structure.firstError?.line === headerIdx + 1) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(headerRaw);
+    // `block:<id>` placed on line 1 instead of inside a `block-beta` / `block` diagram
+    if (/^block:\S/i.test(hRest)) {
+      return {
+        code: 'BLOCK_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: hPrefix.length + 1,
+        hint: "'block:<id>' defines a composite group inside a block diagram, not the diagram header. Start the diagram with 'block-beta' (or 'block') on the first line.",
+      };
+    }
+
+    // Lowercase wrong aliases that matched `blockDetector.ts` (`/^\s*block(-beta)?/` without `\b`):
+    // `blockDiagram`, `block_beta`, `blockChart`, `block-diagram`, `blocks`, etc.
+    const aliasMatch = /^([^\s:;{]+)([\S\s]*)$/.exec(hRest);
+    if (
+      aliasMatch &&
+      /^(?:block[_-](?:beta|diagram|chart)s?|block(?:diagram|chart)s?|blocks)$/i.test(
+        aliasMatch[1]
+      ) &&
+      aliasMatch[1].toLowerCase() !== 'block-beta'
+    ) {
+      const badTok = aliasMatch[1];
+      const normRest = normalizeBlockHeaderRest(aliasMatch[2]);
+      const candidate = normRest !== undefined ? `${hPrefix}block-beta${normRest}` : undefined;
+      return {
+        code: 'BLOCK_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: hPrefix.length + 1,
+        hint: `Invalid Block Diagram header '${truncateHintExcerpt(badTok, 32)}'. Use 'block-beta' (or 'block') on its own line.`,
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+
+    // `block-beta:` on line 1 (`:` fails lexing; `;`/`：`/`；` are valid NODE_IDs so they don't fail on line 1)
+    const headerSuffixMatch = /^(block(?:-beta)?)([\t ]*[:;：；][\t ]*)$/.exec(hRest);
+    if (headerSuffixMatch) {
+      const kw = headerSuffixMatch[1];
+      const candidate = `${hPrefix}${kw}`;
+      return {
+        code: 'BLOCK_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: hPrefix.length + kw.length + 1,
+        hint: `Unexpected punctuation '${headerSuffixMatch[2].trim()}' on the '${kw}' header line. Use '${kw}' alone on its line.`,
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -32554,6 +34457,7 @@ export function buildErrorDiagnostic(
   const isQuadrant = isQuadrantDiagram(options?.diagramType, headerLine);
   const isSankey = isSankeyDiagram(options?.diagramType, headerLine);
   const isRequirement = isRequirementDiagram(options?.diagramType, headerLine);
+  const isBlock = isBlockDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -32563,9 +34467,13 @@ export function buildErrorDiagnostic(
   const quadrantJisonHash = isQuadrant ? extractJisonHash(error) : undefined;
   const sankeyJisonHash = isSankey ? extractJisonHash(error) : undefined;
   const reqJisonHash = isRequirement ? extractJisonHash(error) : undefined;
+  const blockJisonHash = isBlock ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
+  const rawBlockToken = blockJisonHash?.token;
+  const rawBlockTextHasNewline =
+    typeof blockJisonHash?.text === 'string' && /[\n\r]/.test(blockJisonHash.text);
   const isStateStatementBoundary =
     Array.isArray(stateJisonHash?.expected) && stateJisonHash.expected.includes("'HIDE_EMPTY'");
   const isGanttStatementBoundary =
@@ -32599,6 +34507,11 @@ export function buildErrorDiagnostic(
       (reqJisonHash.expected.includes("'TYPE'") &&
         reqJisonHash.expected.includes("'DOCREF'") &&
         reqJisonHash.expected.includes("'STRUCT_STOP'")));
+  const isBlockStatementBoundary =
+    Array.isArray(blockJisonHash?.expected) &&
+    ((blockJisonHash.expected.includes("'COLUMNS'") &&
+      blockJisonHash.expected.includes("'SPACE_BLOCK'")) ||
+      (blockJisonHash.expected.length === 1 && blockJisonHash.expected[0] === "'EOF'"));
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -32613,14 +34526,47 @@ export function buildErrorDiagnostic(
     (isXyChart && isXyChartStatementBoundary) ||
     (isQuadrant && isQuadrantStatementBoundary) ||
     (isSankey && isSankeyStatementBoundary) ||
-    (isRequirement && isRequirementStatementBoundary);
+    (isRequirement && isRequirementStatementBoundary) ||
+    (isBlock && isBlockStatementBoundary && !rawBlockTextHasNewline);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
   const parsedPos = extractParserPosition(error, message, effectiveCleanedText, advanceLookahead);
+  let effectiveCleanedLine = parsedPos.cleanedLine;
+  let effectiveParsedColumn = parsedPos.column;
+  // In `block.jison`, tokens like `"end"\b\s*` and `\s*-->\s*` swallow trailing newlines,
+  // leaving `hash.loc` on the prior statement line while `hash.line + 1` overshoots past
+  // the swallowed newlines. Subtract the newlines inside `hash.text` to land on the exact token line.
+  if (
+    isBlock &&
+    isBlockStatementBoundary &&
+    rawBlockTextHasNewline &&
+    typeof blockJisonHash?.line === 'number' &&
+    Number.isFinite(blockJisonHash.line) &&
+    typeof blockJisonHash?.text === 'string'
+  ) {
+    const trimmedTok = blockJisonHash.text.trim();
+    if (trimmedTok.length > 0 && !trimmedTok.includes('\n') && !trimmedTok.includes('\r')) {
+      const tokEndInText = blockJisonHash.text.lastIndexOf(trimmedTok) + trimmedTok.length;
+      const trailingNlCount = (blockJisonHash.text.slice(tokEndInText).match(/\r?\n|\r/g) ?? [])
+        .length;
+      const startCleanedLine = Math.max(1, Math.floor(blockJisonHash.line) + 1 - trailingNlCount);
+      if (startCleanedLine > parsedPos.cleanedLine) {
+        effectiveCleanedLine = startCleanedLine;
+        if (effectiveCleanedText !== undefined) {
+          const cleanedLines = normalizeNewlines(effectiveCleanedText).split('\n');
+          const tokLineText = cleanedLines[startCleanedLine - 1] ?? '';
+          const colIdx = tokLineText.indexOf(trimmedTok);
+          effectiveParsedColumn = colIdx !== -1 ? colIdx + 1 : 1;
+        } else {
+          effectiveParsedColumn = 1;
+        }
+      }
+    }
+  }
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
-        parsedPos.cleanedLine,
+        effectiveCleanedLine,
         rawLines,
         effectiveCleanedText,
         frontmatterLineOffset
@@ -32630,7 +34576,7 @@ export function buildErrorDiagnostic(
         columnShift: 0,
       };
   const baseLine = mapped.line;
-  const baseColumn = Math.max(1, parsedPos.column + mapped.columnShift);
+  const baseColumn = Math.max(1, effectiveParsedColumn + mapped.columnShift);
   let mappedEndLine: number | undefined;
   if (parsedPos.endLine !== undefined) {
     mappedEndLine =
@@ -32682,6 +34628,7 @@ export function buildErrorDiagnostic(
   const requirementStructure = isRequirement
     ? scanRequirementStructure(rawLines, headerIdx)
     : undefined;
+  const blockStructure = isBlock ? scanBlockStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -32690,6 +34637,7 @@ export function buildErrorDiagnostic(
   const isGanttEofError = isEofError || rawGanttToken === 1 || message.includes("got '1'");
   const rawReqToken = reqJisonHash?.token;
   const isReqEofError = isEofError || rawReqToken === 1 || message.includes("got '1'");
+  const isBlockEofError = isEofError || rawBlockToken === 1 || message.includes("got '1'");
   const ganttExpected = Array.isArray(ganttJisonHash?.expected)
     ? ganttJisonHash.expected.filter((x): x is string => typeof x === 'string')
     : undefined;
@@ -32709,6 +34657,7 @@ export function buildErrorDiagnostic(
     isQuadrant,
     isSankey,
     isRequirement,
+    isBlock,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -32733,6 +34682,8 @@ export function buildErrorDiagnostic(
     sankeyRawLines: rawLines,
     requirementStructure,
     requirementRawLines: rawLines,
+    blockStructure,
+    blockRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -32803,6 +34754,9 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isRequirement && requirementStructure
       ? detectRequirementDomainErrors(message, rawLines, headerIdx, requirementStructure)
+      : undefined) ??
+    (isBlock && blockStructure
+      ? detectBlockDomainErrors(message, rawLines, headerIdx, blockStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -32911,6 +34865,13 @@ export function buildErrorDiagnostic(
       headerIdx,
       isReqEofError,
       requirementStructure
+    );
+  } else if (isBlock && blockStructure) {
+    syntaxMistake = detectBlockFoundationHeaderErrors(
+      rawLines,
+      headerIdx,
+      isBlockEofError,
+      blockStructure
     );
   }
   if (syntaxMistake) {

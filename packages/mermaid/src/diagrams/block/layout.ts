@@ -1,5 +1,6 @@
 import type { BlockDB } from './blockDB.js';
 import type { Block } from './blockTypes.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 
@@ -229,7 +230,16 @@ function layoutBlocks(block: Block, db: BlockDB, padding = 8) {
         if (!child.size) {
           continue;
         }
-        const { py } = calculateBlockPosition(columns, colPos);
+        let py: number;
+        try {
+          ({ py } = calculateBlockPosition(columns, colPos));
+        } catch (err) {
+          const loc = db.getColumnLoc?.(block);
+          if (loc && err !== null && typeof err === 'object') {
+            registerDiagnosticLocation(err, loc);
+          }
+          throw err;
+        }
         const currentMax = rowHeights.get(py) ?? 0;
         if (child.size.height > currentMax) {
           rowHeights.set(py, child.size.height);
@@ -263,7 +273,17 @@ function layoutBlocks(block: Block, db: BlockDB, padding = 8) {
         continue;
       }
       const { width, height } = child.size;
-      const { px, py } = calculateBlockPosition(columns, columnPos);
+      let px: number;
+      let py: number;
+      try {
+        ({ px, py } = calculateBlockPosition(columns, columnPos));
+      } catch (err) {
+        const loc = db.getColumnLoc?.(block);
+        if (loc && err !== null && typeof err === 'object') {
+          registerDiagnosticLocation(err, loc);
+        }
+        throw err;
+      }
       if (py != rowPos) {
         rowPos = py;
         startingPosX = block?.size?.x ? block?.size?.x + (-block?.size?.width / 2 || 0) : -padding;

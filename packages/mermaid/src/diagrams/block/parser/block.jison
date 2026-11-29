@@ -238,7 +238,7 @@ nodeStatement
 
 
 columnsStatement
-  : COLUMNS { yy.getLogger().debug('APA123', this? this:'na'); yy.getLogger().debug("COLUMNS: ", $1); $$ = {type: 'column-setting', columns: $1 === 'auto'?-1:parseInt($1) } }
+  : COLUMNS { yy.getLogger().debug('APA123', this? this:'na'); yy.getLogger().debug("COLUMNS: ", $1); $$ = {type: 'column-setting', columns: $1 === 'auto'?-1:parseInt($1) }; if (yy.registerNodeLoc) { yy.registerNodeLoc($$, @1); } }
   ;
 
 blockStatement
@@ -287,6 +287,7 @@ cssClassStatement
 styleStatement
     : style STYLE_ENTITY_IDS STYLE_DEFINITION_DATA {
         $$={ type: 'applyStyles', id: $2.trim(), stylesStr: $3.trim() };
+        if (yy.registerNodeLoc) { yy.registerNodeLoc($$, @2); }
         }
     ;
 
