@@ -489,6 +489,63 @@ export interface QuadrantDiagramStructure {
   valid: boolean;
 }
 
+export interface SankeyLineContext {
+  /** Line is inside or completely consumed by a `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line contains an inline `%%{...}%%` directive on a non-directive line */
+  hasInlineDirective: boolean;
+  /** Line starts inside a multi-line RFC-4180 `"..."` CSV quoted field */
+  inQuote: boolean;
+  /** Line is a full-line `%%` comment stripped by `cleanupComments` (trimmed length exceeding 2) */
+  isComment: boolean;
+}
+
+export interface SankeyLinkEntry {
+  /** Trimmed unescaped source node ID */
+  source: string;
+  /** Trimmed unescaped target node ID */
+  target: string;
+  /** 1-based raw line number where the CSV record starts */
+  line: number;
+}
+
+export interface SankeyCycleInfo {
+  /** 1-based raw line number of the cycle-closing link */
+  backEdgeLine: number;
+  /** Source node ID of the cycle-closing link */
+  source: string;
+  /** Target node ID of the cycle-closing link */
+  target: string;
+  /** Ordered node IDs forming the cycle (e.g. `['A', 'B', 'A']` or `['A', 'A']`) */
+  path: string[];
+}
+
+export interface SankeyDiagramStructure {
+  /** 0-based index of the `sankey` / `sankey-beta` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: SankeyLineContext[];
+  /** Parsed CSV links in source order (populated for all valid 3-column records) */
+  links: SankeyLinkEntry[];
+  /** First cycle detected in O(V+E) DFS (`d3-sankey` throws `Error: circular link`), if any */
+  firstCycle?: SankeyCycleInfo;
+  /** 1-based raw line of an unclosed `"..."` CSV quoted field reaching EOF, if any */
+  unclosedQuoteLine?: number;
+  /** First disallowed non-ASCII, tab, or `#\w+;` entity observed on an active CSV line, if any */
+  firstDisallowedChar?: {
+    line: number;
+    col: number;
+    kind: 'non-ascii' | 'tab' | 'entity';
+    token: string;
+  };
+  /** First syntax failure line/col observed by the scanner, if any */
+  firstError?: { line: number; col: number };
+  /** 1-based raw lines whose CSV records (or valid header) parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Whether the full Sankey diagram lexes and parses cleanly in live `sankey.jison` */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -610,6 +667,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'quadrantChart',
   'requirementDiagram',
   'sankey-beta',
+  'sankey',
   'xychart-beta',
   'xychart',
   'block-beta',
@@ -930,6 +988,11 @@ const mapCleanedLineToRawLine = (
         continue;
       }
 
+      if (rLine === '' && cLine.length > 0 && cTrim === '') {
+        rawIdx++;
+        continue;
+      }
+
       if (isCommentRawLine(rLine) && !linesMatchPreprocessed(rLine, cLine)) {
         rawIdx++;
         continue;
@@ -941,7 +1004,11 @@ const mapCleanedLineToRawLine = (
           rawIdx++;
           continue;
         }
-        if (stripInlineDirectives(rLine).trim() === '' && cTrim !== '') {
+        const strippedDir = stripInlineDirectives(rLine);
+        if (
+          (strippedDir.trim() === '' && cTrim !== '') ||
+          (strippedDir === '' && cLine.length > 0)
+        ) {
           rawIdx++;
           continue;
         }
@@ -1416,6 +1483,28 @@ const normalizeQuadrantHeaderRest = (headerRest: string | undefined): string | u
   return undefined;
 };
 
+const normalizeSankeyHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  // `sankey.jison` rejects inline `%%` comments and any trailing characters on the header line
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return '';
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:lr|tb|bt|td|rl|-?v\d+|diagram|chart)(?:[\t ]*[:;：；])?(?:[\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；](?:[\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    return '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1487,7 +1576,9 @@ const detectUnknownDiagramHeader = (
                     ? normalizeXyChartHeaderRest(headerRest)
                     : canonical === 'quadrantChart'
                       ? normalizeQuadrantHeaderRest(headerRest)
-                      : headerRest;
+                      : canonical === 'sankey' || canonical === 'sankey-beta'
+                        ? normalizeSankeyHeaderRest(headerRest)
+                        : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1527,7 +1618,9 @@ const detectUnknownDiagramHeader = (
                     ? normalizeXyChartHeaderRest(headerRest)
                     : bestKeyword === 'quadrantChart'
                       ? normalizeQuadrantHeaderRest(headerRest)
-                      : headerRest;
+                      : bestKeyword === 'sankey' || bestKeyword === 'sankey-beta'
+                        ? normalizeSankeyHeaderRest(headerRest)
+                        : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1546,6 +1639,17 @@ const detectUnknownDiagramHeader = (
       column,
       hint: `Invalid User Journey header '${displayToken}'. Use 'journey' on its own line.`,
       suggestion: normalizedRest !== undefined ? `journey${normalizedRest}` : undefined,
+    };
+  }
+
+  if (/^sankey[_-]?(?:diagram|chart|beta)$/i.test(lowerToken) && lowerToken !== 'sankey-beta') {
+    const normalizedRest = normalizeSankeyHeaderRest(headerRest);
+    return {
+      code: 'SANKEY_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Sankey header '${displayToken}'. Use 'sankey-beta' (or 'sankey') on its own line.`,
+      suggestion: normalizedRest !== undefined ? `sankey-beta${normalizedRest}` : undefined,
     };
   }
 
@@ -1804,6 +1908,25 @@ export function isQuadrantDiagram(diagramType?: string, headerLine?: string): bo
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^quadrant[_-]?chart(?:$|[\s:;：；-]|(?=%%)|diagram\b)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Sankey diagram (`sankey` or `sankey-beta`). Guards strictly against
+ * `diagramType === 'error'` and unrelated identifiers.
+ */
+export function isSankeyDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'sankey' || dt === 'sankey-beta') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^sankey(?:$|[\s,:;：；-]|(?=%%)|[_-]?(?:beta|diagram|chart)\b)/i.test(cleaned);
   }
   return false;
 }
@@ -26803,6 +26926,600 @@ const detectQuadrantSyntaxMistakes = (
   return undefined;
 };
 
+// Linear O(N) equivalent of `sankeyUtils.ts` `prepareTextForParsing` without the O(L^2)
+// unanchored `[^\S\n\r]+$` regex backtracking on 45K-space adversarial lines.
+const prepareSankeyCleanedText = (text: string): string => text.replaceAll(/[\n\r]+/g, '\n').trim();
+
+const buildSankeyEffectiveCleanedText = (
+  rawLines: readonly string[],
+  frontmatterLineOffset: number,
+  cleanedText: string | undefined
+): string => {
+  if (cleanedText !== undefined) {
+    return prepareSankeyCleanedText(cleanedText);
+  }
+  const safeStart = Math.max(0, Math.min(frontmatterLineOffset, rawLines.length));
+  const out: string[] = [];
+  let inDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    let line = rawLines[i];
+    if (line.endsWith('\r')) {
+      line = line.slice(0, -1);
+    }
+    let processed = line;
+    if (inDirective) {
+      const closeDir = line.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = line.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+      } else {
+        out.push('');
+        continue;
+      }
+    } else if (line.includes('%%{')) {
+      const openDir = line.indexOf('%%{');
+      const closeDir = line.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        processed = line.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(line);
+      }
+    }
+    const trimmedStart = processed.trimStart();
+    // Exact `comments.ts:39-43` parity: strip full-line `%%` comments ONLY when length > 2
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      continue;
+    }
+    out.push(processed);
+  }
+  return prepareSankeyCleanedText(out.join('\n'));
+};
+
+const isSankeyTextDataCode = (code: number): boolean =>
+  code >= 0x20 && code <= 0x7e && code !== 0x22 && code !== 0x2c;
+
+const matchSankeyEncodedEntityEnd = (str: string, pos: number): number => {
+  if (str.charAt(pos) !== '#') {
+    return -1;
+  }
+  let end = pos + 1;
+  while (end < str.length && isXyWordChar(str.charCodeAt(end))) {
+    end++;
+  }
+  if (end > pos + 1 && str.charAt(end) === ';') {
+    return end + 1;
+  }
+  return -1;
+};
+
+const isSankeyHeaderExact = (text: string): boolean =>
+  text === 'sankey' ||
+  (text.length === 11 &&
+    text.startsWith('sankey-') &&
+    matchAsciiCaseInsensitiveAt(text, 7, 'beta'));
+
+/**
+ * Iterative O(V + E) 3-color DFS cycle finder mirroring `d3-sankey`'s DAG constraint
+ * (`Error("circular link")`). Prototype-safe via `Map` and stack-overflow-safe on 50K chains.
+ */
+const findSankeyFirstCycle = (links: readonly SankeyLinkEntry[]): SankeyCycleInfo | undefined => {
+  if (links.length === 0) {
+    return undefined;
+  }
+  const adj = new Map<string, { target: string; line: number }[]>();
+  const nodeOrder: string[] = [];
+  const seenNode = new Set<string>();
+  for (const link of links) {
+    if (link.source === link.target) {
+      return {
+        backEdgeLine: link.line,
+        source: link.source,
+        target: link.target,
+        path: [link.source, link.target],
+      };
+    }
+    if (!seenNode.has(link.source)) {
+      seenNode.add(link.source);
+      nodeOrder.push(link.source);
+    }
+    if (!seenNode.has(link.target)) {
+      seenNode.add(link.target);
+      nodeOrder.push(link.target);
+    }
+    let edges = adj.get(link.source);
+    if (!edges) {
+      edges = [];
+      adj.set(link.source, edges);
+    }
+    edges.push({ target: link.target, line: link.line });
+  }
+
+  // 1 = visiting (on active DFS stack), 2 = visited (finished)
+  const color = new Map<string, 1 | 2>();
+  const stack: { node: string; edgeIdx: number }[] = [];
+  const stackNodes: string[] = [];
+  const stackPos = new Map<string, number>();
+
+  for (const startNode of nodeOrder) {
+    if (color.has(startNode)) {
+      continue;
+    }
+    color.set(startNode, 1);
+    stackPos.set(startNode, 0);
+    stackNodes.push(startNode);
+    stack.push({ node: startNode, edgeIdx: 0 });
+
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const edges = adj.get(top.node);
+      if (!edges || top.edgeIdx >= edges.length) {
+        stack.pop();
+        stackNodes.pop();
+        stackPos.delete(top.node);
+        color.set(top.node, 2);
+        continue;
+      }
+      const edge = edges[top.edgeIdx++];
+      const nextColor = color.get(edge.target);
+      if (nextColor === 1) {
+        const cycleStartIdx = stackPos.get(edge.target) ?? 0;
+        const path = [...stackNodes.slice(cycleStartIdx), edge.target];
+        return {
+          backEdgeLine: edge.line,
+          source: top.node,
+          target: edge.target,
+          path,
+        };
+      }
+      if (nextColor === undefined) {
+        color.set(edge.target, 1);
+        stackPos.set(edge.target, stackNodes.length);
+        stackNodes.push(edge.target);
+        stack.push({ node: edge.target, edgeIdx: 0 });
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const scanSankeyCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): SankeyDiagramStructure => {
+  const lineContexts: SankeyLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    hasInlineDirective: false,
+    inQuote: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const links: SankeyLinkEntry[] = [];
+
+  let valid = true;
+  let seenHeader = false;
+  let unclosedQuoteLine: number | undefined;
+  let firstDisallowedChar: SankeyDiagramStructure['firstDisallowedChar'];
+  let firstError: { line: number; col: number } | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  // Pre-pass: strip `\r`, `%%{...}%%` directives, `normalizeHtmlTagQuotes`, and full-line `%%` comments
+  // (length > 2) in strictly O(N) so we know `lastActiveIdx` to mirror `prepareTextForParsing().trim()`.
+  const processedLines: (string | undefined)[] = Array.from({ length: rawLines.length });
+  const colOffsets: number[] = Array.from({ length: rawLines.length }, () => 0);
+  let inDirective = false;
+  let lastActiveIdx = -1;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    const rawLine = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let processed = rawLine;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        colOffset = closeDir + 3;
+        if (processed.length === 0) {
+          processedLines[i] = '';
+          continue;
+        }
+        lineContexts[i].hasInlineDirective = true;
+      } else {
+        processedLines[i] = '';
+        continue;
+      }
+    } else if (rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+        if (processed.length === 0) {
+          processedLines[i] = '';
+          continue;
+        }
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.length === 0) {
+          lineContexts[i].inDirective = true;
+          processedLines[i] = '';
+          continue;
+        }
+        lineContexts[i].hasInlineDirective = true;
+        colOffset = computeLeadingDirectiveColOffset(rawLine, processed);
+      }
+    }
+
+    // Exact `comments.ts:39-43` parity: full-line `%%` stripped ONLY when trimmed length > 2
+    const trimmedStart = processed.trimStart();
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      processedLines[i] = undefined;
+      continue;
+    }
+
+    if (processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    processedLines[i] = processed;
+    colOffsets[i] = colOffset;
+    if (processed.trim().length > 0) {
+      lastActiveIdx = i;
+    }
+  }
+
+  // Main CSV state machine mirroring compiled `sankey.jison` + `prepareTextForParsing`
+  let inQuote = false;
+  let quoteOpenLine = 0;
+  let recordStartLine = 0;
+  let activeFieldIdx: 0 | 1 | 2 = 0;
+  let field0 = '';
+  let field1 = '';
+  let escapedHasChar = false;
+
+  const recordDisallowed = (lineNum: number, col: number, str: string, pos: number): void => {
+    if (firstDisallowedChar !== undefined) {
+      return;
+    }
+    const ch = str.charAt(pos);
+    const code = str.charCodeAt(pos);
+    if (code === 0x09) {
+      firstDisallowedChar = { line: lineNum, col, kind: 'tab', token: '\t' };
+    } else if (code < 0x20 || code > 0x7e) {
+      firstDisallowedChar = { line: lineNum, col, kind: 'non-ascii', token: ch };
+    } else {
+      const entityEnd = matchSankeyEncodedEntityEnd(str, pos);
+      if (entityEnd !== -1) {
+        firstDisallowedChar = {
+          line: lineNum,
+          col,
+          kind: 'entity',
+          token: str.slice(pos, entityEnd),
+        };
+      }
+    }
+  };
+
+  const resetRecordState = (): void => {
+    inQuote = false;
+    activeFieldIdx = 0;
+    field0 = '';
+    field1 = '';
+    escapedHasChar = false;
+  };
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    let processed = processedLines[i];
+    if (processed === undefined) {
+      // Stripped full-line `%%` comment
+      continue;
+    }
+    const colOffset = colOffsets[i];
+
+    // Trailing blank or whitespace-only lines after `lastActiveIdx` are stripped by `.trim()`
+    if (lastActiveIdx !== -1 && i > lastActiveIdx) {
+      continue;
+    }
+
+    // Apply `prepareTextForParsing` `.trim()` on the last active line
+    if (i === lastActiveIdx) {
+      processed = processed.trimEnd();
+    }
+
+    if (!seenHeader) {
+      // Leading empty lines before header collapse; strip leading whitespace (incl. BOM) on header
+      if (processed.length === 0) {
+        continue;
+      }
+      const trimmedLead = processed.replace(/^[^\S\n\r]+/, '');
+      const leadShift = processed.length - trimmedLead.length;
+      if (trimmedLead.length === 0) {
+        // Leading whitespace-only lines before the header are stripped by `prepareTextForParsing().trim()`
+        continue;
+      }
+      if (!isSankeyHeaderExact(trimmedLead)) {
+        firstError ??= { line: lineNumber, col: colOffset + leadShift + 1 };
+        valid = false;
+        // Still mark seenHeader if line starts with `sankey` so body lines get scanned for diagnostics
+        if (/^sankey\b/i.test(trimmedLead)) {
+          seenHeader = true;
+        }
+        continue;
+      }
+      seenHeader = true;
+      validStatementLines.add(lineNumber);
+      continue;
+    }
+
+    // Truly empty lines (`""`) collapse via `replaceAll(/[\n\r]+/g, '\n')`
+    if (processed.length === 0) {
+      if (inQuote) {
+        lineContexts[i].inQuote = true;
+      }
+      continue;
+    }
+
+    if (inQuote) {
+      lineContexts[i].inQuote = true;
+    } else {
+      recordStartLine = lineNumber;
+      activeFieldIdx = 0;
+      field0 = '';
+      field1 = '';
+      escapedHasChar = false;
+    }
+
+    let pos = 0;
+    let lineFailed = false;
+
+    while (!lineFailed) {
+      if (inQuote) {
+        // Inside `<escaped_text>`: `({TEXTDATA}|{COMMA}|{CR}|{LF}|{DQUOTE}{DQUOTE})*`
+        let closedQuote = false;
+        while (pos < processed.length) {
+          const ch = processed.charAt(pos);
+          const code = processed.charCodeAt(pos);
+          if (ch === '"') {
+            if (processed.charAt(pos + 1) === '"') {
+              escapedHasChar = true;
+              if (activeFieldIdx === 0) {
+                field0 += '"';
+              } else if (activeFieldIdx === 1) {
+                field1 += '"';
+              }
+              pos += 2;
+              continue;
+            }
+            // Unescaped `"` closes `<escaped_text>`
+            if (!escapedHasChar) {
+              firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+              lineFailed = true;
+              break;
+            }
+            inQuote = false;
+            pos++;
+            closedQuote = true;
+            break;
+          }
+          if (ch === '#' && matchSankeyEncodedEntityEnd(processed, pos) !== -1) {
+            recordDisallowed(lineNumber, colOffset + pos + 1, processed, pos);
+            firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+            lineFailed = true;
+            break;
+          }
+          if (ch === ',' || isSankeyTextDataCode(code)) {
+            escapedHasChar = true;
+            if (activeFieldIdx === 0) {
+              field0 += ch;
+            } else if (activeFieldIdx === 1) {
+              field1 += ch;
+            }
+            pos++;
+            continue;
+          }
+          recordDisallowed(lineNumber, colOffset + pos + 1, processed, pos);
+          firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+          lineFailed = true;
+          break;
+        }
+        if (lineFailed) {
+          break;
+        }
+        if (!closedQuote) {
+          // Multi-line `<escaped_text>` continues across `\n`
+          escapedHasChar = true;
+          if (activeFieldIdx === 0) {
+            field0 += '\n';
+          } else if (activeFieldIdx === 1) {
+            field1 += '\n';
+          }
+          break;
+        }
+        // Quoted field just closed: must be followed by `,` (field 0/1) or EOL (field 2)
+        if (activeFieldIdx < 2) {
+          if (pos >= processed.length || processed.charAt(pos) !== ',') {
+            firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+            lineFailed = true;
+            break;
+          }
+          pos++;
+          activeFieldIdx = activeFieldIdx === 0 ? 1 : 2;
+          continue;
+        }
+        if (pos !== processed.length) {
+          firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+          lineFailed = true;
+          break;
+        }
+        // Complete 3-column CSV record
+        links.push({ source: field0.trim(), target: field1.trim(), line: recordStartLine });
+        for (let ln = recordStartLine; ln <= lineNumber; ln++) {
+          validStatementLines.add(ln);
+        }
+        resetRecordState();
+        break;
+      }
+
+      // Not inside quote: start of field `activeFieldIdx`
+      if (pos >= processed.length) {
+        firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+        lineFailed = true;
+        break;
+      }
+      if (processed.charAt(pos) === '"') {
+        inQuote = true;
+        quoteOpenLine = lineNumber;
+        escapedHasChar = false;
+        pos++;
+        continue;
+      }
+      // Unquoted `non_escaped`: 1+ `TEXTDATA` chars
+      const fieldStart = pos;
+      while (pos < processed.length && processed.charAt(pos) !== ',') {
+        const ch = processed.charAt(pos);
+        const code = processed.charCodeAt(pos);
+        if (ch === '#' && matchSankeyEncodedEntityEnd(processed, pos) !== -1) {
+          recordDisallowed(lineNumber, colOffset + pos + 1, processed, pos);
+          firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+          lineFailed = true;
+          break;
+        }
+        if (!isSankeyTextDataCode(code)) {
+          recordDisallowed(lineNumber, colOffset + pos + 1, processed, pos);
+          firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+          lineFailed = true;
+          break;
+        }
+        pos++;
+      }
+      if (lineFailed) {
+        break;
+      }
+      if (pos === fieldStart) {
+        // Empty unquoted field (e.g. `,B,10` or `A,,10`)
+        firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+        lineFailed = true;
+        break;
+      }
+      if (activeFieldIdx === 0) {
+        field0 = processed.slice(fieldStart, pos);
+      } else if (activeFieldIdx === 1) {
+        field1 = processed.slice(fieldStart, pos);
+      }
+      if (activeFieldIdx < 2) {
+        if (pos >= processed.length || processed.charAt(pos) !== ',') {
+          firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+          lineFailed = true;
+          break;
+        }
+        pos++;
+        activeFieldIdx = activeFieldIdx === 0 ? 1 : 2;
+        continue;
+      }
+      if (pos !== processed.length) {
+        // Extra comma (4th column)
+        firstError ??= { line: lineNumber, col: colOffset + pos + 1 };
+        lineFailed = true;
+        break;
+      }
+      links.push({ source: field0.trim(), target: field1.trim(), line: recordStartLine });
+      for (let ln = recordStartLine; ln <= lineNumber; ln++) {
+        validStatementLines.add(ln);
+      }
+      resetRecordState();
+      break;
+    }
+
+    if (lineFailed) {
+      valid = false;
+      resetRecordState();
+    }
+  }
+
+  if (!seenHeader || links.length === 0) {
+    valid = false;
+  }
+  if (inQuote) {
+    unclosedQuoteLine = quoteOpenLine;
+    valid = false;
+  }
+
+  const firstCycle = findSankeyFirstCycle(links);
+
+  return {
+    headerIdx,
+    lineContexts,
+    links,
+    firstCycle,
+    unclosedQuoteLine,
+    firstDisallowedChar,
+    firstError,
+    validStatementLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) Sankey CSV structure & O(V+E) cycle scanner mirroring `sankey.jison`,
+ * `sankeyUtils.ts` (`prepareTextForParsing`), `comments.ts`, `normalizeHtmlTagQuotes`,
+ * `encodeEntities`, and `d3-sankey`'s DAG cycle constraint.
+ */
+export function scanSankeyStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): SankeyDiagramStructure {
+  return scanSankeyCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line Sankey `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * Sankey diagram lexes and parses cleanly (and is acyclic when `requireAcyclic` is `true`).
+ */
+export function simulatePatchedSankey(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string,
+  requireAcyclic = false
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  const result = scanSankeyCore(rawLines, headerIdx, lineNumber - 1, candidateLine);
+  return result.valid && (!requireAcyclic || result.firstCycle === undefined);
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -26879,6 +27596,7 @@ export function buildErrorDiagnostic(
   const isJourney = isJourneyDiagram(options?.diagramType, headerLine);
   const isXyChart = isXyChartDiagram(options?.diagramType, headerLine);
   const isQuadrant = isQuadrantDiagram(options?.diagramType, headerLine);
+  const isSankey = isSankeyDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -26886,6 +27604,7 @@ export function buildErrorDiagnostic(
   const journeyJisonHash = isJourney ? extractJisonHash(error) : undefined;
   const xyChartJisonHash = isXyChart ? extractJisonHash(error) : undefined;
   const quadrantJisonHash = isQuadrant ? extractJisonHash(error) : undefined;
+  const sankeyJisonHash = isSankey ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -26907,6 +27626,10 @@ export function buildErrorDiagnostic(
     Array.isArray(quadrantJisonHash?.expected) &&
     quadrantJisonHash.expected.includes("'QUADRANT_1'") &&
     quadrantJisonHash.expected.includes("'X-AXIS'");
+  const isSankeyStatementBoundary =
+    Array.isArray(sankeyJisonHash?.expected) &&
+    sankeyJisonHash.expected.includes("'DQUOTE'") &&
+    sankeyJisonHash.expected.includes("'NON_ESCAPED_TEXT'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -26919,13 +27642,17 @@ export function buildErrorDiagnostic(
     (isTimeline && isTimelineStatementBoundary) ||
     (isJourney && isJourneyStatementBoundary) ||
     (isXyChart && isXyChartStatementBoundary) ||
-    (isQuadrant && isQuadrantStatementBoundary);
-  const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
+    (isQuadrant && isQuadrantStatementBoundary) ||
+    (isSankey && isSankeyStatementBoundary);
+  const effectiveCleanedText = isSankey
+    ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
+    : options?.cleanedText;
+  const parsedPos = extractParserPosition(error, message, effectiveCleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
         parsedPos.cleanedLine,
         rawLines,
-        options?.cleanedText,
+        effectiveCleanedText,
         frontmatterLineOffset
       )
     : {
@@ -26942,7 +27669,7 @@ export function buildErrorDiagnostic(
         : mapCleanedLineToRawLine(
             parsedPos.endLine,
             rawLines,
-            options?.cleanedText,
+            effectiveCleanedText,
             frontmatterLineOffset
           ).line;
   }
