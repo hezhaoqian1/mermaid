@@ -208,13 +208,16 @@ async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseRe
     }
     // Pass the whole DiagramCode object so diagrams that report source
     // positions see the same text (and frontmatter offset) that render() uses.
-    const diagram = await Diagram.fromText(code);
+    const diagram = await Diagram.fromText(
+      code,
+      parseOptions?.suppressErrors ? { suppressErrorDiagnostic: true } : undefined
+    );
     return { diagramType: diagram.type, config };
   } catch (error) {
-    attachErrorDiagnostic(error, text);
     if (parseOptions?.suppressErrors) {
       return false;
     }
+    attachErrorDiagnostic(error, text);
     throw error;
   } finally {
     configApi.setDiagramConfigScope(undefined);

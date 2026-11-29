@@ -45,6 +45,7 @@ let weekend = 'saturday';
 // The serial order of the task in the script
 let lastOrder = 0;
 let tasksCompiled = false;
+let totalFixTaskDateIterations = 0;
 
 export const clear = function () {
   sections = [];
@@ -57,6 +58,7 @@ export const clear = function () {
   rawTasks = [];
   taskDb = Object.create(null);
   tasksCompiled = false;
+  totalFixTaskDateIterations = 0;
   dateFormat = '';
   axisFormat = '';
   displayMode = '';
@@ -178,6 +180,7 @@ export const getTasks = function () {
   if (tasksCompiled) {
     return tasks;
   }
+  totalFixTaskDateIterations = 0;
   let allItemsProcessed = compileTasks();
   const maxDepth = 10;
   let iterationCount = 0;
@@ -282,7 +285,7 @@ const checkTaskDates = function (task, dateFormat, excludes, includes) {
  * `renderEndTime` may be `null` if `startTime` is newer than `endTime`.
  * @throws {Error} If a valid end time cannot be found after 10,000 iterations.
  */
-const MAX_FIX_TASK_DATE_ITERATIONS = 100_000;
+const MAX_TOTAL_FIX_TASK_DATE_ITERATIONS = 50_000;
 
 const fixTaskDates = function (startTime, endTime, dateFormat, excludes, includes) {
   if (!startTime.isValid() || !endTime.isValid()) {
@@ -291,9 +294,8 @@ const fixTaskDates = function (startTime, endTime, dateFormat, excludes, include
   let invalid = false;
   let renderEndTime = null;
   const maxEndTime = endTime.add(10000, 'd');
-  let iterations = 0;
   while (startTime <= endTime) {
-    if (++iterations > MAX_FIX_TASK_DATE_ITERATIONS) {
+    if (++totalFixTaskDateIterations > MAX_TOTAL_FIX_TASK_DATE_ITERATIONS) {
       throw new Error(
         'Failed to find a valid date that was not excluded by `excludes` after 10,000 iterations.'
       );
@@ -546,7 +548,7 @@ const compileData = function (prevTask, dataStr, taskName, loc) {
   }
 
   const taskLabel = formatTaskErrorLabel(taskName);
-  if (data.length === 0 || (data.length === 1 && data[0] === '')) {
+  if (data.length === 0 || (data.length === 1 && data[0] === '' && !prevTask)) {
     throwTaskError(
       `Invalid Gantt task${taskLabel}: missing start date and duration after tags (expected e.g. 'Task :done, 2026-01-01, 3d').`,
       loc
@@ -612,7 +614,7 @@ const parseData = function (prevTaskId, dataStr, taskName, loc) {
   }
 
   const taskLabel = formatTaskErrorLabel(taskName);
-  if (data.length === 0 || (data.length === 1 && data[0] === '')) {
+  if (data.length === 0 || (data.length === 1 && data[0] === '' && prevTaskId === undefined)) {
     throwTaskError(
       `Invalid Gantt task${taskLabel}: missing start date and duration after tags (expected e.g. 'Task :done, 2026-01-01, 3d').`,
       loc

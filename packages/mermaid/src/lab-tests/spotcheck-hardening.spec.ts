@@ -2,15 +2,19 @@
 import { select } from 'd3';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
+import { Diagram } from '../Diagram.js';
 import { SequenceDB } from '../diagrams/sequence/sequenceDb.js';
 import { StateDB } from '../diagrams/state/stateDb.js';
+import * as ganttDb from '../diagrams/gantt/ganttDb.js';
 import { draw as drawState } from '../diagrams/state/stateRenderer-v3-unified.js';
 import type { DiagnosticError, MermaidErrorDiagnostic } from '../errorDiagnostics.js';
 import {
   attachErrorDiagnostic,
   attachFrontmatterYamlDiagnostic,
+  buildErrorDiagnostic,
   getVisualColumnWidth,
 } from '../errorDiagnostics.js';
+import { wrapErrorMessage } from '../diagrams/error/errorRenderer.js';
 import mermaid from '../mermaid.js';
 import { mermaidAPI } from '../mermaidAPI.js';
 import { createText } from '../rendering-util/createText.js';
@@ -980,6 +984,110 @@ describe('Spot-Check Red-Team Hardening Regression Suite (Defects #1–#6)', () 
       expect(caught).toBeInstanceOf(Error);
       expect((caught as Error).name).not.toBe('SyntaxError');
       expect((caught as Error).message).toContain('Parse error');
+    });
+  });
+
+  describe('Red-Team Round 2 Hardening (P0/P1/P2 across Gantt, State, ErrorRenderer & mermaidAPI)', () => {
+    it('P0-2: caps diagram-wide ganttDb fixTaskDates iterations on multi-task and after-cycle inputs (< 1.5s)', async () => {
+      const lines = ['gantt', '  dateFormat YYYY-MM-DD', '  excludes 2099-01-01'];
+      for (let i = 1; i <= 10; i++) {
+        lines.push(`  T${i} :2000-01-01, 99999d`);
+      }
+      lines.push('  C1 :c1, after c2, 1d', '  C2 :c2, after c1, 1d');
+      const doc = lines.join('\n');
+
+      const t0 = performance.now();
+      const err = await captureParseError(doc);
+      const elapsed = performance.now() - t0;
+
+      expect(elapsed).toBeLessThan(1500);
+      expect(err.message).toContain('excludes');
+      expect(err.diagnostic?.code).toBe('GANTT_EXCLUDES_ALL_DATES');
+    });
+
+    it('P1-1: prevents Object.prototype leakage in Gantt weekday lookup (constructor / __proto__)', async () => {
+      for (const prop of ['constructor', '__proto__', 'toString']) {
+        const doc = `gantt\n  weekday ${prop}\n  Task A :2026-01-01, 1d`;
+        const err = await captureParseError(doc);
+        expect(err.diagnostic?.code).toBe('GANTT_DIRECTIVE_SYNTAX');
+        expect(err.diagnostic?.suggestion).toBeUndefined();
+      }
+    });
+
+    it('P1-2: preserves upstream valid Gantt rendering for trailing-comma / empty-after-colon tasks following a prior task', async () => {
+      for (const doc of [
+        'gantt\n  dateFormat YYYY-MM-DD\n  Task A :2024-01-01, 3d\n  Task B :done, ',
+        'gantt\n  dateFormat YYYY-MM-DD\n  Task A :2024-01-01, 3d\n  Task B : ',
+      ]) {
+        const parsed = await mermaidAPI.parse(doc);
+        expect(parsed).toMatchObject({ diagramType: 'gantt' });
+      }
+    });
+
+    it('P1-3: eliminates O(N^2) ReDoS in Gantt duplicate click call detection (50KB < 100ms)', () => {
+      const doc = `gantt\nclick a ${'call '.repeat(9970)}(\n) call b()\n`;
+      const t0 = performance.now();
+      const diag = buildErrorDiagnostic(
+        {
+          message: "Parse error on line 2: got 'callbackname'",
+          hash: { token: 'callbackname', loc: { first_line: 2, first_column: 0 } },
+        },
+        doc,
+        { diagramType: 'gantt' }
+      );
+      expect(performance.now() - t0).toBeLessThan(100);
+      expect(diag.line).toBeGreaterThanOrEqual(1);
+    });
+
+    it('P2-1: keeps stateDiagram full-width scanning O(N) on 10,000 unclosed composite blocks (< 250ms)', () => {
+      const doc = `stateDiagram-v2\n${'state a{\n'.repeat(10_000)}click\n`;
+      const t0 = performance.now();
+      const diag = buildErrorDiagnostic(new Error("Parse error on line 10002: got 'click'"), doc, {
+        diagramType: 'stateDiagram-v2',
+      });
+      expect(performance.now() - t0).toBeLessThan(250);
+      expect(diag.line).toBeGreaterThanOrEqual(1);
+    });
+
+    it('P2-3 & P2-4: suppressErrors skips diagnostic attachment cleanly and wrapErrorMessage strips XML 1.0 control chars', async () => {
+      const suppressed = await mermaidAPI.parse('flowchart TD\n  A -> B', { suppressErrors: true });
+      expect(suppressed).toBe(false);
+
+      let rawErr: DiagnosticError | undefined;
+      try {
+        await Diagram.fromText('flowchart TD\n  A -> B', { suppressErrorDiagnostic: true });
+      } catch (err) {
+        rawErr = err as DiagnosticError;
+      }
+      expect(rawErr).toBeDefined();
+      expect(rawErr?.diagnostic).toBeUndefined();
+
+      const wrapped = wrapErrorMessage('Bad\x00\x07\x0B\x0C\x1Fmessage');
+      expect(wrapped.join(' ')).toBe('Badmessage');
+    });
+
+    it('R2-P1-1: preserves multi-pass mixed after-dependency dates & setter recompilation in ganttDb', async () => {
+      const mixedAfter = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  Task A :a, 2024-01-01, 5d',
+        '  Task B :b, after a c, 3d',
+        '  Task D :d, after c, 2d',
+        '  Task C :c, 2024-01-20, 5d',
+      ].join('\n');
+      const parsed = await mermaidAPI.parse(mixedAfter);
+      expect(parsed).toMatchObject({ diagramType: 'gantt' });
+
+      const taskB = ganttDb.getTasks().find((t) => t.id === 'b');
+      expect(taskB).toBeDefined();
+      expect(taskB!.startTime.getFullYear()).toBe(2024);
+      expect(taskB!.startTime.getMonth()).toBe(0);
+      expect(taskB!.startTime.getDate()).toBe(25);
+
+      // Subsequent setter call invalidates cache and genuinely recompiles tasks
+      ganttDb.setExcludes('2024-01-26');
+      const taskBAfterExclude = ganttDb.getTasks().find((t) => t.id === 'b');
+      expect(taskBAfterExclude!.endTime.getDate()).toBe(29);
     });
   });
 });

@@ -186,8 +186,9 @@ const windowSourceSnippet = (
  * @returns The wrapped lines, or an empty array for an empty message.
  */
 export const wrapErrorMessage = (message: string): string[] => {
+  const safeMessage = sanitizeSvgText(message);
   const words: string[] = [];
-  for (const token of message.split(/\s+/)) {
+  for (const token of safeMessage.split(/\s+/)) {
     if (!token) {
       continue;
     }

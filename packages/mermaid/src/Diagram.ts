@@ -20,7 +20,7 @@ export type ParseErrorFunction = (err: string | DetailedError | unknown, hash?: 
 export class Diagram {
   public static async fromText(
     codeObjectOrText: DiagramCode | string,
-    metadata: Pick<DiagramMetadata, 'title'> = {}
+    metadata: Pick<DiagramMetadata, 'title'> & { suppressErrorDiagnostic?: boolean } = {}
   ) {
     // Accept either a raw string (legacy callers) or a DiagramCode object from
     // preprocessDiagram(). When given a string we normalise to a minimal code
@@ -93,11 +93,13 @@ export class Diagram {
       db.validate?.();
       return new Diagram(type, textToParse, db, parser, renderer);
     } catch (error) {
-      attachErrorDiagnostic(error, code.raw, {
-        cleanedText: source,
-        diagramType: type,
-        frontmatterLineOffset: code.frontmatterLineOffset ?? 0,
-      });
+      if (!metadata.suppressErrorDiagnostic) {
+        attachErrorDiagnostic(error, code.raw, {
+          cleanedText: source,
+          diagramType: type,
+          frontmatterLineOffset: code.frontmatterLineOffset ?? 0,
+        });
+      }
       throw error;
     }
   }
