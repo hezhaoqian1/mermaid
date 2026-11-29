@@ -292,6 +292,8 @@ export interface MindmapDiagramStructure {
   headerTrailingWhitespaceCol?: number;
   /** 1-based raw line of the first blank line immediately after `headerIdx` when Rule 6 fails */
   headerBlankLineAfter?: number;
+  /** Invalid header keyword starting with `mindmap` (e.g. `mindmaps`, `mindmapDiagram`) */
+  headerBadKeyword?: string;
   /** True when `headerIdx` has a valid `mindmap` keyword followed by no statements at EOF */
   isEmptyMindmap: boolean;
   /** First node with `indent <= rootNode.indent` */
@@ -314,6 +316,8 @@ export interface MindmapDiagramStructure {
   bareBraceLines: Map<number, { col: number; inNode: boolean }>;
   /** 1-based raw lines in body where `mindmap` matched the `MINDMAP` keyword */
   keywordAsNodeLines: Map<number, number>;
+  /** 1-based raw lines whose statement and terminating `stop` parsed cleanly without error */
+  validStatementLines: Set<number>;
   /** Whether the full diagram lexed and parsed cleanly with zero syntax/semantic errors */
   valid: boolean;
 }
@@ -1409,6 +1413,9 @@ interface FullwidthScanOptions {
   isGitGraph?: boolean;
   gitGraphStructure?: GitGraphDiagramStructure;
   gitGraphHeaderLine?: number;
+  isMindmap?: boolean;
+  mindmapStructure?: MindmapDiagramStructure;
+  mindmapRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2128,6 +2135,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.gitGraphHeaderLine ?? 1,
       options.gitGraphStructure
+    );
+  }
+  if (options.isMindmap && options.mindmapStructure) {
+    return scanMindmapLineForFullwidth(
+      options.mindmapRawLines ?? [],
+      line,
+      lineNumber,
+      options.mindmapStructure.headerIdx,
+      options.mindmapStructure
     );
   }
   if (
@@ -15304,6 +15320,12 @@ const isMindmapNodeIdStopChar = (ch: string): boolean =>
 const isMindmapNodeDescrStopChar = (ch: string): boolean =>
   ch === ')' || ch === ']' || ch === '(' || ch === '}';
 
+const isMindmapWordCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
 const scanMindmapCore = (
   rawLines: readonly string[],
   headerIdx: number,
@@ -15323,6 +15345,7 @@ const scanMindmapCore = (
   const inlineDecorationLines = new Map<number, { kind: 'icon' | 'class'; col: number }>();
   const bareBraceLines = new Map<number, { col: number; inNode: boolean }>();
   const keywordAsNodeLines = new Map<number, number>();
+  const validStatementLines = new Set<number>();
 
   interface PendingLine {
     text: string;
@@ -15611,8 +15634,12 @@ const scanMindmapCore = (
           };
         }
 
-        // Rule 2: `"mindmap"` (case-insensitive, pure first-match, no `\b`)
-        if (pos + 7 <= len && stream.slice(pos, pos + 7).toLowerCase() === 'mindmap') {
+        // Rule 2: `"mindmap"` (case-insensitive, Jison appends `\b` to word literals)
+        if (
+          pos + 7 <= len &&
+          stream.slice(pos, pos + 7).toLowerCase() === 'mindmap' &&
+          (pos + 7 === len || !isMindmapWordCharCode(stream.charCodeAt(pos + 7)))
+        ) {
           pos += 7;
           if (startLoc.line > headerIdx + 1 && !keywordAsNodeLines.has(startLoc.line)) {
             keywordAsNodeLines.set(startLoc.line, startLoc.col);
@@ -15973,10 +16000,12 @@ const scanMindmapCore = (
   };
 
   let valid = true;
+  let hitUnexpectedEof = false;
   let rootNode: MindmapNodeEntry | undefined;
   let headerTrailingRoot = false;
   let headerTrailingWhitespaceCol: number | undefined;
   let headerBlankLineAfter: number | undefined;
+  let headerBadKeyword: string | undefined;
   let isEmptyMindmap = false;
   let firstMultipleRoot: MindmapNodeEntry | undefined;
   let firstDecorationBeforeRoot: { kind: 'icon' | 'class'; line: number; col: number } | undefined;
@@ -16037,6 +16066,10 @@ const scanMindmapCore = (
   }
 
   if (peek().kind !== 'MINDMAP') {
+    const badFirst = peek();
+    if (badFirst.kind === 'NODE_ID' && /^mindmap[\w-]+/i.test(badFirst.text.trim())) {
+      headerBadKeyword = badFirst.text.trim();
+    }
     valid = false;
   } else {
     const headerTok = consume();
@@ -16055,6 +16088,9 @@ const scanMindmapCore = (
         break;
       }
       if (tok.kind === 'LEX_ERROR' || tok.kind === 'END_UNEXPECTED') {
+        if (tok.kind === 'END_UNEXPECTED') {
+          hitUnexpectedEof = true;
+        }
         noteErrorOnLine(tok.line);
         break;
       }
@@ -16081,11 +16117,17 @@ const scanMindmapCore = (
           if (peek().kind === 'NODE_DSTART') {
             const openTok = consume();
             if (peek().kind !== 'NODE_DESCR') {
+              if (peek().kind === 'END_UNEXPECTED') {
+                hitUnexpectedEof = true;
+              }
               noteErrorOnLine(peek().line);
               break;
             }
             consume();
             if (peek().kind !== 'NODE_DEND') {
+              if (peek().kind === 'END_UNEXPECTED') {
+                hitUnexpectedEof = true;
+              }
               noteErrorOnLine(peek().line);
               break;
             }
@@ -16100,11 +16142,17 @@ const scanMindmapCore = (
           const openTok = consume();
           stmtLine = openTok.line;
           if (peek().kind !== 'NODE_DESCR') {
+            if (peek().kind === 'END_UNEXPECTED') {
+              hitUnexpectedEof = true;
+            }
             noteErrorOnLine(peek().line);
             break;
           }
           const descrTok = consume();
           if (peek().kind !== 'NODE_DEND') {
+            if (peek().kind === 'END_UNEXPECTED') {
+              hitUnexpectedEof = true;
+            }
             noteErrorOnLine(peek().line);
             break;
           }
@@ -16132,11 +16180,17 @@ const scanMindmapCore = (
         if (peek().kind === 'NODE_DSTART') {
           const openTok = consume();
           if (peek().kind !== 'NODE_DESCR') {
+            if (peek().kind === 'END_UNEXPECTED') {
+              hitUnexpectedEof = true;
+            }
             noteErrorOnLine(peek().line);
             break;
           }
           consume();
           if (peek().kind !== 'NODE_DEND') {
+            if (peek().kind === 'END_UNEXPECTED') {
+              hitUnexpectedEof = true;
+            }
             noteErrorOnLine(peek().line);
             break;
           }
@@ -16151,11 +16205,17 @@ const scanMindmapCore = (
         const openTok = consume();
         stmtLine = openTok.line;
         if (peek().kind !== 'NODE_DESCR') {
+          if (peek().kind === 'END_UNEXPECTED') {
+            hitUnexpectedEof = true;
+          }
           noteErrorOnLine(peek().line);
           break;
         }
         const descrTok = consume();
         if (peek().kind !== 'NODE_DEND') {
+          if (peek().kind === 'END_UNEXPECTED') {
+            hitUnexpectedEof = true;
+          }
           noteErrorOnLine(peek().line);
           break;
         }
@@ -16185,6 +16245,10 @@ const scanMindmapCore = (
       // Parse `stop`: (NL | EOF | SPACELINE) (NL | EOF)*
       const stopTok = peek();
       if (stopTok.kind === 'NL' || stopTok.kind === 'EOF' || stopTok.kind === 'SPACELINE') {
+        validStatementLines.add(stmtLine);
+        if (closedShapeLine !== undefined) {
+          validStatementLines.add(closedShapeLine);
+        }
         consume();
         if (stopTok.kind === 'EOF') {
           break;
@@ -16199,6 +16263,9 @@ const scanMindmapCore = (
           break;
         }
       } else {
+        if (stopTok.kind === 'END_UNEXPECTED') {
+          hitUnexpectedEof = true;
+        }
         // Check Rule 6 header trailing-space / blank-line-after-header failure
         if (isHeaderSpaceLineStmt && headerSpaceLineTok) {
           const firstChar = headerSpaceLineTok.text.charAt(0);
@@ -16246,18 +16313,20 @@ const scanMindmapCore = (
     }
   }
 
-  // Record any unclosed constructs remaining open when parsing halted at EOF
-  if (activeIconConstruct) {
-    activeIconConstruct.unclosedAtEof = true;
-    registerFailedConstruct(activeIconConstruct);
-  }
-  if (activeQuoteConstruct) {
-    activeQuoteConstruct.unclosedAtEof = true;
-    registerFailedConstruct(activeQuoteConstruct);
-  }
-  if (activeNodeConstruct) {
-    activeNodeConstruct.unclosedAtEof = true;
-    registerFailedConstruct(activeNodeConstruct);
+  // Record any unclosed constructs ONLY when parsing actually reached unexpected EOF
+  if (hitUnexpectedEof) {
+    if (activeIconConstruct) {
+      activeIconConstruct.unclosedAtEof = true;
+      registerFailedConstruct(activeIconConstruct);
+    }
+    if (activeQuoteConstruct) {
+      activeQuoteConstruct.unclosedAtEof = true;
+      registerFailedConstruct(activeQuoteConstruct);
+    }
+    if (activeNodeConstruct) {
+      activeNodeConstruct.unclosedAtEof = true;
+      registerFailedConstruct(activeNodeConstruct);
+    }
   }
 
   return {
@@ -16268,6 +16337,7 @@ const scanMindmapCore = (
     headerTrailingRoot,
     headerTrailingWhitespaceCol,
     headerBlankLineAfter,
+    headerBadKeyword,
     isEmptyMindmap,
     firstMultipleRoot,
     firstDecorationBeforeRoot,
@@ -16277,6 +16347,7 @@ const scanMindmapCore = (
     inlineDecorationLines,
     bareBraceLines,
     keywordAsNodeLines,
+    validStatementLines,
     valid,
   };
 };
@@ -16309,6 +16380,1196 @@ export function simulatePatchedMindmap(
   }
   return scanMindmapCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
 }
+
+const MINDMAP_CLOSER_BY_OPENER = new Map<string, string>([
+  ['[', ']'],
+  ['(', ')'],
+  ['((', '))'],
+  ['{{', '}}'],
+  [')', '('],
+  ['))', '(('],
+  ['(-', '-)'],
+  ['-)', '(-'],
+  ['::icon(', ')'],
+  ['"', '"'],
+  ['"`', '`"'],
+]);
+
+const MINDMAP_FAKE_DIRECTIVE_RE = /^([\t ]*)(title(?=\s|$)|accTitle\s*:|accDescr\s*[:{])/;
+const MINDMAP_STYLE_STMT_RE = /^([\t ]*)(style|classDef|class|linkStyle)[\t ]+\S+[\t ]+\S/;
+const MINDMAP_NUMBERED_LIST_RE = /^([\t ]*)([\dA-Za-z]+\)|-\))([\t ]+\S.*)$/;
+const MINDMAP_INLINE_ICON_TRAILING_RE = /^([\t ]*::icon\([^\n)]+\))([\t ]+)(\S.*)$/i;
+const MINDMAP_DIAMOND_NODE_RE = /^([\t ]*)([^\s()[\]{}]+){([^\n{}]+)}([\t ]*(?:%%.*)?)$/;
+const MINDMAP_EMPTY_SHAPE_RE =
+  /^([\t ]*)([^\s()[\]{}]*)(\(\(|{{|\(|\[|\)\)|\)|-\)|\(-)(?:""|"`"`|)(\)\)|}}|\)|]|\(\(|\(|-\)|\(-)([\t ]*(?:%%.*)?)$/;
+const MINDMAP_TRAILING_SPACE_AFTER_QUOTE_RE =
+  /^([\t ]*)([^\s()[\]{}]*)(\(\(|{{|\(|\[)"([^\n"]+)"([\t ]+)(\)\)|}}|\)|])([\t ]*(?:%%.*)?)$/;
+const MINDMAP_FLOWCHART_EDGE_RE = /-->|---|-\.->|==>|->/;
+
+const formatMindmapSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string | undefined
+): string | undefined => {
+  if (!candidateLine) {
+    return undefined;
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return simulatePatchedMindmap(rawLines, headerIdx, lineNumber, clean) ? clean : undefined;
+};
+
+const countCharOccurrences = (text: string, ch: string): number => {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charAt(i) === ch) {
+      count++;
+    }
+  }
+  return count;
+};
+
+const splitMindmapTrailingCommentAfter = (
+  line: string,
+  fromIdx: number
+): { code: string; comment: string } => {
+  let pos = Math.max(0, fromIdx);
+  while (pos < line.length) {
+    const idx = line.indexOf('%%', pos);
+    if (idx === -1) {
+      break;
+    }
+    if (line.charAt(idx + 2) === '{') {
+      const end = line.indexOf('}%%', idx + 3);
+      if (end === -1) {
+        break;
+      }
+      pos = end + 3;
+      continue;
+    }
+    if (idx === 0 || line.charAt(idx - 1) === ' ' || line.charAt(idx - 1) === '\t') {
+      let cut = idx;
+      while (cut > fromIdx && (line.charAt(cut - 1) === ' ' || line.charAt(cut - 1) === '\t')) {
+        cut--;
+      }
+      return { code: line.slice(0, cut), comment: line.slice(cut) };
+    }
+    pos = idx + 2;
+  }
+  return { code: line, comment: '' };
+};
+
+const extractLeadingWhitespace = (line: string): { ws: string; rest: string } => {
+  let i = 0;
+  while (i < line.length && MINDMAP_WS_RE.test(line.charAt(i)) && line.charAt(i) !== '\n') {
+    i++;
+  }
+  return { ws: line.slice(0, i), rest: line.slice(i) };
+};
+
+const findLastUnmatchedFullwidthOpener = (
+  text: string,
+  fwOpen: string,
+  fwClose: string
+): number => {
+  let depth = 0;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text.charAt(i);
+    if (ch === fwClose) {
+      depth++;
+    } else if (ch === fwOpen) {
+      if (depth === 0) {
+        return i;
+      }
+      depth--;
+    }
+  }
+  return -1;
+};
+
+const hasAnyMindmapFullwidthDelimiter = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (
+      ch === '（' ||
+      ch === '）' ||
+      ch === '【' ||
+      ch === '】' ||
+      ch === '［' ||
+      ch === '］' ||
+      ch === '｛' ||
+      ch === '｝' ||
+      ch === '“' ||
+      ch === '”'
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const scanMindmapLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: MindmapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1 || !hasAnyMindmapFullwidthDelimiter(line)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective || ctx?.isComment || ctx?.startedInsideOpenConstruct) {
+    return undefined;
+  }
+
+  const failedOpen = structure.failedConstructByOpenLine.get(lineNumber);
+  const bareBrace = structure.bareBraceLines.get(lineNumber);
+
+  // Rule 8: markdown quote `"` + `` ` `` immediately after shape opener closed with full-width `` `” `` / `` `“ ``
+  const mdOpenIdx = line.indexOf('"`');
+  const beforeMd = mdOpenIdx > 0 ? line.charAt(mdOpenIdx - 1) : '';
+  const mdFollowsShapeOpener =
+    beforeMd === '[' || beforeMd === '(' || beforeMd === '{' || beforeMd === ')';
+  if (
+    !structure.validStatementLines.has(lineNumber) &&
+    mdFollowsShapeOpener &&
+    (line.includes('`”') || line.includes('`“'))
+  ) {
+    const closeQuoteIdx = Math.max(
+      line.indexOf('`”', mdOpenIdx + 2),
+      line.indexOf('`“', mdOpenIdx + 2)
+    );
+    if (closeQuoteIdx !== -1) {
+      const badQuote = line.charAt(closeQuoteIdx + 1);
+      const col = closeQuoteIdx + 2;
+      let fixed = line.slice(0, closeQuoteIdx + 1) + '"' + line.slice(closeQuoteIdx + 2);
+      // Also normalize an immediately adjacent full-width shape closer if present
+      const afterQuote = fixed.slice(closeQuoteIdx + 2).trimEnd();
+      if (afterQuote === '】' || afterQuote === '］') {
+        const idx = fixed.indexOf(afterQuote, closeQuoteIdx + 2);
+        fixed = fixed.slice(0, idx) + ']' + fixed.slice(idx + 1);
+      } else if (afterQuote === '）') {
+        const idx = fixed.indexOf('）', closeQuoteIdx + 2);
+        fixed = fixed.slice(0, idx) + ')' + fixed.slice(idx + 1);
+      }
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: col,
+        hint: `Full-width closing quote '${badQuote}' inside markdown string. Use ASCII '"' to close '"\`...\`"'.`,
+        suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+      };
+    }
+  }
+
+  // Rules 1-7 & 9: half-width opener failed to close cleanly due to an unmatched full-width closer
+  if (failedOpen) {
+    const openIdx = failedOpen.openCol - 1;
+    const afterOpenStart = openIdx + failedOpen.openDelim.length;
+
+    // Rule 7: quoted `<NSTR>` label closed with unmatched full-width `”` / `“`
+    if (failedOpen.kind === 'quote') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      const shapeCloser = failedOpen.shapeDelim
+        ? (MINDMAP_CLOSER_BY_OPENER.get(failedOpen.shapeDelim) ?? '')
+        : '';
+      // Peel optional trailing ASCII or full-width shape closer after the full-width quote
+      let quoteEndIdx = trimmedCode.length;
+      let replacementShapeCloser = '';
+      if (shapeCloser.length > 0 && trimmedCode.endsWith(shapeCloser)) {
+        quoteEndIdx = trimmedCode.length - shapeCloser.length;
+        replacementShapeCloser = shapeCloser;
+      } else if (
+        failedOpen.shapeDelim === '[' &&
+        (trimmedCode.endsWith('】') || trimmedCode.endsWith('］'))
+      ) {
+        quoteEndIdx = trimmedCode.length - 1;
+        replacementShapeCloser = ']';
+      } else if (failedOpen.shapeDelim === '(' && trimmedCode.endsWith('）')) {
+        quoteEndIdx = trimmedCode.length - 1;
+        replacementShapeCloser = ')';
+      } else if (failedOpen.shapeDelim === '((' && trimmedCode.endsWith('））')) {
+        quoteEndIdx = trimmedCode.length - 2;
+        replacementShapeCloser = '))';
+      } else if (failedOpen.shapeDelim === '{{' && trimmedCode.endsWith('｝｝')) {
+        quoteEndIdx = trimmedCode.length - 2;
+        replacementShapeCloser = '}}';
+      }
+      if (quoteEndIdx > afterOpenStart) {
+        const lastCh = trimmedCode.charAt(quoteEndIdx - 1);
+        const insideQuote = trimmedCode.slice(afterOpenStart, quoteEndIdx);
+        const isUnmatchedClose =
+          (lastCh === '”' &&
+            countCharOccurrences(insideQuote, '“') < countCharOccurrences(insideQuote, '”')) ||
+          (lastCh === '“' && countCharOccurrences(insideQuote, '”') === 0);
+        if (isUnmatchedClose) {
+          const fixed =
+            trimmedCode.slice(0, quoteEndIdx - 1) +
+            '"' +
+            (replacementShapeCloser || shapeCloser) +
+            comment;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: lineNumber,
+            column: quoteEndIdx,
+            hint: `Full-width closing quote '${lastCh}' cannot close an ASCII '"' label. Use ASCII '"' instead.`,
+            suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+          };
+        }
+      }
+    }
+
+    // Rule 9: `::icon(` closed with unmatched full-width `）`
+    if (failedOpen.kind === 'icon') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      const insideIcon = trimmedCode.slice(afterOpenStart);
+      if (
+        trimmedCode.endsWith('）') &&
+        countCharOccurrences(insideIcon, '（') < countCharOccurrences(insideIcon, '）')
+      ) {
+        const fixed = trimmedCode.slice(0, -1) + ')' + comment;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: trimmedCode.length,
+          hint: "Full-width '）' cannot close '::icon('. Use ASCII ')' instead.",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+        };
+      }
+    }
+
+    // Rules 1-6: half-width shape opener closed with unmatched full-width closer
+    if (failedOpen.kind === 'node') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      const inside = trimmedCode.slice(afterOpenStart);
+      const openDelim = failedOpen.openDelim;
+
+      const buildCloserMatch = (
+        badToken: string,
+        asciiCloser: string,
+        replaceLen: number,
+        badCol: number
+      ): DiagnosticMistakeMatch => {
+        const fixed = trimmedCode.slice(0, trimmedCode.length - replaceLen) + asciiCloser + comment;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: badCol,
+          hint: `Full-width '${badToken}' cannot close mindmap shape '${openDelim}...${asciiCloser}'. Use ASCII '${asciiCloser}' instead.`,
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+        };
+      };
+
+      if (openDelim === '(' && trimmedCode.endsWith('）')) {
+        if (countCharOccurrences(inside, '（') < countCharOccurrences(inside, '）')) {
+          return buildCloserMatch('）', ')', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '((') {
+        const openCount = countCharOccurrences(inside, '（');
+        const closeCount = countCharOccurrences(inside, '）');
+        if (trimmedCode.endsWith('））') && closeCount - openCount >= 2) {
+          return buildCloserMatch('））', '))', 2, trimmedCode.length - 1);
+        }
+        if (trimmedCode.endsWith(')）') && closeCount > openCount) {
+          return buildCloserMatch('）', '))', 2, trimmedCode.length);
+        }
+        if (trimmedCode.endsWith('）') && closeCount > openCount) {
+          return buildCloserMatch('）', '))', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '[') {
+        if (
+          trimmedCode.endsWith('】') &&
+          countCharOccurrences(inside, '【') < countCharOccurrences(inside, '】')
+        ) {
+          return buildCloserMatch('】', ']', 1, trimmedCode.length);
+        }
+        if (
+          trimmedCode.endsWith('］') &&
+          countCharOccurrences(inside, '［') < countCharOccurrences(inside, '］')
+        ) {
+          return buildCloserMatch('］', ']', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '{{') {
+        const openCount = countCharOccurrences(inside, '｛');
+        const closeCount = countCharOccurrences(inside, '｝');
+        if (trimmedCode.endsWith('｝｝') && closeCount - openCount >= 2) {
+          return buildCloserMatch('｝｝', '}}', 2, trimmedCode.length - 1);
+        }
+        if (trimmedCode.endsWith('}｝') && closeCount > openCount) {
+          return buildCloserMatch('｝', '}}', 2, trimmedCode.length);
+        }
+        if (trimmedCode.endsWith('｝') && closeCount > openCount) {
+          return buildCloserMatch('｝', '}}', 1, trimmedCode.length);
+        }
+      } else if (openDelim === ')' && trimmedCode.endsWith('（')) {
+        if (countCharOccurrences(inside, '）') < countCharOccurrences(inside, '（')) {
+          return buildCloserMatch('（', '(', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '))') {
+        const closeCount = countCharOccurrences(inside, '）');
+        const openCount = countCharOccurrences(inside, '（');
+        if (trimmedCode.endsWith('（（') && openCount - closeCount >= 2) {
+          return buildCloserMatch('（（', '((', 2, trimmedCode.length - 1);
+        }
+        if (trimmedCode.endsWith('(（') && openCount > closeCount) {
+          return buildCloserMatch('（', '((', 2, trimmedCode.length);
+        }
+        if (trimmedCode.endsWith('（') && openCount > closeCount) {
+          return buildCloserMatch('（', '((', 1, trimmedCode.length);
+        }
+      }
+    }
+  }
+
+  // Rules 10-13: full-width opener paired with half-width ASCII closer (gated on failedOpen or bareBrace)
+  if (failedOpen || bareBrace) {
+    const { code, comment } = splitMindmapTrailingCommentAfter(line, 0);
+    const trimmedCode = code.trimEnd();
+
+    // Rule 11: `（（...))`
+    if (trimmedCode.endsWith('))') && trimmedCode.includes('（（')) {
+      const beforeClose = trimmedCode.slice(0, -2);
+      const openIdx = beforeClose.lastIndexOf('（（');
+      if (
+        openIdx !== -1 &&
+        countCharOccurrences(beforeClose.slice(openIdx + 2), '（') <=
+          countCharOccurrences(beforeClose.slice(openIdx + 2), '）')
+      ) {
+        const fixed =
+          trimmedCode.slice(0, openIdx) + '((' + trimmedCode.slice(openIdx + 2) + comment;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: openIdx + 1,
+          hint: "Full-width '（（' cannot open mindmap circle shape '((...))'. Use ASCII '((' instead.",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+        };
+      }
+    }
+
+    // Rule 10: `::icon（...)` or `id（...)`
+    if (trimmedCode.endsWith(')') && !trimmedCode.endsWith('))') && trimmedCode.includes('（')) {
+      const beforeClose = trimmedCode.slice(0, -1);
+      const openIdx = findLastUnmatchedFullwidthOpener(beforeClose, '（', '）');
+      if (openIdx !== -1) {
+        const fixed =
+          trimmedCode.slice(0, openIdx) + '(' + trimmedCode.slice(openIdx + 1) + comment;
+        const isIcon = trimmedCode.slice(0, openIdx).toLowerCase().endsWith('::icon');
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: openIdx + 1,
+          hint: isIcon
+            ? "Full-width '（' cannot open '::icon(...)'. Use ASCII '(' instead."
+            : "Full-width '（' cannot open mindmap shape '(...)'. Use ASCII '(' instead.",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+        };
+      }
+    }
+
+    // Rule 12: `｛｛...}}`
+    if (trimmedCode.endsWith('}}') && trimmedCode.includes('｛｛')) {
+      const beforeClose = trimmedCode.slice(0, -2);
+      const openIdx = beforeClose.lastIndexOf('｛｛');
+      if (
+        openIdx !== -1 &&
+        countCharOccurrences(beforeClose.slice(openIdx + 2), '｛') <=
+          countCharOccurrences(beforeClose.slice(openIdx + 2), '｝')
+      ) {
+        const fixed =
+          trimmedCode.slice(0, openIdx) + '{{' + trimmedCode.slice(openIdx + 2) + comment;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: openIdx + 1,
+          hint: "Full-width '｛｛' cannot open mindmap hexagon shape '{{...}}'. Use ASCII '{{' instead.",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+        };
+      }
+    }
+
+    // Rule 13: `｛...}`
+    if (
+      bareBrace &&
+      trimmedCode.endsWith('}') &&
+      !trimmedCode.endsWith('}}') &&
+      trimmedCode.includes('｛')
+    ) {
+      const beforeClose = trimmedCode.slice(0, -1);
+      const openIdx = findLastUnmatchedFullwidthOpener(beforeClose, '｛', '｝');
+      if (openIdx !== -1) {
+        const inner = beforeClose.slice(openIdx + 1);
+        const candidate =
+          inner.length > 0 && !inner.includes('}')
+            ? trimmedCode.slice(0, openIdx) + '{{' + inner + '}}' + comment
+            : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: openIdx + 1,
+          hint: "Full-width '｛' with ASCII '}' is invalid in mindmap. Use '{{...}}' for a hexagon shape.",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const detectMindmapDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  structure: MindmapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `MINDMAP_DECORATION_BEFORE_ROOT`
+  const isDecorationBeforeRoot =
+    /cannot attach '(?:::icon\(\.\.\.\)|:::\.\.\.)' before any node is defined in mindmap/i.test(
+      message
+    ) || /cannot set properties of undefined \(setting '(?:icon|class)'\)/i.test(message);
+  if (isDecorationBeforeRoot) {
+    const dec = structure.firstDecorationBeforeRoot;
+    const isIcon = message.includes('::icon') || message.includes("'icon'") || dec?.kind === 'icon';
+    return {
+      code: 'MINDMAP_DECORATION_BEFORE_ROOT',
+      line: dec?.line ?? baseLine,
+      column: dec?.col ?? baseColumn,
+      hint: isIcon
+        ? "Cannot attach '::icon(...)' before any node is defined. Define the root node first, then put '::icon(...)' on the line below it."
+        : "Cannot attach ':::className' before any node is defined. Define the root node first, then put ':::className' on the line below it.",
+    };
+  }
+
+  // 2. `MINDMAP_MULTIPLE_ROOTS`
+  if (!/there can be only one root\. no parent could be found for/i.test(message)) {
+    return undefined;
+  }
+
+  const headerLine = headerIdx + 1;
+
+  // Sub-case 1: trailing suffix on `mindmap` header became the root (e.g. `mindmap LR\nroot`)
+  if (structure.headerTrailingRoot && structure.rootNode?.onHeaderLine) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const leadMatch = /^([\t ]*)/.exec(headerRaw);
+    const leadIndent = leadMatch?.[1] ?? '';
+    const kwIdx = headerRaw.toLowerCase().indexOf('mindmap', leadIndent.length);
+    const afterKwIdx = kwIdx !== -1 ? kwIdx + 7 : leadIndent.length;
+    let suffixIdx = afterKwIdx;
+    while (
+      suffixIdx < headerRaw.length &&
+      (headerRaw.charAt(suffixIdx) === ' ' || headerRaw.charAt(suffixIdx) === '\t')
+    ) {
+      suffixIdx++;
+    }
+    const rawSuffix = headerRaw.slice(suffixIdx).trim();
+    const isGluedKeyword = suffixIdx === afterKwIdx && /^[\w-]/i.test(rawSuffix);
+    const candidate = `${leadIndent}mindmap`;
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: headerLine,
+      column: suffixIdx + 1,
+      hint: isGluedKeyword
+        ? `Invalid mindmap header '${headerRaw.trim()}'. Put only 'mindmap' on the header line.`
+        : `'mindmap' does not take '${rawSuffix}' on the header line (it was parsed as the root node). Put only 'mindmap' on line ${headerLine} and start the root node on the next line.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, headerLine, candidate),
+    };
+  }
+
+  const offLine =
+    baseLine > headerLine ? baseLine : (structure.firstMultipleRoot?.line ?? baseLine);
+  const offCol =
+    baseLine > headerLine ? baseColumn : (structure.firstMultipleRoot?.col ?? baseColumn);
+  const offRaw = rawLines[offLine - 1] ?? '';
+  const rootNode = structure.rootNode;
+  const rootRaw = rootNode ? (rawLines[rootNode.line - 1] ?? '') : '';
+
+  // Sub-case 2: `title` / `accTitle:` / `accDescr:` used inside mindmap (either as root or offending line)
+  const rootFakeDir = rootNode ? MINDMAP_FAKE_DIRECTIVE_RE.exec(rootRaw) : null;
+  if (rootNode && rootFakeDir) {
+    const kw = rootFakeDir[2].trim();
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: rootNode.line,
+      column: rootFakeDir[1].length + 1,
+      hint: `Mermaid 'mindmap' does not support '${kw}' statements (it was parsed as the root node). Use YAML frontmatter ('---\\ntitle: ...\\n---') above 'mindmap' instead.`,
+    };
+  }
+  const offFakeDir = MINDMAP_FAKE_DIRECTIVE_RE.exec(offRaw);
+  if (offFakeDir) {
+    const kw = offFakeDir[2].trim();
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: offLine,
+      column: offFakeDir[1].length + 1,
+      hint: `Mermaid 'mindmap' does not support '${kw}' statements. Use YAML frontmatter ('---\\ntitle: ...\\n---') above 'mindmap' instead.`,
+    };
+  }
+
+  // Sub-case 3: `style` / `classDef` / `class` / `linkStyle` at root level
+  const offStyleStmt = MINDMAP_STYLE_STMT_RE.exec(offRaw);
+  if (offStyleStmt) {
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: offLine,
+      column: offStyleStmt[1].length + 1,
+      hint: `Mermaid 'mindmap' does not support '${offStyleStmt[2]}' statements. Attach CSS classes to a node using ':::className' on the line directly below the node.`,
+    };
+  }
+  const rootStyleStmt = rootNode ? MINDMAP_STYLE_STMT_RE.exec(rootRaw) : null;
+  if (rootNode && rootStyleStmt) {
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: rootNode.line,
+      column: rootStyleStmt[1].length + 1,
+      hint: `Mermaid 'mindmap' does not support '${rootStyleStmt[2]}' statements. Attach CSS classes to a node using ':::className' on the line directly below the node.`,
+    };
+  }
+
+  const rootIndent = rootNode?.indent ?? 0;
+  const rootLine = rootNode?.line ?? headerLine + 1;
+  const { ws: offWs, rest: offTrimmed } = extractLeadingWhitespace(offRaw);
+  const { ws: rootWs } = extractLeadingWhitespace(rootRaw);
+
+  // Sub-case 4: U+3000 full-width space or U+00A0 non-breaking space indentation
+  const badUnicodeWsIdx = (() => {
+    for (let i = 0; i < offWs.length; i++) {
+      const code = offWs.charCodeAt(i);
+      if (code === 0x3000 || code === 0x00a0) {
+        return i;
+      }
+    }
+    return -1;
+  })();
+  if (badUnicodeWsIdx !== -1) {
+    let expanded = 0;
+    for (let i = 0; i < offWs.length; i++) {
+      const code = offWs.charCodeAt(i);
+      expanded += code === 0x3000 ? 2 : code === 0x09 ? 4 : 1;
+    }
+    const targetSpaces = Math.max(rootIndent + 2, expanded);
+    const candidate = `${' '.repeat(targetSpaces)}${offTrimmed}`;
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: offLine,
+      column: offCol,
+      hint: `Full-width or non-breaking space used for indentation on line ${offLine}. Replace with at least ${targetSpaces} regular ASCII spaces so this node indents under the root on line ${rootLine}.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, offLine, candidate),
+    };
+  }
+
+  // Sub-case 5: mixed tabs and spaces
+  if (offWs.includes('\t') || rootWs.includes('\t')) {
+    let expanded = 0;
+    for (let i = 0; i < offWs.length; i++) {
+      expanded += offWs.charAt(i) === '\t' ? 4 : 1;
+    }
+    const targetSpaces = Math.max(rootIndent + 2, expanded);
+    const candidate = rootWs.includes('\t')
+      ? `${rootWs}\t${offTrimmed}`
+      : `${' '.repeat(targetSpaces)}${offTrimmed}`;
+    return {
+      code: 'MINDMAP_MULTIPLE_ROOTS',
+      line: offLine,
+      column: offCol,
+      hint: `Mixed tabs and spaces on line ${offLine} caused this node to be treated as a second root (each tab counts as 1 character, not 4 spaces). Use consistent indentation deeper than root on line ${rootLine}.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, offLine, candidate),
+    };
+  }
+
+  // Sub-case 6: standard duplicate root / accidental dedent
+  const targetSpaces = rootIndent + 2;
+  const candidate = `${' '.repeat(targetSpaces)}${offTrimmed}`;
+  return {
+    code: 'MINDMAP_MULTIPLE_ROOTS',
+    line: offLine,
+    column: offCol,
+    hint: `A mindmap can only have one root node (defined on line ${rootLine}). Indent this line deeper than the root node (at least ${targetSpaces} spaces) to attach it as a child branch.`,
+    suggestion: formatMindmapSuggestion(rawLines, headerIdx, offLine, candidate),
+  };
+};
+
+const findMindmapCompoundShapeMistake = (
+  rawLines: readonly string[],
+  rawLine: string,
+  lineNumber: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  const { code: body, comment } = splitMindmapTrailingCommentAfter(rest, 0);
+  const trimmed = body.trimEnd();
+
+  const patterns: {
+    open: string;
+    close: string;
+    fixedOpen: string;
+    fixedClose: string;
+    label: string;
+  }[] = [
+    { open: '(((', close: ')))', fixedOpen: '((', fixedClose: '))', label: 'double circle' },
+    { open: '([', close: '])', fixedOpen: '(', fixedClose: ')', label: 'stadium' },
+    { open: '[[', close: ']]', fixedOpen: '[', fixedClose: ']', label: 'subroutine' },
+    { open: '[(', close: ')]', fixedOpen: '[', fixedClose: ']', label: 'cylinder' },
+  ];
+
+  for (const pat of patterns) {
+    const openIdx = trimmed.indexOf(pat.open);
+    if (openIdx === -1 || !trimmed.endsWith(pat.close)) {
+      continue;
+    }
+    const prefix = trimmed.slice(0, openIdx);
+    // Avoid matching inside a quoted string or after an earlier unclosed quote
+    if (prefix.includes('"') || prefix.includes('(') || prefix.includes('[')) {
+      continue;
+    }
+    const inner = trimmed.slice(openIdx + pat.open.length, trimmed.length - pat.close.length);
+    if (inner.length === 0 || inner.startsWith('"')) {
+      continue;
+    }
+    const candidate = `${indent}${prefix}${pat.fixedOpen}${inner}${pat.fixedClose}${comment}`;
+    return {
+      code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+      line: lineNumber,
+      column: indent.length + openIdx + 1,
+      hint: `Mindmap does not support flowchart ${pat.label} shape '${pat.open}...${pat.close}'. Use '${pat.fixedOpen}...${pat.fixedClose}' instead.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  return undefined;
+};
+
+const findMindmapUnquotedLabelMistake = (
+  rawLines: readonly string[],
+  rawLine: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: MindmapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  if (rest.length === 0) {
+    return undefined;
+  }
+
+  // 1. Trailing space after closing quote inside shape (`a["hi" ]`)
+  const trailQuoteMatch = MINDMAP_TRAILING_SPACE_AFTER_QUOTE_RE.exec(rawLine);
+  if (trailQuoteMatch) {
+    const closeQuotePos =
+      trailQuoteMatch[1].length +
+      trailQuoteMatch[2].length +
+      trailQuoteMatch[3].length +
+      1 +
+      trailQuoteMatch[4].length +
+      1;
+    const candidate = `${trailQuoteMatch[1]}${trailQuoteMatch[2]}${trailQuoteMatch[3]}"${trailQuoteMatch[4]}"${trailQuoteMatch[6]}${trailQuoteMatch[7]}`;
+    return {
+      code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+      line: lineNumber,
+      column: closeQuotePos + 1,
+      hint: `Remove extra spaces between the closing '"' and '${trailQuoteMatch[6]}'.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // 2. Markdown string `` "`...`" `` with lone backtick or double quote
+  const mdIdx = rawLine.indexOf('"`');
+  if (mdIdx !== -1) {
+    const closeMdIdx = rawLine.lastIndexOf('`"');
+    const searchEnd = closeMdIdx > mdIdx + 1 ? closeMdIdx : rawLine.length;
+    for (let i = mdIdx + 2; i < searchEnd; i++) {
+      const ch = rawLine.charAt(i);
+      if (ch === '`' || ch === '"') {
+        return {
+          code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+          line: lineNumber,
+          column: i + 1,
+          hint: `Markdown string '"\`...\`"' in mindmap cannot contain an unescaped '${ch}'. Remove or replace the inner '${ch}'.`,
+        };
+      }
+    }
+  }
+
+  // 3. Escaped `\"` inside quoted mindmap label (`a["say \"hi\""]`)
+  const quoteStart = rawLine.indexOf('"');
+  if (quoteStart > 0) {
+    const beforeQuote = rawLine.charAt(quoteStart - 1);
+    if (beforeQuote === '[' || beforeQuote === '(' || beforeQuote === '{' || beforeQuote === ')') {
+      const escIdx = rawLine.indexOf('\\"', quoteStart + 1);
+      if (escIdx !== -1) {
+        return {
+          code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+          line: lineNumber,
+          column: escIdx + 1,
+          hint: `Mindmap quoted labels do not support '\\"' escaping. Use '&quot;' or single quotes ('...') instead.`,
+        };
+      }
+    }
+  }
+
+  // 4. Flowchart arrows after a shaped node (`A[Start] --> B[End]`)
+  const arrowMatch = MINDMAP_FLOWCHART_EDGE_RE.exec(rest);
+  if (arrowMatch && arrowMatch.index > 0) {
+    const beforeArrow = rest.slice(0, arrowMatch.index).trimEnd();
+    if (
+      (beforeArrow.includes('[') && beforeArrow.endsWith(']')) ||
+      (beforeArrow.includes('(') && beforeArrow.endsWith(')')) ||
+      (beforeArrow.includes('{{') && beforeArrow.endsWith('}}'))
+    ) {
+      return {
+        code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+        line: lineNumber,
+        column: indent.length + arrowMatch.index + 1,
+        hint: `Mindmap defines hierarchy with indentation, not flowchart arrows ('${arrowMatch[0]}'). Place child nodes indented on subsequent lines.`,
+      };
+    }
+  }
+
+  // 5. Shaped node containing unquoted inner delimiters (`id(Outer (Inner))`, `id[Outer [Inner]]`, `id[A -) B]`, `id[Config {prod}]`, `id[foo}}bar]`)
+  const { code: body, comment } = splitMindmapTrailingCommentAfter(rest, 0);
+  const trimmed = body.trimEnd();
+  const outerPairs: readonly [string, string][] = [
+    ['((', '))'],
+    ['{{', '}}'],
+    ['[', ']'],
+    ['(', ')'],
+  ];
+  for (const [openDelim, closeDelim] of outerPairs) {
+    if (!trimmed.endsWith(closeDelim)) {
+      continue;
+    }
+    const openIdx = trimmed.indexOf(openDelim);
+    if (openIdx === -1 || openIdx + openDelim.length >= trimmed.length - closeDelim.length) {
+      continue;
+    }
+    const idPrefix = trimmed.slice(0, openIdx);
+    // Only treat as a single shaped node when `idPrefix` has no unquoted shape openers or spaces
+    if (/[\s()[\]{}]/.test(idPrefix)) {
+      continue;
+    }
+    const inner = trimmed.slice(openIdx + openDelim.length, trimmed.length - closeDelim.length);
+    if (inner.startsWith('"')) {
+      continue;
+    }
+    let badInnerIdx = -1;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner.charAt(i);
+      if (ch === ')' || ch === ']' || ch === '(' || ch === '}') {
+        badInnerIdx = i;
+        break;
+      }
+    }
+    if (badInnerIdx !== -1) {
+      const badChar = inner.charAt(badInnerIdx);
+      const col = indent.length + openIdx + openDelim.length + badInnerIdx + 1;
+      const candidate = !inner.includes('"')
+        ? `${indent}${idPrefix}${openDelim}"${inner}"${closeDelim}${comment}`
+        : undefined;
+      return {
+        code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+        line: lineNumber,
+        column: col,
+        hint: inner.includes('"')
+          ? `Unquoted '${badChar}' inside a mindmap shape breaks the parser. Wrap the label in double quotes and replace inner '"' with '&quot;' or single quotes.`
+          : `Unquoted '${badChar}' inside a mindmap shape breaks the parser. Wrap the label in double quotes (e.g. '${idPrefix}${openDelim}"${inner}"${closeDelim}').`,
+        suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+  }
+
+  // 6. Plain text node with unquoted inline `()`/`[]` (e.g. `API (REST) Gateway`)
+  if (
+    structure.validStatementLines.has(lineNumber) ||
+    MINDMAP_EMPTY_SHAPE_RE.test(rawLine) ||
+    rest.startsWith(':::') ||
+    /^::icon\(/i.test(rest)
+  ) {
+    return undefined;
+  }
+  let firstDelimIdx = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (ch === '(' || ch === ')' || ch === '[') {
+      firstDelimIdx = i;
+      break;
+    }
+  }
+  if (firstDelimIdx !== -1) {
+    const fullTrimmed = rest.trim();
+    const badChar = trimmed.charAt(firstDelimIdx);
+    const candidate = !fullTrimmed.includes('"') ? `${indent}["${fullTrimmed}"]` : undefined;
+    return {
+      code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+      line: lineNumber,
+      column: indent.length + firstDelimIdx + 1,
+      hint:
+        badChar === '(' || badChar === ')'
+          ? `Unquoted parentheses in '${fullTrimmed.slice(0, 48)}' are parsed as mindmap shape delimiters. Wrap the label in double quotes inside a shape (e.g. '["${fullTrimmed.slice(0, 40)}"]').`
+          : `Unquoted '${badChar}' in a mindmap node is parsed as a shape delimiter. Wrap the label in double quotes inside a shape.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  return undefined;
+};
+
+const detectMindmapSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  jisonHash: JisonHashLike | undefined,
+  structure: MindmapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const primaryLine = Math.max(headerLine, Math.min(mappedLine, rawLines.length));
+
+  // P0: `MINDMAP_HEADER_SYNTAX`
+  if (structure.headerBadKeyword !== undefined) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const leadIndent = /^([\t ]*)/.exec(headerRaw)?.[1] ?? '';
+    const kwCol = headerRaw.indexOf(structure.headerBadKeyword) + 1;
+    const candidate = `${leadIndent}mindmap`;
+    return {
+      code: 'MINDMAP_HEADER_SYNTAX',
+      line: headerLine,
+      column: Math.max(1, kwCol),
+      hint: `Invalid mindmap header '${structure.headerBadKeyword}'. Use 'mindmap' alone on the header line.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, headerLine, candidate),
+    };
+  }
+  if (structure.headerTrailingWhitespaceCol !== undefined) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const leadIndent = /^([\t ]*)/.exec(headerRaw)?.[1] ?? '';
+    const candidate = `${leadIndent}mindmap`;
+    return {
+      code: 'MINDMAP_HEADER_SYNTAX',
+      line: headerLine,
+      column: structure.headerTrailingWhitespaceCol,
+      hint: `Trailing whitespace after 'mindmap' breaks the mindmap parser. Remove extra spaces at the end of line ${headerLine}.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, headerLine, candidate),
+    };
+  }
+  if (structure.headerBlankLineAfter !== undefined) {
+    return {
+      code: 'MINDMAP_HEADER_SYNTAX',
+      line: structure.headerBlankLineAfter,
+      column: 1,
+      hint: "Do not leave a blank line immediately after 'mindmap'. Start the root node on the very next line.",
+    };
+  }
+  if (structure.isEmptyMindmap) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    return {
+      code: 'MINDMAP_HEADER_SYNTAX',
+      line: headerLine,
+      column: headerRaw.length + 1,
+      hint: "Empty 'mindmap' diagram. Add a root node on the next line (for example, '  root((My Topic))').",
+    };
+  }
+
+  // P1: `MINDMAP_UNCLOSED_SHAPE` (plus distant CJK check & numbered-list handoff to P3)
+  const firstOpen = structure.openConstructs[0];
+  if (firstOpen) {
+    const openRaw = rawLines[firstOpen.openLine - 1] ?? '';
+    // Distant full-width closer (>1 line away from `mappedLine`, missed by Step 6 neighborhood)
+    const distantFullwidth = scanMindmapLineForFullwidth(
+      rawLines,
+      openRaw,
+      firstOpen.openLine,
+      headerIdx,
+      structure
+    );
+    if (distantFullwidth) {
+      return distantFullwidth;
+    }
+
+    // Yield numbered/lettered list (`1) First`, `a) Option`, `-) Bullet`) directly to P3
+    if (
+      firstOpen.kind === 'node' &&
+      (firstOpen.openDelim === ')' || firstOpen.openDelim === '-)') &&
+      MINDMAP_NUMBERED_LIST_RE.test(openRaw)
+    ) {
+      const { ws: indent, rest: trimmed } = extractLeadingWhitespace(openRaw);
+      const cleanTrimmed = trimmed.trimEnd();
+      const candidate = !cleanTrimmed.includes('"') ? `${indent}["${cleanTrimmed}"]` : undefined;
+      return {
+        code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unquoted '${firstOpen.openDelim}' in '${cleanTrimmed.slice(0, 48)}' is parsed as a mindmap shape delimiter. Wrap the label in double quotes inside a shape (e.g. '["${cleanTrimmed.slice(0, 32)}"]').`,
+        suggestion: formatMindmapSuggestion(rawLines, headerIdx, firstOpen.openLine, candidate),
+      };
+    }
+
+    // Build exact `MINDMAP_UNCLOSED_SHAPE` suggestion
+    if (firstOpen.kind === 'quote' || firstOpen.kind === 'markdown_quote') {
+      const quoteClose = firstOpen.kind === 'markdown_quote' ? '`"' : '"';
+      const shapeClose = firstOpen.shapeDelim
+        ? (MINDMAP_CLOSER_BY_OPENER.get(firstOpen.shapeDelim) ?? '')
+        : '';
+      const { code, comment } = splitMindmapTrailingCommentAfter(openRaw, firstOpen.openCol);
+      const trimmedEnd = code.trimEnd();
+      const candidate =
+        shapeClose.length > 0 && trimmedEnd.endsWith(shapeClose)
+          ? trimmedEnd.slice(0, trimmedEnd.length - shapeClose.length) +
+            quoteClose +
+            shapeClose +
+            comment
+          : trimmedEnd + quoteClose + shapeClose + comment;
+      return {
+        code: 'MINDMAP_UNCLOSED_SHAPE',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unclosed ${firstOpen.kind === 'markdown_quote' ? 'markdown string' : 'quoted label'} opened on line ${firstOpen.openLine}. Close it with '${quoteClose}${shapeClose}'.`,
+        suggestion: formatMindmapSuggestion(rawLines, headerIdx, firstOpen.openLine, candidate),
+      };
+    }
+
+    if (firstOpen.kind === 'icon') {
+      const candidate = `${openRaw.trimEnd()})`;
+      return {
+        code: 'MINDMAP_UNCLOSED_SHAPE',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unclosed '::icon(...)' opened on line ${firstOpen.openLine}. Add a closing ')'.`,
+        suggestion: formatMindmapSuggestion(rawLines, headerIdx, firstOpen.openLine, candidate),
+      };
+    }
+
+    const closer = MINDMAP_CLOSER_BY_OPENER.get(firstOpen.openDelim) ?? ']';
+    const { code, comment } = splitMindmapTrailingCommentAfter(openRaw, firstOpen.openCol);
+    const candidate = `${code.trimEnd()}${closer}${comment}`;
+    return {
+      code: 'MINDMAP_UNCLOSED_SHAPE',
+      line: firstOpen.openLine,
+      column: firstOpen.openCol,
+      hint: `Unclosed mindmap shape '${firstOpen.openDelim}...${closer}' opened on line ${firstOpen.openLine}. Add a closing '${closer}'.`,
+      suggestion: formatMindmapSuggestion(rawLines, headerIdx, firstOpen.openLine, candidate),
+    };
+  }
+
+  const candidateLines = [primaryLine];
+  if (primaryLine - 1 > headerLine) {
+    candidateLines.push(primaryLine - 1);
+  }
+
+  const expected = Array.isArray(jisonHash?.expected) ? jisonHash.expected : [];
+  const isEmptyShapeParserHint =
+    jisonHash?.token === 'NODE_DEND' && expected.includes("'NODE_DESCR'");
+
+  // Evaluate P1b -> P2 -> P3 -> P4 -> P5 per candidate line so `primaryLine` always takes
+  // precedence over `primaryLine - 1`, and never hijack valid preceding statements.
+  for (const lineNum of candidateLines) {
+    if (lineNum !== primaryLine && structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const ctx = structure.lineContexts[lineNum - 1];
+
+    // P1 sub-case: single `}` closing `{{` hexagon (`a{{label}` with no inner `{`)
+    const braceInfo = structure.bareBraceLines.get(lineNum);
+    if (braceInfo?.inNode) {
+      const { code, comment } = splitMindmapTrailingCommentAfter(rawLine, 0);
+      const trimmedEnd = code.trimEnd();
+      const hexOpen = trimmedEnd.indexOf('{{');
+      if (
+        hexOpen !== -1 &&
+        trimmedEnd.endsWith('}') &&
+        !trimmedEnd.endsWith('}}') &&
+        !trimmedEnd.slice(hexOpen + 2, -1).includes('{')
+      ) {
+        const candidate = `${trimmedEnd}}${comment}`;
+        return {
+          code: 'MINDMAP_UNCLOSED_SHAPE',
+          line: lineNum,
+          column: braceInfo.col,
+          hint: "Hexagon shape '{{...}}' requires two closing braces '}}', found only a single '}'.",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P2: `MINDMAP_INLINE_DECORATION` (inline `:::`/`::icon(`, empty `:::`, trailing after `::icon(...)`)
+    const inlineDec = structure.inlineDecorationLines.get(lineNum);
+    if (inlineDec) {
+      const syntax = inlineDec.kind === 'icon' ? '::icon(...)' : ':::className';
+      return {
+        code: 'MINDMAP_INLINE_DECORATION',
+        line: lineNum,
+        column: inlineDec.col,
+        hint: `In mindmap diagrams, '${syntax}' must be on its own line directly below the node rather than inline after the shape.`,
+      };
+    }
+    if (structure.emptyClassLines.includes(lineNum)) {
+      const col = rawLine.indexOf(':::') + 1;
+      return {
+        code: 'MINDMAP_INLINE_DECORATION',
+        line: lineNum,
+        column: Math.max(1, col),
+        hint: "Empty ':::' class decorator. Add CSS class names after ':::' (e.g. ':::highlight') or remove this line.",
+      };
+    }
+    const iconTrailing = MINDMAP_INLINE_ICON_TRAILING_RE.exec(rawLine);
+    if (iconTrailing && !iconTrailing[3].startsWith('%%')) {
+      return {
+        code: 'MINDMAP_INLINE_DECORATION',
+        line: lineNum,
+        column: iconTrailing[1].length + iconTrailing[2].length + 1,
+        hint: "Unexpected text after '::icon(...)'. Place '::icon(...)' on its own line with no trailing text.",
+      };
+    }
+
+    // P3: `MINDMAP_UNQUOTED_SPECIAL_CHARS`
+    if (
+      !ctx?.inDirective &&
+      !ctx?.isComment &&
+      !ctx?.startedInsideOpenConstruct &&
+      !structure.keywordAsNodeLines.has(lineNum)
+    ) {
+      // P3a: bare `{`/`}` outside shapes (`d{Decision}`, `a{{Config {prod}}}`, `Config {prod}`)
+      if (braceInfo && !braceInfo.inNode) {
+        const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+        const { code: body, comment } = splitMindmapTrailingCommentAfter(rest, 0);
+        const trimmed = body.trimEnd();
+
+        // `a{{Config {prod}}}` (ends with `}}}` after `{{`)
+        const hexOpenIdx = trimmed.indexOf('{{');
+        if (hexOpenIdx !== -1 && trimmed.endsWith('}}}')) {
+          const prefix = trimmed.slice(0, hexOpenIdx);
+          const inner = trimmed.slice(hexOpenIdx + 2, -2);
+          const candidate = !inner.includes('"')
+            ? `${indent}${prefix}{{"${inner}"}}${comment}`
+            : undefined;
+          return {
+            code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+            line: lineNum,
+            column: braceInfo.col,
+            hint: `Unquoted braces inside a hexagon shape break the parser. Wrap the label in double quotes (e.g. '${prefix}{{"${inner}"}}').`,
+            suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // Flowchart diamond `d{Decision}`
+        const diamondMatch = MINDMAP_DIAMOND_NODE_RE.exec(rawLine);
+        if (diamondMatch) {
+          const candidate = `${diamondMatch[1]}${diamondMatch[2]}{{${diamondMatch[3]}}}${diamondMatch[4]}`;
+          return {
+            code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+            line: lineNum,
+            column: diamondMatch[1].length + diamondMatch[2].length + 1,
+            hint: "Mindmap does not support flowchart diamond '{...}' syntax. Use '{{...}}' for a hexagon shape or wrap literal braces in quotes inside a shape.",
+            suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // Plain text with bare `{` / `}` (e.g. `Config {prod}`)
+        const plainTrim = rest.trim();
+        const candidate = !plainTrim.includes('"') ? `${indent}["${plainTrim}"]` : undefined;
+        return {
+          code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
+          line: lineNum,
+          column: braceInfo.col,
+          hint: `Unquoted '${rawLine.charAt(braceInfo.col - 1) || '{'}' is not allowed in plain mindmap nodes. Wrap the label in double quotes inside a shape (e.g. '["${plainTrim.slice(0, 40)}"]').`,
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // P3b: flowchart compound shapes (`step([Start])`, `step[[Sub]]`, `step[(DB)]`, `step(((Double)))`)
+      const compoundHit = findMindmapCompoundShapeMistake(rawLines, rawLine, lineNum, headerIdx);
+      if (compoundHit) {
+        return compoundHit;
+      }
+
+      // P3c: unquoted special chars / `}` in shape / arrows / markdown quote / inline parens
+      const labelHit = findMindmapUnquotedLabelMistake(
+        rawLines,
+        rawLine,
+        lineNum,
+        headerIdx,
+        structure
+      );
+      if (labelHit) {
+        return labelHit;
+      }
+    }
+
+    // P4: `MINDMAP_EMPTY_SHAPE` (runs after P3 compound shapes!)
+    const emptyMatch = MINDMAP_EMPTY_SHAPE_RE.exec(rawLine);
+    if (emptyMatch && MINDMAP_CLOSER_BY_OPENER.get(emptyMatch[3]) === emptyMatch[4]) {
+      const indent = emptyMatch[1];
+      const id = emptyMatch[2];
+      const openDelim = emptyMatch[3];
+      const closeDelim = emptyMatch[4];
+      const comment = emptyMatch[5];
+      const candidate = id.length > 0 ? `${indent}${id}${comment}` : undefined;
+      return {
+        code: 'MINDMAP_EMPTY_SHAPE',
+        line: lineNum,
+        column: indent.length + id.length + 1,
+        hint: id
+          ? `Mindmap shape '${openDelim}${closeDelim}' cannot be empty. Add text inside the shape or remove the empty brackets to use '${id}' as a plain node.`
+          : `Mindmap shape '${openDelim}${closeDelim}' cannot be empty. Add label text inside the shape.`,
+        suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+    if (isEmptyShapeParserHint && lineNum === primaryLine) {
+      const openIdx = rawLine.search(/\(\(|{{|\(|\[/);
+      if (openIdx !== -1) {
+        return {
+          code: 'MINDMAP_EMPTY_SHAPE',
+          line: lineNum,
+          column: openIdx + 1,
+          hint: 'Mindmap node shapes cannot be empty. Add label text inside the shape delimiters.',
+        };
+      }
+    }
+
+    // P5: `MINDMAP_RESERVED_KEYWORD` (`Mindmap Tools`, `mindmap((Core))`, `mindmap (Core)`)
+    if (lineNum > headerLine) {
+      const kwCol = structure.keywordAsNodeLines.get(lineNum);
+      const kwMatch = /^([\t ]*)(mindmap)(.*)$/i.exec(rawLine);
+      if (kwCol !== undefined || (jisonHash?.token === 'MINDMAP' && kwMatch)) {
+        const indent = kwMatch?.[1] ?? extractLeadingWhitespace(rawLine).ws;
+        const col = kwCol ?? indent.length + 1;
+        const afterKw = rawLine.slice(col - 1 + 7);
+        const afterTrimStart = afterKw.trimStart();
+        let startsWithShape = false;
+        for (const delim of MINDMAP_OPEN_DELIMS) {
+          if (afterTrimStart.startsWith(delim)) {
+            startsWithShape = true;
+            break;
+          }
+        }
+        const trimmedLine = rawLine.trim();
+        let candidate: string | undefined;
+        if (startsWithShape) {
+          candidate = `${indent}${afterTrimStart}`;
+        } else if (!trimmedLine.includes('"')) {
+          candidate = `${indent}["${trimmedLine}"]`;
+        }
+        return {
+          code: 'MINDMAP_RESERVED_KEYWORD',
+          line: lineNum,
+          column: col,
+          hint: startsWithShape
+            ? "'mindmap' is a reserved keyword and cannot be used as a node ID (case-insensitive). Omit the 'mindmap' ID or rename it."
+            : "'mindmap' is a reserved diagram keyword and cannot start an unquoted node (case-insensitive). Wrap the label in double quotes inside a shape (e.g. '[\"Mindmap Tools\"]').",
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
 
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
@@ -16457,6 +17718,7 @@ export function buildErrorDiagnostic(
   const stateStructure = isState ? scanStateDiagramStructure(rawLines, headerIdx) : undefined;
   const ganttStructure = isGantt ? scanGanttDiagramStructure(rawLines, headerIdx) : undefined;
   const gitGraphStructure = isGitGraph ? scanGitGraphStructure(rawLines, headerIdx) : undefined;
+  const mindmapStructure = isMindmap ? scanMindmapStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -16474,6 +17736,7 @@ export function buildErrorDiagnostic(
     isState,
     isGantt,
     isGitGraph,
+    isMindmap,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -16482,9 +17745,11 @@ export function buildErrorDiagnostic(
     ganttStructure,
     gitGraphStructure,
     gitGraphHeaderLine: headerIdx + 1,
+    mindmapStructure,
+    mindmapRawLines: rawLines,
   };
 
-  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph)
+  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
@@ -16510,6 +17775,16 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isGitGraph && gitGraphStructure
       ? detectGitGraphDomainErrors(message, rawLines, baseLine, headerIdx, gitGraphStructure)
+      : undefined) ??
+    (isMindmap && mindmapStructure
+      ? detectMindmapDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          mindmapStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -16591,6 +17866,14 @@ export function buildErrorDiagnostic(
     );
   } else if (isGitGraph && gitGraphStructure) {
     syntaxMistake = detectGitGraphSyntaxMistakes(rawLines, baseLine, headerIdx, gitGraphStructure);
+  } else if (isMindmap && mindmapStructure) {
+    syntaxMistake = detectMindmapSyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      mindmapJisonHash,
+      mindmapStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

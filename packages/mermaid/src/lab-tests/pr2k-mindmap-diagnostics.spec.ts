@@ -449,3 +449,594 @@ describe('PR #2K-1: mindmap diagnostics foundation', () => {
     });
   });
 });
+
+const applyLinePatch = (code: string, line: number, replacement: string): string => {
+  const lines = code.split('\n');
+  lines[line - 1] = replacement;
+  return lines.join('\n');
+};
+
+describe('PR #2K-2: mindmap common mistakes & zero-FP CJK full-width diagnostics', () => {
+  describe('4 flagship Port 16473 comparison cases (compare-29..32) with live round-trip Try', () => {
+    it('Case 29: MINDMAP_MULTIPLE_ROOTS across frontmatter & comment preserves 4-space indent', async () => {
+      const code = [
+        '---',
+        'title: Product Roadmap',
+        'config:',
+        '  mindmap:',
+        '    colorBy: depth',
+        '---',
+        'mindmap',
+        '  root((Roadmap))',
+        '    Q1 Launch',
+        '  %% Accidental root-level branch',
+        '  Q2 Expansion',
+        '      Mobile App',
+      ].join('\n');
+
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(diagnostic.line).toBe(11);
+      expect(diagnostic.column).toBe(3);
+      expect(diagnostic.visualColumn).toBe(3);
+      expect(diagnostic.suggestion).toBe('    Q2 Expansion');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(code, diagnostic.line, diagnostic.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+
+    it('Case 30: MINDMAP_UNQUOTED_SPECIAL_CHARS for inline parentheses preserves indent', async () => {
+      const code = [
+        'mindmap',
+        '  root((Backend))',
+        '    Auth Service',
+        '    API (REST) Gateway',
+        '    Database',
+      ].join('\n');
+
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(diagnostic.line).toBe(4);
+      expect(diagnostic.column).toBe(9);
+      expect(diagnostic.visualColumn).toBe(9);
+      expect(diagnostic.suggestion).toBe('    ["API (REST) Gateway"]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(code, diagnostic.line, diagnostic.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+
+    it('Case 31: MINDMAP_UNCLOSED_SHAPE blames exact opening bracket line instead of next node', async () => {
+      const code = [
+        'mindmap',
+        '  root((System))',
+        '    Frontend[React App',
+        '    Backend(Node.js)',
+        '    Infra',
+      ].join('\n');
+
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('MINDMAP_UNCLOSED_SHAPE');
+      expect(diagnostic.line).toBe(3);
+      expect(diagnostic.column).toBe(13);
+      expect(diagnostic.visualColumn).toBe(13);
+      expect(diagnostic.suggestion).toBe('    Frontend[React App]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(code, diagnostic.line, diagnostic.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+
+    it('Case 32: FULLWIDTH_PUNCTUATION preserves valid Chinese inner parens and visual caret alignment', async () => {
+      const code = [
+        'mindmap',
+        '  root((产品规划))',
+        '    phase1[目标（第一期）】',
+        '    phase2(用户增长)',
+      ].join('\n');
+
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagnostic.line).toBe(3);
+      expect(diagnostic.column).toBe(19);
+      expect(diagnostic.visualColumn).toBe(26);
+      expect(diagnostic.suggestion).toBe('    phase1[目标（第一期）]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(code, diagnostic.line, diagnostic.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+  });
+
+  describe('Step 5 domain errors (MINDMAP_MULTIPLE_ROOTS sub-cases & MINDMAP_DECORATION_BEFORE_ROOT)', () => {
+    it('diagnoses header trailing root (`mindmap LR\\nroot`, `mindmap:\\nroot`, `mindmap-beta\\nroot`)', async () => {
+      for (const code of ['mindmap LR\nroot', 'mindmap:\nroot', 'mindmap-beta\nroot']) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+        expect(diagnostic.line).toBe(1);
+        expect(diagnostic.suggestion).toBe('mindmap');
+        await expect(
+          mermaidAPI.parse(applyLinePatch(code, diagnostic.line, diagnostic.suggestion!))
+        ).resolves.toBeTruthy();
+      }
+    });
+
+    it('diagnoses unsupported title / accTitle / style / classDef without creating bogus node suggestions', async () => {
+      const titleCode = 'mindmap\n  title My Roadmap\n  root';
+      const { diagnostic: dTitle } = await parseAndCaptureError(titleCode);
+      expect(dTitle.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(dTitle.line).toBe(2);
+      expect(dTitle.suggestion).toBeUndefined();
+      expect(dTitle.hint).toMatch(/frontmatter/i);
+
+      const accCode = 'mindmap\n  accTitle: My Title\n  root';
+      const { diagnostic: dAcc } = await parseAndCaptureError(accCode);
+      expect(dAcc.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(dAcc.line).toBe(2);
+      expect(dAcc.suggestion).toBeUndefined();
+
+      const styleCode = 'mindmap\n  root\n  style root fill:#f9f';
+      const { diagnostic: dStyle } = await parseAndCaptureError(styleCode);
+      expect(dStyle.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(dStyle.line).toBe(3);
+      expect(dStyle.suggestion).toBeUndefined();
+      expect(dStyle.hint).toMatch(/:::className/);
+
+      const classDefCode = 'mindmap\n  root\n  classDef hot fill:#f00';
+      const { diagnostic: dClassDef } = await parseAndCaptureError(classDefCode);
+      expect(dClassDef.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(dClassDef.line).toBe(3);
+      expect(dClassDef.suggestion).toBeUndefined();
+
+      // Normal capitalized English headings must NOT be mistaken for Mermaid style/class/title directives
+      for (const heading of ['Style Guide', 'Class Notes', 'Title Slide']) {
+        const proseCode = `mindmap\n  root\n  ${heading}`;
+        const { diagnostic: dProse } = await parseAndCaptureError(proseCode);
+        expect(dProse.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+        expect(dProse.line).toBe(3);
+        expect(dProse.suggestion).toBe(`    ${heading}`);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(proseCode, dProse.line, dProse.suggestion!))
+        ).resolves.toBeTruthy();
+      }
+    });
+
+    it('diagnoses U+3000 full-width space and mixed-tab indentation with round-trip Try', async () => {
+      const fwSpace = 'mindmap\n  root\n\u3000\u3000child';
+      const { diagnostic: d1 } = await parseAndCaptureError(fwSpace);
+      expect(d1.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(d1.line).toBe(3);
+      expect(d1.column).toBe(3);
+      expect(d1.suggestion).toBe('    child');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(fwSpace, d1.line, d1.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const tabIndent = 'mindmap\n  root\n\tchild';
+      const { diagnostic: d2 } = await parseAndCaptureError(tabIndent);
+      expect(d2.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(d2.line).toBe(3);
+      expect(d2.column).toBe(2);
+      expect(d2.suggestion).toBe('    child');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(tabIndent, d2.line, d2.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+
+    it('suppresses Try when a second root violation still exists later in the diagram', async () => {
+      const code = 'mindmap\n  root\n  secondRoot\n  thirdRoot';
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(diagnostic.line).toBe(3);
+      expect(diagnostic.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses MINDMAP_DECORATION_BEFORE_ROOT for ::icon(...) and :::class', async () => {
+      const { diagnostic: dIcon } = await parseAndCaptureError(
+        'mindmap\n  ::icon(fa fa-book)\n  root'
+      );
+      expect(dIcon.code).toBe('MINDMAP_DECORATION_BEFORE_ROOT');
+      expect(dIcon.line).toBe(2);
+      expect(dIcon.column).toBe(3);
+      expect(dIcon.suggestion).toBeUndefined();
+
+      const { diagnostic: dClass } = await parseAndCaptureError('mindmap\n  :::hot\n  root');
+      expect(dClass.code).toBe('MINDMAP_DECORATION_BEFORE_ROOT');
+      expect(dClass.line).toBe(2);
+      expect(dClass.column).toBe(3);
+      expect(dClass.suggestion).toBeUndefined();
+    });
+  });
+
+  describe('Step 7 syntax detectors (P0-P5)', () => {
+    it('P0: MINDMAP_HEADER_SYNTAX for invalid header keywords, trailing whitespace, blank line after header & empty mindmap', async () => {
+      for (const badHeader of [
+        'mindmaps\n  root',
+        'mindmapDiagram\n  root',
+        'mindmap_v2\n  root',
+        'mindmapLR\n  root',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(badHeader);
+        expect(diagnostic.code).toBe('MINDMAP_HEADER_SYNTAX');
+        expect(diagnostic.line).toBe(1);
+        expect(diagnostic.column).toBe(1);
+        expect(diagnostic.suggestion).toBe('mindmap');
+        await expect(
+          mermaidAPI.parse(applyLinePatch(badHeader, diagnostic.line, diagnostic.suggestion!))
+        ).resolves.toBeTruthy();
+      }
+
+      const trailSpace = 'mindmap   \n  root';
+      const { diagnostic: d1 } = await parseAndCaptureError(trailSpace);
+      expect(d1.code).toBe('MINDMAP_HEADER_SYNTAX');
+      expect(d1.line).toBe(1);
+      expect(d1.column).toBe(8);
+      expect(d1.suggestion).toBe('mindmap');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(trailSpace, d1.line, d1.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const blankAfter = 'mindmap\n\n  root';
+      const { diagnostic: d2 } = await parseAndCaptureError(blankAfter);
+      expect(d2.code).toBe('MINDMAP_HEADER_SYNTAX');
+      expect(d2.line).toBe(2);
+      expect(d2.suggestion).toBeUndefined();
+
+      const commentBlank = 'mindmap\n  %% intro\n\n  root';
+      const { diagnostic: d3 } = await parseAndCaptureError(commentBlank);
+      expect(d3.code).toBe('MINDMAP_HEADER_SYNTAX');
+      expect(d3.line).toBe(3);
+      expect(d3.suggestion).toBeUndefined();
+
+      const empty = 'mindmap';
+      const { diagnostic: d4 } = await parseAndCaptureError(empty);
+      expect(d4.code).toBe('MINDMAP_HEADER_SYNTAX');
+      expect(d4.line).toBe(1);
+      expect(d4.suggestion).toBeUndefined();
+    });
+
+    it('P1: MINDMAP_UNCLOSED_SHAPE for quotes before closer, single } on hexagon, EOF & balanced CJK', async () => {
+      const unclosedQuote = 'mindmap\n  root\n    a["unclosed]';
+      const { diagnostic: d1 } = await parseAndCaptureError(unclosedQuote);
+      expect(d1.code).toBe('MINDMAP_UNCLOSED_SHAPE');
+      expect(d1.line).toBe(3);
+      expect(d1.suggestion).toBe('    a["unclosed"]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(unclosedQuote, d1.line, d1.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const unclosedQuoteComment = 'mindmap\n  root\n    a["unclosed] %% note';
+      const { diagnostic: d1c } = await parseAndCaptureError(unclosedQuoteComment);
+      expect(d1c.code).toBe('MINDMAP_UNCLOSED_SHAPE');
+      expect(d1c.line).toBe(3);
+      expect(d1c.suggestion).toBe('    a["unclosed"] %% note');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(unclosedQuoteComment, d1c.line, d1c.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const singleHex = 'mindmap\n  root\n    a{{HexLabel}';
+      const { diagnostic: d2 } = await parseAndCaptureError(singleHex);
+      expect(d2.code).toBe('MINDMAP_UNCLOSED_SHAPE');
+      expect(d2.line).toBe(3);
+      expect(d2.suggestion).toBe('    a{{HexLabel}}');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(singleHex, d2.line, d2.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const unclosedIcon = 'mindmap\n  root\n  ::icon(fa fa-book';
+      const { diagnostic: d3 } = await parseAndCaptureError(unclosedIcon);
+      expect(d3.code).toBe('MINDMAP_UNCLOSED_SHAPE');
+      expect(d3.line).toBe(3);
+      expect(d3.suggestion).toBe('  ::icon(fa fa-book)');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(unclosedIcon, d3.line, d3.suggestion!))
+      ).resolves.toBeTruthy();
+
+      // Balanced Chinese inner parens MUST NOT be destroyed by CJK scanner
+      const balancedCjk = 'mindmap\n  root\n    phase1(目标（第一期）\n    phase2(OK)';
+      const { diagnostic: d4 } = await parseAndCaptureError(balancedCjk);
+      expect(d4.code).toBe('MINDMAP_UNCLOSED_SHAPE');
+      expect(d4.line).toBe(3);
+      expect(d4.suggestion).toBe('    phase1(目标（第一期）)');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(balancedCjk, d4.line, d4.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+
+    it('P2: MINDMAP_INLINE_DECORATION for inline :::/::icon, empty ::: & trailing text after ::icon', async () => {
+      const inlineClass = 'mindmap\n  root\n    a[Label]:::hot';
+      const { diagnostic: d1 } = await parseAndCaptureError(inlineClass);
+      expect(d1.code).toBe('MINDMAP_INLINE_DECORATION');
+      expect(d1.line).toBe(3);
+      expect(d1.column).toBe(13);
+      expect(d1.suggestion).toBeUndefined();
+
+      const inlineIcon = 'mindmap\n  root\n    a[Label] ::icon(fa fa-star)';
+      const { diagnostic: d2 } = await parseAndCaptureError(inlineIcon);
+      expect(d2.code).toBe('MINDMAP_INLINE_DECORATION');
+      expect(d2.line).toBe(3);
+      expect(d2.column).toBe(14);
+      expect(d2.suggestion).toBeUndefined();
+
+      const emptyClass = 'mindmap\n  root\n  :::\n  child';
+      const { diagnostic: d3 } = await parseAndCaptureError(emptyClass);
+      expect(d3.code).toBe('MINDMAP_INLINE_DECORATION');
+      expect(d3.line).toBe(3);
+      expect(d3.column).toBe(3);
+
+      const trailingIcon = 'mindmap\n  root\n  ::icon(fa fa-book) extra';
+      const { diagnostic: d4 } = await parseAndCaptureError(trailingIcon);
+      expect(d4.code).toBe('MINDMAP_INLINE_DECORATION');
+      expect(d4.line).toBe(3);
+      expect(d4.column).toBe(22);
+    });
+
+    it('P3: MINDMAP_UNQUOTED_SPECIAL_CHARS across braces, compound shapes, edges, lists & nested parens', async () => {
+      const roundTripCases: { code: string; line: number; expectedTry: string }[] = [
+        { code: 'mindmap\n  root\n    d{Decision}', line: 3, expectedTry: '    d{{Decision}}' },
+        {
+          code: 'mindmap\n  root\n    Config {prod}',
+          line: 3,
+          expectedTry: '    ["Config {prod}"]',
+        },
+        {
+          code: 'mindmap\n  root\n    a[Config {prod}]',
+          line: 3,
+          expectedTry: '    a["Config {prod}"]',
+        },
+        {
+          code: 'mindmap\n  root\n    a(Config {prod})',
+          line: 3,
+          expectedTry: '    a("Config {prod}")',
+        },
+        {
+          code: 'mindmap\n  root\n    a{{Config {prod}}}',
+          line: 3,
+          expectedTry: '    a{{"Config {prod}"}}',
+        },
+        { code: 'mindmap\n  root\n    a[foo}}bar]', line: 3, expectedTry: '    a["foo}}bar"]' },
+        { code: 'mindmap\n  root\n    step([Start])', line: 3, expectedTry: '    step(Start)' },
+        { code: 'mindmap\n  root\n    step[[Sub]]', line: 3, expectedTry: '    step[Sub]' },
+        { code: 'mindmap\n  root\n    step[(DB)]', line: 3, expectedTry: '    step[DB]' },
+        {
+          code: 'mindmap\n  root\n    step(((Double)))',
+          line: 3,
+          expectedTry: '    step((Double))',
+        },
+        {
+          code: 'mindmap\n  root\n    1) First item',
+          line: 3,
+          expectedTry: '    ["1) First item"]',
+        },
+        {
+          code: 'mindmap\n  root\n    id(Outer (Inner))',
+          line: 3,
+          expectedTry: '    id("Outer (Inner)")',
+        },
+        {
+          code: 'mindmap\n  root\n    id[A -) B]',
+          line: 3,
+          expectedTry: '    id["A -) B"]',
+        },
+        { code: 'mindmap\n  root\n    a["hi" ]', line: 3, expectedTry: '    a["hi"]' },
+      ];
+
+      for (const tc of roundTripCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `code mismatch for ${tc.code}`).toBe(
+          'MINDMAP_UNQUOTED_SPECIAL_CHARS'
+        );
+        expect(diagnostic.line, `line mismatch for ${tc.code}`).toBe(tc.line);
+        expect(diagnostic.suggestion, `suggestion mismatch for ${tc.code}`).toBe(tc.expectedTry);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, diagnostic.suggestion!)),
+          `round-trip failed for ${tc.code} -> ${diagnostic.suggestion}`
+        ).resolves.toBeTruthy();
+      }
+
+      // Multi-item numbered list blames line 3 (`1)`), suppresses broken Try
+      const multiList = 'mindmap\n  root\n    1) First\n    2) Second';
+      const { diagnostic: dMulti } = await parseAndCaptureError(multiList);
+      expect(dMulti.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(dMulti.line).toBe(3);
+      expect(dMulti.column).toBe(6);
+      expect(dMulti.suggestion).toBeUndefined();
+
+      // Flowchart arrow after shaped node
+      const arrowCode = 'mindmap\n  root\n    A[Start] --> B[End]';
+      const { diagnostic: dArrow } = await parseAndCaptureError(arrowCode);
+      expect(dArrow.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(dArrow.line).toBe(3);
+      expect(dArrow.column).toBe(14);
+      expect(dArrow.suggestion).toBeUndefined();
+
+      // Lone backtick in markdown quote
+      const badMd = 'mindmap\n  root\n    a["`bad `tick`"]';
+      const { diagnostic: dMd } = await parseAndCaptureError(badMd);
+      expect(dMd.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(dMd.line).toBe(3);
+      expect(dMd.suggestion).toBeUndefined();
+    });
+
+    it('P4: MINDMAP_EMPTY_SHAPE for named & bare empty shapes', async () => {
+      const namedEmpty = 'mindmap\n  root\n    child[]';
+      const { diagnostic: d1 } = await parseAndCaptureError(namedEmpty);
+      expect(d1.code).toBe('MINDMAP_EMPTY_SHAPE');
+      expect(d1.line).toBe(3);
+      expect(d1.column).toBe(10);
+      expect(d1.suggestion).toBe('    child');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(namedEmpty, d1.line, d1.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const emptyQuote = 'mindmap\n  root\n    child[""]';
+      const { diagnostic: d2 } = await parseAndCaptureError(emptyQuote);
+      expect(d2.code).toBe('MINDMAP_EMPTY_SHAPE');
+      expect(d2.suggestion).toBe('    child');
+
+      const bareEmpty = 'mindmap\n  root\n    []';
+      const { diagnostic: d3 } = await parseAndCaptureError(bareEmpty);
+      expect(d3.code).toBe('MINDMAP_EMPTY_SHAPE');
+      expect(d3.suggestion).toBeUndefined();
+
+      // Preceding valid shaped node must NOT be hijacked by P3 before P4/P5
+      const afterShapedRoot = 'mindmap\n  root((Core))\n    child[]';
+      const { diagnostic: d4 } = await parseAndCaptureError(afterShapedRoot);
+      expect(d4.code).toBe('MINDMAP_EMPTY_SHAPE');
+      expect(d4.line).toBe(3);
+      expect(d4.suggestion).toBe('    child');
+
+      const afterValidSibling = 'mindmap\n  root((Core))\n    child1[Valid]\n    child2[]';
+      const { diagnostic: d5 } = await parseAndCaptureError(afterValidSibling);
+      expect(d5.code).toBe('MINDMAP_EMPTY_SHAPE');
+      expect(d5.line).toBe(4);
+      expect(d5.suggestion).toBe('    child2');
+
+      // Valid line containing `` "`test`” `` inside unquoted shape must NOT trigger CJK Rule 8 FP
+      const validMdInsideShape = 'mindmap\n  root\n    a[code "`test`”]\n    child[]';
+      const { diagnostic: d6 } = await parseAndCaptureError(validMdInsideShape);
+      expect(d6.code).toBe('MINDMAP_EMPTY_SHAPE');
+      expect(d6.line).toBe(4);
+      expect(d6.suggestion).toBe('    child');
+    });
+
+    it('P5: MINDMAP_RESERVED_KEYWORD for body lines starting with case-insensitive mindmap', async () => {
+      const plainKwAfterShapedRoot = 'mindmap\n  root((Core))\n    Mindmap Tools';
+      const { diagnostic: d0 } = await parseAndCaptureError(plainKwAfterShapedRoot);
+      expect(d0.code).toBe('MINDMAP_RESERVED_KEYWORD');
+      expect(d0.line).toBe(3);
+      expect(d0.column).toBe(5);
+      expect(d0.suggestion).toBe('    ["Mindmap Tools"]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(plainKwAfterShapedRoot, d0.line, d0.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const plainKw = 'mindmap\n  root\n    Mindmap Tools';
+      const { diagnostic: d1 } = await parseAndCaptureError(plainKw);
+      expect(d1.code).toBe('MINDMAP_RESERVED_KEYWORD');
+      expect(d1.line).toBe(3);
+      expect(d1.column).toBe(5);
+      expect(d1.suggestion).toBe('    ["Mindmap Tools"]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(plainKw, d1.line, d1.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const shapedKw = 'mindmap\n  root\n    mindmap((Core))';
+      const { diagnostic: d2 } = await parseAndCaptureError(shapedKw);
+      expect(d2.code).toBe('MINDMAP_RESERVED_KEYWORD');
+      expect(d2.line).toBe(3);
+      expect(d2.column).toBe(5);
+      expect(d2.suggestion).toBe('    ((Core))');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(shapedKw, d2.line, d2.suggestion!))
+      ).resolves.toBeTruthy();
+
+      const spacedKw = 'mindmap\n  root\n    mindmap (Core)';
+      const { diagnostic: d3 } = await parseAndCaptureError(spacedKw);
+      expect(d3.code).toBe('MINDMAP_RESERVED_KEYWORD');
+      expect(d3.suggestion).toBe('    (Core)');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(spacedKw, d3.line, d3.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+  });
+
+  describe('Zero-FP CJK full-width rules (all 13 error patterns + zero-FP guards)', () => {
+    it('fixes all half-width-opener + full-width-closer and full-width-opener + half-width-closer rules with round-trip Try', async () => {
+      const cjkCases: { code: string; line: number; expectedTry: string }[] = [
+        // Rules 1-9 (half-width opener + full-width closer)
+        { code: 'mindmap\n  root\n    p1(目标）', line: 3, expectedTry: '    p1(目标)' },
+        {
+          code: 'mindmap\n  root\n    p1(目标（第一期））',
+          line: 3,
+          expectedTry: '    p1(目标（第一期）)',
+        },
+        { code: 'mindmap\n  root\n    p1((目标））', line: 3, expectedTry: '    p1((目标))' },
+        { code: 'mindmap\n  root\n    p1[目标】', line: 3, expectedTry: '    p1[目标]' },
+        { code: 'mindmap\n  root\n    p1[目标］', line: 3, expectedTry: '    p1[目标]' },
+        { code: 'mindmap\n  root\n    p1{{目标｝｝', line: 3, expectedTry: '    p1{{目标}}' },
+        { code: 'mindmap\n  root\n    p1)云朵（', line: 3, expectedTry: '    p1)云朵(' },
+        { code: 'mindmap\n  root\n    p1))爆炸（（', line: 3, expectedTry: '    p1))爆炸((' },
+        { code: 'mindmap\n  root\n    p1["目标”]', line: 3, expectedTry: '    p1["目标"]' },
+        { code: 'mindmap\n  root\n    p1["`目标`”]', line: 3, expectedTry: '    p1["`目标`"]' },
+        {
+          code: 'mindmap\n  root\n  ::icon(fa fa-book）',
+          line: 3,
+          expectedTry: '  ::icon(fa fa-book)',
+        },
+        // Rules 10-13 (full-width opener + half-width closer)
+        { code: 'mindmap\n  root\n    p1（目标)', line: 3, expectedTry: '    p1(目标)' },
+        {
+          code: 'mindmap\n  root\n  ::icon（fa fa-book)',
+          line: 3,
+          expectedTry: '  ::icon(fa fa-book)',
+        },
+        { code: 'mindmap\n  root\n    p1（（目标))', line: 3, expectedTry: '    p1((目标))' },
+        { code: 'mindmap\n  root\n    p1｛｛目标}}', line: 3, expectedTry: '    p1{{目标}}' },
+        { code: 'mindmap\n  root\n    p1｛目标}', line: 3, expectedTry: '    p1{{目标}}' },
+      ];
+
+      for (const tc of cjkCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected FULLWIDTH_PUNCTUATION for:\n${tc.code}`).toBe(
+          'FULLWIDTH_PUNCTUATION'
+        );
+        expect(diagnostic.line).toBe(tc.line);
+        expect(diagnostic.suggestion).toBe(tc.expectedTry);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, diagnostic.suggestion!)),
+          `round-trip failed for:\n${tc.code} -> ${diagnostic.suggestion}`
+        ).resolves.toBeTruthy();
+      }
+    });
+
+    it('never produces CJK false positives on valid Chinese text in multi-root or multi-line error diagrams', async () => {
+      // Previously hijacked by generic full-width scanner!
+      const cjkMultiRoot = 'mindmap\n  核心主题（2026）\n  第二个根节点';
+      const { diagnostic: d1 } = await parseAndCaptureError(cjkMultiRoot);
+      expect(d1.code).toBe('MINDMAP_MULTIPLE_ROOTS');
+      expect(d1.line).toBe(3);
+      expect(d1.suggestion).toBe('    第二个根节点');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(cjkMultiRoot, d1.line, d1.suggestion!))
+      ).resolves.toBeTruthy();
+
+      // Multi-line valid Chinese shape followed by a diamond error on line 5 must NOT blame line 3 `】`
+      const multilineValidCjk = 'mindmap\n  root\n    a[目标】\n      继续内容]\n    d{Bad}';
+      const { diagnostic: d2 } = await parseAndCaptureError(multilineValidCjk);
+      expect(d2.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(d2.line).toBe(5);
+      expect(d2.suggestion).toBe('    d{{Bad}}');
+
+      // Distant CJK full-width closer (>2 lines before the line where Jison failed)
+      const distantCjk = [
+        'mindmap',
+        '  root((核心))',
+        '    phase1[目标（第一期）】',
+        '    plain line 1',
+        '    plain line 2',
+        '    phase2(用户增长)',
+      ].join('\n');
+      const { diagnostic: d3 } = await parseAndCaptureError(distantCjk);
+      expect(d3.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d3.line).toBe(3);
+      expect(d3.suggestion).toBe('    phase1[目标（第一期）]');
+    });
+  });
+
+  describe('PR #2K-2 O(N) 50KB adversarial performance probes across all detectors', () => {
+    it('completes full buildErrorDiagnostic in under 250ms on 50KB adversarial inputs', () => {
+      const payloads = [
+        `mindmap\n  root\n    ${'（'.repeat(12_000)})`,
+        `mindmap\n  root\n    a[${'x'.repeat(25_000)}(${'y'.repeat(25_000)}]`,
+        `mindmap\n  root\n    ${'a'.repeat(50_000)}[start`,
+        `mindmap\n  root\n    ${' '.repeat(45_000)}d{Decision}`,
+      ];
+      for (const payload of payloads) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 3'), payload, {
+          diagramType: 'mindmap',
+        });
+        expect(diag.line).toBeGreaterThanOrEqual(1);
+        expect(performance.now() - t0).toBeLessThan(250);
+      }
+    });
+  });
+});
