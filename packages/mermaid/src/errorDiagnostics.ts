@@ -427,6 +427,38 @@ export interface JourneyDiagramStructure {
   valid: boolean;
 }
 
+export interface XyChartLineContext {
+  /** Line is inside or completely consumed by a `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line is inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Line starts inside an unclosed `"..."` double-quoted multi-line string */
+  inQuote: boolean;
+  /** Line is a `%%` comment */
+  isComment: boolean;
+}
+
+export interface XyChartDiagramStructure {
+  /** 0-based index of the `xychart` / `xychart-beta` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: XyChartLineContext[];
+  /** Chart orientation if explicitly declared (`vertical` or `horizontal`) */
+  orientation?: 'vertical' | 'horizontal';
+  /** Number of `bar` / `line` plots parsed cleanly */
+  plotCount: number;
+  /** 1-based raw line of an unclosed double-quoted string reaching EOF, if any */
+  unclosedQuoteLine?: number;
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** First statement-level syntax failure line/col observed by the scanner, if any */
+  firstError?: { line: number; col: number };
+  /** 1-based raw lines whose xychart statements parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Whether the full xychart diagram lexes and parses cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -549,6 +581,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'requirementDiagram',
   'sankey-beta',
   'xychart-beta',
+  'xychart',
   'block-beta',
   'packet-beta',
   'kanban',
@@ -1300,6 +1333,37 @@ const normalizeJourneyHeaderRest = (headerRest: string | undefined): string | un
   return undefined;
 };
 
+const normalizeXyChartHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  const orientMatch =
+    /^(?:[:;：；][\t ]*)?(vertical|horizontal)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    );
+  if (orientMatch) {
+    const orient = orientMatch[1].toLowerCase();
+    const comment = orientMatch[2]?.trim();
+    return comment ? ` ${orient} ${comment}` : ` ${orient}`;
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:lr|tb|bt|td|rl|chart|diagram|-?v\d+)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1367,7 +1431,9 @@ const detectUnknownDiagramHeader = (
                 ? normalizeTimelineHeaderRest(headerRest)
                 : canonical === 'journey'
                   ? normalizeJourneyHeaderRest(headerRest)
-                  : headerRest;
+                  : canonical === 'xychart' || canonical === 'xychart-beta'
+                    ? normalizeXyChartHeaderRest(headerRest)
+                    : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1403,7 +1469,9 @@ const detectUnknownDiagramHeader = (
                 ? normalizeTimelineHeaderRest(headerRest)
                 : bestKeyword === 'journey'
                   ? normalizeJourneyHeaderRest(headerRest)
-                  : headerRest;
+                  : bestKeyword === 'xychart' || bestKeyword === 'xychart-beta'
+                    ? normalizeXyChartHeaderRest(headerRest)
+                    : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1638,6 +1706,27 @@ export function isJourneyDiagram(diagramType?: string, headerLine?: string): boo
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^(?:journey(?:$|[\s#:;：；-]|(?=%%)|chart\b|diagram\b)|user[_-]?journey\b)/i.test(
+      cleaned
+    );
+  }
+  return false;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid XY Chart diagram (`xychart` or `xychart-beta`). Guards strictly against
+ * `diagramType === 'error'` and unrelated identifiers.
+ */
+export function isXyChartDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'xychart' || dt === 'xychart-beta') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^(?:xychart(?:-beta)?(?:$|[\s:;：；-]|(?=%%)|chart\b|diagram\b)|xy[_-]?chart(?:-beta)?\b)/i.test(
       cleaned
     );
   }
@@ -21797,6 +21886,846 @@ const detectJourneySyntaxMistakes = (
   return undefined;
 };
 
+const isXyAlphaChar = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+
+const isXyDigitChar = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const isXyWordChar = (code: number): boolean =>
+  isXyAlphaChar(code) || isXyDigitChar(code) || code === 0x5f;
+
+const isXyAlphaNumSymbol = (ch: string): boolean =>
+  ch === '&' ||
+  ch === '+' ||
+  ch === '=' ||
+  ch === '*' ||
+  ch === '.' ||
+  ch === '#' ||
+  ch === '-' ||
+  ch === '_';
+
+const isXyCommentAt = (slice: string, pos: number): boolean =>
+  (slice.startsWith('%%', pos) && !slice.startsWith('%%{', pos)) ||
+  (slice.charAt(pos) !== '}' && slice.startsWith('%%', pos + 1));
+
+const matchXyWordAt = (slice: string, pos: number, word: string): boolean =>
+  matchAsciiCaseInsensitiveAt(slice, pos, word) &&
+  (pos + word.length >= slice.length || !isXyWordChar(slice.charCodeAt(pos + word.length)));
+
+const matchXyNumberEnd = (slice: string, pos: number): number => {
+  let i = pos;
+  if (i < slice.length && (slice.charAt(i) === '+' || slice.charAt(i) === '-')) {
+    i++;
+  }
+  const intStart = i;
+  while (i < slice.length && isXyDigitChar(slice.charCodeAt(i))) {
+    i++;
+  }
+  if (i > intStart) {
+    if (i + 1 < slice.length && slice.charAt(i) === '.' && isXyDigitChar(slice.charCodeAt(i + 1))) {
+      i += 2;
+      while (i < slice.length && isXyDigitChar(slice.charCodeAt(i))) {
+        i++;
+      }
+    }
+    return i;
+  }
+  if (i + 1 < slice.length && slice.charAt(i) === '.' && isXyDigitChar(slice.charCodeAt(i + 1))) {
+    i += 2;
+    while (i < slice.length && isXyDigitChar(slice.charCodeAt(i))) {
+      i++;
+    }
+    return i;
+  }
+  return -1;
+};
+
+const matchXyAccAt = (
+  slice: string,
+  pos: number
+):
+  | { kind: 'accTitle' | 'accDescr'; mode: 'colon' | 'brace' | 'bare'; delimIdx: number }
+  | undefined => {
+  let kind: 'accTitle' | 'accDescr' | undefined;
+  if (matchXyWordAt(slice, pos, 'acctitle')) {
+    kind = 'accTitle';
+  } else if (matchXyWordAt(slice, pos, 'accdescr')) {
+    kind = 'accDescr';
+  } else {
+    return undefined;
+  }
+  let scan = pos + 8;
+  while (scan < slice.length && isPieHorizontalWs(slice.charAt(scan))) {
+    scan++;
+  }
+  if (scan >= slice.length) {
+    return { kind, mode: 'bare', delimIdx: scan };
+  }
+  const ch = slice.charAt(scan);
+  if (ch === ':') {
+    return { kind, mode: 'colon', delimIdx: scan };
+  }
+  if (kind === 'accDescr' && ch === '{') {
+    return { kind, mode: 'brace', delimIdx: scan };
+  }
+  return undefined;
+};
+
+const isXyReservedKwAt = (slice: string, pos: number): boolean =>
+  matchXyWordAt(slice, pos, 'xychart-beta') ||
+  matchXyWordAt(slice, pos, 'xychart') ||
+  matchXyWordAt(slice, pos, 'x-axis') ||
+  matchXyWordAt(slice, pos, 'y-axis') ||
+  // `xychart.jison:34` compiles `(?:"vertical"|"horizontal")` WITHOUT `\b`
+  matchAsciiCaseInsensitiveAt(slice, pos, 'vertical') ||
+  matchAsciiCaseInsensitiveAt(slice, pos, 'horizontal') ||
+  matchXyWordAt(slice, pos, 'title') ||
+  matchXyWordAt(slice, pos, 'line') ||
+  matchXyWordAt(slice, pos, 'bar');
+
+/**
+ * In `xychart.jison:54-56`, `""` enters and exits `<string>` without emitting a `STR` token,
+ * acting as a zero-token no-op between tokens.
+ */
+const skipXySpacesAndEmptyQuotes = (slice: string, startPos: number): number => {
+  let pos = startPos;
+  while (pos < slice.length) {
+    if (isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+      continue;
+    }
+    if (slice.charAt(pos) === '"' && slice.charAt(pos + 1) === '"') {
+      pos += 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+};
+
+const scanXyChartCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): XyChartDiagramStructure => {
+  const lineContexts: XyChartLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    inAccDescr: false,
+    inQuote: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+
+  let valid = true;
+  let seenHeader = false;
+  let seenBodyStatement = false;
+  let orientation: 'vertical' | 'horizontal' | undefined;
+  let plotCount = 0;
+  let unclosedQuoteLine: number | undefined;
+  let unclosedAccDescrLine: number | undefined;
+  let firstError: { line: number; col: number } | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let accDescrOpenLine = 0;
+  let inQuote = false;
+  let quoteOpenLine = 0;
+  const quoteState: { afterMode: 'none' | 'x-axis' | 'y-axis' | 'plot' | 'band' | 'plot-data' } = {
+    afterMode: 'none',
+  };
+  let pendingAccColon: { kind: 'accTitle' | 'accDescr'; line: number } | undefined;
+  let pendingAccValueOrigin: { line: number; colonLine?: number } | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  // Consumes `text` (`"..."` | `alphaNum`) starting at `pos` on a single line.
+  // Empty `""` emits zero tokens in compiled `xychart.jison`, and all non-empty `"` enter `<string>`.
+  const consumeXyText = (
+    slice: string,
+    startPos: number,
+    inAxisData: boolean
+  ): { nextPos: number; openedMultilineQuote: boolean } | undefined => {
+    const pos = skipXySpacesAndEmptyQuotes(slice, startPos);
+    if (pos >= slice.length || isXyCommentAt(slice, pos)) {
+      return undefined;
+    }
+
+    // Double-quoted string `"..."` (all `"` enter `<string>` in compiled `xychart.jison`, may span lines)
+    if (slice.charAt(pos) === '"') {
+      const closeIdx = slice.indexOf('"', pos + 1);
+      if (closeIdx === -1) {
+        return { nextPos: slice.length, openedMultilineQuote: true };
+      }
+      return { nextPos: closeIdx + 1, openedMultilineQuote: false };
+    }
+
+    // Unquoted `alphaNum` (`alphaNumToken+`, skipping horizontal spaces, stopping at keywords / `NUMBER_WITH_DECIMAL` in axis_data)
+    let cur = pos;
+    let consumedAny = false;
+    while (cur < slice.length) {
+      let scan = cur;
+      while (scan < slice.length && isPieHorizontalWs(slice.charAt(scan))) {
+        scan++;
+      }
+      if (scan >= slice.length || isXyCommentAt(slice, scan)) {
+        break;
+      }
+      const accHit = matchXyAccAt(slice, scan);
+      if (isXyReservedKwAt(slice, scan) || (accHit && accHit.mode !== 'bare')) {
+        break;
+      }
+      if (inAxisData && matchXyNumberEnd(slice, scan) !== -1) {
+        break;
+      }
+      const code = slice.charCodeAt(scan);
+      if (isXyAlphaChar(code)) {
+        let end = scan + 1;
+        while (end < slice.length && isXyAlphaChar(slice.charCodeAt(end))) {
+          end++;
+        }
+        cur = end;
+        consumedAny = true;
+        continue;
+      }
+      if (isXyDigitChar(code)) {
+        let end = scan + 1;
+        while (end < slice.length && isXyDigitChar(slice.charCodeAt(end))) {
+          end++;
+        }
+        cur = end;
+        consumedAny = true;
+        continue;
+      }
+      if (isXyAlphaNumSymbol(slice.charAt(scan))) {
+        cur = scan + 1;
+        consumedAny = true;
+        continue;
+      }
+      break;
+    }
+
+    if (!consumedAny) {
+      return undefined;
+    }
+    return { nextPos: cur, openedMultilineQuote: false };
+  };
+
+  const consumeXyRange = (slice: string, startPos: number): number | undefined => {
+    let pos = skipXySpacesAndEmptyQuotes(slice, startPos);
+    const n1End = matchXyNumberEnd(slice, pos);
+    if (n1End === -1) {
+      return undefined;
+    }
+    pos = skipXySpacesAndEmptyQuotes(slice, n1End);
+    if (!slice.startsWith('-->', pos)) {
+      return undefined;
+    }
+    pos = skipXySpacesAndEmptyQuotes(slice, pos + 3);
+    const n2End = matchXyNumberEnd(slice, pos);
+    if (n2End === -1) {
+      return undefined;
+    }
+    return n2End;
+  };
+
+  const consumeXyBandData = (
+    slice: string,
+    startPos: number,
+    resumeAfterItem = false
+  ): { nextPos: number; openedMultilineQuote: boolean } | undefined => {
+    let pos = skipXySpacesAndEmptyQuotes(slice, startPos);
+    let itemCount = 0;
+    if (!resumeAfterItem) {
+      if (slice.charAt(pos) !== '[') {
+        return undefined;
+      }
+      pos++;
+    } else {
+      itemCount = 1;
+      if (slice.charAt(pos) === ',') {
+        pos++;
+      } else if (slice.charAt(pos) === ']') {
+        return { nextPos: pos + 1, openedMultilineQuote: false };
+      } else {
+        return undefined;
+      }
+    }
+    while (pos < slice.length) {
+      pos = skipXySpacesAndEmptyQuotes(slice, pos);
+      const item = consumeXyText(slice, pos, false);
+      if (!item) {
+        return undefined;
+      }
+      itemCount++;
+      if (item.openedMultilineQuote) {
+        return { nextPos: slice.length, openedMultilineQuote: true };
+      }
+      pos = skipXySpacesAndEmptyQuotes(slice, item.nextPos);
+      if (slice.charAt(pos) === ',') {
+        pos++;
+        continue;
+      }
+      if (slice.charAt(pos) === ']') {
+        return itemCount > 0 ? { nextPos: pos + 1, openedMultilineQuote: false } : undefined;
+      }
+      return undefined;
+    }
+    return undefined;
+  };
+
+  const consumeXyPlotData = (
+    slice: string,
+    startPos: number,
+    resumeAfterLabel = false
+  ): { nextPos: number; openedMultilineQuote: boolean } | undefined => {
+    let pos = skipXySpacesAndEmptyQuotes(slice, startPos);
+    let itemCount = 0;
+    if (!resumeAfterLabel) {
+      if (slice.charAt(pos) !== '[') {
+        return undefined;
+      }
+      pos++;
+    } else {
+      itemCount = 1;
+      if (slice.charAt(pos) === ',') {
+        pos++;
+      } else if (slice.charAt(pos) === ']') {
+        return { nextPos: pos + 1, openedMultilineQuote: false };
+      } else {
+        return undefined;
+      }
+    }
+    while (pos < slice.length) {
+      pos = skipXySpacesAndEmptyQuotes(slice, pos);
+      const numEnd = matchXyNumberEnd(slice, pos);
+      if (numEnd === -1) {
+        return undefined;
+      }
+      itemCount++;
+      pos = skipXySpacesAndEmptyQuotes(slice, numEnd);
+      // Optional quoted label after data point (`10 "ten"` — may span lines via `<string>`)
+      if (slice.charAt(pos) === '"') {
+        const closeStr = slice.indexOf('"', pos + 1);
+        if (closeStr === -1) {
+          return { nextPos: slice.length, openedMultilineQuote: true };
+        }
+        pos = skipXySpacesAndEmptyQuotes(slice, closeStr + 1);
+      }
+      if (slice.charAt(pos) === ',') {
+        pos++;
+        continue;
+      }
+      if (slice.charAt(pos) === ']') {
+        return itemCount > 0 ? { nextPos: pos + 1, openedMultilineQuote: false } : undefined;
+      }
+      return undefined;
+    }
+    return undefined;
+  };
+
+  const parseXyChartSlice = (
+    slice: string,
+    lineNumber: number,
+    baseColOffset: number,
+    lineIndex: number
+  ): boolean => {
+    let pos = 0;
+    while (
+      pos < slice.length &&
+      (isPieHorizontalWs(slice.charAt(pos)) || slice.charAt(pos) === ';')
+    ) {
+      pos++;
+    }
+    if (pos >= slice.length) {
+      return true;
+    }
+    if (isXyCommentAt(slice, pos)) {
+      lineContexts[lineIndex].isComment = true;
+      return true;
+    }
+
+    let lineOk = true;
+    while (pos < slice.length) {
+      while (
+        pos < slice.length &&
+        (isPieHorizontalWs(slice.charAt(pos)) || slice.charAt(pos) === ';')
+      ) {
+        pos++;
+      }
+      if (pos >= slice.length || isXyCommentAt(slice, pos)) {
+        break;
+      }
+
+      // Header `xychart-beta` / `xychart` (allowed at top before any body statement)
+      const headerLen = matchXyWordAt(slice, pos, 'xychart-beta')
+        ? 12
+        : matchXyWordAt(slice, pos, 'xychart')
+          ? 7
+          : 0;
+      if (headerLen > 0) {
+        if (seenBodyStatement) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        seenHeader = true;
+        pos += headerLen;
+        pos = skipXySpacesAndEmptyQuotes(slice, pos);
+        if (matchAsciiCaseInsensitiveAt(slice, pos, 'horizontal')) {
+          orientation = 'horizontal';
+          pos += 10;
+        } else if (matchAsciiCaseInsensitiveAt(slice, pos, 'vertical')) {
+          orientation = 'vertical';
+          pos += 8;
+        }
+        continue;
+      }
+
+      if (!seenHeader) {
+        firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+
+      // `accTitle` / `accDescr` (`:`, `{`, or bare cross-line)
+      const accHit = matchXyAccAt(slice, pos);
+      if (accHit) {
+        seenBodyStatement = true;
+        if (accHit.mode === 'colon') {
+          let afterPos = accHit.delimIdx + 1;
+          while (afterPos < slice.length && isPieHorizontalWs(slice.charAt(afterPos))) {
+            afterPos++;
+          }
+          if (afterPos >= slice.length) {
+            pendingAccValueOrigin = { line: lineNumber };
+            return true;
+          }
+          break;
+        }
+        if (accHit.mode === 'brace') {
+          const closeBrace = slice.indexOf('}', accHit.delimIdx + 1);
+          if (closeBrace !== -1) {
+            pos = closeBrace + 1;
+            continue;
+          }
+          inAccDescr = true;
+          accDescrOpenLine = lineNumber;
+          return true;
+        }
+        pendingAccColon = { kind: accHit.kind, line: lineNumber };
+        return true;
+      }
+
+      // `title <text>`
+      if (matchXyWordAt(slice, pos, 'title')) {
+        seenBodyStatement = true;
+        const textRes = consumeXyText(slice, pos + 5, false);
+        if (!textRes) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        if (textRes.openedMultilineQuote) {
+          inQuote = true;
+          quoteOpenLine = lineNumber;
+          quoteState.afterMode = 'none';
+          return true;
+        }
+        pos = textRes.nextPos;
+        continue;
+      }
+
+      // `x-axis [text] ([band] | num --> num)` (at least one required)
+      if (matchXyWordAt(slice, pos, 'x-axis')) {
+        seenBodyStatement = true;
+        let cur = pos + 6;
+        let consumedAxisPart = false;
+        const textRes = consumeXyText(slice, cur, true);
+        if (textRes) {
+          if (textRes.openedMultilineQuote) {
+            inQuote = true;
+            quoteOpenLine = lineNumber;
+            quoteState.afterMode = 'x-axis';
+            return true;
+          }
+          cur = textRes.nextPos;
+          consumedAxisPart = true;
+        }
+        const bandRes = consumeXyBandData(slice, cur);
+        if (bandRes) {
+          if (bandRes.openedMultilineQuote) {
+            inQuote = true;
+            quoteOpenLine = lineNumber;
+            quoteState.afterMode = 'band';
+            return true;
+          }
+          cur = bandRes.nextPos;
+          consumedAxisPart = true;
+        } else {
+          const rangeEnd = consumeXyRange(slice, cur);
+          if (rangeEnd !== undefined) {
+            cur = rangeEnd;
+            consumedAxisPart = true;
+          }
+        }
+        if (!consumedAxisPart) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        pos = cur;
+        continue;
+      }
+
+      // `y-axis [text] [num --> num]` (at least one required; no `[band]`)
+      if (matchXyWordAt(slice, pos, 'y-axis')) {
+        seenBodyStatement = true;
+        let cur = pos + 6;
+        let consumedAxisPart = false;
+        const textRes = consumeXyText(slice, cur, true);
+        if (textRes) {
+          if (textRes.openedMultilineQuote) {
+            inQuote = true;
+            quoteOpenLine = lineNumber;
+            quoteState.afterMode = 'y-axis';
+            return true;
+          }
+          cur = textRes.nextPos;
+          consumedAxisPart = true;
+        }
+        const rangeEnd = consumeXyRange(slice, cur);
+        if (rangeEnd !== undefined) {
+          cur = rangeEnd;
+          consumedAxisPart = true;
+        }
+        if (!consumedAxisPart) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        pos = cur;
+        continue;
+      }
+
+      // `bar [text] [numbers...]` | `line [text] [numbers...]`
+      const plotKwLen = matchXyWordAt(slice, pos, 'bar')
+        ? 3
+        : matchXyWordAt(slice, pos, 'line')
+          ? 4
+          : 0;
+      if (plotKwLen > 0) {
+        seenBodyStatement = true;
+        let cur = pos + plotKwLen;
+        const textRes = consumeXyText(slice, cur, false);
+        if (textRes) {
+          if (textRes.openedMultilineQuote) {
+            inQuote = true;
+            quoteOpenLine = lineNumber;
+            quoteState.afterMode = 'plot';
+            return true;
+          }
+          cur = textRes.nextPos;
+        }
+        const plotRes = consumeXyPlotData(slice, cur);
+        if (!plotRes) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        if (plotRes.openedMultilineQuote) {
+          inQuote = true;
+          quoteOpenLine = lineNumber;
+          quoteState.afterMode = 'plot-data';
+          return true;
+        }
+        plotCount++;
+        pos = plotRes.nextPos;
+        continue;
+      }
+
+      firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+      lineOk = false;
+      break;
+    }
+
+    if (lineOk && !inAccDescr && !inQuote) {
+      validStatementLines.add(lineNumber);
+    }
+    return lineOk;
+  };
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    const rawLine = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let processed = rawLine;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        colOffset = closeDir + 3;
+      } else {
+        continue;
+      }
+    } else if (!inAccDescr && !inQuote && rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.trim().length === 0) {
+          lineContexts[i].inDirective = true;
+          continue;
+        }
+        colOffset = computeLeadingDirectiveColOffset(rawLine, processed);
+      }
+    }
+
+    if (!inQuote && processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    const trimmedStart = processed.trimStart();
+
+    if (inQuote) {
+      lineContexts[i].inQuote = true;
+      const closeQuote = processed.indexOf('"');
+      if (closeQuote !== -1) {
+        inQuote = false;
+        const quoteMode = quoteState.afterMode;
+        quoteState.afterMode = 'none';
+        let tailPos = closeQuote + 1;
+        let continuationOk = true;
+        let reopenedQuote = false;
+        if (quoteMode === 'plot' || quoteMode === 'plot-data') {
+          const plotRes = consumeXyPlotData(processed, tailPos, quoteMode === 'plot-data');
+          if (!plotRes) {
+            firstError ??= { line: lineNumber, col: colOffset + tailPos + 1 };
+            continuationOk = false;
+            valid = false;
+          } else if (plotRes.openedMultilineQuote) {
+            inQuote = true;
+            quoteState.afterMode = 'plot-data';
+            reopenedQuote = true;
+          } else {
+            plotCount++;
+            tailPos = plotRes.nextPos;
+          }
+        } else if (quoteMode === 'band') {
+          const bandRes = consumeXyBandData(processed, tailPos, true);
+          if (!bandRes) {
+            firstError ??= { line: lineNumber, col: colOffset + tailPos + 1 };
+            continuationOk = false;
+            valid = false;
+          } else if (bandRes.openedMultilineQuote) {
+            inQuote = true;
+            quoteState.afterMode = 'band';
+            reopenedQuote = true;
+          } else {
+            tailPos = bandRes.nextPos;
+          }
+        } else if (quoteMode === 'x-axis') {
+          const bandRes = consumeXyBandData(processed, tailPos);
+          if (bandRes) {
+            if (bandRes.openedMultilineQuote) {
+              inQuote = true;
+              quoteState.afterMode = 'band';
+              reopenedQuote = true;
+            } else {
+              tailPos = bandRes.nextPos;
+            }
+          } else {
+            const rangeEnd = consumeXyRange(processed, tailPos);
+            if (rangeEnd !== undefined) {
+              tailPos = rangeEnd;
+            }
+          }
+        } else if (quoteMode === 'y-axis') {
+          const rangeEnd = consumeXyRange(processed, tailPos);
+          if (rangeEnd !== undefined) {
+            tailPos = rangeEnd;
+          }
+        }
+        if (continuationOk && !reopenedQuote) {
+          validStatementLines.add(quoteOpenLine);
+          const tail = processed.slice(tailPos);
+          if (tail.trim().length === 0) {
+            validStatementLines.add(lineNumber);
+          } else if (!parseXyChartSlice(tail, lineNumber, colOffset + tailPos, i)) {
+            valid = false;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (inAccDescr) {
+      lineContexts[i].inAccDescr = true;
+      const closeBrace = processed.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = false;
+        validStatementLines.add(accDescrOpenLine);
+        const tail = processed.slice(closeBrace + 1);
+        if (tail.trim().length === 0) {
+          validStatementLines.add(lineNumber);
+        } else if (!parseXyChartSlice(tail, lineNumber, colOffset + closeBrace + 1, i)) {
+          valid = false;
+        }
+      }
+      continue;
+    }
+
+    // `cleanupComments` strips full-line `%%...` comments (len > 2) before Jison sees `\n`
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (pendingAccValueOrigin) {
+      if (trimmedStart.length === 0) {
+        continue;
+      }
+      validStatementLines.add(pendingAccValueOrigin.line);
+      if (pendingAccValueOrigin.colonLine !== undefined) {
+        validStatementLines.add(pendingAccValueOrigin.colonLine);
+      }
+      validStatementLines.add(lineNumber);
+      pendingAccValueOrigin = undefined;
+      continue;
+    }
+
+    if (pendingAccColon) {
+      if (trimmedStart.length === 0) {
+        continue;
+      }
+      const pending = pendingAccColon;
+      pendingAccColon = undefined;
+      if (trimmedStart.startsWith(':')) {
+        if (trimmedStart.slice(1).trim().length === 0) {
+          pendingAccValueOrigin = { line: pending.line, colonLine: lineNumber };
+          continue;
+        }
+        validStatementLines.add(pending.line);
+        validStatementLines.add(lineNumber);
+        continue;
+      }
+      if (pending.kind === 'accDescr' && trimmedStart.startsWith('{')) {
+        lineContexts[i].inAccDescr = true;
+        accDescrOpenLine = pending.line;
+        const openIdx = processed.indexOf('{');
+        const afterOpen = processed.slice(openIdx + 1);
+        const closeBrace = afterOpen.indexOf('}');
+        if (closeBrace !== -1) {
+          validStatementLines.add(pending.line);
+          const tail = afterOpen.slice(closeBrace + 1);
+          if (tail.trim().length === 0) {
+            validStatementLines.add(lineNumber);
+          } else if (
+            !parseXyChartSlice(tail, lineNumber, colOffset + openIdx + 1 + closeBrace + 1, i)
+          ) {
+            valid = false;
+          }
+        } else {
+          inAccDescr = true;
+        }
+        continue;
+      }
+      firstError ??= { line: pending.line, col: 1 };
+      valid = false;
+    }
+
+    if (trimmedStart.startsWith('%%') && !trimmedStart.startsWith('%%{')) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (trimmedStart.length === 0) {
+      continue;
+    }
+
+    if (!parseXyChartSlice(processed, lineNumber, colOffset, i)) {
+      valid = false;
+    }
+  }
+
+  if (!seenHeader) {
+    valid = false;
+  }
+  if (pendingAccColon) {
+    firstError ??= { line: pendingAccColon.line, col: 1 };
+    valid = false;
+  }
+  if (inQuote) {
+    unclosedQuoteLine = quoteOpenLine;
+    valid = false;
+  }
+  if (inAccDescr) {
+    // Live `xychart.jison` accepts unclosed `accDescr {` as `acc_descr_multiline_value` at EOF;
+    // record `unclosedAccDescrLine` for diagnostics while preserving exact parser parity.
+    unclosedAccDescrLine = accDescrOpenLine;
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    orientation,
+    plotCount,
+    unclosedQuoteLine,
+    unclosedAccDescrLine,
+    firstError,
+    validStatementLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) XY Chart structure scanner mirroring `xychart.jison`,
+ * `normalizeHtmlTagQuotes`, and `cleanupComments`.
+ */
+export function scanXyChartStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): XyChartDiagramStructure {
+  return scanXyChartCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line XY Chart `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * XY Chart diagram lexes and parses cleanly.
+ */
+export function simulatePatchedXyChart(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  return scanXyChartCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -21871,11 +22800,13 @@ export function buildErrorDiagnostic(
   const isPie = isPieDiagram(options?.diagramType, headerLine);
   const isTimeline = isTimelineDiagram(options?.diagramType, headerLine);
   const isJourney = isJourneyDiagram(options?.diagramType, headerLine);
+  const isXyChart = isXyChartDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
   const timelineJisonHash = isTimeline ? extractJisonHash(error) : undefined;
   const journeyJisonHash = isJourney ? extractJisonHash(error) : undefined;
+  const xyChartJisonHash = isXyChart ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -21889,6 +22820,10 @@ export function buildErrorDiagnostic(
     Array.isArray(timelineJisonHash?.expected) && timelineJisonHash.expected.includes("'section'");
   const isJourneyStatementBoundary =
     Array.isArray(journeyJisonHash?.expected) && journeyJisonHash.expected.includes("'taskName'");
+  const isXyChartStatementBoundary =
+    Array.isArray(xyChartJisonHash?.expected) &&
+    xyChartJisonHash.expected.includes("'X_AXIS'") &&
+    xyChartJisonHash.expected.includes("'Y_AXIS'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -21899,7 +22834,8 @@ export function buildErrorDiagnostic(
     (isGantt && isGanttStatementBoundary) ||
     (isMindmap && isMindmapStatementBoundary) ||
     (isTimeline && isTimelineStatementBoundary) ||
-    (isJourney && isJourneyStatementBoundary);
+    (isJourney && isJourneyStatementBoundary) ||
+    (isXyChart && isXyChartStatementBoundary);
   const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
