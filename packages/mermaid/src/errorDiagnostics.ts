@@ -1874,6 +1874,9 @@ interface FullwidthScanOptions {
   isXyChart?: boolean;
   xyChartStructure?: XyChartDiagramStructure;
   xyChartRawLines?: readonly string[];
+  isQuadrant?: boolean;
+  quadrantStructure?: QuadrantDiagramStructure;
+  quadrantRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2638,6 +2641,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.xyChartStructure.headerIdx,
       options.xyChartStructure
+    );
+  }
+  if (options.isQuadrant && options.quadrantStructure) {
+    return scanQuadrantLineForFullwidth(
+      options.quadrantRawLines ?? [],
+      line,
+      lineNumber,
+      options.quadrantStructure.headerIdx,
+      options.quadrantStructure
     );
   }
   if (
@@ -25236,6 +25248,1561 @@ export function simulatePatchedQuadrant(
   return scanQuadrantCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
 }
 
+const formatQuadrantSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined
+): string | undefined => {
+  if (!candidate || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  return simulatePatchedQuadrant(rawLines, headerIdx, lineNumber, candidate) ? trimmed : undefined;
+};
+
+const QUADRANT_NAMED_COLORS = new Map<string, string>([
+  ['red', '#ff0000'],
+  ['blue', '#0000ff'],
+  ['green', '#008000'],
+  ['black', '#000000'],
+  ['white', '#ffffff'],
+  ['orange', '#ffa500'],
+  ['purple', '#800080'],
+  ['yellow', '#ffff00'],
+  ['gray', '#808080'],
+  ['grey', '#808080'],
+  ['pink', '#ffc0cb'],
+  ['cyan', '#00ffff'],
+  ['navy', '#000080'],
+  ['teal', '#008080'],
+  ['silver', '#c0c0c0'],
+  ['gold', '#ffd700'],
+]);
+
+const QUADRANT_STYLE_PROPERTY_ALIASES = new Map<string, string>([
+  ['color', 'color'],
+  ['radius', 'radius'],
+  ['stroke-color', 'stroke-color'],
+  ['stroke-width', 'stroke-width'],
+  ['fill', 'color'],
+  ['background', 'color'],
+  ['background-color', 'color'],
+  ['bg', 'color'],
+  ['stroke', 'stroke-color'],
+  ['border', 'stroke-color'],
+  ['border-color', 'stroke-color'],
+  ['border-width', 'stroke-width'],
+  ['linewidth', 'stroke-width'],
+  ['line-width', 'stroke-width'],
+  ['size', 'radius'],
+  ['r', 'radius'],
+  ['point-radius', 'radius'],
+]);
+
+const splitQuadrantFirstSemicolonOutsideQuotes = (
+  text: string
+): { stmtPart: string; semiRest: string } => {
+  let inQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (!inQuote && ch === ';') {
+      return { stmtPart: text.slice(0, i), semiRest: text.slice(i) };
+    }
+  }
+  return { stmtPart: text, semiRest: '' };
+};
+
+const splitQuadrantInlineComment = (line: string): { codePart: string; commentPart: string } => {
+  let inQuote = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inQuote) {
+      if (ch === '"') {
+        inQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      continue;
+    }
+    if (line.startsWith('%%{', i)) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    if (line.startsWith('%%', i)) {
+      return { codePart: line.slice(0, i), commentPart: line.slice(i) };
+    }
+  }
+  return { codePart: line, commentPart: '' };
+};
+
+const scanQuadrantLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: QuadrantDiagramStructure,
+  allowInsideAccDescr = false
+): DiagnosticMistakeMatch | undefined => {
+  if (!allowInsideAccDescr && structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inQuote) {
+    return undefined;
+  }
+
+  const { prefix, rest: trimmed } = splitLeadingInlineDirectives(line);
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // Case A: Unclosed `accDescr {` where full-width `｝` was meant to close the block
+  if (ctx?.inAccDescr || structure.unclosedAccDescrLine === lineNumber) {
+    if (structure.unclosedAccDescrLine === undefined) {
+      return undefined;
+    }
+    const trimmedRight = trimmed.trimEnd();
+    if (trimmedRight === '｝') {
+      const col = prefix.length + 1;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: col,
+        hint: "Full-width '｝' cannot close an 'accDescr {' block. Use ASCII '}' instead.",
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, `${prefix}}`),
+      };
+    }
+    const singleLineAcc = /^(accdescr[\t ]*{)(.*)(｝)([\t ]*)$/i.exec(trimmed);
+    if (singleLineAcc) {
+      const body = singleLineAcc[2];
+      if (
+        !body.includes('}') &&
+        countCharOccurrences(body, '｛') === countCharOccurrences(body, '｝')
+      ) {
+        const col = prefix.length + singleLineAcc[1].length + body.length + 1;
+        const candidate = `${prefix}${singleLineAcc[1]}${body}}${singleLineAcc[4]}`;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: col,
+          hint: "Full-width '｝' cannot close an 'accDescr {' block. Use ASCII '}' instead.",
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+    }
+    if (
+      ctx?.inAccDescr &&
+      trimmedRight.endsWith('｝') &&
+      countCharOccurrences(trimmedRight, '｝') > countCharOccurrences(trimmedRight, '｛')
+    ) {
+      const col = prefix.length + trimmedRight.length;
+      const candidate = `${prefix}${trimmedRight.slice(0, -1)}}`;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: col,
+        hint: "Full-width '｝' cannot close an 'accDescr {' block. Use ASCII '}' instead.",
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    return undefined;
+  }
+
+  // Case B: Failing `quadrantChart` header line with full-width punctuation
+  if (lineNumber === headerIdx + 1) {
+    const headerFullMark = /^(quadrantChart)([\t ]*)([，：；])(.*)$/.exec(trimmed);
+    if (headerFullMark) {
+      const badChar = headerFullMark[3];
+      const badCol = prefix.length + headerFullMark[1].length + headerFullMark[2].length + 1;
+      const tail = headerFullMark[4].trim();
+      const tailIsComment = tail.startsWith('%%') && !tail.startsWith('%%{');
+      const candidate =
+        tail.length === 0 || tailIsComment
+          ? `${prefix}quadrantChart${tail.length > 0 ? ` ${tail}` : ''}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width '${badChar}' is not allowed on the 'quadrantChart' header line. Remove '${badChar}'.`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+  }
+
+  // Case C: `accTitle：` / `accDescr：` / `accDescr｛`
+  const accColon = /^(acctitle|accdescr)([\t ]*)(：)(.*)$/i.exec(trimmed);
+  if (accColon) {
+    const col = prefix.length + accColon[1].length + accColon[2].length + 1;
+    const candidate = `${prefix}${accColon[1]}${accColon[2]}:${accColon[4]}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: `Full-width '：' is not allowed after '${accColon[1]}'. Use ASCII ':' instead.`,
+      suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+  const accOpen = /^(accdescr)([\t ]*)(｛)(.*)$/i.exec(trimmed);
+  if (accOpen) {
+    const col = prefix.length + accOpen[1].length + accOpen[2].length + 1;
+    let tail = accOpen[4];
+    const trimmedTail = tail.trimEnd();
+    if (
+      trimmedTail.endsWith('｝') &&
+      countCharOccurrences(trimmedTail, '｝') > countCharOccurrences(trimmedTail, '｛')
+    ) {
+      tail = `${trimmedTail.slice(0, -1)}}`;
+    }
+    const candidate = `${prefix}${accOpen[1]}${accOpen[2]}{${tail}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: "Full-width '｛' cannot open an 'accDescr' block. Use ASCII '{' instead.",
+      suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // `title` consumes everything to EOL verbatim; never flag Chinese punctuation inside titles.
+  if (matchXyWordAt(trimmed, 0, 'title')) {
+    return undefined;
+  }
+
+  // Case D: Unified strictly-O(L) outside-ASCII-quotes scan for structural full-width tokens.
+  // Never flags Chinese `（`/`）` or prose `，` — Mermaid `quadrantChart` natively allows
+  // `UNICODE_TEXT` in titles, axis labels, quadrant labels, and point names!
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  let hasNonCurlyQuoteHit = false;
+  let hasCurlyQuoteHit = false;
+  const replacements: { idx: number; len: number; replacement: string; isCurlyQuote: boolean }[] =
+    [];
+  const recordHit = (idx: number, token: string, ascii: string, replacement = ascii): void => {
+    totalIssues++;
+    const isCurlyQuote = token === '“' || token === '”';
+    if (isCurlyQuote) {
+      hasCurlyQuoteHit = true;
+    } else {
+      hasNonCurlyQuoteHit = true;
+    }
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: prefix.length + idx + 1, token, ascii });
+    }
+    replacements.push({ idx, len: token.length, replacement, isCurlyQuote });
+  };
+
+  let inAsciiQuote = false;
+  let inFullwidthQuote = false;
+  let inBracket = false;
+  let afterCoordsOrClassDef = false;
+  let scanStart = 0;
+  const lastAsciiQuote = trimmed.lastIndexOf('"');
+
+  // Check leading `classDef：` (`quadrant-1：`/`x-axis：`/`y-axis：` lex validly as `UNICODE_TEXT` in live Jison!)
+  const kwFullColon = /^(classdef)([\t ]*)(：)/i.exec(trimmed);
+  if (kwFullColon) {
+    const colonIdx = kwFullColon[1].length + kwFullColon[2].length;
+    const nextCh = trimmed.charAt(colonIdx + 1);
+    const rep =
+      kwFullColon[2].length > 0 || nextCh.length === 0 || isPieHorizontalWs(nextCh) ? '' : ' ';
+    recordHit(colonIdx, '：', ' ', rep);
+    scanStart = colonIdx + 1;
+    afterCoordsOrClassDef = true;
+  } else {
+    const classDefLead = /^classdef[\t ]+\S+[\t ]+/i.exec(trimmed);
+    if (classDefLead) {
+      afterCoordsOrClassDef = true;
+      scanStart = classDefLead[0].length;
+    }
+  }
+
+  for (let i = scanStart; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (inAsciiQuote) {
+      if (ch === '"') {
+        inAsciiQuote = false;
+      } else if (ch === '”' && i > lastAsciiQuote) {
+        recordHit(i, '”', '"');
+        inAsciiQuote = false;
+      }
+      continue;
+    }
+    if (inFullwidthQuote) {
+      if (ch === '”') {
+        recordHit(i, '”', '"');
+        inFullwidthQuote = false;
+      }
+      continue;
+    }
+    if (trimmed.startsWith('%%{', i)) {
+      const closeDir = trimmed.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    if (trimmed.startsWith('%%', i)) {
+      break;
+    }
+    if (ch === '"') {
+      inAsciiQuote = true;
+      continue;
+    }
+    if (ch === '“') {
+      recordHit(i, '“', '"');
+      inFullwidthQuote = true;
+      continue;
+    }
+    if (ch === '”') {
+      recordHit(i, '”', '"');
+      continue;
+    }
+    if (ch === ';') {
+      afterCoordsOrClassDef = false;
+      continue;
+    }
+    if (ch === '[') {
+      inBracket = true;
+      continue;
+    }
+    if (ch === ']') {
+      inBracket = false;
+      afterCoordsOrClassDef = true;
+      continue;
+    }
+    if (ch === '【' || ch === '［') {
+      inBracket = true;
+      recordHit(i, ch, '[');
+      continue;
+    }
+    if (ch === '】' || ch === '］') {
+      inBracket = false;
+      afterCoordsOrClassDef = true;
+      const gluedComment = trimmed.startsWith('%%', i + 1) && !trimmed.startsWith('%%{', i + 1);
+      recordHit(i, ch, ']', gluedComment ? '] ' : ']');
+      continue;
+    }
+    if (ch === '：' && !inBracket) {
+      if (trimmed.startsWith('：：：', i)) {
+        // Full-width class selector `：：：cls1`
+        let scan = i + 3;
+        while (scan < trimmed.length && isXyWordChar(trimmed.charCodeAt(scan))) {
+          scan++;
+        }
+        if (scan > i + 3) {
+          recordHit(i, '：：：', ':::');
+          i += 2;
+          continue;
+        }
+      }
+      if (afterCoordsOrClassDef) {
+        const nextCh = trimmed.charAt(i + 1);
+        const rep = nextCh.length > 0 && !isPieHorizontalWs(nextCh) ? ': ' : ':';
+        recordHit(i, '：', ':', rep);
+        continue;
+      }
+      // Point delimiter `：` immediately before `[`/`【`/`［` (with optional horizontal whitespace)
+      let look = i + 1;
+      while (look < trimmed.length && isPieHorizontalWs(trimmed.charAt(look))) {
+        look++;
+      }
+      const nextTok = trimmed.charAt(look);
+      if (nextTok === '[' || nextTok === '【' || nextTok === '［') {
+        const rep = look === i + 1 ? ': ' : ':';
+        recordHit(i, '：', ':', rep);
+        continue;
+      }
+    }
+    if (ch === '，' && (inBracket || afterCoordsOrClassDef)) {
+      const nextCh = trimmed.charAt(i + 1);
+      const rep = nextCh.length > 0 && !isPieHorizontalWs(nextCh) ? ', ' : ',';
+      recordHit(i, '，', ',', rep);
+      continue;
+    }
+    if (ch === '；' && !inBracket) {
+      let prevIdx = i - 1;
+      while (prevIdx >= scanStart && isPieHorizontalWs(trimmed.charAt(prevIdx))) {
+        prevIdx--;
+      }
+      const prevCh = prevIdx >= scanStart ? trimmed.charAt(prevIdx) : '';
+      if (
+        afterCoordsOrClassDef ||
+        prevCh === ']' ||
+        prevCh === '】' ||
+        prevCh === '］' ||
+        prevCh === '"' ||
+        prevCh === '”'
+      ) {
+        recordHit(i, '；', ';');
+        afterCoordsOrClassDef = false;
+      }
+      continue;
+    }
+    if (ch === '—' && !inBracket && !afterCoordsOrClassDef) {
+      if (trimmed.startsWith('——>', i)) {
+        recordHit(i, '——>', '-->');
+        i += 2;
+        continue;
+      }
+      if (trimmed.startsWith('—>', i)) {
+        recordHit(i, '—>', '-->');
+        i += 1;
+        continue;
+      }
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  const buildRebuiltCandidate = (includeCurlyQuotes: boolean): string | undefined => {
+    if (line.length > MAX_SUGGESTION_LENGTH) {
+      return undefined;
+    }
+    let rebuilt = '';
+    let copiedFrom = 0;
+    for (const r of replacements) {
+      if (!includeCurlyQuotes && r.isCurlyQuote) {
+        continue;
+      }
+      rebuilt += trimmed.slice(copiedFrom, r.idx) + r.replacement;
+      copiedFrom = r.idx + r.len;
+    }
+    rebuilt += trimmed.slice(copiedFrom);
+    return `${prefix}${rebuilt}`;
+  };
+
+  let suggestion = formatQuadrantSuggestion(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    buildRebuiltCandidate(true)
+  );
+  // Valid CJK curly quotes `“`/`”` are native `UNICODE_TEXT` in `quadrantChart`:
+  // 1) If curly quotes are the only full-width hits and replacing them does not fix the diagram,
+  //    yield to Step 7 (e.g. `项目“核心”: [1.0, 0.5]` -> `QUADRANT_INVALID_COORD`).
+  // 2) If non-curly structural full-width tokens are also present and keeping curly quotes as
+  //    `UNICODE_TEXT` fixes the diagram (e.g. `项目“核心”：【0.8，0.9】`), prefer the valid patch.
+  if (!hasNonCurlyQuoteHit && suggestion === undefined) {
+    return undefined;
+  }
+  let effectiveIssues = issues;
+  let effectiveTotal = totalIssues;
+  if (hasNonCurlyQuoteHit && hasCurlyQuoteHit && suggestion === undefined) {
+    const noCurlySuggestion = formatQuadrantSuggestion(
+      rawLines,
+      headerIdx,
+      lineNumber,
+      buildRebuiltCandidate(false)
+    );
+    if (noCurlySuggestion !== undefined) {
+      suggestion = noCurlySuggestion;
+      effectiveIssues = issues.filter((issue) => issue.token !== '“' && issue.token !== '”');
+      effectiveTotal = replacements.filter((r) => !r.isCurlyQuote).length;
+    }
+  }
+
+  const issueLines = effectiveIssues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (effectiveTotal > effectiveIssues.length) {
+    issueLines.push(
+      `  ... and ${effectiveTotal - effectiveIssues.length} more on line ${lineNumber}`
+    );
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: effectiveIssues[0]?.column ?? issues[0].column,
+    hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+interface QuadrantStyleSegmentSpan {
+  key: string;
+  val: string;
+  keyStart: number;
+  keyEnd: number;
+  valStart: number;
+  valEnd: number;
+}
+
+const findQuadrantStyleSegment = (
+  line: string,
+  searchStart: number,
+  targetKey: string,
+  targetVal?: string
+): QuadrantStyleSegmentSpan | undefined => {
+  const { codePart } = splitQuadrantInlineComment(line);
+  let pos = Math.max(0, Math.min(searchStart, codePart.length));
+  while (pos < codePart.length) {
+    if (codePart.charAt(pos) === ';') {
+      break;
+    }
+    let segEnd = pos;
+    while (
+      segEnd < codePart.length &&
+      codePart.charAt(segEnd) !== ',' &&
+      codePart.charAt(segEnd) !== ';'
+    ) {
+      segEnd++;
+    }
+    let trimStart = pos;
+    while (trimStart < segEnd && isPieHorizontalWs(codePart.charAt(trimStart))) {
+      trimStart++;
+    }
+    let trimEnd = segEnd;
+    while (trimEnd > trimStart && isPieHorizontalWs(codePart.charAt(trimEnd - 1))) {
+      trimEnd--;
+    }
+    const colonIdx = codePart.indexOf(':', trimStart);
+    if (colonIdx !== -1 && colonIdx < trimEnd) {
+      let keyEnd = colonIdx;
+      while (keyEnd > trimStart && isPieHorizontalWs(codePart.charAt(keyEnd - 1))) {
+        keyEnd--;
+      }
+      const key = codePart.slice(trimStart, keyEnd);
+      let valStart = colonIdx + 1;
+      while (valStart < trimEnd && isPieHorizontalWs(codePart.charAt(valStart))) {
+        valStart++;
+      }
+      const secondColon = codePart.indexOf(':', valStart);
+      let valEnd = secondColon !== -1 && secondColon < trimEnd ? secondColon : trimEnd;
+      while (valEnd > valStart && isPieHorizontalWs(codePart.charAt(valEnd - 1))) {
+        valEnd--;
+      }
+      const val = codePart.slice(valStart, valEnd);
+      if (key === targetKey && (targetVal === undefined || val === targetVal)) {
+        return { key, val, keyStart: trimStart, keyEnd, valStart, valEnd };
+      }
+    } else {
+      const key = codePart.slice(trimStart, trimEnd);
+      if (key === targetKey && targetVal === undefined) {
+        return {
+          key,
+          val: '',
+          keyStart: trimStart,
+          keyEnd: trimEnd,
+          valStart: trimEnd,
+          valEnd: trimEnd,
+        };
+      }
+    }
+    pos = segEnd + 1;
+  }
+  return undefined;
+};
+
+const detectQuadrantDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  _structure: QuadrantDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const lineNumber = Math.max(headerIdx + 1, Math.min(baseLine, rawLines.length));
+  const rawLine = rawLines[lineNumber - 1] ?? '';
+  const searchStart = Math.max(0, baseColumn - 1);
+
+  // 1. `InvalidStyleError`: `value for <style> <val> is invalid, please use a valid <type>`
+  const invalidStyleMatch =
+    /^value for (radius|color|stroke-color|stroke-width) (.*?) is invalid, please use a valid (number|hex code|number of pixels \(eg\. 10px\))$/i.exec(
+      message.trim()
+    );
+  if (invalidStyleMatch) {
+    const styleKey = invalidStyleMatch[1].toLowerCase();
+    const badVal = invalidStyleMatch[2];
+    const span =
+      findQuadrantStyleSegment(rawLine, searchStart, styleKey, badVal) ??
+      findQuadrantStyleSegment(rawLine, 0, styleKey, badVal);
+    const col = span ? span.valStart + 1 : baseColumn;
+
+    if (styleKey === 'stroke-width') {
+      if (/^\d+$/.test(badVal)) {
+        const candidate = span
+          ? `${rawLine.slice(0, span.valStart)}${badVal}px${rawLine.slice(span.valEnd)}`
+          : undefined;
+        return {
+          code: 'QUADRANT_INVALID_STYLE',
+          line: lineNumber,
+          column: col,
+          hint: `Quadrant Chart 'stroke-width' requires a pixel unit suffix (for example, 'stroke-width: ${truncateHintExcerpt(badVal, 32)}px').`,
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+      return {
+        code: 'QUADRANT_INVALID_STYLE',
+        line: lineNumber,
+        column: col,
+        hint: `Invalid 'stroke-width' value '${truncateHintExcerpt(badVal, 32)}'. Use an integer pixel size such as '2px' or '10px'.`,
+      };
+    }
+
+    if (styleKey === 'radius') {
+      const pxMatch = /^(\d+)px$/i.exec(badVal);
+      if (pxMatch) {
+        const candidate = span
+          ? `${rawLine.slice(0, span.valStart)}${pxMatch[1]}${rawLine.slice(span.valEnd)}`
+          : undefined;
+        return {
+          code: 'QUADRANT_INVALID_STYLE',
+          line: lineNumber,
+          column: col,
+          hint: `Quadrant Chart 'radius' must be a plain integer without units (use '${truncateHintExcerpt(pxMatch[1], 32)}' instead of '${truncateHintExcerpt(badVal, 32)}').`,
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+      return {
+        code: 'QUADRANT_INVALID_STYLE',
+        line: lineNumber,
+        column: col,
+        hint: `Invalid 'radius' value '${truncateHintExcerpt(badVal, 32)}'. Use a plain non-negative integer (for example, 'radius: 10').`,
+      };
+    }
+
+    // `color` or `stroke-color`
+    const mappedHex = QUADRANT_NAMED_COLORS.get(badVal.toLowerCase());
+    if (mappedHex) {
+      const candidate = span
+        ? `${rawLine.slice(0, span.valStart)}${mappedHex}${rawLine.slice(span.valEnd)}`
+        : undefined;
+      return {
+        code: 'QUADRANT_INVALID_STYLE',
+        line: lineNumber,
+        column: col,
+        hint: `Quadrant Chart '${styleKey}' requires a 3- or 6-digit hex color code (named color '${truncateHintExcerpt(badVal, 32)}' is not supported; use '${mappedHex}').`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    return {
+      code: 'QUADRANT_INVALID_STYLE',
+      line: lineNumber,
+      column: col,
+      hint: `Invalid '${styleKey}' value '${truncateHintExcerpt(badVal, 32)}'. Use a 3- or 6-digit hex color code (for example, '#ff0000' or '#f00').`,
+    };
+  }
+
+  // 2. Unsupported style key: `style named <key> is not supported.`
+  const unsupportedMatch = /^style named (.*?) is not supported\.$/i.exec(message.trim());
+  if (unsupportedMatch) {
+    const badKey = unsupportedMatch[1];
+    if (badKey.trim().length === 0) {
+      const trimmedLine = rawLine.trimEnd();
+      const candidate = trimmedLine.length < rawLine.length ? trimmedLine : undefined;
+      return {
+        code: 'QUADRANT_INVALID_STYLE',
+        line: lineNumber,
+        column: Math.max(1, trimmedLine.length + 1),
+        hint: "Unexpected trailing tab or empty style entry after point coordinates. Remove trailing whitespace or provide a valid style ('radius', 'color', 'stroke-color', 'stroke-width').",
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    const span =
+      findQuadrantStyleSegment(rawLine, searchStart, badKey) ??
+      findQuadrantStyleSegment(rawLine, 0, badKey);
+    const col = span ? span.keyStart + 1 : baseColumn;
+    const mappedKey = QUADRANT_STYLE_PROPERTY_ALIASES.get(badKey.toLowerCase());
+    if (mappedKey) {
+      const candidate = span
+        ? `${rawLine.slice(0, span.keyStart)}${mappedKey}${rawLine.slice(span.keyEnd)}`
+        : undefined;
+      return {
+        code: 'QUADRANT_INVALID_STYLE',
+        line: lineNumber,
+        column: col,
+        hint: `Quadrant Chart style property '${truncateHintExcerpt(badKey, 32)}' is not supported. Use '${mappedKey}' instead (supported properties: radius, color, stroke-color, stroke-width).`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    return {
+      code: 'QUADRANT_INVALID_STYLE',
+      line: lineNumber,
+      column: col,
+      hint: `Quadrant Chart style property '${truncateHintExcerpt(badKey, 32)}' is not supported. Supported properties are: radius, color, stroke-color, stroke-width.`,
+    };
+  }
+
+  return undefined;
+};
+
+const formatNormalizedQuadrantPercent = (val: number): string => {
+  if (val <= 0) {
+    return '0';
+  }
+  if (val >= 100) {
+    return '1';
+  }
+  return String(Number((val / 100).toFixed(4)));
+};
+
+const hasQuadrantUnquotedSpecialOrReserved = (segment: string): boolean => {
+  const trimmed = segment.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith('"`') && trimmed.endsWith('`"') && trimmed.length >= 4)
+  ) {
+    return false;
+  }
+  // Leading `-` is invalid as the first token of `text`
+  if (trimmed.startsWith('-')) {
+    return true;
+  }
+  let pos = 0;
+  while (pos < trimmed.length) {
+    const ch = trimmed.charAt(pos);
+    const code = trimmed.charCodeAt(pos);
+    if (isPieHorizontalWs(ch) || ch === '-') {
+      pos++;
+      continue;
+    }
+    if (isXyAlphaChar(code)) {
+      if (isQuadrantReservedKwAt(trimmed, pos)) {
+        return true;
+      }
+      while (pos < trimmed.length && isXyAlphaChar(trimmed.charCodeAt(pos))) {
+        pos++;
+      }
+      continue;
+    }
+    if (!isQuadrantAlphaNumStart(ch, code)) {
+      return true;
+    }
+    pos++;
+  }
+  return false;
+};
+
+const detectQuadrantSyntaxMistakes = (
+  rawLines: readonly string[],
+  baseLine: number,
+  headerIdx: number,
+  structure: QuadrantDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // P0a: Unclosed `accDescr {` (check for distant full-width `｝` first)
+  if (structure.unclosedAccDescrLine !== undefined) {
+    for (let idx = structure.unclosedAccDescrLine - 1; idx < rawLines.length; idx++) {
+      const hit = scanQuadrantLineForFullwidth(
+        rawLines,
+        rawLines[idx],
+        idx + 1,
+        headerIdx,
+        structure,
+        true
+      );
+      if (hit) {
+        return hit;
+      }
+    }
+    const openLine = rawLines[structure.unclosedAccDescrLine - 1] ?? '';
+    const braceIdx = openLine.indexOf('{');
+    return {
+      code: 'QUADRANT_UNCLOSED_ACCDESCR',
+      line: structure.unclosedAccDescrLine,
+      column: braceIdx !== -1 ? braceIdx + 1 : 1,
+      hint: "Unclosed 'accDescr {' block. Add a matching closing '}' on its own line.",
+    };
+  }
+
+  // P0b: Unclosed double-quoted or markdown string
+  if (structure.unclosedQuoteLine !== undefined) {
+    const qLineNum = structure.unclosedQuoteLine;
+    const qLine = rawLines[qLineNum - 1] ?? '';
+    const { codePart, commentPart } = splitQuadrantInlineComment(qLine);
+    const openIdx = codePart.indexOf('"');
+    const isMd = openIdx !== -1 && codePart.charAt(openIdx + 1) === '`';
+    const closeTok = isMd ? '`"' : '"';
+    const trimmedCode = codePart.trimEnd();
+    const candidate = `${trimmedCode}${closeTok}${commentPart.length > 0 ? ` ${commentPart}` : ''}`;
+    return {
+      code: 'QUADRANT_UNCLOSED_STRING',
+      line: qLineNum,
+      column: openIdx !== -1 ? openIdx + 1 : 1,
+      hint: isMd
+        ? "Unclosed markdown string starting with '\"`'. Add a matching closing '`\"'."
+        : "Unclosed quoted string in quadrantChart. Add a matching closing '\"'.",
+      suggestion: formatQuadrantSuggestion(rawLines, headerIdx, qLineNum, candidate),
+    };
+  }
+
+  // P1: Header line mistakes on `headerIdx`
+  const headerLineRaw = rawLines[headerIdx] ?? '';
+  if (!structure.validStatementLines.has(headerIdx + 1)) {
+    const { prefix: headerPrefix, rest: headerTrim } = splitLeadingInlineDirectives(headerLineRaw);
+    const { codePart: hCode, commentPart: hComment } = splitQuadrantInlineComment(headerTrim);
+    const hTrimmed = hCode.trimEnd();
+    const commentSuffix = hComment.length > 0 ? ` ${hComment}` : '';
+    const headerDirMatch = /^quadrantchart([\t ]+)(td|tb|bt|lr|rl)\b(.*)$/i.exec(hTrimmed);
+    if (headerDirMatch) {
+      const col = headerPrefix.length + 'quadrantChart'.length + headerDirMatch[1].length + 1;
+      const candidate =
+        headerDirMatch[3].trim().length === 0
+          ? `${headerPrefix}quadrantChart${commentSuffix}`
+          : undefined;
+      return {
+        code: 'QUADRANT_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: col,
+        hint: `Quadrant Chart does not take a direction keyword like '${headerDirMatch[2]}' on the 'quadrantChart' header line. Write 'quadrantChart' on its own line.`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+    const headerColonMatch = /^quadrantChart([\t ]*):(.*)$/.exec(hTrimmed);
+    if (headerColonMatch) {
+      const col = headerPrefix.length + 'quadrantChart'.length + headerColonMatch[1].length + 1;
+      const candidate =
+        headerColonMatch[2].trim().length === 0
+          ? `${headerPrefix}quadrantChart${commentSuffix}`
+          : undefined;
+      return {
+        code: 'QUADRANT_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: col,
+        hint: "Remove ':' from the 'quadrantChart' header line.",
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+    const headerSuffixMatch = /^quadrantChart([\w-]+)(.*)$/.exec(hTrimmed);
+    if (headerSuffixMatch) {
+      const col = headerPrefix.length + 'quadrantChart'.length + 1;
+      const candidate =
+        headerSuffixMatch[2].trim().length === 0
+          ? `${headerPrefix}quadrantChart${commentSuffix}`
+          : undefined;
+      return {
+        code: 'QUADRANT_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: col,
+        hint: `Invalid quadrantChart header '${truncateHintExcerpt(hTrimmed, 32)}'. Write 'quadrantChart' on its own line.`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+  }
+
+  // Build ordered unique candidate line numbers (1-based) prioritizing parser baseLine & scanner firstError
+  const candidateLines: number[] = [];
+  const pushCandidate = (ln: number | undefined): void => {
+    if (
+      ln !== undefined &&
+      ln >= headerIdx + 1 &&
+      ln <= rawLines.length &&
+      !candidateLines.includes(ln)
+    ) {
+      candidateLines.push(ln);
+    }
+  };
+  pushCandidate(baseLine);
+  pushCandidate(structure.firstError?.line);
+  pushCandidate(baseLine - 1);
+  pushCandidate(baseLine + 1);
+
+  for (const lineNum of candidateLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inQuote) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const { prefix, rest: trimmed } = splitLeadingInlineDirectives(rawLine);
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const { codePart, commentPart } = splitQuadrantInlineComment(trimmed);
+    const codeTrimmed = codePart.trimEnd();
+    const commentSuffix = commentPart.length > 0 ? ` ${commentPart}` : '';
+
+    // P1b: Duplicate `quadrantChart` inside the body
+    if (lineNum > headerIdx + 1 && matchAsciiCaseInsensitiveAt(codeTrimmed, 0, 'quadrantchart')) {
+      return {
+        code: 'QUADRANT_HEADER_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: "Duplicate 'quadrantChart' header inside the diagram body. Declare 'quadrantChart' only once at the top.",
+      };
+    }
+
+    // P7 (early safe check): `//` or `#` comment line
+    if (codeTrimmed.startsWith('//') || codeTrimmed.startsWith('#')) {
+      const tok = codeTrimmed.startsWith('//') ? '//' : '#';
+      const rest = codeTrimmed.slice(tok.length);
+      const candidate = `${prefix}%%${rest}${commentPart}`;
+      return {
+        code: 'QUADRANT_COMMENT_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: `Quadrant Chart comments must start with '%%' (not '${tok}').`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P5a: Stray colon after `quadrant-1..4` / `x-axis` / `y-axis`
+    const strayColonMatch = /^(quadrant-[1-4]|x-axis|y-axis)([\t ]*):(.*)$/i.exec(codeTrimmed);
+    if (strayColonMatch) {
+      const kw = strayColonMatch[1];
+      const colonCol = prefix.length + kw.length + strayColonMatch[2].length + 1;
+      const afterColon = strayColonMatch[3].trimStart();
+      const candidate =
+        afterColon.length > 0 ? `${prefix}${kw} ${afterColon}${commentSuffix}` : undefined;
+      return {
+        code: 'QUADRANT_STRAY_COLON',
+        line: lineNum,
+        column: colonCol,
+        hint: `Remove ':' after '${kw}' — quadrantChart uses a space, not a colon (for example, '${kw} ${truncateHintExcerpt(afterColon || 'Label', 32)}').`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P4a: Bare `x-axis` / `y-axis` or tab after `x-axis` / `y-axis` / `quadrant-1..4` / `-->`
+    const bareAxisMatch = /^(x-axis|y-axis)$/i.exec(codeTrimmed);
+    if (bareAxisMatch) {
+      return {
+        code: 'QUADRANT_AXIS_ARROW',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: `Quadrant Chart '${bareAxisMatch[1]}' requires at least one label (for example, '${bareAxisMatch[1]} Low --> High').`,
+      };
+    }
+    const tabAfterKwMatch = /^(x-axis|y-axis|quadrant-[1-4])(\t+)(.+)$/i.exec(codeTrimmed);
+    if (tabAfterKwMatch) {
+      const col = prefix.length + tabAfterKwMatch[1].length + 1;
+      const candidate = `${prefix}${tabAfterKwMatch[1]} ${tabAfterKwMatch[3]}${commentSuffix}`;
+      return {
+        code: 'QUADRANT_AXIS_ARROW',
+        line: lineNum,
+        column: col,
+        hint: `Use ASCII spaces (not tabs) after '${tabAfterKwMatch[1]}' in quadrantChart.`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P4b: Axis delimiter mistakes (`->`, `=>`, `~>`, `<->`, tab after `--+>`)
+    if (
+      (matchAsciiCaseInsensitiveAt(codeTrimmed, 0, 'x-axis') ||
+        matchAsciiCaseInsensitiveAt(codeTrimmed, 0, 'y-axis')) &&
+      codeTrimmed.charAt(6) === ' '
+    ) {
+      // Scan outside ASCII quotes (stopping at `;`) for `--+>[ ]*\t+` or wrong arrow operators
+      let inQ = false;
+      for (let i = 7; i < codeTrimmed.length; i++) {
+        const ch = codeTrimmed.charAt(i);
+        if (ch === '"') {
+          inQ = !inQ;
+          continue;
+        }
+        if (inQ) {
+          continue;
+        }
+        if (ch === ';') {
+          break;
+        }
+        if (codeTrimmed.startsWith('--', i)) {
+          let end = i + 2;
+          while (end < codeTrimmed.length && codeTrimmed.charAt(end) === '-') {
+            end++;
+          }
+          if (codeTrimmed.charAt(end) === '>') {
+            let spEnd = end + 1;
+            while (spEnd < codeTrimmed.length && codeTrimmed.charAt(spEnd) === ' ') {
+              spEnd++;
+            }
+            if (codeTrimmed.charAt(spEnd) === '\t') {
+              let wsEnd = spEnd + 1;
+              while (wsEnd < codeTrimmed.length && isPieHorizontalWs(codeTrimmed.charAt(wsEnd))) {
+                wsEnd++;
+              }
+              const tailAfterTab = codeTrimmed.slice(wsEnd);
+              const candidate = `${prefix}${codeTrimmed.slice(0, end + 1)}${tailAfterTab.length > 0 ? ` ${tailAfterTab}` : ''}${commentSuffix}`;
+              return {
+                code: 'QUADRANT_AXIS_ARROW',
+                line: lineNum,
+                column: prefix.length + spEnd + 1,
+                hint: "Use ASCII spaces (not tabs) after '-->' in quadrantChart axis labels.",
+                suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+            i = end;
+            continue;
+          }
+        }
+        let badTok: string | undefined;
+        if (codeTrimmed.startsWith('<->', i)) {
+          badTok = '<->';
+        } else if (
+          codeTrimmed.startsWith('->', i) &&
+          !(i > 0 && codeTrimmed.charAt(i - 1) === '-')
+        ) {
+          badTok = '->';
+        } else if (codeTrimmed.startsWith('=>', i)) {
+          badTok = '=>';
+        } else if (codeTrimmed.startsWith('~>', i)) {
+          badTok = '~>';
+        }
+        if (badTok) {
+          const leftRaw = codeTrimmed.slice(0, i);
+          const rightRaw = codeTrimmed.slice(i + badTok.length);
+          const leftNeedsSpace =
+            leftRaw.length > 0 && !isPieHorizontalWs(leftRaw.charAt(leftRaw.length - 1));
+          const rightNeedsSpace = rightRaw.length > 0 && !isPieHorizontalWs(rightRaw.charAt(0));
+          const replacement = `${leftNeedsSpace ? ' ' : ''}-->${rightNeedsSpace ? ' ' : ''}`;
+          const candidate = `${prefix}${leftRaw}${replacement}${rightRaw}${commentSuffix}`;
+          return {
+            code: 'QUADRANT_AXIS_ARROW',
+            line: lineNum,
+            column: prefix.length + i + 1,
+            hint: `Quadrant Chart axis labels must be separated by '-->' (not '${badTok}').`,
+            suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      // Check unquoted special chars or reserved keywords inside axis label(s) (preserving `; ...`)
+      const axisKw = codeTrimmed.slice(0, 6);
+      const { stmtPart: rest, semiRest: axisSemiRest } = splitQuadrantFirstSemicolonOutsideQuotes(
+        codeTrimmed.slice(7)
+      );
+      let delimStart = -1;
+      let delimEnd = -1;
+      let inDelimQ = false;
+      for (let i = 0; i < rest.length; i++) {
+        const ch = rest.charAt(i);
+        if (ch === '"') {
+          inDelimQ = !inDelimQ;
+          continue;
+        }
+        if (inDelimQ) {
+          continue;
+        }
+        if (rest.startsWith('--', i)) {
+          let end = i + 2;
+          while (end < rest.length && rest.charAt(end) === '-') {
+            end++;
+          }
+          if (rest.charAt(end) === '>') {
+            delimStart = i;
+            delimEnd = end + 1;
+            break;
+          }
+        }
+      }
+      if (delimStart !== -1) {
+        const leftPart = rest.slice(0, delimStart).trim();
+        const rightPart = rest.slice(delimEnd).trim();
+        const leftBad = hasQuadrantUnquotedSpecialOrReserved(leftPart);
+        const rightBad = hasQuadrantUnquotedSpecialOrReserved(rightPart);
+        if (leftBad || rightBad) {
+          const fixedLeft = leftBad ? `"${leftPart}"` : leftPart;
+          const fixedRight = rightBad ? `"${rightPart}"` : rightPart;
+          const candidate = `${prefix}${axisKw} ${fixedLeft} ${rest.slice(delimStart, delimEnd)} ${fixedRight}${axisSemiRest}${commentSuffix}`;
+          const badCol = leftBad
+            ? prefix.length + 8
+            : prefix.length + 7 + delimEnd + (rest.slice(delimEnd).length - rightPart.length) + 1;
+          return {
+            code: 'QUADRANT_UNQUOTED_TEXT',
+            line: lineNum,
+            column: badCol,
+            hint: "Axis labels containing special characters (such as '(', ')', ':') or reserved keywords must be wrapped in double quotes.",
+            suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      } else if (hasQuadrantUnquotedSpecialOrReserved(rest)) {
+        const candidate = `${prefix}${axisKw} "${rest.trim()}"${axisSemiRest}${commentSuffix}`;
+        return {
+          code: 'QUADRANT_UNQUOTED_TEXT',
+          line: lineNum,
+          column: prefix.length + 8,
+          hint: "Axis labels containing special characters (such as '(', ')', ':') or reserved keywords must be wrapped in double quotes.",
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P5b: Quadrant section header mistakes (`quadrant-5`, `quadrant 1`, bare `quadrant-1`, unquoted special chars)
+    const bareQuadMatch = /^(quadrant-[1-4])$/i.exec(codeTrimmed);
+    if (bareQuadMatch) {
+      return {
+        code: 'QUADRANT_SECTION_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: `Quadrant label '${bareQuadMatch[1]}' requires text (for example, '${bareQuadMatch[1]} High Priority').`,
+      };
+    }
+    const badQuadNumMatch = /^(quadrant-)([05-9]|\d{2,})(?=[\t ]|$)/i.exec(codeTrimmed);
+    if (badQuadNumMatch && !codeTrimmed.includes(': [')) {
+      return {
+        code: 'QUADRANT_SECTION_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: `Quadrant Chart only has four quadrants: 'quadrant-1' through 'quadrant-4' ('${truncateHintExcerpt(badQuadNumMatch[0], 32)}' is invalid).`,
+      };
+    }
+    const missingHyphenQuadMatch = /^(quadrant(?:[\t ]+|_)?([1-4]))([\t ]+)(.+)$/i.exec(
+      codeTrimmed
+    );
+    if (
+      missingHyphenQuadMatch &&
+      !matchAsciiCaseInsensitiveAt(codeTrimmed, 0, 'quadrant-') &&
+      !codeTrimmed.includes('[')
+    ) {
+      const candidate = `${prefix}quadrant-${missingHyphenQuadMatch[2]} ${missingHyphenQuadMatch[4]}${commentSuffix}`;
+      return {
+        code: 'QUADRANT_SECTION_SYNTAX',
+        line: lineNum,
+        column: prefix.length + 1,
+        hint: `Use a hyphen in quadrant labels: 'quadrant-${missingHyphenQuadMatch[2]}' instead of '${missingHyphenQuadMatch[1]}'.`,
+        suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+    if (
+      matchAsciiCaseInsensitiveAt(codeTrimmed, 0, 'quadrant-') &&
+      codeTrimmed.charAt(9) >= '1' &&
+      codeTrimmed.charAt(9) <= '4' &&
+      codeTrimmed.charAt(10) === ' '
+    ) {
+      const qKw = codeTrimmed.slice(0, 10);
+      const { stmtPart: qRest, semiRest: qSemiRest } = splitQuadrantFirstSemicolonOutsideQuotes(
+        codeTrimmed.slice(11)
+      );
+      const qLabel = qRest.trim();
+      if (hasQuadrantUnquotedSpecialOrReserved(qLabel)) {
+        const candidate = `${prefix}${qKw} "${qLabel}"${qSemiRest}${commentSuffix}`;
+        return {
+          code: 'QUADRANT_UNQUOTED_TEXT',
+          line: lineNum,
+          column: prefix.length + 12,
+          hint: "Quadrant labels containing special characters (such as '(', ')', ':') or reserved keywords must be wrapped in double quotes.",
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P3a: `classDef` syntax mistakes (bare `classDef cls1`, double space, underscore in id, trailing comma)
+    if (matchXyWordAt(codeTrimmed, 0, 'classdef')) {
+      const doubleSpaceCd = /^(classdef)([\t ]{2,})(\S+)([\t ]+)(.+)$/i.exec(codeTrimmed);
+      if (doubleSpaceCd) {
+        const candidate = `${prefix}${doubleSpaceCd[1]} ${doubleSpaceCd[3]} ${doubleSpaceCd[5]}${commentSuffix}`;
+        return {
+          code: 'QUADRANT_POINT_SYNTAX',
+          line: lineNum,
+          column: prefix.length + doubleSpaceCd[1].length + 1,
+          hint: "Use a single space between 'classDef' and the class name in quadrantChart.",
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+      const underscoreCd = /^(classdef[\t ])([\w-]*_[\w-]*)([\t ]+)(.+)$/i.exec(codeTrimmed);
+      if (underscoreCd) {
+        const fixedId = underscoreCd[2].replaceAll('_', '');
+        const candidate =
+          fixedId.length > 0
+            ? `${prefix}${underscoreCd[1]}${fixedId}${underscoreCd[3]}${underscoreCd[4]}${commentSuffix}`
+            : undefined;
+        return {
+          code: 'QUADRANT_POINT_SYNTAX',
+          line: lineNum,
+          column: prefix.length + underscoreCd[1].length + underscoreCd[2].indexOf('_') + 1,
+          hint: `Underscore '_' is not allowed in 'classDef' names ('${truncateHintExcerpt(underscoreCd[2], 32)}') in quadrantChart. Use letters or digits instead.`,
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+      const bareCd = /^classdef[\t ]+(\S+)$/i.exec(codeTrimmed);
+      if (bareCd) {
+        return {
+          code: 'QUADRANT_POINT_SYNTAX',
+          line: lineNum,
+          column: prefix.length + 1,
+          hint: `A 'classDef' declaration requires at least one style property (for example, 'classDef ${truncateHintExcerpt(bareCd[1], 32)} color: #ff0000').`,
+        };
+      }
+      if (codeTrimmed.endsWith(',')) {
+        const candidate = `${prefix}${codeTrimmed.slice(0, -1).trimEnd()}${commentSuffix}`;
+        return {
+          code: 'QUADRANT_POINT_SYNTAX',
+          line: lineNum,
+          column: prefix.length + codeTrimmed.length,
+          hint: "Remove the trailing ',' after the last style property.",
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P2 & P3: Point line analysis (find `:` + `[` or missing `:` before `[` or `: (...)` outside quotes)
+    let inQ = false;
+    let firstBracketIdx = -1;
+    let closeBracketIdx = -1;
+    let colonBeforeBracketIdx = -1;
+    let tripleColonIdx = -1;
+    for (let i = 0; i < codeTrimmed.length; i++) {
+      const ch = codeTrimmed.charAt(i);
+      if (ch === '"') {
+        inQ = !inQ;
+        continue;
+      }
+      if (inQ) {
+        continue;
+      }
+      if (tripleColonIdx === -1 && codeTrimmed.startsWith(':::', i)) {
+        tripleColonIdx = i;
+        i += 2;
+        continue;
+      }
+      if (firstBracketIdx === -1 && ch === '[') {
+        firstBracketIdx = i;
+        // Check if preceded by `:` (skipping horizontal ws)
+        let back = i - 1;
+        while (back >= 0 && isPieHorizontalWs(codeTrimmed.charAt(back))) {
+          back--;
+        }
+        if (back >= 0 && codeTrimmed.charAt(back) === ':') {
+          colonBeforeBracketIdx = back;
+        }
+        continue;
+      }
+      if (firstBracketIdx !== -1 && closeBracketIdx === -1 && ch === ']') {
+        closeBracketIdx = i;
+        break;
+      }
+    }
+
+    // P3b: Hyphen or invalid character in `:::className` (`Campaign A:::cls-1: [0.5, 0.5]`)
+    if (tripleColonIdx !== -1 && colonBeforeBracketIdx > tripleColonIdx) {
+      const clsRaw = codeTrimmed.slice(tripleColonIdx + 3, colonBeforeBracketIdx).trim();
+      const badCharIdx = clsRaw.search(/\W/);
+      if (badCharIdx !== -1) {
+        const fixedCls = clsRaw.replaceAll('-', '_').replaceAll(/\W+/g, '');
+        const candidate =
+          fixedCls.length > 0
+            ? `${prefix}${codeTrimmed.slice(0, tripleColonIdx + 3)}${fixedCls}${codeTrimmed.slice(colonBeforeBracketIdx)}${commentSuffix}`
+            : undefined;
+        return {
+          code: 'QUADRANT_POINT_SYNTAX',
+          line: lineNum,
+          column: prefix.length + tripleColonIdx + 3 + badCharIdx + 1,
+          hint: `Point class name '${truncateHintExcerpt(clsRaw, 32)}' contains invalid character '${clsRaw.charAt(badCharIdx)}'. Point ':::' class names only allow letters, digits, and '_'.`,
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P2: Point has `: [...]` -> validate coordinate syntax/range, unclosed `[`, trailing style comma, or unquoted label
+    if (firstBracketIdx !== -1 && colonBeforeBracketIdx !== -1) {
+      if (closeBracketIdx === -1) {
+        const afterOpen = codeTrimmed.slice(firstBracketIdx + 1).trim();
+        if (afterOpen.includes(',')) {
+          const candidate = `${prefix}${codeTrimmed}]${commentSuffix}`;
+          return {
+            code: 'QUADRANT_POINT_SYNTAX',
+            line: lineNum,
+            column: prefix.length + firstBracketIdx + 1,
+            hint: "Unclosed '[' in point coordinates. Add a closing ']'.",
+            suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      } else {
+        const inner = codeTrimmed.slice(firstBracketIdx + 1, closeBracketIdx);
+        const innerTrim = inner.trim();
+        if (innerTrim.length === 0) {
+          return {
+            code: 'QUADRANT_INVALID_COORD',
+            line: lineNum,
+            column: prefix.length + firstBracketIdx + 1,
+            hint: "Point coordinates cannot be empty. Provide two numbers between 0 and 1 (for example, '[0.5, 0.5]').",
+          };
+        }
+        const rawParts = inner.split(',');
+        if (rawParts.length !== 2) {
+          return {
+            code: 'QUADRANT_INVALID_COORD',
+            line: lineNum,
+            column: prefix.length + firstBracketIdx + 2,
+            hint: `Quadrant Chart points require exactly two coordinates '[x, y]' between 0 and 1 (found ${rawParts.length}).`,
+          };
+        }
+
+        const xPart = rawParts[0].trim();
+        const yPart = rawParts[1].trim();
+        const xOffset = firstBracketIdx + 1 + rawParts[0].indexOf(xPart);
+        const commaPosInInner = inner.indexOf(',');
+        const yOffset = firstBracketIdx + 1 + commaPosInInner + 1 + rawParts[1].indexOf(yPart);
+        const isExactValidCoord = (s: string): boolean =>
+          s === '0' || s === '1' || /^0\.\d+$/.test(s);
+
+        if (!isExactValidCoord(xPart) || !isExactValidCoord(yPart)) {
+          // Helper to patch `[x, y]` in place
+          const makeCoordCandidate = (nx: string, ny: string): string =>
+            `${prefix}${codeTrimmed.slice(0, firstBracketIdx + 1)}${nx}, ${ny}${codeTrimmed.slice(closeBracketIdx)}${commentSuffix}`;
+
+          // Check quick syntax-only normalizations first (`1.0` -> `1`, `.5` -> `0.5`, `01` -> `1`)
+          const normalizeSimpleCoord = (
+            s: string
+          ):
+            | { fixed: string; kind: 'one-decimal' | 'leading-dot' | 'leading-zero' }
+            | undefined => {
+            if (/^1\.0+$/.test(s)) {
+              return { fixed: '1', kind: 'one-decimal' };
+            }
+            const dotMatch = /^\.(\d+)$/.exec(s);
+            if (dotMatch) {
+              return { fixed: `0.${dotMatch[1]}`, kind: 'leading-dot' };
+            }
+            const zeroOneMatch = /^0+([01])$/.exec(s);
+            if (zeroOneMatch) {
+              return { fixed: zeroOneMatch[1], kind: 'leading-zero' };
+            }
+            const zeroFracMatch = /^0+(0\.\d+)$/.exec(s);
+            if (zeroFracMatch) {
+              return { fixed: zeroFracMatch[1], kind: 'leading-zero' };
+            }
+            return undefined;
+          };
+
+          const xNorm = isExactValidCoord(xPart)
+            ? { fixed: xPart, kind: undefined }
+            : normalizeSimpleCoord(xPart);
+          const yNorm = isExactValidCoord(yPart)
+            ? { fixed: yPart, kind: undefined }
+            : normalizeSimpleCoord(yPart);
+
+          if (xNorm && yNorm) {
+            const firstBadIsX = !isExactValidCoord(xPart);
+            const badStr = truncateHintExcerpt(firstBadIsX ? xPart : yPart, 32);
+            const fixedExcerpt = truncateHintExcerpt(firstBadIsX ? xNorm.fixed : yNorm.fixed, 32);
+            const badKind = firstBadIsX ? xNorm.kind : yNorm.kind;
+            const badCol = prefix.length + (firstBadIsX ? xOffset : yOffset) + 1;
+            let hint: string;
+            if (badKind === 'one-decimal') {
+              hint = `Quadrant Chart rejects '${badStr}' (trailing decimals on 1). Use '1' instead of '${badStr}'.`;
+            } else if (badKind === 'leading-dot') {
+              hint = `Quadrant Chart requires a leading '0' before the decimal point. Use '0${badStr}' instead of '${badStr}'.`;
+            } else {
+              hint = `Quadrant Chart rejects leading zeros in '${badStr}'. Use '${fixedExcerpt}' instead.`;
+            }
+            return {
+              code: 'QUADRANT_INVALID_COORD',
+              line: lineNum,
+              column: badCol,
+              hint,
+              suggestion: formatQuadrantSuggestion(
+                rawLines,
+                headerIdx,
+                lineNum,
+                makeCoordCandidate(xNorm.fixed, yNorm.fixed)
+              ),
+            };
+          }
+
+          // Check 0–100 percentage / scale coordinates (`[50, 80]`, `[50%, 80%]`, `[0.5, 50%]`, `[50, 80%]`)
+          const pctNumRe = /^(\d+(?:\.\d+)?)(%?)$/;
+          const xm = pctNumRe.exec(xPart);
+          const ym = pctNumRe.exec(yPart);
+          if (xm && ym) {
+            const xv = Number.parseFloat(xm[1]);
+            const yv = Number.parseFloat(ym[1]);
+            const xHasPct = xm[2] === '%';
+            const yHasPct = ym[2] === '%';
+            const xValid = isExactValidCoord(xPart);
+            const yValid = isExactValidCoord(yPart);
+            if (xv >= 0 && xv <= 100 && yv >= 0 && yv <= 100) {
+              let nx: string | undefined;
+              let ny: string | undefined;
+              if (xHasPct || yHasPct) {
+                nx = xHasPct
+                  ? formatNormalizedQuadrantPercent(xv)
+                  : xValid
+                    ? xPart
+                    : xv >= 2
+                      ? formatNormalizedQuadrantPercent(xv)
+                      : undefined;
+                ny = yHasPct
+                  ? formatNormalizedQuadrantPercent(yv)
+                  : yValid
+                    ? yPart
+                    : yv >= 2
+                      ? formatNormalizedQuadrantPercent(yv)
+                      : undefined;
+              } else if ((xv >= 2 || yv >= 2) && !(xv > 0 && xv < 1) && !(yv > 0 && yv < 1)) {
+                nx = formatNormalizedQuadrantPercent(xv);
+                ny = formatNormalizedQuadrantPercent(yv);
+              }
+              if (nx !== undefined && ny !== undefined) {
+                const firstBadCol = prefix.length + (!xValid ? xOffset : yOffset) + 1;
+                return {
+                  code: 'QUADRANT_INVALID_COORD',
+                  line: lineNum,
+                  column: firstBadCol,
+                  hint: `Quadrant Chart coordinates must be normalized between 0 and 1 (not 0–100 or percentages). Divide by 100 (for example, '[${nx}, ${ny}]').`,
+                  suggestion: formatQuadrantSuggestion(
+                    rawLines,
+                    headerIdx,
+                    lineNum,
+                    makeCoordCandidate(nx, ny)
+                  ),
+                };
+              }
+            }
+          }
+
+          // General invalid coordinate (negative, > 1, or non-numeric)
+          const firstBadIsX = !isExactValidCoord(xPart);
+          const badStrRaw = firstBadIsX ? xPart : yPart;
+          const badStr = truncateHintExcerpt(badStrRaw, 32);
+          const badCol = prefix.length + (firstBadIsX ? xOffset : yOffset) + 1;
+          const parsedNum = /^-?\d+(?:\.\d+)?$/.test(badStrRaw)
+            ? Number.parseFloat(badStrRaw)
+            : Number.NaN;
+          let hint: string;
+          if (Number.isFinite(parsedNum) && parsedNum < 0) {
+            hint = `Quadrant Chart coordinate '${badStr}' is negative. Coordinates must be between 0 and 1 (for example, '0', '0.5', or '1').`;
+          } else if (Number.isFinite(parsedNum) && parsedNum > 1) {
+            hint = `Quadrant Chart coordinate '${badStr}' is outside the valid [0, 1] range. Use numbers between 0 and 1 (for example, '0', '0.5', or '1').`;
+          } else {
+            hint = `Quadrant Chart coordinate '${badStr}' must be a number between 0 and 1 (for example, '0', '0.5', or '1').`;
+          }
+          return {
+            code: 'QUADRANT_INVALID_COORD',
+            line: lineNum,
+            column: badCol,
+            hint,
+          };
+        }
+
+        // Coords are valid — check trailing comma in inline point styles (`A: [0.5, 0.5] radius: 10,`)
+        const afterCloseRaw = codeTrimmed.slice(closeBracketIdx + 1);
+        if (afterCloseRaw.trimEnd().endsWith(',')) {
+          const commaIdx = codeTrimmed.lastIndexOf(',');
+          const candidate = `${prefix}${codeTrimmed.slice(0, commaIdx).trimEnd()}${commentSuffix}`;
+          return {
+            code: 'QUADRANT_POINT_SYNTAX',
+            line: lineNum,
+            column: prefix.length + commaIdx + 1,
+            hint: "Remove the trailing ',' after the last point style property.",
+            suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // Coords are valid — check unquoted special characters or reserved keywords in point name
+        const labelEndIdx =
+          tripleColonIdx !== -1 && tripleColonIdx < colonBeforeBracketIdx
+            ? tripleColonIdx
+            : colonBeforeBracketIdx;
+        const pointName = codeTrimmed.slice(0, labelEndIdx).trim();
+        if (hasQuadrantUnquotedSpecialOrReserved(pointName)) {
+          const candidate = `${prefix}"${pointName}"${codeTrimmed.slice(labelEndIdx)}${commentSuffix}`;
+          return {
+            code: 'QUADRANT_UNQUOTED_TEXT',
+            line: lineNum,
+            column: prefix.length + 1,
+            hint: "Point names containing special characters (such as '(', ')', ':') or reserved keywords must be wrapped in double quotes.",
+            suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+    }
+
+    // P3c: Missing `:` before `[x, y]` (`Campaign A [0.5, 0.5]`)
+    if (firstBracketIdx > 0 && colonBeforeBracketIdx === -1 && closeBracketIdx > firstBracketIdx) {
+      const beforeBracket = codeTrimmed.slice(0, firstBracketIdx).trimEnd();
+      if (
+        beforeBracket.length > 0 &&
+        !matchAsciiCaseInsensitiveAt(beforeBracket, 0, 'x-axis') &&
+        !matchAsciiCaseInsensitiveAt(beforeBracket, 0, 'y-axis') &&
+        !matchAsciiCaseInsensitiveAt(beforeBracket, 0, 'quadrant-') &&
+        !matchXyWordAt(beforeBracket, 0, 'title') &&
+        !matchXyWordAt(beforeBracket, 0, 'classdef')
+      ) {
+        const candidate = `${prefix}${beforeBracket}: ${codeTrimmed.slice(firstBracketIdx)}${commentSuffix}`;
+        return {
+          code: 'QUADRANT_POINT_SYNTAX',
+          line: lineNum,
+          column: prefix.length + firstBracketIdx + 1,
+          hint: "Missing ':' between point name and coordinates '[x, y]'.",
+          suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P3d: Parentheses instead of square brackets for point coordinates (`Campaign A: (0.5, 0.5)`)
+    // Linear outside-quotes scan avoids matching `: (a, b)` inside quoted strings and avoids backtracking.
+    if (firstBracketIdx === -1) {
+      let inParenQ = false;
+      for (let i = 0; i < codeTrimmed.length; i++) {
+        const ch = codeTrimmed.charAt(i);
+        if (ch === '"') {
+          inParenQ = !inParenQ;
+          continue;
+        }
+        if (inParenQ) {
+          continue;
+        }
+        if (ch === ';') {
+          break;
+        }
+        if (codeTrimmed.startsWith(':::', i)) {
+          i += 2;
+          continue;
+        }
+        if (ch === ':' && i > 0) {
+          let openIdx = i + 1;
+          while (openIdx < codeTrimmed.length && isPieHorizontalWs(codeTrimmed.charAt(openIdx))) {
+            openIdx++;
+          }
+          if (codeTrimmed.charAt(openIdx) === '(') {
+            let closeIdx = -1;
+            let hasComma = false;
+            for (let scan = openIdx + 1; scan < codeTrimmed.length; scan++) {
+              const sc = codeTrimmed.charAt(scan);
+              if (sc === '(') {
+                break;
+              }
+              if (sc === ',') {
+                hasComma = true;
+              } else if (sc === ')') {
+                closeIdx = scan;
+                break;
+              }
+            }
+            if (closeIdx !== -1 && hasComma) {
+              const candidate = `${prefix}${codeTrimmed.slice(0, openIdx)}[${codeTrimmed.slice(openIdx + 1, closeIdx)}]${codeTrimmed.slice(closeIdx + 1)}${commentSuffix}`;
+              return {
+                code: 'QUADRANT_POINT_SYNTAX',
+                line: lineNum,
+                column: prefix.length + openIdx + 1,
+                hint: "Use square brackets '[x, y]' instead of parentheses '(x, y)' for point coordinates.",
+                suggestion: formatQuadrantSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -25413,6 +26980,7 @@ export function buildErrorDiagnostic(
   const timelineStructure = isTimeline ? scanTimelineStructure(rawLines, headerIdx) : undefined;
   const journeyStructure = isJourney ? scanJourneyStructure(rawLines, headerIdx) : undefined;
   const xyChartStructure = isXyChart ? scanXyChartStructure(rawLines, headerIdx) : undefined;
+  const quadrantStructure = isQuadrant ? scanQuadrantStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -25435,6 +27003,7 @@ export function buildErrorDiagnostic(
     isTimeline,
     isJourney,
     isXyChart,
+    isQuadrant,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -25453,6 +27022,8 @@ export function buildErrorDiagnostic(
     journeyRawLines: rawLines,
     xyChartStructure,
     xyChartRawLines: rawLines,
+    quadrantStructure,
+    quadrantRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -25507,6 +27078,16 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isXyChart && xyChartStructure
       ? detectXyChartDomainErrors(message, rawLines, headerIdx, xyChartStructure)
+      : undefined) ??
+    (isQuadrant && quadrantStructure
+      ? detectQuadrantDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          quadrantStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -25604,6 +27185,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectJourneySyntaxMistakes(rawLines, baseLine, headerIdx, journeyStructure);
   } else if (isXyChart && xyChartStructure) {
     syntaxMistake = detectXyChartSyntaxMistakes(rawLines, baseLine, headerIdx, xyChartStructure);
+  } else if (isQuadrant && quadrantStructure) {
+    syntaxMistake = detectQuadrantSyntaxMistakes(rawLines, baseLine, headerIdx, quadrantStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
