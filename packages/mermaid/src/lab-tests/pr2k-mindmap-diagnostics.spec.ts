@@ -971,6 +971,10 @@ describe('PR #2K-2: mindmap common mistakes & zero-FP CJK full-width diagnostics
         { code: 'mindmap\n  root\n    p1（（目标))', line: 3, expectedTry: '    p1((目标))' },
         { code: 'mindmap\n  root\n    p1｛｛目标}}', line: 3, expectedTry: '    p1{{目标}}' },
         { code: 'mindmap\n  root\n    p1｛目标}', line: 3, expectedTry: '    p1{{目标}}' },
+        // Red-team P1-3: mixed half/full-width double closers (`((...)）`, `{{...}｝`, `))...(（`)
+        { code: 'mindmap\n  root\n    a((中文)）', line: 3, expectedTry: '    a((中文))' },
+        { code: 'mindmap\n  root\n    a{{中文}｝', line: 3, expectedTry: '    a{{中文}}' },
+        { code: 'mindmap\n  root\n    a))bang(（', line: 3, expectedTry: '    a))bang((' },
       ];
 
       for (const tc of cjkCases) {
@@ -985,6 +989,23 @@ describe('PR #2K-2: mindmap common mistakes & zero-FP CJK full-width diagnostics
           `round-trip failed for:\n${tc.code} -> ${diagnostic.suggestion}`
         ).resolves.toBeTruthy();
       }
+    });
+
+    it('preserves leading inline directives in Try suggestions and avoids backslash-quote false positives', async () => {
+      const inlineDir = 'mindmap\n  root\n    %%{init: {}}%% a[broken(label)]';
+      const { diagnostic: dDir } = await parseAndCaptureError(inlineDir);
+      expect(dDir.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(dDir.line).toBe(3);
+      expect(dDir.column).toBe(28);
+      expect(dDir.suggestion).toBe('    %%{init: {}}%% a["broken(label)"]');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(inlineDir, dDir.line, dDir.suggestion!))
+      ).resolves.toBeTruthy();
+
+      // Valid label ending in `\` cleanly closed by `"]` followed by trailing `extra` must NOT blame `\"` escaping
+      const trailingAfterBackslash = 'mindmap\n  root\n    a["folder C:\\"] extra';
+      const { diagnostic: dBs } = await parseAndCaptureError(trailingAfterBackslash);
+      expect(dBs.hint ?? '').not.toContain('escaping');
     });
 
     it('never produces CJK false positives on valid Chinese text in multi-root or multi-line error diagrams', async () => {

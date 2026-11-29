@@ -322,6 +322,51 @@ export interface MindmapDiagramStructure {
   valid: boolean;
 }
 
+export interface PieLineContext {
+  /** Whether the line starts inside a multi-line `%%{ ... }%%` directive */
+  inDirective: boolean;
+  /** Whether the line starts inside a multi-line `accDescr { ... }` block */
+  inAccDescr: boolean;
+  /** Whether the line starts inside a multi-line quoted slice label (`"..."` / `'...'`) */
+  inMultilineString: boolean;
+  /** Whether the line is a full-line `%%` comment */
+  isComment: boolean;
+}
+
+export interface PieSectionEntry {
+  /** 1-based raw line where the slice starts */
+  line: number;
+  /** 1-based raw line where the slice value sits */
+  valueLine: number;
+  /** 1-based raw column of the slice value token */
+  valueCol: number;
+  /** Unquoted slice label */
+  label: string;
+  /** Numeric slice value */
+  value: number;
+}
+
+export interface PieDiagramStructure {
+  /** 0-based index of the `pie` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: PieLineContext[];
+  /** Whether `showData` appeared validly right after `pie` on `headerIdx` */
+  hasShowDataOnHeader: boolean;
+  /** Parsed slice sections in source order */
+  sections: PieSectionEntry[];
+  /** First slice with a negative value (`value < 0`), if any */
+  firstNegativeSection?: PieSectionEntry;
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** 1-based raw line & column of an unclosed quoted string reaching EOF, if any */
+  unclosedString?: { line: number; col: number; quote: '"' | "'" };
+  /** 1-based raw lines whose pie statement parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Whether the full pie diagram lexed, parsed, and passed semantic checks (`value >= 0`) */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -489,7 +534,9 @@ const isXmlControlCode = (code: number): boolean =>
   (code >= 0x00 && code <= 0x08) ||
   code === 0x0b ||
   code === 0x0c ||
-  (code >= 0x0e && code <= 0x1f);
+  (code >= 0x0e && code <= 0x1f) ||
+  code === 0xfffe ||
+  code === 0xffff;
 
 /**
  * Strips XML 1.0 non-printable control characters so source excerpts remain safe for SVG text.
@@ -1100,6 +1147,46 @@ const normalizeMindmapHeaderRest = (headerRest: string | undefined): string | un
   return undefined;
 };
 
+const normalizePieHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  // `showData` (any case / `show_data` / `show-data` / `show data`) + optional `title ...` or `%%` comment
+  const showDataMatch =
+    /^show[\t _-]?data(?:([\t ]+title(?:[\t ][^\n\r]*|))|([\t ]*%%(?!{).*)|)$/i.exec(trimmed);
+  if (showDataMatch) {
+    const titleRest = showDataMatch[1]?.trimEnd() ?? '';
+    const comment = showDataMatch[2]?.trim();
+    if (titleRest) {
+      const cleanTitle = titleRest.trimStart();
+      return ` showData title${cleanTitle.slice(5)}`;
+    }
+    return comment ? ` showData ${comment}` : ' showData';
+  }
+  // Valid `title ...` (requires space after `title`, never glued `title:`)
+  if (/^title(?:[\t ][^\n\r]*|)$/i.test(trimmed) && !/^title[:：]/i.test(trimmed)) {
+    const body = trimmed.slice(5);
+    return ` title${body.trimEnd()}`;
+  }
+  // Common bad suffixes (`:`, `;`, `chart`, `diagram`, direction) + optional `%%` comment
+  const suffixMatch =
+    /^(?:[:;：；]\s*)?(?:chart|diagram|lr|tb|bt|td|rl|-?v\d+)(?:\s*[:;：；])?(\s*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；](\s*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1161,7 +1248,9 @@ const detectUnknownDiagramHeader = (
           ? normalizeGitGraphHeaderRest(headerRest)
           : canonical === 'mindmap'
             ? normalizeMindmapHeaderRest(headerRest)
-            : headerRest;
+            : canonical === 'pie'
+              ? normalizePieHeaderRest(headerRest)
+              : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1191,7 +1280,9 @@ const detectUnknownDiagramHeader = (
           ? normalizeGitGraphHeaderRest(headerRest)
           : bestKeyword === 'mindmap'
             ? normalizeMindmapHeaderRest(headerRest)
-            : headerRest;
+            : bestKeyword === 'pie'
+              ? normalizePieHeaderRest(headerRest)
+              : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1358,6 +1449,25 @@ export function isMindmapDiagram(diagramType?: string, headerLine?: string): boo
     return /^mindmap(?:$|[\s:;：；-]|s\b|diagram\b|chart\b|_v\d+\b|beta\b|(?:td|tb|bt|rl|lr)\b)/i.test(
       cleaned
     );
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid Pie diagram (`pie`). Guards strictly against `diagramType === 'error'` and
+ * unrelated identifiers such as `piece`.
+ */
+export function isPieDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'pie') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^pie(?:$|[\s:;：；-]|(?=%%)|chart\b|diagram\b|showdata\b)/i.test(cleaned);
   }
   return false;
 }
@@ -8190,6 +8300,8 @@ const finalizeDiagnostic = (params: {
     safeEndColumn = undefined;
   }
 
+  const hint = params.hint !== undefined ? stripXmlControlChars(params.hint) : undefined;
+
   const diagnostic: MermaidErrorDiagnostic = {
     code: params.code,
     message: params.message,
@@ -8200,7 +8312,7 @@ const finalizeDiagnostic = (params: {
     endColumn: safeEndColumn,
     sourceLine,
     pointer,
-    hint: params.hint,
+    hint,
     suggestion,
     diagramType: params.diagramType,
     formatted: '',
@@ -15326,6 +15438,59 @@ const isMindmapWordCharCode = (code: number): boolean =>
   (code >= 0x61 && code <= 0x7a) ||
   code === 0x5f;
 
+const truncateHintExcerpt = (text: string, maxLen = 48): string =>
+  text.length <= maxLen ? text : `${text.slice(0, maxLen)}...`;
+
+const computeLeadingDirectiveColOffset = (rawLine: string, processed: string): number => {
+  const firstDir = rawLine.indexOf('%%{');
+  if (firstDir === -1 || rawLine.slice(0, firstDir).trim().length > 0) {
+    return 0;
+  }
+  let scanIdx = 0;
+  while (scanIdx < rawLine.length) {
+    while (
+      scanIdx < rawLine.length &&
+      (rawLine.charAt(scanIdx) === ' ' || rawLine.charAt(scanIdx) === '\t')
+    ) {
+      scanIdx++;
+    }
+    if (rawLine.startsWith('%%{', scanIdx)) {
+      const endDir = rawLine.indexOf('}%%', scanIdx + 3);
+      if (endDir === -1) {
+        break;
+      }
+      scanIdx = endDir + 3;
+      continue;
+    }
+    break;
+  }
+  const procFirstNonWs = processed.length - processed.trimStart().length;
+  return Math.max(0, scanIdx - procFirstNonWs);
+};
+
+const splitLeadingInlineDirectives = (rawLine: string): { prefix: string; rest: string } => {
+  const { ws: indent, rest: initialRest } = extractLeadingWhitespace(rawLine);
+  if (!initialRest.startsWith('%%{')) {
+    return { prefix: indent, rest: initialRest };
+  }
+  let pos = indent.length;
+  while (pos < rawLine.length) {
+    while (pos < rawLine.length && (rawLine.charAt(pos) === ' ' || rawLine.charAt(pos) === '\t')) {
+      pos++;
+    }
+    if (rawLine.startsWith('%%{', pos)) {
+      const closeDir = rawLine.indexOf('}%%', pos + 3);
+      if (closeDir === -1) {
+        break;
+      }
+      pos = closeDir + 3;
+      continue;
+    }
+    break;
+  }
+  return { prefix: rawLine.slice(0, pos), rest: rawLine.slice(pos) };
+};
+
 const scanMindmapCore = (
   rawLines: readonly string[],
   headerIdx: number,
@@ -15390,8 +15555,8 @@ const scanMindmapCore = (
         processed = stripInlineDirectivesLinear(rawLine);
         if (processed.trim().length === 0) {
           lineContexts[i].inDirective = true;
-        } else if (openDir === 0) {
-          lineColOffset = closeDir + 3;
+        } else {
+          lineColOffset = computeLeadingDirectiveColOffset(rawLine, processed);
         }
       }
     }
@@ -16677,9 +16842,6 @@ const scanMindmapLineForFullwidth = (
         if (trimmedCode.endsWith('））') && closeCount - openCount >= 2) {
           return buildCloserMatch('））', '))', 2, trimmedCode.length - 1);
         }
-        if (trimmedCode.endsWith(')）') && closeCount > openCount) {
-          return buildCloserMatch('）', '))', 2, trimmedCode.length);
-        }
         if (trimmedCode.endsWith('）') && closeCount > openCount) {
           return buildCloserMatch('）', '))', 1, trimmedCode.length);
         }
@@ -16702,9 +16864,6 @@ const scanMindmapLineForFullwidth = (
         if (trimmedCode.endsWith('｝｝') && closeCount - openCount >= 2) {
           return buildCloserMatch('｝｝', '}}', 2, trimmedCode.length - 1);
         }
-        if (trimmedCode.endsWith('}｝') && closeCount > openCount) {
-          return buildCloserMatch('｝', '}}', 2, trimmedCode.length);
-        }
         if (trimmedCode.endsWith('｝') && closeCount > openCount) {
           return buildCloserMatch('｝', '}}', 1, trimmedCode.length);
         }
@@ -16718,12 +16877,80 @@ const scanMindmapLineForFullwidth = (
         if (trimmedCode.endsWith('（（') && openCount - closeCount >= 2) {
           return buildCloserMatch('（（', '((', 2, trimmedCode.length - 1);
         }
-        if (trimmedCode.endsWith('(（') && openCount > closeCount) {
-          return buildCloserMatch('（', '((', 2, trimmedCode.length);
-        }
         if (trimmedCode.endsWith('（') && openCount > closeCount) {
           return buildCloserMatch('（', '((', 1, trimmedCode.length);
         }
+      }
+    }
+  }
+
+  // Mixed half/full-width double closers (`((...)）`, `{{...}｝`, `))...(（`):
+  // The leading half-width char closes `<NODE>` or triggers an extra `NODE_DESCR` before EOF,
+  // leaving `failedOpen` undefined. Evaluate them directly on non-valid lines.
+  if (!structure.validStatementLines.has(lineNumber)) {
+    const { code, comment } = splitMindmapTrailingCommentAfter(line, 0);
+    const trimmedCode = code.trimEnd();
+    const mixedDoubleSpecs: readonly {
+      openDelim: string;
+      asciiCloser: string;
+      mixedSuffix: string;
+      badChar: string;
+      matchOpenChar: string;
+      matchCloseChar: string;
+    }[] = [
+      {
+        openDelim: '((',
+        asciiCloser: '))',
+        mixedSuffix: ')）',
+        badChar: '）',
+        matchOpenChar: '（',
+        matchCloseChar: '）',
+      },
+      {
+        openDelim: '{{',
+        asciiCloser: '}}',
+        mixedSuffix: '}｝',
+        badChar: '｝',
+        matchOpenChar: '｛',
+        matchCloseChar: '｝',
+      },
+      {
+        openDelim: '))',
+        asciiCloser: '((',
+        mixedSuffix: '(（',
+        badChar: '（',
+        matchOpenChar: '）',
+        matchCloseChar: '（',
+      },
+    ];
+    for (const spec of mixedDoubleSpecs) {
+      if (!trimmedCode.endsWith(spec.mixedSuffix)) {
+        continue;
+      }
+      const openIdx = trimmedCode.indexOf(spec.openDelim);
+      if (openIdx === -1 || openIdx + spec.openDelim.length >= trimmedCode.length - 2) {
+        continue;
+      }
+      const prefix = trimmedCode.slice(0, openIdx).trimStart();
+      if (/[\s"()[\]{}]/.test(prefix)) {
+        continue;
+      }
+      const inside = trimmedCode.slice(openIdx + spec.openDelim.length);
+      if (inside.startsWith('"')) {
+        continue;
+      }
+      if (
+        countCharOccurrences(inside, spec.matchCloseChar) >
+        countCharOccurrences(inside, spec.matchOpenChar)
+      ) {
+        const fixed = trimmedCode.slice(0, -2) + spec.asciiCloser + comment;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: trimmedCode.length,
+          hint: `Full-width '${spec.badChar}' cannot close mindmap shape '${spec.openDelim}...${spec.asciiCloser}'. Use ASCII '${spec.asciiCloser}' instead.`,
+          suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, fixed),
+        };
       }
     }
   }
@@ -16879,8 +17106,8 @@ const detectMindmapDomainErrors = (
       line: headerLine,
       column: suffixIdx + 1,
       hint: isGluedKeyword
-        ? `Invalid mindmap header '${headerRaw.trim()}'. Put only 'mindmap' on the header line.`
-        : `'mindmap' does not take '${rawSuffix}' on the header line (it was parsed as the root node). Put only 'mindmap' on line ${headerLine} and start the root node on the next line.`,
+        ? `Invalid mindmap header '${truncateHintExcerpt(headerRaw.trim())}'. Put only 'mindmap' on the header line.`
+        : `'mindmap' does not take '${truncateHintExcerpt(rawSuffix)}' on the header line (it was parsed as the root node). Put only 'mindmap' on line ${headerLine} and start the root node on the next line.`,
       suggestion: formatMindmapSuggestion(rawLines, headerIdx, headerLine, candidate),
     };
   }
@@ -17004,7 +17231,7 @@ const findMindmapCompoundShapeMistake = (
   lineNumber: number,
   headerIdx: number
 ): DiagnosticMistakeMatch | undefined => {
-  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  const { prefix: indent, rest } = splitLeadingInlineDirectives(rawLine);
   const { code: body, comment } = splitMindmapTrailingCommentAfter(rest, 0);
   const trimmed = body.trimEnd();
 
@@ -17055,7 +17282,7 @@ const findMindmapUnquotedLabelMistake = (
   headerIdx: number,
   structure: MindmapDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
-  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  const { prefix: indent, rest } = splitLeadingInlineDirectives(rawLine);
   if (rest.length === 0) {
     return undefined;
   }
@@ -17098,17 +17325,26 @@ const findMindmapUnquotedLabelMistake = (
     }
   }
 
-  // 3. Escaped `\"` inside quoted mindmap label (`a["say \"hi\""]`)
-  const quoteStart = rawLine.indexOf('"');
+  // 3. Escaped `\"` inside quoted mindmap label (`a["say \"hi\""]`), ignoring valid labels
+  //    whose text ends with `\` right before the closing quote and shape closer (`a["C:\"] extra`).
+  const quoteStart = rest.indexOf('"');
   if (quoteStart > 0) {
-    const beforeQuote = rawLine.charAt(quoteStart - 1);
+    const beforeQuote = rest.charAt(quoteStart - 1);
     if (beforeQuote === '[' || beforeQuote === '(' || beforeQuote === '{' || beforeQuote === ')') {
-      const escIdx = rawLine.indexOf('\\"', quoteStart + 1);
-      if (escIdx !== -1) {
+      const twoBefore = quoteStart >= 2 ? rest.slice(quoteStart - 2, quoteStart) : '';
+      const openShapeDelim =
+        twoBefore === '((' || twoBefore === '{{' || twoBefore === '))' ? twoBefore : beforeQuote;
+      const expectedCloser = MINDMAP_CLOSER_BY_OPENER.get(openShapeDelim);
+      const escIdx = rest.indexOf('\\"', quoteStart + 1);
+      const closesShapeCleanly =
+        escIdx !== -1 &&
+        expectedCloser !== undefined &&
+        rest.startsWith(expectedCloser, escIdx + 2);
+      if (escIdx !== -1 && !closesShapeCleanly) {
         return {
           code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
           line: lineNumber,
-          column: escIdx + 1,
+          column: indent.length + escIdx + 1,
           hint: `Mindmap quoted labels do not support '\\"' escaping. Use '&quot;' or single quotes ('...') instead.`,
         };
       }
@@ -17179,7 +17415,7 @@ const findMindmapUnquotedLabelMistake = (
         column: col,
         hint: inner.includes('"')
           ? `Unquoted '${badChar}' inside a mindmap shape breaks the parser. Wrap the label in double quotes and replace inner '"' with '&quot;' or single quotes.`
-          : `Unquoted '${badChar}' inside a mindmap shape breaks the parser. Wrap the label in double quotes (e.g. '${idPrefix}${openDelim}"${inner}"${closeDelim}').`,
+          : `Unquoted '${badChar}' inside a mindmap shape breaks the parser. Wrap the label in double quotes (e.g. '${truncateHintExcerpt(idPrefix, 24)}${openDelim}"${truncateHintExcerpt(inner, 40)}"${closeDelim}').`,
         suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNumber, candidate),
       };
     }
@@ -17241,7 +17477,7 @@ const detectMindmapSyntaxMistakes = (
       code: 'MINDMAP_HEADER_SYNTAX',
       line: headerLine,
       column: Math.max(1, kwCol),
-      hint: `Invalid mindmap header '${structure.headerBadKeyword}'. Use 'mindmap' alone on the header line.`,
+      hint: `Invalid mindmap header '${truncateHintExcerpt(structure.headerBadKeyword)}'. Use 'mindmap' alone on the header line.`,
       suggestion: formatMindmapSuggestion(rawLines, headerIdx, headerLine, candidate),
     };
   }
@@ -17436,7 +17672,7 @@ const detectMindmapSyntaxMistakes = (
     ) {
       // P3a: bare `{`/`}` outside shapes (`d{Decision}`, `a{{Config {prod}}}`, `Config {prod}`)
       if (braceInfo && !braceInfo.inNode) {
-        const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+        const { prefix: indent, rest } = splitLeadingInlineDirectives(rawLine);
         const { code: body, comment } = splitMindmapTrailingCommentAfter(rest, 0);
         const trimmed = body.trimEnd();
 
@@ -17452,7 +17688,9 @@ const detectMindmapSyntaxMistakes = (
             code: 'MINDMAP_UNQUOTED_SPECIAL_CHARS',
             line: lineNum,
             column: braceInfo.col,
-            hint: `Unquoted braces inside a hexagon shape break the parser. Wrap the label in double quotes (e.g. '${prefix}{{"${inner}"}}').`,
+            hint: inner.includes('"')
+              ? `Unquoted braces inside a hexagon shape break the parser. Wrap the label in double quotes and replace inner '"' with '&quot;' or single quotes.`
+              : `Unquoted braces inside a hexagon shape break the parser. Wrap the label in double quotes (e.g. '${truncateHintExcerpt(prefix, 24)}{{"${truncateHintExcerpt(inner, 40)}"}}').`,
             suggestion: formatMindmapSuggestion(rawLines, headerIdx, lineNum, candidate),
           };
         }
@@ -17570,6 +17808,437 @@ const detectMindmapSyntaxMistakes = (
 
   return undefined;
 };
+
+const PIE_NUMBER_RE = /^(?:-?\d+\.\d+(?!\.)|-?(?:0|[1-9]\d*)(?!\.))/;
+const PIE_TITLE_RE = /^title(?:[\t ][^\n\r]*|)$/;
+const PIE_ACC_TITLE_RE = /^accTitle[\t ]*:[^\n\r]*$/;
+const PIE_ACC_DESCR_SINGLE_RE = /^accDescr[\t ]*:[^\n\r]*$/;
+const PIE_ACC_DESCR_BLOCK_START_RE = /^accDescr[\t ]*{/;
+const PIE_ACC_DESCR_BARE_RE = /^accDescr[\t ]*$/;
+
+const isPieHorizontalWs = (ch: string): boolean => ch === ' ' || ch === '\t';
+
+const scanPieCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): PieDiagramStructure => {
+  const lineContexts: PieLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    inAccDescr: false,
+    inMultilineString: false,
+    isComment: false,
+  }));
+  const sections: PieSectionEntry[] = [];
+  const validStatementLines = new Set<number>();
+
+  let valid = true;
+  let seenHeader = false;
+  let hasShowDataOnHeader = false;
+  let firstNegativeSection: PieSectionEntry | undefined;
+  let unclosedAccDescrLine: number | undefined;
+  let unclosedString: { line: number; col: number; quote: '"' | "'" } | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let pendingAccDescrBrace = false;
+  let accDescrOpenLine = 0;
+  let openString:
+    | {
+        quote: '"' | "'";
+        openLine: number;
+        openCol: number;
+        parts: string[];
+      }
+    | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  const parsePieBodySlice = (
+    slice: string,
+    lineNumber: number,
+    baseColOffset: number,
+    sectionStartLine: number,
+    preClosedLabel?: string
+  ): boolean => {
+    let pos = 0;
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= slice.length) {
+      return true;
+    }
+
+    // Inline `%%` comment
+    if (slice.charAt(pos) === '%' && slice.charAt(pos + 1) === '%') {
+      return true;
+    }
+
+    if (preClosedLabel === undefined) {
+      const rest = slice.slice(pos);
+
+      // `title ...`, `accTitle: ...`, `accDescr: ...`
+      if (
+        PIE_TITLE_RE.test(rest) ||
+        PIE_ACC_TITLE_RE.test(rest) ||
+        PIE_ACC_DESCR_SINGLE_RE.test(rest)
+      ) {
+        validStatementLines.add(lineNumber);
+        return true;
+      }
+
+      // `accDescr { ... }` (single-line or multi-line)
+      const accBlock = PIE_ACC_DESCR_BLOCK_START_RE.exec(rest);
+      if (accBlock) {
+        const afterBrace = rest.slice(accBlock[0].length);
+        const closeBrace = afterBrace.indexOf('}');
+        if (closeBrace !== -1) {
+          const tail = afterBrace.slice(closeBrace + 1).trim();
+          if (tail.length === 0 || tail.startsWith('%%')) {
+            validStatementLines.add(lineNumber);
+            return true;
+          }
+          return false;
+        }
+        inAccDescr = true;
+        accDescrOpenLine = lineNumber;
+        return true;
+      }
+
+      // `accDescr` followed by `{` on a subsequent line (`common.langium`: `/accDescr\s*{[^}]*}/`)
+      if (PIE_ACC_DESCR_BARE_RE.test(rest)) {
+        pendingAccDescrBrace = true;
+        accDescrOpenLine = lineNumber;
+        return true;
+      }
+    }
+
+    // PieSection: `label=STRING ":" value=NUMBER_PIE EOL`
+    let label = preClosedLabel;
+    if (label === undefined) {
+      const ch = slice.charAt(pos);
+      if (ch !== '"' && ch !== "'") {
+        return false;
+      }
+      const quote = ch;
+      let i = pos + 1;
+      let closed = false;
+      while (i < slice.length) {
+        const cur = slice.charAt(i);
+        if (cur === '\\') {
+          if (i + 1 >= slice.length) {
+            // Lone trailing `\` before EOL fails Langium `STRING` (`\\.` has no `/s` flag)
+            return false;
+          }
+          i += 2;
+          continue;
+        }
+        if (cur === quote) {
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        openString = {
+          quote,
+          openLine: lineNumber,
+          openCol: baseColOffset + pos + 1,
+          parts: [slice.slice(pos + 1)],
+        };
+        return true;
+      }
+      label = slice.slice(pos + 1, i);
+      pos = i + 1;
+    }
+
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (slice.charAt(pos) !== ':') {
+      return false;
+    }
+    pos++;
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    const numSlice = slice.slice(pos);
+    const numMatch = PIE_NUMBER_RE.exec(numSlice);
+    if (!numMatch) {
+      return false;
+    }
+    const numStr = numMatch[0];
+    const valueCol = baseColOffset + pos + 1;
+    pos += numStr.length;
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (pos < slice.length && !(slice.charAt(pos) === '%' && slice.charAt(pos + 1) === '%')) {
+      return false;
+    }
+
+    const numericVal = Number(numStr);
+    const entry: PieSectionEntry = {
+      line: sectionStartLine,
+      valueLine: lineNumber,
+      valueCol,
+      label,
+      value: numericVal,
+    };
+    sections.push(entry);
+    if (numericVal < 0) {
+      firstNegativeSection ??= entry;
+      return false;
+    }
+    validStatementLines.add(lineNumber);
+    if (sectionStartLine !== lineNumber) {
+      validStatementLines.add(sectionStartLine);
+    }
+    return true;
+  };
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    const rawLine = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let processed = rawLine;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        colOffset = closeDir + 3;
+      } else {
+        continue;
+      }
+    } else if (!openString && !inAccDescr && rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.trim().length === 0) {
+          lineContexts[i].inDirective = true;
+          continue;
+        }
+        colOffset = computeLeadingDirectiveColOffset(rawLine, processed);
+      }
+    }
+
+    if (processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    // Mirror `cleanupComments`: full-line `%%` comments (length > 2) are stripped before Langium
+    const trimmedStart = processed.trimStart();
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (pendingAccDescrBrace) {
+      if (trimmedStart.length === 0) {
+        lineContexts[i].inAccDescr = true;
+        continue;
+      }
+      pendingAccDescrBrace = false;
+      if (trimmedStart.startsWith('{')) {
+        lineContexts[i].inAccDescr = true;
+        const afterBrace = trimmedStart.slice(1);
+        const closeBrace = afterBrace.indexOf('}');
+        if (closeBrace !== -1) {
+          const tail = afterBrace.slice(closeBrace + 1).trim();
+          if (tail.length === 0 || tail.startsWith('%%')) {
+            validStatementLines.add(accDescrOpenLine);
+            validStatementLines.add(lineNumber);
+          } else {
+            valid = false;
+          }
+        } else {
+          inAccDescr = true;
+        }
+        continue;
+      }
+      valid = false;
+    }
+
+    if (inAccDescr) {
+      lineContexts[i].inAccDescr = true;
+      const closeBrace = processed.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = false;
+        const tail = processed.slice(closeBrace + 1).trim();
+        if (tail.length === 0 || tail.startsWith('%%')) {
+          validStatementLines.add(accDescrOpenLine);
+          validStatementLines.add(lineNumber);
+        } else {
+          valid = false;
+        }
+      }
+      continue;
+    }
+
+    if (openString) {
+      lineContexts[i].inMultilineString = true;
+      let closeIdx = -1;
+      let badTrailingEscape = false;
+      for (let j = 0; j < processed.length; j++) {
+        const cur = processed.charAt(j);
+        if (cur === '\\') {
+          if (j + 1 >= processed.length) {
+            badTrailingEscape = true;
+            break;
+          }
+          j++;
+          continue;
+        }
+        if (cur === openString.quote) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (badTrailingEscape) {
+        openString = undefined;
+        valid = false;
+        continue;
+      }
+      if (closeIdx === -1) {
+        openString.parts.push(processed);
+        continue;
+      }
+      openString.parts.push(processed.slice(0, closeIdx));
+      const fullLabel = openString.parts.join('\n');
+      const startLine = openString.openLine;
+      openString = undefined;
+      const afterQuote = processed.slice(closeIdx + 1);
+      if (
+        !parsePieBodySlice(afterQuote, lineNumber, colOffset + closeIdx + 1, startLine, fullLabel)
+      ) {
+        valid = false;
+      }
+      continue;
+    }
+
+    if (trimmedStart.length === 0) {
+      continue;
+    }
+
+    if (!seenHeader) {
+      seenHeader = true;
+      // Header line: `pie` [optional `showData`] [optional inline statement]
+      let pos = 0;
+      while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+        pos++;
+      }
+      const afterLead = processed.slice(pos);
+      if (!/^pie(?:(?=%%)|(?!\S))/.test(afterLead)) {
+        valid = false;
+        continue;
+      }
+      pos += 3;
+      while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+        pos++;
+      }
+      if (/^showData(?:(?=%%)|(?!\S))/.test(processed.slice(pos))) {
+        hasShowDataOnHeader = true;
+        pos += 8;
+        while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+          pos++;
+        }
+      }
+      if (pos >= processed.length || processed.startsWith('%%', pos)) {
+        validStatementLines.add(lineNumber);
+        continue;
+      }
+      if (!parsePieBodySlice(processed.slice(pos), lineNumber, colOffset + pos, lineNumber)) {
+        valid = false;
+      }
+      continue;
+    }
+
+    if (!parsePieBodySlice(processed, lineNumber, colOffset, lineNumber)) {
+      valid = false;
+    }
+  }
+
+  if (!seenHeader) {
+    valid = false;
+  }
+  if (pendingAccDescrBrace) {
+    valid = false;
+  }
+  if (inAccDescr) {
+    unclosedAccDescrLine = accDescrOpenLine;
+    valid = false;
+  }
+  if (openString) {
+    unclosedString = {
+      line: openString.openLine,
+      col: openString.openCol,
+      quote: openString.quote,
+    };
+    valid = false;
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    hasShowDataOnHeader,
+    sections,
+    firstNegativeSection,
+    unclosedAccDescrLine,
+    unclosedString,
+    validStatementLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) Pie structure scanner mirroring `pie.langium`, `common.langium`,
+ * `pieDb.ts` (`value < 0`), `normalizeHtmlTagQuotes`, and `cleanupComments`.
+ */
+export function scanPieStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): PieDiagramStructure {
+  return scanPieCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line Pie `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * Pie diagram lexes, parses, and passes `pieDb` non-negative slice checks cleanly.
+ */
+export function simulatePatchedPie(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  return scanPieCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
+}
 
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error

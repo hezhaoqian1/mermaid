@@ -22,7 +22,9 @@ const isXmlControlCode = (code: number): boolean =>
   (code >= 0x00 && code <= 0x08) ||
   code === 0x0b ||
   code === 0x0c ||
-  (code >= 0x0e && code <= 0x1f);
+  (code >= 0x0e && code <= 0x1f) ||
+  code === 0xfffe ||
+  code === 0xffff;
 
 const sanitizeSvgText = (text: string): string => {
   let out = '';

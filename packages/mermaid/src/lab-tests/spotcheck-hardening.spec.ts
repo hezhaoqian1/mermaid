@@ -1090,4 +1090,52 @@ describe('Spot-Check Red-Team Hardening Regression Suite (Defects #1–#6)', () 
       expect(taskBAfterExclude!.endTime.getDate()).toBe(29);
     });
   });
+
+  describe('Red-Team Round 3 Hardening (XML 1.0 §2.2 nonchars, hint sanitization & bounded excerpts)', () => {
+    it('P1-1: strips XML 1.0 control chars and U+FFFE/U+FFFF noncharacters from diagnostic hint/sourceLine/formatted and wrapErrorMessage while preserving valid emojis', async () => {
+      const code = 'mindmap\n  root\n    a[bad\x00\x07\x0b\x1f\ufffe\uffff🚀(label)]';
+      const err = await captureParseError(code);
+      const diag = err.diagnostic!;
+      expect(diag.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      const hasIllegalXmlChar = (text: string): boolean => {
+        for (let i = 0; i < text.length; i++) {
+          const c = text.charCodeAt(i);
+          if (
+            (c >= 0x00 && c <= 0x08) ||
+            c === 0x0b ||
+            c === 0x0c ||
+            (c >= 0x0e && c <= 0x1f) ||
+            c === 0xfffe ||
+            c === 0xffff
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      for (const field of [diag.sourceLine, diag.hint ?? '', diag.formatted]) {
+        expect(hasIllegalXmlChar(field)).toBe(false);
+      }
+      expect(diag.sourceLine).toContain('🚀');
+      expect(diag.hint).toContain('🚀');
+
+      const wrapped = wrapErrorMessage('Err\x00\x07\x0b\x0c\x1f\ufffe\uffff🚀ok');
+      expect(wrapped.join(' ')).toBe('Err🚀ok');
+    });
+
+    it('P1-1: bounds interpolated mindmap hint excerpts on 50KB lines and avoids broken double-quoted hexagon hints', async () => {
+      const hugeLine = `mindmap\n  root\n    a[${'x'.repeat(49_900)}(y)]`;
+      const diagHuge = buildErrorDiagnostic(new Error('Parse error on line 3'), hugeLine, {
+        diagramType: 'mindmap',
+      });
+      expect(diagHuge.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect((diagHuge.hint ?? '').length).toBeLessThan(300);
+
+      const quotedHex = 'mindmap\n  root\n    a{{"Config {prod}"}}}';
+      const errHex = await captureParseError(quotedHex);
+      expect(errHex.diagnostic?.code).toBe('MINDMAP_UNQUOTED_SPECIAL_CHARS');
+      expect(errHex.diagnostic?.hint).not.toContain('""Config');
+      expect(errHex.diagnostic?.hint).toContain('&quot;');
+    });
+  });
 });
