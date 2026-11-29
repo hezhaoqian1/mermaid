@@ -108,7 +108,7 @@ describe('PR #2I-1 Gantt Diagnostics Foundation, ganttDb Hardening & D-011 Contr
       expect(dateErr.hash).toBeUndefined();
       const dateDiag = assertValidDiagnostic(dateErr.diagnostic, invalidDate, 'ganttdb-d011');
       expect(dateDiag.line).toBe(8);
-      expect(dateDiag.column).toBe(11);
+      expect(dateDiag.column).toBe(16);
       expect(dateDiag.diagramType).toBe('gantt');
     });
 
@@ -317,6 +317,614 @@ describe('PR #2I-1 Gantt Diagnostics Foundation, ganttDb Hardening & D-011 Contr
       expect(struct.tasks).toHaveLength(1500);
       expect(diag.line).toBe(1504);
       expect(elapsed).toBeLessThan(250);
+    });
+  });
+
+  describe('4. PR #2I-2 Top 6 User-Visible Gantt Diagnostics & Audited Zero-FP CJK Full-Width', () => {
+    it('diagnoses GANTT_MISSING_COLON (missing :, empty :, leading :, bare ISO date, trailing ;/#)', async () => {
+      // Flagship Case 1: missing `:` + YAML frontmatter + comment offset
+      const flagship1 = [
+        '---',
+        'displayMode: compact',
+        '---',
+        'gantt',
+        '  %% Q2 Backend Roadmap',
+        '  dateFormat YYYY-MM-DD',
+        '  section Engineering',
+        '  Design API 2026-04-01, 5d',
+      ].join('\n');
+      const err1 = await captureParseError(flagship1);
+      const diag1 = assertValidDiagnostic(err1.diagnostic, flagship1, 'flagship-1');
+      expect(diag1.code).toBe('GANTT_MISSING_COLON');
+      expect(diag1.line).toBe(8);
+      expect(diag1.column).toBe(14);
+      expect(diag1.suggestion).toBe('Design API :2026-04-01, 5d');
+
+      // Empty metadata `Design API :`
+      const emptyMeta = 'gantt\n  dateFormat YYYY-MM-DD\n  Design API :';
+      const emptyErr = await captureParseError(emptyMeta);
+      const emptyDiag = assertValidDiagnostic(emptyErr.diagnostic, emptyMeta, 'empty-colon');
+      expect(emptyDiag.code).toBe('GANTT_MISSING_COLON');
+      expect(emptyDiag.line).toBe(3);
+      expect(emptyDiag.suggestion).toBe('Design API :2026-01-01, 3d');
+
+      // `Design API :;` MUST suppress suggestion (never emit broken `Design API :`)
+      const semiEmpty = 'gantt\n  dateFormat YYYY-MM-DD\n  Design API :;';
+      const semiErr = await captureParseError(semiEmpty);
+      const semiDiag = assertValidDiagnostic(semiErr.diagnostic, semiEmpty, 'colon-semi');
+      expect(semiDiag.code).toBe('GANTT_MISSING_COLON');
+      expect(semiDiag.suggestion).toBeUndefined();
+
+      // Leading colon `:a1, 2026-04-01, 5d`
+      const leadingColon = 'gantt\n  dateFormat YYYY-MM-DD\n  :a1, 2026-04-01, 5d';
+      const leadErr = await captureParseError(leadingColon);
+      const leadDiag = assertValidDiagnostic(leadErr.diagnostic, leadingColon, 'leading-colon');
+      expect(leadDiag.code).toBe('GANTT_MISSING_COLON');
+      expect(leadDiag.line).toBe(3);
+      expect(leadDiag.suggestion).toBe('Task name :a1, 2026-04-01, 5d');
+
+      // Bare ISO date `2026-04-01`
+      const bareDate = 'gantt\n  dateFormat YYYY-MM-DD\n  2026-04-01';
+      const bareErr = await captureParseError(bareDate);
+      const bareDiag = assertValidDiagnostic(bareErr.diagnostic, bareDate, 'bare-date');
+      expect(bareDiag.code).toBe('GANTT_MISSING_COLON');
+      expect(bareDiag.line).toBe(3);
+      expect(bareDiag.suggestion).toBe('Task name :2026-04-01, 3d');
+
+      // Trailing `;` after valid task metadata
+      const trailingSemi = 'gantt\n  dateFormat YYYY-MM-DD\n  Design API :a1, 2026-04-01, 5d;';
+      const tsErr = await captureParseError(trailingSemi);
+      const tsDiag = assertValidDiagnostic(tsErr.diagnostic, trailingSemi, 'trailing-semi');
+      expect(tsDiag.code).toBe('GANTT_MISSING_COLON');
+      expect(tsDiag.suggestion).toBe('Design API :a1, 2026-04-01, 5d');
+    });
+
+    it('diagnoses GANTT_INVALID_DATE (format mismatch, milestone missing 0d, ID w/o start, after slips, trailing comma, title colon)', async () => {
+      // Flagship Case 2: DD-MM-YYYY `15-05-2026` under `YYYY-MM-DD`
+      const flagship2 = [
+        'gantt',
+        '  title Release Schedule',
+        '  dateFormat YYYY-MM-DD',
+        '  section QA',
+        '  Integration tests :qa1, 2026-05-01, 4d',
+        '  Security audit    :qa2, 15-05-2026, 3d',
+      ].join('\n');
+      const err2 = await captureParseError(flagship2);
+      const diag2 = assertValidDiagnostic(err2.diagnostic, flagship2, 'flagship-2');
+      expect(diag2.code).toBe('GANTT_INVALID_DATE');
+      expect(diag2.line).toBe(6);
+      expect(diag2.column).toBe(27);
+      expect(diag2.hint).toContain('YYYY-MM-DD');
+      expect(diag2.suggestion).toBe('Security audit    :qa2, 2026-05-15, 3d');
+
+      // Ambiguous or impossible dates MUST suppress Try
+      const impossible = 'gantt\n  dateFormat YYYY-MM-DD\n  Bad :a1, 2026-13-01, 3d';
+      const impErr = await captureParseError(impossible);
+      const impDiag = assertValidDiagnostic(impErr.diagnostic, impossible, 'impossible-date');
+      expect(impDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(impDiag.suggestion).toBeUndefined();
+
+      // CJK date `2026年5月15日` -> unambiguous ISO rewrite
+      const cjkDate = 'gantt\n  dateFormat YYYY-MM-DD\n  评审 :a1, 2026年5月15日, 3d';
+      const cdErr = await captureParseError(cjkDate);
+      const cdDiag = assertValidDiagnostic(cdErr.diagnostic, cjkDate, 'cjk-date');
+      expect(cdDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(cdDiag.suggestion).toBe('评审 :a1, 2026-05-15, 3d');
+
+      // Milestone with ID missing duration (`milestone, m1, 2026-01-10`)
+      const msNoDur = 'gantt\n  dateFormat YYYY-MM-DD\n  Launch :milestone, m1, 2026-01-10';
+      const msErr = await captureParseError(msNoDur);
+      const msDiag = assertValidDiagnostic(msErr.diagnostic, msNoDur, 'milestone-no-dur');
+      expect(msDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(msDiag.suggestion).toBe('Launch :milestone, m1, 2026-01-10, 0d');
+
+      // Explicit ID without start date (`t2, 3d`) -> uses prevTask explicit ID
+      const idNoStart =
+        'gantt\n  dateFormat YYYY-MM-DD\n  Step 1 :t1, 2026-01-01, 2d\n  Step 2 :t2, 3d';
+      const idErr = await captureParseError(idNoStart);
+      const idDiag = assertValidDiagnostic(idErr.diagnostic, idNoStart, 'id-no-start');
+      expect(idDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(idDiag.suggestion).toBe('Step 2 :t2, after t1, 3d');
+
+      // Uppercase `After t1` and missing space before ID
+      const upperAfter =
+        'gantt\n  dateFormat YYYY-MM-DD\n  Step 1 :t1, 2026-01-01, 2d\n  Step 2 :t2, After t1, 3d';
+      const uaErr = await captureParseError(upperAfter);
+      const uaDiag = assertValidDiagnostic(uaErr.diagnostic, upperAfter, 'upper-after');
+      expect(uaDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(uaDiag.suggestion).toBe('Step 2 :t2, after t1, 3d');
+
+      const gluedAfter =
+        'gantt\n  dateFormat YYYY-MM-DD\n  Step 1 :t1, 2026-01-01, 2d\n  Step 2 :t2, ' +
+        'after' +
+        't1, 3d';
+      const gaErr = await captureParseError(gluedAfter);
+      const gaDiag = assertValidDiagnostic(gaErr.diagnostic, gluedAfter, 'glued-after');
+      expect(gaDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(gaDiag.suggestion).toBe('Step 2 :t2, after t1, 3d');
+
+      // Trailing comma (`2026-01-01, 3d,`)
+      const trailComma = 'gantt\n  dateFormat YYYY-MM-DD\n  Step 1 :2026-01-01, 3d,';
+      const tcErr = await captureParseError(trailComma);
+      const tcDiag = assertValidDiagnostic(tcErr.diagnostic, trailComma, 'trailing-comma-2f');
+      expect(tcDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(tcDiag.suggestion).toBe('Step 1 :2026-01-01, 3d');
+
+      // Stray `:` in task title (`Phase 1: Auth :done, 3d` after prior task -> `Invalid date:Auth :done`)
+      const titleColon = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  Init :i1, 2026-01-01, 2d',
+        '  Phase 1: Auth :done, 3d',
+      ].join('\n');
+      const tcolErr = await captureParseError(titleColon);
+      const tcolDiag = assertValidDiagnostic(tcolErr.diagnostic, titleColon, 'title-colon');
+      expect(tcolDiag.code).toBe('GANTT_INVALID_DATE');
+      expect(tcolDiag.line).toBe(4);
+      expect(tcolDiag.column).toBe(10);
+      expect(tcolDiag.suggestion).toBe('Phase 1 - Auth :done, 3d');
+    });
+
+    it('diagnoses GANTT_INVALID_TASK_TAG and GANTT_TASK_METADATA_SYNTAX with strict round-trip gating', async () => {
+      // Flagship Case 3: synonym `complete`
+      const flagship3 = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  section Delivery',
+        '  Build pipeline :complete, b1, 2026-06-01, 3d',
+        '  Deploy service :b2, after b1, 2d',
+      ].join('\n');
+      const err3 = await captureParseError(flagship3);
+      const diag3 = assertValidDiagnostic(err3.diagnostic, flagship3, 'flagship-3');
+      expect(diag3.code).toBe('GANTT_INVALID_TASK_TAG');
+      expect(diag3.line).toBe(4);
+      expect(diag3.column).toBe(19);
+      expect(diag3.suggestion).toBe('Build pipeline :done, b1, 2026-06-01, 3d');
+
+      // Uppercase `DONE` with full fields -> valid Try; on 1st task without start date (`DONE, 3d`) -> MUST suppress Try!
+      const upperTagValid = 'gantt\n  dateFormat YYYY-MM-DD\n  Build :DONE, b1, 2026-06-01, 3d';
+      const utvErr = await captureParseError(upperTagValid);
+      const utvDiag = assertValidDiagnostic(utvErr.diagnostic, upperTagValid, 'upper-tag-valid');
+      expect(utvDiag.code).toBe('GANTT_INVALID_TASK_TAG');
+      expect(utvDiag.suggestion).toBe('Build :done, b1, 2026-06-01, 3d');
+
+      const upperTagFirstNoStart = 'gantt\n  dateFormat YYYY-MM-DD\n  Deploy :DONE, 3d';
+      const utnErr = await captureParseError(upperTagFirstNoStart);
+      const utnDiag = assertValidDiagnostic(
+        utnErr.diagnostic,
+        upperTagFirstNoStart,
+        'upper-no-start'
+      );
+      expect(utnDiag.code).toBe('GANTT_INVALID_TASK_TAG');
+      expect(utnDiag.suggestion).toBeUndefined();
+
+      // Out-of-order tag (`d1, done, 2026-01-01, 3d` -> Try; `d1, done, 3d` -> MUST suppress Try!)
+      const misorderedValid = 'gantt\n  dateFormat YYYY-MM-DD\n  Deploy :d1, done, 2026-01-01, 3d';
+      const mvErr = await captureParseError(misorderedValid);
+      const mvDiag = assertValidDiagnostic(mvErr.diagnostic, misorderedValid, 'misordered-valid');
+      expect(mvDiag.code).toBe('GANTT_INVALID_TASK_TAG');
+      expect(mvDiag.suggestion).toBe('Deploy :done, d1, 2026-01-01, 3d');
+
+      const misorderedNoStart =
+        'gantt\n  dateFormat YYYY-MM-DD\n  Prev :p1, 2026-01-01, 2d\n  Deploy :d1, done, 3d';
+      const mnErr = await captureParseError(misorderedNoStart);
+      const mnDiag = assertValidDiagnostic(
+        mnErr.diagnostic,
+        misorderedNoStart,
+        'misordered-no-start'
+      );
+      expect(mnDiag.code).toBe('GANTT_INVALID_TASK_TAG');
+      expect(mnDiag.suggestion).toBeUndefined();
+
+      // Tag-only (`Compile :done`) & 1st-task-no-start (`Init :3d`) & comma-separated `after a1, b1`
+      const tagOnly = 'gantt\n  dateFormat YYYY-MM-DD\n  Compile :done';
+      const toErr = await captureParseError(tagOnly);
+      const toDiag = assertValidDiagnostic(toErr.diagnostic, tagOnly, 'tag-only-diag');
+      expect(toDiag.code).toBe('GANTT_TASK_METADATA_SYNTAX');
+      expect(toDiag.suggestion).toBe('Compile :done, 2026-01-01, 3d');
+
+      const firstNoStart = 'gantt\n  dateFormat YYYY-MM-DD\n  Init :3d';
+      const fnErr = await captureParseError(firstNoStart);
+      const fnDiag = assertValidDiagnostic(fnErr.diagnostic, firstNoStart, 'first-no-start-diag');
+      expect(fnDiag.code).toBe('GANTT_TASK_METADATA_SYNTAX');
+      expect(fnDiag.suggestion).toBe('Init :2026-01-01, 3d');
+
+      const commaAfter = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  A :a1, 2026-01-01, 2d',
+        '  B :b1, 2026-01-02, 2d',
+        '  C :c1, after a1, b1, 3d',
+      ].join('\n');
+      const caErr = await captureParseError(commaAfter);
+      const caDiag = assertValidDiagnostic(caErr.diagnostic, commaAfter, 'comma-after');
+      expect(caDiag.code).toBe('GANTT_TASK_METADATA_SYNTAX');
+      expect(caDiag.suggestion).toBe('C :c1, after a1 b1, 3d');
+    });
+
+    it('diagnoses GANTT_HEADER_SYNTAX, GANTT_DIRECTIVE_SYNTAX, GANTT_CLICK_SYNTAX, and GANTT_EXCLUDES_ALL_DATES', async () => {
+      // Header syntax (`ganttDiagram`, `gantt;`, `gantt 甘特图`)
+      for (const badHdr of [
+        'ganttDiagram\n  dateFormat YYYY-MM-DD',
+        'gantt;\n  dateFormat YYYY-MM-DD',
+        'gantt 甘特图\n  dateFormat YYYY-MM-DD',
+      ]) {
+        const err = await captureParseError(badHdr);
+        const diag = assertValidDiagnostic(err.diagnostic, badHdr, badHdr.split('\n')[0]);
+        expect(diag.code).toBe('GANTT_HEADER_SYNTAX');
+        expect(diag.line).toBe(1);
+        expect(diag.suggestion).toBe('gantt');
+      }
+
+      // Directive colon (`section: Phase 1`, `dateFormat： YYYY-MM-DD`), typos (`exclude`, `weekend sunday`, `weekday mon`), unclosed `accDescr {`
+      const dirCases: readonly { name: string; raw: string; expectedTry?: string }[] = [
+        { name: 'section-colon', raw: 'gantt\n  section: Phase 1', expectedTry: 'section Phase 1' },
+        {
+          name: 'dateformat-fullwidth-colon',
+          raw: 'gantt\n  dateFormat： YYYY-MM-DD',
+          expectedTry: 'dateFormat YYYY-MM-DD',
+        },
+        {
+          name: 'typo-exclude',
+          raw: 'gantt\n  exclude weekends',
+          expectedTry: 'excludes weekends',
+        },
+        { name: 'weekend-sunday', raw: 'gantt\n  weekend sunday', expectedTry: 'weekend saturday' },
+        { name: 'weekday-mon', raw: 'gantt\n  weekday mon', expectedTry: 'weekday monday' },
+        {
+          name: 'unclosed-accdescr',
+          raw: 'gantt\n  accDescr {\n    overview',
+          expectedTry: '}',
+        },
+      ];
+      for (const tc of dirCases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe('GANTT_DIRECTIVE_SYNTAX');
+        expect(diag.suggestion, `${tc.name} Try`).toBe(tc.expectedTry);
+      }
+
+      // Click syntax (bare `click a1` + next line, unquoted/single-quoted href, missing href, flowchart callback, trailing _blank, comma+space, unclosed href/call/args)
+      const clickCases: readonly {
+        name: string;
+        raw: string;
+        expectedLine: number;
+        expectedTry?: string;
+      }[] = [
+        {
+          name: 'bare-click-next-line',
+          raw: 'gantt\n  click a1\n  Task A :a1, 2026-01-01, 2d',
+          expectedLine: 2,
+          expectedTry: undefined,
+        },
+        {
+          name: 'unquoted-href',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 href https://example.com',
+          expectedLine: 3,
+          expectedTry: 'click a1 href "https://example.com"',
+        },
+        {
+          name: 'single-quoted-href',
+          raw: "gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 href 'https://example.com'",
+          expectedLine: 3,
+          expectedTry: 'click a1 href "https://example.com"',
+        },
+        {
+          name: 'missing-href-kw',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 "https://example.com"',
+          expectedLine: 3,
+          expectedTry: 'click a1 href "https://example.com"',
+        },
+        {
+          name: 'flowchart-callback',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 myCallback',
+          expectedLine: 3,
+          expectedTry: 'click a1 call myCallback()',
+        },
+        {
+          name: 'trailing-blank',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 href "https://example.com" _blank',
+          expectedLine: 3,
+          expectedTry: 'click a1 href "https://example.com"',
+        },
+        {
+          name: 'comma-space-ids',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1, a2 href "https://example.com"',
+          expectedLine: 3,
+          expectedTry: 'click a1,a2 href "https://example.com"',
+        },
+        {
+          name: 'unclosed-href-quote',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 href "https://example.com',
+          expectedLine: 3,
+          expectedTry: undefined,
+        },
+        {
+          name: 'unclosed-call-args',
+          raw: 'gantt\n  Task A :a1, 2026-01-01, 2d\n  click a1 call fn(1, 2',
+          expectedLine: 3,
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of clickCases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe('GANTT_CLICK_SYNTAX');
+        expect(diag.line, `${tc.name} line`).toBe(tc.expectedLine);
+        expect(diag.suggestion, `${tc.name} Try`).toBe(tc.expectedTry);
+      }
+
+      // GANTT_EXCLUDES_ALL_DATES
+      const allExcl = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  excludes sunday monday tuesday wednesday thursday friday saturday',
+        '  Blocked :b1, 2026-01-01, 3d',
+      ].join('\n');
+      const exErr = await captureParseError(allExcl);
+      const exDiag = assertValidDiagnostic(exErr.diagnostic, allExcl, 'excludes-all');
+      expect(exDiag.code).toBe('GANTT_EXCLUDES_ALL_DATES');
+      expect(exDiag.line).toBe(4);
+      expect(exDiag.suggestion).toBeUndefined();
+    });
+
+    it('applies audited zero-FP Gantt CJK full-width rules (preserving titles/sections/parens, HH:mm, accDescr ｝)', async () => {
+      // Flagship Case 4: full-width `：` & `，` while preserving `（2026）` and `（一期）`
+      const flagship4 = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  title 研发排期（2026）',
+        '  section 架构设计',
+        '  需求评审（一期） ：a1， 2026-07-01， 3d',
+      ].join('\n');
+      const err4 = await captureParseError(flagship4);
+      const diag4 = assertValidDiagnostic(err4.diagnostic, flagship4, 'flagship-4');
+      expect(diag4.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diag4.line).toBe(5);
+      expect(diag4.column).toBe(12);
+      expect(diag4.visualColumn).toBe(20);
+      expect(diag4.suggestion).toBe('需求评审（一期） :a1, 2026-07-01, 3d');
+
+      // ASCII `:` with full-width `，` -> Step 5 yields to Step 6 full-width punctuation
+      const fullwidthCommaOnly = [
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  需求评审（一期） :a1， 2026-07-01， 3d',
+      ].join('\n');
+      const fwcErr = await captureParseError(fullwidthCommaOnly);
+      const fwcDiag = assertValidDiagnostic(fwcErr.diagnostic, fullwidthCommaOnly, 'fw-comma-only');
+      expect(fwcDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(fwcDiag.line).toBe(3);
+      expect(fwcDiag.suggestion).toBe('需求评审（一期） :a1, 2026-07-01, 3d');
+
+      // `dateFormat HH:mm` with CJK title containing `：` AND time `09：00，10：30`
+      const hhmmCjk = ['gantt', '  dateFormat HH:mm', '  晨会：站会 ：m1，09：00，10：30'].join(
+        '\n'
+      );
+      const hhErr = await captureParseError(hhmmCjk);
+      const hhDiag = assertValidDiagnostic(hhErr.diagnostic, hhmmCjk, 'hhmm-cjk');
+      expect(hhDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(hhDiag.suggestion).toBe('晨会：站会 :m1,09:00,10:30');
+
+      // Full-width `accTitle ：标题` (previously skipped by hasFreeTextDeclarations!)
+      const accTitleFw = 'gantt\n  accTitle ：研发排期\n  dateFormat YYYY-MM-DD';
+      const atErr = await captureParseError(accTitleFw);
+      const atDiag = assertValidDiagnostic(atErr.diagnostic, accTitleFw, 'acctitle-fw');
+      expect(atDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(atDiag.suggestion).toBe('accTitle :研发排期');
+
+      // Full-width closing `｝` inside `accDescr { ... ｝` far before EOF -> Step 7 yields to Step 8!
+      const accDescrCloseFw = [
+        'gantt',
+        '  accDescr {',
+        '    研发说明（第一版）',
+        '  ｝',
+        '  dateFormat YYYY-MM-DD',
+        '  section Core',
+        '  Task A :a1, 2026-01-01, 2d',
+      ].join('\n');
+      const acfErr = await captureParseError(accDescrCloseFw);
+      const acfDiag = assertValidDiagnostic(
+        acfErr.diagnostic,
+        accDescrCloseFw,
+        'accdescr-close-fw'
+      );
+      expect(acfDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(acfDiag.line).toBe(4);
+      expect(acfDiag.suggestion).toBe('}');
+
+      // Zero-FP: valid CJK title/section/task-name with `（...）` followed by unrelated error MUST NOT trigger full-width punctuation
+      const cjkTitleThenErr = [
+        'gantt',
+        '  title 研发排期（2026）',
+        '  section 架构设计（一期）',
+        '  dateFormat YYYY-MM-DD',
+        '  需求评审（一期） :a1, 2026-07-01, 3d',
+        '  Build :complete, b1, 2026-07-04, 2d',
+      ].join('\n');
+      const zErr = await captureParseError(cjkTitleThenErr);
+      const zDiag = assertValidDiagnostic(zErr.diagnostic, cjkTitleThenErr, 'cjk-zero-fp');
+      expect(zDiag.code).toBe('GANTT_INVALID_TASK_TAG');
+      expect(zDiag.line).toBe(6);
+    });
+
+    it('round-trips Try suggestions cleanly through mermaidAPI.parse across all PR #2I-2 detectors & all 4 Flagship fixtures', async () => {
+      const roundTripCases: readonly { name: string; raw: string; expectedCode: string }[] = [
+        {
+          name: 'flagship-1-missing-colon',
+          raw: '---\ndisplayMode: compact\n---\ngantt\n  %% Q2 Backend Roadmap\n  dateFormat YYYY-MM-DD\n  section Engineering\n  Design API 2026-04-01, 5d',
+          expectedCode: 'GANTT_MISSING_COLON',
+        },
+        {
+          name: 'flagship-2-invalid-date',
+          raw: 'gantt\n  title Release Schedule\n  dateFormat YYYY-MM-DD\n  section QA\n  Integration tests :qa1, 2026-05-01, 4d\n  Security audit    :qa2, 15-05-2026, 3d',
+          expectedCode: 'GANTT_INVALID_DATE',
+        },
+        {
+          name: 'flagship-3-invalid-tag',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  section Delivery\n  Build pipeline :complete, b1, 2026-06-01, 3d\n  Deploy service :b2, after b1, 2d',
+          expectedCode: 'GANTT_INVALID_TASK_TAG',
+        },
+        {
+          name: 'flagship-4-cjk-fullwidth',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  title 研发排期（2026）\n  section 架构设计\n  需求评审（一期） ：a1， 2026-07-01， 3d',
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+        {
+          name: 'empty-colon-task',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Design API :',
+          expectedCode: 'GANTT_MISSING_COLON',
+        },
+        {
+          name: 'trailing-semi-task',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Design API :a1, 2026-04-01, 5d;',
+          expectedCode: 'GANTT_MISSING_COLON',
+        },
+        {
+          name: 'milestone-missing-0d',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Launch :milestone, m1, 2026-01-10',
+          expectedCode: 'GANTT_INVALID_DATE',
+        },
+        {
+          name: 'id-no-start',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Step 1 :t1, 2026-01-01, 2d\n  Step 2 :t2, 3d',
+          expectedCode: 'GANTT_INVALID_DATE',
+        },
+        {
+          name: 'upper-after',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Step 1 :t1, 2026-01-01, 2d\n  Step 2 :t2, After t1, 3d',
+          expectedCode: 'GANTT_INVALID_DATE',
+        },
+        {
+          name: 'title-colon',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Init :i1, 2026-01-01, 2d\n  Phase 1: Auth :done, 3d',
+          expectedCode: 'GANTT_INVALID_DATE',
+        },
+        {
+          name: 'title-colon-4-fields',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Phase 1: Auth :done, a1, 2026-01-01, 3d',
+          expectedCode: 'GANTT_TASK_METADATA_SYNTAX',
+        },
+        {
+          name: 'misordered-tag',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Deploy :d1, done, 2026-01-01, 3d',
+          expectedCode: 'GANTT_INVALID_TASK_TAG',
+        },
+        {
+          name: 'comma-after-ids',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  A :a1, 2026-01-01, 2d\n  B :b1, 2026-01-02, 2d\n  C :c1, after a1, b1, 3d',
+          expectedCode: 'GANTT_TASK_METADATA_SYNTAX',
+        },
+        {
+          name: 'header-ganttdiagram',
+          raw: 'ganttDiagram\n  dateFormat YYYY-MM-DD\n  A :a1, 2026-01-01, 2d',
+          expectedCode: 'GANTT_HEADER_SYNTAX',
+        },
+        {
+          name: 'section-colon',
+          raw: 'gantt\n  section: Phase 1\n  A :a1, 2026-01-01, 2d',
+          expectedCode: 'GANTT_DIRECTIVE_SYNTAX',
+        },
+        {
+          name: 'weekend-sunday',
+          raw: 'gantt\n  weekend sunday\n  dateFormat YYYY-MM-DD\n  A :a1, 2026-01-01, 2d',
+          expectedCode: 'GANTT_DIRECTIVE_SYNTAX',
+        },
+        {
+          name: 'click-unquoted-href',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  A :a1, 2026-01-01, 2d\n  click a1 href https://example.com',
+          expectedCode: 'GANTT_CLICK_SYNTAX',
+        },
+        {
+          name: 'click-flowchart-callback',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  A :a1, 2026-01-01, 2d\n  click a1 myFn',
+          expectedCode: 'GANTT_CLICK_SYNTAX',
+        },
+        {
+          name: 'hhmm-cjk-fullwidth',
+          raw: 'gantt\n  dateFormat HH:mm\n  晨会：站会 ：m1，09：00，10：30',
+          expectedCode: 'FULLWIDTH_PUNCTUATION',
+        },
+      ];
+
+      for (const tc of roundTripCases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe(tc.expectedCode);
+        expect(diag.suggestion, `${tc.name} Try`).toBeDefined();
+
+        const lines = tc.raw.split('\n');
+        const origLine = lines[diag.line - 1];
+        const indent = origLine.slice(0, origLine.length - origLine.trimStart().length);
+        lines[diag.line - 1] = `${indent}${diag.suggestion!}`;
+        const patched = lines.join('\n');
+        const parsed = await mermaidAPI.parse(patched);
+        expect(parsed.diagramType, `${tc.name} round-trip`).toBe('gantt');
+      }
+    });
+
+    it('avoids false positives on Weekend/Include/Exclude task names and closed duplicate click clauses, and stays strictly O(N) on 50KB adversarial inputs', async () => {
+      // Zero-FP: task names starting with `Weekend`/`Include`/`Exclude`/`Weekday` MUST NOT trigger GANTT_DIRECTIVE_SYNTAX
+      const taskKeywordCases: readonly { name: string; raw: string; expectedTry: string }[] = [
+        {
+          name: 'weekend-task-trailing-semi',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Weekend deploy :a1, 2026-01-01, 2d;',
+          expectedTry: 'Weekend deploy :a1, 2026-01-01, 2d',
+        },
+        {
+          name: 'include-task-trailing-semi',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Include tests :a1, 2026-01-01, 2d;',
+          expectedTry: 'Include tests :a1, 2026-01-01, 2d',
+        },
+        {
+          name: 'weekend-task-missing-colon',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Weekend deploy 2026-01-01, 2d',
+          expectedTry: 'Weekend deploy :2026-01-01, 2d',
+        },
+        {
+          name: 'exclude-task-missing-colon',
+          raw: 'gantt\n  dateFormat YYYY-MM-DD\n  Exclude legacy 2026-01-01, 2d',
+          expectedTry: 'Exclude legacy :2026-01-01, 2d',
+        },
+      ];
+      for (const tc of taskKeywordCases) {
+        const err = await captureParseError(tc.raw);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.raw, tc.name);
+        expect(diag.code, `${tc.name} code`).toBe('GANTT_MISSING_COLON');
+        expect(diag.suggestion, `${tc.name} Try`).toBe(tc.expectedTry);
+      }
+
+      // Zero-FP: closed duplicate `href` MUST NOT claim unclosed quote; bare `click a1, a2` suppresses incomplete Try
+      const dupHref =
+        'gantt\n  dateFormat YYYY-MM-DD\n  Task A :a1, 2026-01-01, 2d\n  click a1 href "https://a.com" href "https://b.com"';
+      const dhErr = await captureParseError(dupHref);
+      const dhDiag = assertValidDiagnostic(dhErr.diagnostic, dupHref, 'dup-href');
+      expect(dhDiag.code).toBe('GANTT_CLICK_SYNTAX');
+      expect(dhDiag.hint).not.toContain('Unclosed');
+
+      const bareMultiClick = 'gantt\n  dateFormat YYYY-MM-DD\n  click a1, a2';
+      const bmErr = await captureParseError(bareMultiClick);
+      const bmDiag = assertValidDiagnostic(bmErr.diagnostic, bareMultiClick, 'bare-multi-click');
+      expect(bmDiag.code).toBe('GANTT_CLICK_SYNTAX');
+      expect(bmDiag.suggestion).toBeUndefined();
+
+      // Strictly O(N) (< 250ms each) on all 4 50KB adversarial inputs
+      const adversarialInputs = [
+        `gantt\n  dateFormat YYYY-MM-DD\n  任务${'：'.repeat(50_000)}`,
+        `gantt\n  dateFormat YYYY-MM-DD\n  ${' '.repeat(50_000)}x`,
+        `gantt\n  dateFormat YYYY-MM-DD\n  Task ${'after a '.repeat(6_000)}`,
+        `gantt\n  dateFormat YYYY-MM-DD\n  ${'done, '.repeat(8_000)}`,
+      ];
+      for (const payload of adversarialInputs) {
+        expect(payload.length).toBeGreaterThan(45_000);
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 3'), payload, {
+          diagramType: 'gantt',
+        });
+        const elapsed = performance.now() - t0;
+        expect(diag.line).toBe(3);
+        expect(elapsed).toBeLessThan(250);
+      }
     });
   });
 });

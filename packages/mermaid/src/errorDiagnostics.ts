@@ -1070,20 +1070,20 @@ const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: st
     return true;
   }
   const dt = (diagramType ?? '').toLowerCase();
-  if (dt.startsWith('sequence') || dt === 'gantt') {
+  if (dt.startsWith('sequence')) {
     return true;
   }
   const trimmed = headerLine.trimStart();
-  return /^(?:sequencediagram|gantt)\b/i.test(trimmed);
+  return /^sequencediagram\b/i.test(trimmed);
 };
 
 const hasFreeTextDeclarations = (diagramType: string | undefined, headerLine: string): boolean => {
   const dt = (diagramType ?? '').toLowerCase();
-  if (dt.startsWith('sequence') || dt === 'gantt') {
+  if (dt.startsWith('sequence')) {
     return true;
   }
   const trimmed = headerLine.trimStart();
-  return /^(?:sequencediagram|gantt)\b/i.test(trimmed);
+  return /^sequencediagram\b/i.test(trimmed);
 };
 
 const isSequenceCommentRawLine = (line: string): boolean =>
@@ -1111,6 +1111,8 @@ interface FullwidthScanOptions {
   erLineContexts?: readonly ErDiagramLineContext[];
   isState?: boolean;
   stateStructure?: StateDiagramStructure;
+  isGantt?: boolean;
+  ganttStructure?: GanttDiagramStructure;
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -1551,11 +1553,279 @@ const isStateFullwidthClosingBraceBoundary = (line: string, idx: number): boolea
  * Emits a clean English-default multi-line hint listing one issue per line (capped at
  * `MAX_FULLWIDTH_ISSUES_PER_LINE`) together with a ready-to-copy corrected `suggestion` line.
  */
+const GANTT_FULLWIDTH_SKIP_DIRECTIVE_RE =
+  /^\s*(?:gantt(?:\s|$|[:;：-])|inclusiveenddates(?:\s|$)|topaxis(?:\s|$)|(?:title|section|dateformat|axisformat|tickinterval|includes|excludes|todaymarker|weekday|weekend|accdescription)[\t\r ]+)/i;
+const GANTT_FULLWIDTH_NO_SPACE_COLON_DIRECTIVE_RE =
+  /^\s*(?:title|section|dateformat|axisformat|tickinterval|includes|excludes|todaymarker|weekday|weekend)：/i;
+const GANTT_FULLWIDTH_ACC_COLON_RE = /^(\s*(?:acctitle|accdescr)\s*)(：)/i;
+const GANTT_FULLWIDTH_ACC_OPEN_RE = /^(\s*accdescr\s*)(｛)/i;
+const GANTT_FULLWIDTH_ACC_VALID_RE = /^\s*(?:acctitle\s*:|accdescr\s*[:{])/i;
+const GANTT_FULLWIDTH_STANDALONE_CLOSE_BRACE_RE = /^(\s*)(｝)\s*$/;
+const GANTT_FULLWIDTH_CLICK_LINE_RE = /^\s*click[\t\r ]+\S+/i;
+const GANTT_FULLWIDTH_META_START_RE =
+  /^(?:active|done|crit|milestone|vert|complete|completed|finished|critical|in-progress|inprogress|wip|todo|after\b|until\b|\d{1,4}[./:：-]\d|\d+(?:\.\d+)?(?:ms|[dhmswy])(?:\s|$|[#,;，]))/i;
+
+const looksLikeGanttTaskMetadata = (suffix: string, lastDateFormat: string): boolean => {
+  let end = suffix.length;
+  for (let i = 0; i < suffix.length; i++) {
+    const ch = suffix.charAt(i);
+    if (ch === '#' || ch === ';') {
+      end = i;
+      break;
+    }
+  }
+  const body = suffix.slice(0, end).trim();
+  if (body.length === 0) {
+    return false;
+  }
+  const fields = body
+    .split(/[,，]/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (fields.length === 0 || fields.length > 5) {
+    return false;
+  }
+  if (fields.length >= 2) {
+    // At least one trailing field looks like date, duration, `after`/`until`, or time
+    for (const f of fields) {
+      if (
+        GANTT_FULLWIDTH_META_START_RE.test(f) ||
+        (lastDateFormat.includes(':') && /^\d{1,2}[:：]\d{2}/.test(f))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return (
+    GANTT_FULLWIDTH_META_START_RE.test(fields[0]) ||
+    (lastDateFormat.includes(':') && /^\d{1,2}[:：]\d{2}/.test(fields[0]))
+  );
+};
+
+const isAsciiDigit = (ch: string): boolean => ch >= '0' && ch <= '9';
+
+const scanGanttLineForFullwidth = (
+  line: string,
+  lineNumber: number,
+  structure: GanttDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (isCommentRawLine(line)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective) {
+    return undefined;
+  }
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  let corrected = '';
+  let copiedFrom = 0;
+  const buildCorrected = line.length <= MAX_SUGGESTION_LENGTH;
+  const recordIssue = (idx: number, token: string, ascii: string): void => {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += line.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + token.length;
+    }
+  };
+  const finalize = (): DiagnosticMistakeMatch | undefined => {
+    if (issues.length === 0) {
+      return undefined;
+    }
+    const issueLines = issues.map(
+      (issue) =>
+        `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+    );
+    if (totalIssues > issues.length) {
+      issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+    }
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: issues[0].column,
+      hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+      suggestion: buildCorrected ? corrected + line.slice(copiedFrom) : undefined,
+    };
+  };
+
+  if (ctx?.inAccDescr) {
+    if (structure.unclosedAccDescrLine !== undefined) {
+      const closeBrace = GANTT_FULLWIDTH_STANDALONE_CLOSE_BRACE_RE.exec(line);
+      if (closeBrace) {
+        recordIssue(closeBrace[1].length, '｝', '}');
+        return finalize();
+      }
+    }
+    return undefined;
+  }
+
+  const accColon = GANTT_FULLWIDTH_ACC_COLON_RE.exec(line);
+  if (accColon) {
+    recordIssue(accColon[1].length, '：', ':');
+    return finalize();
+  }
+  const accOpen = GANTT_FULLWIDTH_ACC_OPEN_RE.exec(line);
+  if (accOpen) {
+    recordIssue(accOpen[1].length, '｛', '{');
+    return finalize();
+  }
+  if (
+    GANTT_FULLWIDTH_ACC_VALID_RE.test(line) ||
+    GANTT_FULLWIDTH_SKIP_DIRECTIVE_RE.test(line) ||
+    GANTT_FULLWIDTH_NO_SPACE_COLON_DIRECTIVE_RE.test(line)
+  ) {
+    return undefined;
+  }
+
+  // `click` lines: flag full-width `“`/`”` after `href` and `（`/`）` after `call <name>` outside ASCII quotes
+  const clickHead = GANTT_FULLWIDTH_CLICK_LINE_RE.exec(line);
+  if (clickHead) {
+    let inQuote = false;
+    let mode: 'none' | 'href' | 'call' = 'none';
+    for (let i = clickHead[0].length; i < line.length; i++) {
+      const ch = line.charAt(i);
+      if (ch === '"') {
+        inQuote = !inQuote;
+        continue;
+      }
+      if (inQuote) {
+        continue;
+      }
+      if (ch === '%' && line.charAt(i + 1) === '%') {
+        break;
+      }
+      if (
+        matchAsciiCaseInsensitiveAt(line, i, 'href') &&
+        (line.charAt(i + 4) === ' ' || line.charAt(i + 4) === '\t')
+      ) {
+        mode = 'href';
+        i += 3;
+        continue;
+      }
+      if (
+        matchAsciiCaseInsensitiveAt(line, i, 'call') &&
+        (line.charAt(i + 4) === ' ' || line.charAt(i + 4) === '\t')
+      ) {
+        mode = 'call';
+        i += 3;
+        continue;
+      }
+      if (mode === 'href' && (ch === '“' || ch === '”')) {
+        recordIssue(i, ch, '"');
+      } else if (mode === 'call' && ch === '（') {
+        recordIssue(i, ch, '(');
+      } else if (mode === 'call' && ch === '）') {
+        recordIssue(i, ch, ')');
+      }
+    }
+    return finalize();
+  }
+
+  const hasTimeFormat = structure.lastDateFormat.includes(':');
+  // Find first ASCII `:` outside inline `%%{...}%%`
+  let asciiColonIdx = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '%' && line.charAt(i + 1) === '%' && line.charAt(i + 2) === '{') {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir === -1) {
+        break;
+      }
+      i = closeDir + 2;
+      continue;
+    }
+    if (ch === ':') {
+      asciiColonIdx = i;
+      break;
+    }
+  }
+
+  let metaStart = -1;
+  if (asciiColonIdx !== -1) {
+    metaStart = asciiColonIdx + 1;
+  } else if (line.includes('：')) {
+    // Precompute bounds once so scanning stays strictly O(L) even on 50KB repeated `：`
+    let firstNonWsIdx = -1;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line.charAt(i);
+      if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+        firstNonWsIdx = i;
+        break;
+      }
+    }
+    let metaLimit = line.length;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line.charAt(i);
+      if (ch === '#' || ch === ';') {
+        metaLimit = i;
+        break;
+      }
+    }
+    // Check at most the 2 rightmost non-time `：` candidates (strictly O(L) time & memory)
+    let tested = 0;
+    for (let i = metaLimit - 1; i > firstNonWsIdx && firstNonWsIdx !== -1 && tested < 2; i--) {
+      if (line.charAt(i) !== '：') {
+        continue;
+      }
+      if (
+        hasTimeFormat &&
+        i > 0 &&
+        i + 1 < line.length &&
+        isAsciiDigit(line.charAt(i - 1)) &&
+        isAsciiDigit(line.charAt(i + 1))
+      ) {
+        continue;
+      }
+      tested++;
+      const after = line.slice(i + 1, metaLimit);
+      if (looksLikeGanttTaskMetadata(after, structure.lastDateFormat)) {
+        recordIssue(i, '：', ':');
+        metaStart = i + 1;
+        break;
+      }
+    }
+  }
+
+  if (metaStart === -1) {
+    return undefined;
+  }
+
+  // Scan task metadata region (after delimiter `:`/`：`, stopping at `#` or `;`)
+  for (let i = metaStart; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '#' || ch === ';') {
+      break;
+    }
+    if (ch === '，') {
+      recordIssue(i, '，', ',');
+    } else if (
+      hasTimeFormat &&
+      ch === '：' &&
+      i > metaStart &&
+      i + 1 < line.length &&
+      isAsciiDigit(line.charAt(i - 1)) &&
+      isAsciiDigit(line.charAt(i + 1))
+    ) {
+      recordIssue(i, '：', ':');
+    }
+  }
+
+  return finalize();
+};
+
 const scanLineForFullwidth = (
   line: string,
   lineNumber: number,
   options: FullwidthScanOptions
 ): DiagnosticMistakeMatch | undefined => {
+  if (options.isGantt && options.ganttStructure) {
+    return scanGanttLineForFullwidth(line, lineNumber, options.ganttStructure);
+  }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
   ) {
@@ -10132,7 +10402,24 @@ export function scanGanttDiagramStructure(
     if (taskName.length === 0) {
       continue;
     }
-    const rawColonIdx = sliceStart === 0 && !segment.includes('%%{') ? colonIdx : line.indexOf(':');
+    let rawColonIdx = colonIdx;
+    if (sliceStart !== 0 || segment.includes('%%{')) {
+      rawColonIdx = -1;
+      for (let k = sliceStart; k < line.length; k++) {
+        if (line.charAt(k) === '%' && line.charAt(k + 1) === '%' && line.charAt(k + 2) === '{') {
+          const closeDir = line.indexOf('}%%', k + 3);
+          if (closeDir === -1) {
+            break;
+          }
+          k = closeDir + 2;
+          continue;
+        }
+        if (line.charAt(k) === ':') {
+          rawColonIdx = k;
+          break;
+        }
+      }
+    }
     let metaEnd = effective.length;
     for (let k = colonIdx + 1; k < effective.length; k++) {
       const ch = effective.charAt(k);
@@ -10188,6 +10475,1600 @@ export function scanGanttDiagramStructure(
     ...(clickState?.kind === 'args' ? { unclosedClickArgsLine: clickState.line } : {}),
   };
 }
+
+const GANTT_TAG_SYNONYMS: Readonly<Record<string, string | undefined>> = {
+  complete: 'done',
+  completed: 'done',
+  finished: 'done',
+  critical: 'crit',
+  'in-progress': 'active',
+  inprogress: 'active',
+  wip: 'active',
+  ongoing: 'active',
+  todo: undefined,
+  pending: undefined,
+};
+
+const GANTT_DIRECTIVE_TYPOS: Readonly<Record<string, string>> = {
+  exclude: 'excludes',
+  include: 'includes',
+  date_format: 'dateFormat',
+  'date-format': 'dateFormat',
+  ['date' + 'for' + 'mt']: 'dateFormat',
+  axis_format: 'axisFormat',
+  'axis-format': 'axisFormat',
+  tick_interval: 'tickInterval',
+  'tick-interval': 'tickInterval',
+  today_marker: 'todayMarker',
+  'today-marker': 'todayMarker',
+  ['sec' + 'ton']: 'section',
+  ['acc' + 'description']: 'accDescr:',
+};
+
+const GANTT_WEEKDAY_ABBREVS: Readonly<Record<string, string>> = {
+  mon: 'monday',
+  tue: 'tuesday',
+  tues: 'tuesday',
+  wed: 'wednesday',
+  thu: 'thursday',
+  thur: 'thursday',
+  thurs: 'thursday',
+  fri: 'friday',
+  sat: 'saturday',
+  sun: 'sunday',
+};
+
+const GANTT_DURATION_RE = /^\d+(?:\.\d+)?(?:ms|[Mdhmswy])$/;
+const GANTT_AFTER_VALID_RE = /^after(?:[\t\r ]+[\w-]+)+$/;
+const GANTT_UNTIL_VALID_RE = /^until(?:[\t\r ]+[\w-]+)+$/;
+const GANTT_STANDALONE_DIRECTIVE_COLON_RE =
+  /^(\s*)(title|section|dateformat|axisformat|tickinterval|excludes|includes|todaymarker|weekday|weekend)(\s*)([:：])(.*)$/i;
+const GANTT_HEADER_BAD_RE =
+  /^(\s*gantt)(?:(diagram|chart|td|lr|_v2|-chart)|(\s*[:;：-])|(\s+[^\s%]+))/i;
+const GANTT_WEEKDAY_LINE_RE = /^(\s*weekday[\t\r ]+)(\S+)\s*$/i;
+const GANTT_WEEKEND_LINE_RE = /^(\s*weekend[\t\r ]+)(\S+)\s*$/i;
+const GANTT_BARE_DIRECTIVE_RE =
+  /^(\s*)(dateformat|axisformat|tickinterval|excludes|includes|todaymarker|section|title|acctitle\s*:|accdescr\s*:)\s*$/i;
+const GANTT_TYPO_DIRECTIVE_RE = /^(\s*)([_a-z-]+)([\t\r ]+)(.+)$/i;
+
+const isValidCalendarDateParts = (year: number, month: number, day: number): boolean => {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1 ||
+    year > 9999 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+};
+
+const isValidGanttDateForFormat = (token: string, dateFormat: string): boolean => {
+  const s = token.trim();
+  const fmt = dateFormat.trim() || 'YYYY-MM-DD';
+  if (fmt === 'x' || fmt === 'X') {
+    return /^\d+$/.test(s);
+  }
+  if (fmt === 'YYYY-MM-DD') {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+    return Boolean(m && isValidCalendarDateParts(Number(m[1]), Number(m[2]), Number(m[3])));
+  }
+  if (fmt === 'YYYY/MM/DD') {
+    const m = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(s);
+    return Boolean(m && isValidCalendarDateParts(Number(m[1]), Number(m[2]), Number(m[3])));
+  }
+  if (fmt === 'DD-MM-YYYY' || fmt === 'DD/MM/YYYY') {
+    const sep = fmt.charAt(2);
+    const m =
+      sep === '-' ? /^(\d{2})-(\d{2})-(\d{4})$/.exec(s) : /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
+    return Boolean(m && isValidCalendarDateParts(Number(m[3]), Number(m[2]), Number(m[1])));
+  }
+  if (fmt === 'MM-DD-YYYY' || fmt === 'MM/DD/YYYY') {
+    const sep = fmt.charAt(2);
+    const m =
+      sep === '-' ? /^(\d{2})-(\d{2})-(\d{4})$/.exec(s) : /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
+    return Boolean(m && isValidCalendarDateParts(Number(m[3]), Number(m[1]), Number(m[2])));
+  }
+  if (fmt === 'YYYYMMDD') {
+    const m = /^(\d{4})(\d{2})(\d{2})$/.exec(s);
+    return Boolean(m && isValidCalendarDateParts(Number(m[1]), Number(m[2]), Number(m[3])));
+  }
+  if (fmt === 'HH:mm') {
+    const m = /^(\d{2}):(\d{2})$/.exec(s);
+    return Boolean(m && Number(m[1]) <= 23 && Number(m[2]) <= 59);
+  }
+  if (fmt === 'YYYY-MM-DD HH:mm' || fmt === 'YYYY-MM-DD HH:mm:ss') {
+    const m =
+      fmt === 'YYYY-MM-DD HH:mm'
+        ? /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(s)
+        : /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(s);
+    return Boolean(
+      m &&
+        isValidCalendarDateParts(Number(m[1]), Number(m[2]), Number(m[3])) &&
+        Number(m[4]) <= 23 &&
+        Number(m[5]) <= 59 &&
+        (m[6] === undefined || Number(m[6]) <= 59)
+    );
+  }
+  return false;
+};
+
+const isValidGanttStartToken = (token: string, dateFormat: string): boolean =>
+  GANTT_AFTER_VALID_RE.test(token.trim()) || isValidGanttDateForFormat(token, dateFormat);
+
+const isValidGanttEndToken = (token: string, dateFormat: string): boolean => {
+  const s = token.trim();
+  return (
+    GANTT_DURATION_RE.test(s) ||
+    GANTT_UNTIL_VALID_RE.test(s) ||
+    isValidGanttDateForFormat(s, dateFormat)
+  );
+};
+
+const passesGanttTaskRoundTripGate = (
+  metaAfterColon: string,
+  hasPrevTask: boolean,
+  lastDateFormat: string
+): boolean => {
+  if (
+    metaAfterColon.includes('#') ||
+    metaAfterColon.includes(';') ||
+    metaAfterColon.includes('，')
+  ) {
+    return false;
+  }
+  const parts = metaAfterColon.split(',').map((p) => p.trim());
+  let idx = 0;
+  while (idx < parts.length && GANTT_EXACT_TASK_TAGS.has(parts[idx])) {
+    idx++;
+  }
+  const fields = parts.slice(idx);
+  if (fields.length === 0 || fields.length > 3 || (fields.length === 1 && fields[0] === '')) {
+    return false;
+  }
+  if (fields.length === 1) {
+    return hasPrevTask && isValidGanttEndToken(fields[0], lastDateFormat);
+  }
+  if (fields.length === 2) {
+    return (
+      isValidGanttStartToken(fields[0], lastDateFormat) &&
+      isValidGanttEndToken(fields[1], lastDateFormat)
+    );
+  }
+  return (
+    fields[0].length > 0 &&
+    !fields[0].includes(':') &&
+    isValidGanttStartToken(fields[1], lastDateFormat) &&
+    isValidGanttEndToken(fields[2], lastDateFormat)
+  );
+};
+
+const buildGatedGanttTaskSuggestion = (
+  prefixBeforeColon: string,
+  metaAfterColon: string,
+  hasPrevTask: boolean,
+  lastDateFormat: string
+): string | undefined => {
+  const trimmedPrefix = prefixBeforeColon.trimStart();
+  if (trimmedPrefix.trim().length === 0 || trimmedPrefix.includes(':')) {
+    return undefined;
+  }
+  if (!passesGanttTaskRoundTripGate(metaAfterColon, hasPrevTask, lastDateFormat)) {
+    return undefined;
+  }
+  return clampSuggestion(`${trimmedPrefix}:${metaAfterColon}`);
+};
+
+const tryRewriteGanttDateToIso = (badStr: string, lastDateFormat: string): string | undefined => {
+  const fmt = lastDateFormat.trim() || 'YYYY-MM-DD';
+  if (fmt !== 'YYYY-MM-DD') {
+    return undefined;
+  }
+  const s = badStr.trim();
+  // Unambiguous DD-MM-YYYY or DD/MM/YYYY (`DD > 12` and `1 <= MM <= 12`)
+  const dmy = /^(\d{2})[/-](\d{2})[/-](\d{4})$/.exec(s);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (d > 12 && m >= 1 && m <= 12 && isValidCalendarDateParts(y, m, d)) {
+      return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    }
+    return undefined;
+  }
+  // CJK `YYYY年M月D日`
+  const cjk = /^(\d{4})年(\d{1,2})月(\d{1,2})日$/.exec(s);
+  if (cjk) {
+    const y = Number(cjk[1]);
+    const m = Number(cjk[2]);
+    const d = Number(cjk[3]);
+    if (isValidCalendarDateParts(y, m, d)) {
+      return `${cjk[1]}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  return undefined;
+};
+
+const findGanttMetaColonIndex = (line: string): number => {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '%' && line.charAt(i + 1) === '%' && line.charAt(i + 2) === '{') {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir === -1) {
+        return -1;
+      }
+      i = closeDir + 2;
+      continue;
+    }
+    if (ch === ':') {
+      return i;
+    }
+  }
+  return -1;
+};
+
+const splitGanttMetaWithOffsets = (
+  line: string,
+  colonIdx: number
+): { raw: string; trimmed: string; startCol: number }[] => {
+  let end = line.length;
+  for (let i = colonIdx + 1; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '#' || ch === ';') {
+      end = i;
+      break;
+    }
+  }
+  const items: { raw: string; trimmed: string; startCol: number }[] = [];
+  let segStart = colonIdx + 1;
+  for (let i = colonIdx + 1; i <= end; i++) {
+    if (i === end || line.charAt(i) === ',') {
+      const raw = line.slice(segStart, i);
+      const lead = raw.length - raw.trimStart().length;
+      items.push({
+        raw,
+        trimmed: raw.trim(),
+        startCol: segStart + lead + 1,
+      });
+      segStart = i + 1;
+    }
+  }
+  return items;
+};
+
+const hasGanttFullwidthAfterColon = (
+  line: string,
+  colonIdx: number,
+  lastDateFormat: string
+): boolean => {
+  const hasTime = lastDateFormat.includes(':');
+  for (let i = colonIdx + 1; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '#' || ch === ';') {
+      break;
+    }
+    if (ch === '，') {
+      return true;
+    }
+    if (
+      hasTime &&
+      ch === '：' &&
+      i > colonIdx + 1 &&
+      i + 1 < line.length &&
+      isAsciiDigit(line.charAt(i - 1)) &&
+      isAsciiDigit(line.charAt(i + 1))
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const buildGanttDirectiveColonDiagnostic = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const m = GANTT_STANDALONE_DIRECTIVE_COLON_RE.exec(line);
+  if (!m) {
+    return undefined;
+  }
+  const kw = m[2];
+  const delim = m[4];
+  const rest = m[5].trim();
+  const colonCol = m[1].length + m[2].length + m[3].length + 1;
+  return {
+    code: 'GANTT_DIRECTIVE_SYNTAX',
+    line: lineNumber,
+    column: colonCol,
+    hint: `Gantt '${kw}' uses a space (not '${delim}') before its value (e.g. '${kw} ${rest || '<value>'}').`,
+    suggestion: rest.length > 0 ? clampSuggestion(`${kw} ${rest}`) : undefined,
+  };
+};
+
+const diagnoseGanttInvalidTagOnLine = (
+  line: string,
+  lineNumber: number,
+  colonIdx: number,
+  hasPrevTask: boolean,
+  lastDateFormat: string
+): DiagnosticMistakeMatch | undefined => {
+  const items = splitGanttMetaWithOffsets(line, colonIdx);
+  if (items.length === 0) {
+    return undefined;
+  }
+  const prefix = line.slice(0, colonIdx);
+  let tagCount = 0;
+  while (tagCount < items.length && GANTT_EXACT_TASK_TAGS.has(items[tagCount].trimmed)) {
+    tagCount++;
+  }
+  const leadSpace = items[0].raw.length - items[0].raw.trimStart().length;
+  const metaLead = items[0].raw.slice(0, leadSpace);
+
+  // Check first non-tag item for uppercase tag or known synonym (`complete`, `critical`, `in-progress`, `wip`, `todo`)
+  if (tagCount < items.length) {
+    const firstNonTag = items[tagCount];
+    const lower = firstNonTag.trimmed.toLowerCase();
+    if (GANTT_EXACT_TASK_TAGS.has(lower) && firstNonTag.trimmed !== lower) {
+      const rebuilt = items.map((it, idx) => (idx === tagCount ? lower : it.trimmed)).join(', ');
+      return {
+        code: 'GANTT_INVALID_TASK_TAG',
+        line: lineNumber,
+        column: firstNonTag.startCol,
+        hint: `Gantt task tags are case-sensitive and must be lowercase ('${lower}', not '${firstNonTag.trimmed}'). Valid tags: active, done, crit, milestone, vert.`,
+        suggestion: buildGatedGanttTaskSuggestion(
+          prefix,
+          `${metaLead}${rebuilt}`,
+          hasPrevTask,
+          lastDateFormat
+        ),
+      };
+    }
+    if (Object.prototype.hasOwnProperty.call(GANTT_TAG_SYNONYMS, lower)) {
+      const mappedTag = GANTT_TAG_SYNONYMS[lower];
+      const suggestion =
+        mappedTag !== undefined
+          ? buildGatedGanttTaskSuggestion(
+              prefix,
+              `${metaLead}${items
+                .map((it, idx) => (idx === tagCount ? mappedTag : it.trimmed))
+                .join(', ')}`,
+              hasPrevTask,
+              lastDateFormat
+            )
+          : undefined;
+      const replacementNote =
+        mappedTag !== undefined
+          ? ` Use '${mappedTag}' instead.`
+          : ' Omit it or use a supported tag.';
+      return {
+        code: 'GANTT_INVALID_TASK_TAG',
+        line: lineNumber,
+        column: firstNonTag.startCol,
+        hint: `'${firstNonTag.trimmed}' is not a valid Gantt task tag.${replacementNote} Valid tags: active, done, crit, milestone, vert.`,
+        suggestion,
+      };
+    }
+  }
+
+  // Check out-of-order exact lowercase tag appearing AFTER an ID (`d1, done, 2026-01-01, 3d` or `d1, done, 3d`)
+  for (let i = tagCount + 1; i < items.length; i++) {
+    const tok = items[i].trimmed;
+    if (GANTT_EXACT_TASK_TAGS.has(tok)) {
+      const reordered = [
+        ...items.slice(0, tagCount).map((it) => it.trimmed),
+        tok,
+        ...items.slice(tagCount, i).map((it) => it.trimmed),
+        ...items.slice(i + 1).map((it) => it.trimmed),
+      ].join(', ');
+      return {
+        code: 'GANTT_INVALID_TASK_TAG',
+        line: lineNumber,
+        column: items[i].startCol,
+        hint: `Task tag '${tok}' must appear before the task ID, start date, and duration (valid tags: active, done, crit, milestone, vert).`,
+        suggestion: buildGatedGanttTaskSuggestion(
+          prefix,
+          `${metaLead}${reordered}`,
+          hasPrevTask,
+          lastDateFormat
+        ),
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const detectGanttDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  headerIdx: number,
+  hasExplicitPosition: boolean,
+  structure: GanttDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `excludes` / duration iteration cap in `fixTaskDates`
+  if (/failed to find a valid date that was not excluded by `excludes`/i.test(message)) {
+    const errLine = hasExplicitPosition
+      ? baseLine
+      : (structure.excludesLines.at(-1) ?? headerIdx + 1);
+    const rawLine = rawLines[errLine - 1] ?? '';
+    const firstCol = Math.max(1, rawLine.length - rawLine.trimStart().length + 1);
+    return {
+      code: 'GANTT_EXCLUDES_ALL_DATES',
+      line: errLine,
+      column: firstCol,
+      hint: `Could not find a non-excluded calendar date within the 100,000-day limit. Check that 'excludes' does not exclude every day of the week (or shorten extreme task durations).`,
+    };
+  }
+
+  const lineIdx = Math.max(headerIdx, Math.min(baseLine - 1, rawLines.length - 1));
+  const line = rawLines[lineIdx] ?? '';
+  const lineNumber = lineIdx + 1;
+  const lineCtx = structure.lineContexts[lineIdx];
+  const hasPrevTask = Boolean(lineCtx?.prevTask);
+  const lastDateFormat = structure.lastDateFormat;
+  const effectiveFmt = lastDateFormat.trim() || 'YYYY-MM-DD';
+
+  // 2. `Invalid date:<badStr>` from `ganttDb.js:getStartDate`
+  const invalidDateMatch = /^Invalid date:(.*)$/.exec(message);
+  if (invalidDateMatch) {
+    const badStr = invalidDateMatch[1];
+    const colonIdx = findGanttMetaColonIndex(line);
+    if (colonIdx !== -1) {
+      // Yield to Step 6 FULLWIDTH_PUNCTUATION when `，` (or HH:mm `：`) appears after `:`
+      if (hasGanttFullwidthAfterColon(line, colonIdx, lastDateFormat)) {
+        return undefined;
+      }
+
+      // Standalone `<directive>:` mistaken for a task
+      const dirColon = buildGanttDirectiveColonDiagnostic(line, lineNumber);
+      if (dirColon) {
+        return dirColon;
+      }
+
+      // Uppercase tag / synonym / out-of-order tag causing bad start date
+      const tagDiag = diagnoseGanttInvalidTagOnLine(
+        line,
+        lineNumber,
+        colonIdx,
+        hasPrevTask,
+        lastDateFormat
+      );
+      if (tagDiag) {
+        return tagDiag;
+      }
+
+      const items = splitGanttMetaWithOffsets(line, colonIdx);
+      let tagCount = 0;
+      while (tagCount < items.length && GANTT_EXACT_TASK_TAGS.has(items[tagCount].trimmed)) {
+        tagCount++;
+      }
+      const tagsList = items.slice(0, tagCount).map((it) => it.trimmed);
+      const fields = items.slice(tagCount);
+      const prefix = line.slice(0, colonIdx);
+      const metaLead = items[0]
+        ? items[0].raw.slice(0, items[0].raw.length - items[0].raw.trimStart().length)
+        : '';
+      const badItem = fields.find((f) => f.trimmed === badStr) ?? fields[0];
+      const badCol = badItem ? badItem.startCol : colonIdx + 2;
+
+      // (2f) Stray ASCII `:` inside task title (`Step 1: Setup :2026-01-01, 3d`)
+      if (!lastDateFormat.includes(':') && line.includes(':', colonIdx + 1)) {
+        const secondColon = line.indexOf(':', colonIdx + 1);
+        const titleWithoutColon = `${line.slice(0, colonIdx)} -${line.slice(colonIdx + 1, secondColon)}`;
+        const trailingMeta = line.slice(secondColon + 1);
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: colonIdx + 1,
+          hint: `Gantt treats the first ':' as the task metadata separator, so ':' in the task title split the line early. Remove ':' from the title or escape it as '#58;'.`,
+          suggestion: buildGatedGanttTaskSuggestion(
+            titleWithoutColon,
+            trailingMeta,
+            hasPrevTask,
+            lastDateFormat
+          ),
+        };
+      }
+
+      // (2e) Trailing comma (`2026-01-01, 3d,` -> 3 fields with empty 3rd field -> `Invalid date:3d`)
+      if (fields.length === 3 && fields[2].trimmed === '') {
+        const dropLast = [...tagsList, fields[0].trimmed, fields[1].trimmed].join(', ');
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: Math.max(1, fields[2].startCol - 1),
+          hint: `Remove the trailing comma at the end of the task metadata (it shifts '${fields[1].trimmed}' into the start-date slot).`,
+          suggestion: buildGatedGanttTaskSuggestion(
+            prefix,
+            `${metaLead}${dropLast}`,
+            hasPrevTask,
+            lastDateFormat
+          ),
+        };
+      }
+
+      // (2b) Milestone with ID missing duration (`milestone, m1, 2026-01-10` -> `Invalid date:m1`)
+      if (
+        tagsList.includes('milestone') &&
+        fields.length === 2 &&
+        badStr === fields[0].trimmed &&
+        isValidGanttDateForFormat(fields[1].trimmed, lastDateFormat)
+      ) {
+        const withZero = [...tagsList, fields[0].trimmed, fields[1].trimmed, '0d'].join(', ');
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: badCol,
+          hint: `Milestones with an explicit ID ('${badStr}') also require a duration (e.g. '0d') after the date '${fields[1].trimmed}'.`,
+          suggestion: buildGatedGanttTaskSuggestion(
+            prefix,
+            `${metaLead}${withZero}`,
+            hasPrevTask,
+            lastDateFormat
+          ),
+        };
+      }
+
+      // (2d) `after` slips: uppercase `After`, missing space before ID, bare `after`, `t2, after t1`, non-ASCII `after 任务1`
+      if (/^after[\t\r ]+/i.test(badStr) && !badStr.startsWith('after ')) {
+        const lowerAfter = `after ${badStr.slice(5).trim()}`;
+        const rebuilt = items.map((it) => (it === badItem ? lowerAfter : it.trimmed)).join(', ');
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: badCol,
+          hint: `Gantt 'after' dependency keyword is case-sensitive and must be lowercase ('after <id>', not '${badStr}').`,
+          suggestion: buildGatedGanttTaskSuggestion(
+            prefix,
+            `${metaLead}${rebuilt}`,
+            hasPrevTask,
+            lastDateFormat
+          ),
+        };
+      }
+      if (/^after$/i.test(badStr)) {
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: badCol,
+          hint: `'after' requires one or more space-separated task IDs (e.g. 'after a1, 3d').`,
+        };
+      }
+      if (/^after\S+$/i.test(badStr)) {
+        const candidateId = badStr.slice(5);
+        if (structure.explicitTaskIds.has(candidateId)) {
+          const fixed = `after ${candidateId}`;
+          const rebuilt = items.map((it) => (it === badItem ? fixed : it.trimmed)).join(', ');
+          return {
+            code: 'GANTT_INVALID_DATE',
+            line: lineNumber,
+            column: badCol,
+            hint: `Add a space between 'after' and task ID '${candidateId}' (use '${fixed}').`,
+            suggestion: buildGatedGanttTaskSuggestion(
+              prefix,
+              `${metaLead}${rebuilt}`,
+              hasPrevTask,
+              lastDateFormat
+            ),
+          };
+        }
+      }
+      if (
+        fields.length === 2 &&
+        badStr === fields[0].trimmed &&
+        /^after\s+\S+/i.test(fields[1].trimmed)
+      ) {
+        const fixedAfter = fields[1].trimmed.replace(/^after\s+/i, 'after ');
+        const withDur = [...tagsList, fields[0].trimmed, fixedAfter, '1d'].join(', ');
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: badCol,
+          hint: `Task '${badStr}' with '${fields[1].trimmed}' is missing a duration or end date (e.g. '${badStr}, ${fixedAfter}, 1d').`,
+          suggestion: buildGatedGanttTaskSuggestion(
+            prefix,
+            `${metaLead}${withDur}`,
+            hasPrevTask,
+            lastDateFormat
+          ),
+        };
+      }
+      if (/^after\s+/i.test(badStr) && !GANTT_AFTER_VALID_RE.test(badStr)) {
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: badCol,
+          hint: `Gantt 'after' task IDs only support ASCII letters, digits, '_' and '-' (invalid reference '${badStr}').`,
+        };
+      }
+
+      // (2c) Explicit ID without start date (`t2, 3d` -> `Invalid date:t2`)
+      if (
+        fields.length === 2 &&
+        badStr === fields[0].trimmed &&
+        GANTT_DURATION_RE.test(fields[1].trimmed)
+      ) {
+        const prevExplicitId = lineCtx?.prevTask?.hasExplicitId ? lineCtx.prevTask.id : undefined;
+        const suggestion = prevExplicitId
+          ? buildGatedGanttTaskSuggestion(
+              prefix,
+              `${metaLead}${[...tagsList, fields[0].trimmed, `after ${prevExplicitId}`, fields[1].trimmed].join(', ')}`,
+              hasPrevTask,
+              lastDateFormat
+            )
+          : undefined;
+        return {
+          code: 'GANTT_INVALID_DATE',
+          line: lineNumber,
+          column: badCol,
+          hint: `Task '${badStr}' cannot specify an ID without a start date before '${fields[1].trimmed}'. Add a start date (e.g. '${effectiveFmt}') or 'after <prevId>'.`,
+          suggestion,
+        };
+      }
+
+      // (2a) Date format mismatch / bad calendar date
+      const rewrittenIso = tryRewriteGanttDateToIso(badStr, lastDateFormat);
+      const suggestion =
+        rewrittenIso !== undefined
+          ? buildGatedGanttTaskSuggestion(
+              prefix,
+              `${metaLead}${items
+                .map((it) => (it === badItem ? rewrittenIso : it.trimmed))
+                .join(', ')}`,
+              hasPrevTask,
+              lastDateFormat
+            )
+          : undefined;
+      return {
+        code: 'GANTT_INVALID_DATE',
+        line: lineNumber,
+        column: badCol,
+        hint: `Invalid start date '${badStr}' for dateFormat '${effectiveFmt}'. Use a date matching '${effectiveFmt}' or 'after <taskId>'.`,
+        suggestion,
+      };
+    }
+
+    return {
+      code: 'GANTT_INVALID_DATE',
+      line: lineNumber,
+      column: 1,
+      hint: `Invalid start date '${badStr}' for dateFormat '${effectiveFmt}'.`,
+    };
+  }
+
+  // 3. `Invalid Gantt task ...` errors from `ganttDb.js` (`parseData` / `compileTasks`)
+  if (/^Invalid Gantt task\b/.test(message)) {
+    const colonIdx = findGanttMetaColonIndex(line);
+    if (colonIdx !== -1) {
+      // Yield to Step 6 FULLWIDTH_PUNCTUATION when `，` (or HH:mm `：`) appears after `:`
+      if (hasGanttFullwidthAfterColon(line, colonIdx, lastDateFormat)) {
+        return undefined;
+      }
+
+      // Standalone `<directive>:` (e.g. `section: Phase 1` as 1st task)
+      const dirColon = buildGanttDirectiveColonDiagnostic(line, lineNumber);
+      if (dirColon) {
+        return dirColon;
+      }
+
+      const items = splitGanttMetaWithOffsets(line, colonIdx);
+      const prefix = line.slice(0, colonIdx);
+      const metaLead = items[0]
+        ? items[0].raw.slice(0, items[0].raw.length - items[0].raw.trimStart().length)
+        : '';
+
+      // (3a) Missing start date and duration after tags (tag-only or blank after `:`)
+      if (message.includes('missing start date and duration')) {
+        const validTags = items.map((it) => it.trimmed).filter((t) => GANTT_EXACT_TASK_TAGS.has(t));
+        const tagPrefix = validTags.length > 0 ? `${validTags.join(', ')}, ` : '';
+        let suggestedMeta: string | undefined;
+        if (hasPrevTask) {
+          suggestedMeta = `${metaLead}${tagPrefix}1d`;
+        } else if (effectiveFmt === 'YYYY-MM-DD') {
+          suggestedMeta = `${metaLead}${tagPrefix}2026-01-01, 3d`;
+        }
+        return {
+          code: 'GANTT_TASK_METADATA_SYNTAX',
+          line: lineNumber,
+          column: colonIdx + 1,
+          hint: `Gantt tasks require a start date and duration after tags (e.g. 'Task :${tagPrefix}2026-01-01, 3d').`,
+          suggestion:
+            suggestedMeta !== undefined
+              ? buildGatedGanttTaskSuggestion(prefix, suggestedMeta, hasPrevTask, lastDateFormat)
+              : undefined,
+        };
+      }
+
+      // (3b) First task omits start date (`Init :3d`)
+      if (message.includes('first task cannot omit a start date')) {
+        let tagCount = 0;
+        while (tagCount < items.length && GANTT_EXACT_TASK_TAGS.has(items[tagCount].trimmed)) {
+          tagCount++;
+        }
+        const onlyField = items[tagCount];
+        const tagDiag = diagnoseGanttInvalidTagOnLine(
+          line,
+          lineNumber,
+          colonIdx,
+          hasPrevTask,
+          lastDateFormat
+        );
+        if (tagDiag) {
+          return tagDiag;
+        }
+        const validTags = items.slice(0, tagCount).map((it) => it.trimmed);
+        let suggestion: string | undefined;
+        if (
+          effectiveFmt === 'YYYY-MM-DD' &&
+          onlyField &&
+          isValidGanttEndToken(onlyField.trimmed, lastDateFormat)
+        ) {
+          const rebuilt = [...validTags, '2026-01-01', onlyField.trimmed].join(', ');
+          suggestion = buildGatedGanttTaskSuggestion(
+            prefix,
+            `${metaLead}${rebuilt}`,
+            hasPrevTask,
+            lastDateFormat
+          );
+        }
+        return {
+          code: 'GANTT_TASK_METADATA_SYNTAX',
+          line: lineNumber,
+          column: onlyField ? onlyField.startCol : colonIdx + 2,
+          hint: `The first Gantt task cannot omit a start date. Add a start date matching '${effectiveFmt}' before '${onlyField?.trimmed ?? '3d'}'.`,
+          suggestion,
+        };
+      }
+
+      // (3c) >3 comma-separated fields after tags
+      if (message.includes('expected 1 to 3 comma-separated fields')) {
+        // Stray `:` in task title (`Phase 1: Auth :done, a1, 2026-01-01, 3d`)
+        if (!lastDateFormat.includes(':') && line.includes(':', colonIdx + 1)) {
+          const secondColon = line.indexOf(':', colonIdx + 1);
+          const titleFixed = `${line.slice(0, colonIdx)} -${line.slice(colonIdx + 1, secondColon)}`;
+          const trailingMeta = line.slice(secondColon + 1);
+          return {
+            code: 'GANTT_TASK_METADATA_SYNTAX',
+            line: lineNumber,
+            column: colonIdx + 1,
+            hint: `Gantt treats the first ':' as the task metadata separator, so ':' in the task title split the line early. Remove ':' from the title or escape it as '#58;'.`,
+            suggestion: buildGatedGanttTaskSuggestion(
+              titleFixed,
+              trailingMeta,
+              hasPrevTask,
+              lastDateFormat
+            ),
+          };
+        }
+
+        // Trailing comma (`a1, 2026-01-01, 3d,`)
+        if (items.length >= 4 && items.at(-1)?.trimmed === '') {
+          const withoutTrailing = items
+            .slice(0, -1)
+            .map((it) => it.trimmed)
+            .join(', ');
+          return {
+            code: 'GANTT_TASK_METADATA_SYNTAX',
+            line: lineNumber,
+            column: Math.max(1, (items.at(-1)?.startCol ?? line.length) - 1),
+            hint: `Remove the trailing comma at the end of the task metadata.`,
+            suggestion: buildGatedGanttTaskSuggestion(
+              prefix,
+              `${metaLead}${withoutTrailing}`,
+              hasPrevTask,
+              lastDateFormat
+            ),
+          };
+        }
+
+        // Comma-separated `after a1, b1` (`c, after a1, b1, 3d` -> `c, after a1 b1, 3d`)
+        for (let i = 0; i < items.length - 1; i++) {
+          if (
+            GANTT_AFTER_VALID_RE.test(items[i].trimmed) &&
+            /^[\w-]+$/.test(items[i + 1].trimmed) &&
+            !GANTT_DURATION_RE.test(items[i + 1].trimmed) &&
+            !isValidGanttDateForFormat(items[i + 1].trimmed, lastDateFormat)
+          ) {
+            const merged = [
+              ...items.slice(0, i).map((it) => it.trimmed),
+              `${items[i].trimmed} ${items[i + 1].trimmed}`,
+              ...items.slice(i + 2).map((it) => it.trimmed),
+            ].join(', ');
+            return {
+              code: 'GANTT_TASK_METADATA_SYNTAX',
+              line: lineNumber,
+              column: items[i + 1].startCol,
+              hint: `Separate multiple 'after' task IDs with spaces instead of commas (use '${items[i].trimmed} ${items[i + 1].trimmed}').`,
+              suggestion: buildGatedGanttTaskSuggestion(
+                prefix,
+                `${metaLead}${merged}`,
+                hasPrevTask,
+                lastDateFormat
+              ),
+            };
+          }
+        }
+
+        // Invalid tag / uppercase tag / synonym / out-of-order tag (e.g. Flagship Case 3 `complete`)
+        const tagDiag = diagnoseGanttInvalidTagOnLine(
+          line,
+          lineNumber,
+          colonIdx,
+          hasPrevTask,
+          lastDateFormat
+        );
+        if (tagDiag) {
+          return tagDiag;
+        }
+
+        return {
+          code: 'GANTT_TASK_METADATA_SYNTAX',
+          line: lineNumber,
+          column: items[3]?.startCol ?? colonIdx + 2,
+          hint: `Gantt tasks accept optional tags (active, done, crit, milestone, vert) followed by at most 3 comma-separated fields: [id], <startDate>, <duration|endDate>.`,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const findGanttHeaderSyntax = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  mappedLine: number
+): DiagnosticMistakeMatch | undefined => {
+  if (mappedLine !== headerIdx + 1) {
+    return undefined;
+  }
+  const line = rawLines[headerIdx] ?? '';
+  const cleaned = line.includes('%%{') ? stripInlineDirectivesLinear(line) : line;
+  const trimmed = cleaned.trim();
+  if (/^gantt(?:\s+%%.*)?$/i.test(trimmed)) {
+    return undefined;
+  }
+  const m = GANTT_HEADER_BAD_RE.exec(line);
+  if (!m) {
+    return undefined;
+  }
+  // Valid same-line `gantt title ...` or `gantt dateFormat ...` should not be flagged
+  if (m[4]) {
+    const rest = m[4].trimStart();
+    if (
+      /^(?:title|section|dateformat|axisformat|tickinterval|excludes|includes|todaymarker|weekday|weekend|inclusiveenddates|topaxis|acctitle|accdescr|click)\b/i.test(
+        rest
+      )
+    ) {
+      return undefined;
+    }
+  }
+  const badCol = m[1].length + 1;
+  return {
+    code: 'GANTT_HEADER_SYNTAX',
+    line: headerIdx + 1,
+    column: badCol,
+    hint: `Start a Gantt chart with 'gantt' on its own line (remove extra text or punctuation from the header).`,
+    suggestion: 'gantt',
+  };
+};
+
+const findGanttClickMistake = (
+  line: string,
+  lineNumber: number,
+  rawToken: unknown,
+  expected: readonly string[] | undefined
+): DiagnosticMistakeMatch | undefined => {
+  const trimmed = line.trim();
+  // Bare `click` with no task ID
+  if (/^click$/i.test(trimmed) && (rawToken === 1 || expected?.includes("'href'"))) {
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: line.length - line.trimStart().length + 1,
+      hint: `'click' requires a task ID followed by 'href "<url>"' or 'call <fn>()' (e.g. 'click a1 href "https://example.com"').`,
+    };
+  }
+
+  const clickMatch = /^(\s*click[\t\r ]+)([^\s,]+(?:,[\t\r ]*[^\s,]+)*)(.*)$/i.exec(line);
+  if (!clickMatch) {
+    // Orphan `href "..."` or `call fn()` without leading `click <id>`
+    if (
+      (rawToken === 'href' && /^\s*href[\t\r ]+"/i.test(line)) ||
+      (rawToken === 'callbackname' && /^\s*call[\t\r ]+\S/i.test(line))
+    ) {
+      return {
+        code: 'GANTT_CLICK_SYNTAX',
+        line: lineNumber,
+        column: line.length - line.trimStart().length + 1,
+        hint: `Gantt 'href' and 'call' must follow 'click <taskId>' (e.g. 'click a1 ${trimmed}').`,
+      };
+    }
+    return undefined;
+  }
+  const rawIds = clickMatch[2];
+  const rest = clickMatch[3];
+  const restTrimmed = rest.trim();
+
+  // Comma + space between multiple task IDs (`click a1, a2 href "..."` -> `click a1,a2 href "..."`)
+  if (/,\s+/.test(rawIds)) {
+    const tightIds = rawIds.replace(/,\s+/g, ',');
+    const commaPos = line.indexOf(',', clickMatch[1].length);
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: commaPos + 1,
+      hint: `Do not put spaces after commas between Gantt 'click' task IDs (use 'click ${tightIds} ...').`,
+      suggestion: restTrimmed.length > 0 ? clampSuggestion(`click ${tightIds}${rest}`) : undefined,
+    };
+  }
+
+  // Closed duplicate `href` or duplicate `call` on the same `click` line (linear scan, zero backtracking)
+  if (rawToken === 'href') {
+    const firstHref = /href[\t\r ]+"[^\n"]*"/i.exec(rest);
+    if (firstHref?.index !== undefined) {
+      const afterFirst = firstHref.index + firstHref[0].length;
+      const secondHref = /href[\t\r ]+"/i.exec(rest.slice(afterFirst));
+      if (secondHref?.index !== undefined) {
+        return {
+          code: 'GANTT_CLICK_SYNTAX',
+          line: lineNumber,
+          column: clickMatch[1].length + rawIds.length + afterFirst + secondHref.index + 1,
+          hint: `A Gantt 'click' statement can specify at most one 'href "<url>"' clause.`,
+        };
+      }
+    }
+  }
+  if (rawToken === 'callbackname') {
+    const firstCall = /call[\t\r ]+[^\n(]+\([^\n)]*\)/i.exec(rest);
+    if (firstCall?.index !== undefined) {
+      const afterFirst = firstCall.index + firstCall[0].length;
+      const secondCall = /call[\t\r ]+/i.exec(rest.slice(afterFirst));
+      if (secondCall?.index !== undefined) {
+        return {
+          code: 'GANTT_CLICK_SYNTAX',
+          line: lineNumber,
+          column: clickMatch[1].length + rawIds.length + afterFirst + secondCall.index + 1,
+          hint: `A Gantt 'click' statement can specify at most one 'call <fn>()' clause.`,
+        };
+      }
+    }
+  }
+
+  // Bare `click a1`
+  if (restTrimmed.length === 0) {
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: clickMatch[1].length + rawIds.length + 1,
+      hint: `'click ${rawIds}' must specify 'href "<url>"' or 'call <callback>()' (e.g. 'click ${rawIds} href "https://example.com"').`,
+    };
+  }
+
+  // Bare `click a1 call`
+  if (/^call$/i.test(restTrimmed)) {
+    const callIdx = line.toLowerCase().indexOf('call', clickMatch[1].length + rawIds.length);
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: callIdx + 1,
+      hint: `'call' requires a callback name with parentheses (e.g. 'click ${rawIds} call myCallback()').`,
+    };
+  }
+
+  // Unquoted `href https://...` or single-quoted `href 'https://...'`
+  const badHref = /^([\t\r ]*href[\t\r ]+)(?:'([^\n']+)'|([^\s"']+))(\s*)$/i.exec(rest);
+  if (badHref) {
+    const url = badHref[2] ?? badHref[3];
+    const urlCol = clickMatch[1].length + rawIds.length + badHref[1].length + 1;
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: urlCol,
+      hint: `Gantt 'click ... href' requires double quotes around the URL (use 'click ${rawIds} href "${url}"').`,
+      suggestion: url.includes('"') ? undefined : clampSuggestion(`click ${rawIds} href "${url}"`),
+    };
+  }
+
+  // Flowchart-style trailing `_blank` / `_self` / `"Tooltip"` after `href "..."`
+  const trailingHrefOpt = /^([\t\r ]*href[\t\r ]+"[^\n"]+")([\t\r ]+)(.+)$/i.exec(rest);
+  if (trailingHrefOpt && !/^call\b/i.test(trailingHrefOpt[3].trim())) {
+    const extraCol =
+      clickMatch[1].length +
+      rawIds.length +
+      trailingHrefOpt[1].length +
+      trailingHrefOpt[2].length +
+      1;
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: extraCol,
+      hint: `Gantt 'click ... href' does not accept trailing target or tooltip arguments like '${trailingHrefOpt[3].trim()}'.`,
+      suggestion: clampSuggestion(`click ${rawIds} ${trailingHrefOpt[1].trim()}`),
+    };
+  }
+
+  // Missing `href` keyword (`click a1 "https://..."`)
+  const missingHrefKw = /^[\t\r ]*"([^\n"]+)"\s*$/.exec(rest);
+  if (missingHrefKw) {
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: clickMatch[1].length + rawIds.length + 2,
+      hint: `Gantt links require the 'href' keyword before the quoted URL (use 'click ${rawIds} href "${missingHrefKw[1]}"').`,
+      suggestion: clampSuggestion(`click ${rawIds} href "${missingHrefKw[1]}"`),
+    };
+  }
+
+  // Flowchart-style bare callback (`click a1 myCallback`) without `call ...()`
+  const bareCallback = /^[\t\r ]*([$_a-z][\w$]*)\s*$/i.exec(rest);
+  if (bareCallback && !/^(?:href|call)$/i.test(bareCallback[1])) {
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: lineNumber,
+      column: clickMatch[1].length + rawIds.length + 2,
+      hint: `Gantt callbacks require 'call <name>()' (use 'click ${rawIds} call ${bareCallback[1]}()').`,
+      suggestion: clampSuggestion(`click ${rawIds} call ${bareCallback[1]}()`),
+    };
+  }
+
+  return undefined;
+};
+
+const GANTT_MISSING_COLON_DATE_RE =
+  /^(?:\d{4}(?:[/-]\d{2}){2}|(?:\d{2}[/-]){2}\d{4}|\d{8}|\d{1,2}:\d{2})$/;
+const GANTT_ID_TOKEN_RE = /^[\w-]+$/;
+
+const findTrailingSpaceToken = (
+  text: string,
+  endIdx: number
+): { start: number; end: number; token: string } | undefined => {
+  let e = endIdx;
+  while (
+    e > 0 &&
+    (text.charAt(e - 1) === ' ' || text.charAt(e - 1) === '\t' || text.charAt(e - 1) === '\r')
+  ) {
+    e--;
+  }
+  if (e === 0) {
+    return undefined;
+  }
+  let s = e;
+  while (
+    s > 0 &&
+    text.charAt(s - 1) !== ' ' &&
+    text.charAt(s - 1) !== '\t' &&
+    text.charAt(s - 1) !== '\r'
+  ) {
+    s--;
+  }
+  return { start: s, end: e, token: text.slice(s, e) };
+};
+
+const hasNonWhitespaceBefore = (text: string, idx: number): boolean => {
+  for (let i = 0; i < idx; i++) {
+    const ch = text.charAt(i);
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Strictly O(L) right-to-left scanner that finds where Gantt task metadata begins on a line
+ * missing its `:` separator (e.g. `Design API 2026-04-01, 5d` returns the index of `2026-04-01`).
+ */
+const findGanttMissingColonSplit = (line: string): number | undefined => {
+  let end = line.length;
+  while (
+    end > 0 &&
+    (line.charAt(end - 1) === ' ' || line.charAt(end - 1) === '\t' || line.charAt(end - 1) === '\r')
+  ) {
+    end--;
+  }
+  if (end === 0) {
+    return undefined;
+  }
+
+  // Collect at most the 6 rightmost commas in a single reverse scan (strictly O(L))
+  const commasDesc: number[] = [];
+  for (let i = end - 1; i >= 0; i--) {
+    const ch = line.charAt(i);
+    if (ch === '#' || ch === ';') {
+      return undefined;
+    }
+    if (ch === ',') {
+      commasDesc.push(i);
+      if (commasDesc.length === 6) {
+        break;
+      }
+    }
+  }
+
+  if (commasDesc.length === 0) {
+    const lastTok = findTrailingSpaceToken(line, end);
+    if (
+      lastTok &&
+      GANTT_DURATION_RE.test(lastTok.token) &&
+      hasNonWhitespaceBefore(line, lastTok.start)
+    ) {
+      return lastTok.start;
+    }
+    return undefined;
+  }
+
+  // Rightmost segment (after last comma) must be non-empty
+  const lastComma = commasDesc[0];
+  const endField = line.slice(lastComma + 1, end).trim();
+  if (endField.length === 0) {
+    return undefined;
+  }
+
+  // Helper: check if the tail of `line[segStart..segEnd]` is a start date or `after <ids>`
+  const matchStartTailInSegment = (segStart: number, segEnd: number): number | undefined => {
+    const tail = findTrailingSpaceToken(line, segEnd);
+    if (!tail || tail.start < segStart) {
+      return undefined;
+    }
+    if (GANTT_MISSING_COLON_DATE_RE.test(tail.token)) {
+      return tail.start;
+    }
+    // Check `after <id1> [<id2> ...]` walking strictly left across space-separated ID tokens
+    let cursor = tail.start;
+    let idCount = 0;
+    let tok: { start: number; end: number; token: string } | undefined = tail;
+    while (tok && tok.start >= segStart) {
+      if (tok.token === 'after') {
+        return idCount > 0 ? tok.start : undefined;
+      }
+      if (!GANTT_ID_TOKEN_RE.test(tok.token)) {
+        return undefined;
+      }
+      idCount++;
+      cursor = tok.start;
+      tok = findTrailingSpaceToken(line, cursor);
+    }
+    return undefined;
+  };
+
+  // Segment immediately before last comma (`prevSegStart..lastComma`)
+  const prevSegStart = commasDesc.length >= 2 ? commasDesc[1] + 1 : 0;
+  const startInPrev = matchStartTailInSegment(prevSegStart, lastComma);
+  if (startInPrev !== undefined) {
+    // Check if there is title text before `startInPrev` inside this same segment
+    const sliceBeforeStart = line.slice(prevSegStart, startInPrev).trim();
+    if (sliceBeforeStart.length > 0) {
+      return hasNonWhitespaceBefore(line, startInPrev) ? startInPrev : undefined;
+    }
+    // Otherwise `prevSeg` is PURELY the start token; walk at most 4 earlier comma segments for optional ID + tags
+    let candidateStart = startInPrev;
+    let consumedId = false;
+    for (let k = 1; k < commasDesc.length; k++) {
+      const segEnd = commasDesc[k];
+      const segStart = k + 1 < commasDesc.length ? commasDesc[k + 1] + 1 : 0;
+      const tail = findTrailingSpaceToken(line, segEnd);
+      if (!tail || tail.start < segStart) {
+        break;
+      }
+      const isTag = GANTT_EXACT_TASK_TAGS.has(tail.token);
+      const isId = !consumedId && !isTag && GANTT_ID_TOKEN_RE.test(tail.token);
+      if (!isTag && !isId) {
+        break;
+      }
+      if (isId) {
+        consumedId = true;
+      }
+      candidateStart = tail.start;
+      const beforeTail = line.slice(segStart, tail.start).trim();
+      if (beforeTail.length > 0) {
+        return hasNonWhitespaceBefore(line, candidateStart) ? candidateStart : undefined;
+      }
+    }
+    return hasNonWhitespaceBefore(line, candidateStart) ? candidateStart : undefined;
+  }
+
+  // No start date before last comma: support `<title> <tag>, <duration>` (e.g. `Task done, 5d`)
+  if (GANTT_DURATION_RE.test(endField)) {
+    let candidateStart: number | undefined;
+    for (let k = 0; k < commasDesc.length; k++) {
+      const segEnd = commasDesc[k];
+      const segStart = k + 1 < commasDesc.length ? commasDesc[k + 1] + 1 : 0;
+      const tail = findTrailingSpaceToken(line, segEnd);
+      if (!tail || tail.start < segStart || !GANTT_EXACT_TASK_TAGS.has(tail.token)) {
+        break;
+      }
+      candidateStart = tail.start;
+      const beforeTail = line.slice(segStart, tail.start).trim();
+      if (beforeTail.length > 0) {
+        return hasNonWhitespaceBefore(line, candidateStart) ? candidateStart : undefined;
+      }
+    }
+    if (candidateStart !== undefined && hasNonWhitespaceBefore(line, candidateStart)) {
+      return candidateStart;
+    }
+  }
+
+  return undefined;
+};
+
+const findGanttDirectiveMistake = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  // Standalone directive with `:` or `：` (`section: Phase 1`, `dateFormat： YYYY-MM-DD`)
+  const dirColon = buildGanttDirectiveColonDiagnostic(line, lineNumber);
+  if (dirColon) {
+    return dirColon;
+  }
+
+  // Any remaining line with an ASCII `:` is a task line (e.g. `Weekend deploy :a1, ...`), NOT a directive
+  if (findGanttMetaColonIndex(line) !== -1) {
+    return undefined;
+  }
+
+  // Common directive keyword typos (`exclude`, `include`, `date_format`, `accDescription`)
+  const typo = GANTT_TYPO_DIRECTIVE_RE.exec(line);
+  if (typo && findGanttMissingColonSplit(line) === undefined) {
+    const badKw = typo[2];
+    const fixedKw = Object.prototype.hasOwnProperty.call(GANTT_DIRECTIVE_TYPOS, badKw.toLowerCase())
+      ? GANTT_DIRECTIVE_TYPOS[badKw.toLowerCase()]
+      : undefined;
+    const rest = typo[4].trim();
+    if (fixedKw) {
+      return {
+        code: 'GANTT_DIRECTIVE_SYNTAX',
+        line: lineNumber,
+        column: typo[1].length + 1,
+        hint: `Unknown Gantt directive '${badKw}'. Did you mean '${fixedKw}'?`,
+        suggestion: clampSuggestion(`${fixedKw} ${rest}`),
+      };
+    }
+  }
+
+  // `weekend <bad>` (only `friday` or `saturday` supported by `gantt.jison:87-88`)
+  const weekendMatch = GANTT_WEEKEND_LINE_RE.exec(line);
+  if (weekendMatch) {
+    const val = weekendMatch[2];
+    const lower = val.toLowerCase();
+    if (lower !== 'friday' && lower !== 'saturday') {
+      let suggestion: string | undefined;
+      if (lower === 'fri') {
+        suggestion = 'weekend friday';
+      } else if (lower === 'sat' || lower === 'sunday' || lower === 'sun') {
+        suggestion = 'weekend saturday';
+      }
+      return {
+        code: 'GANTT_DIRECTIVE_SYNTAX',
+        line: lineNumber,
+        column: weekendMatch[1].length + 1,
+        hint: `Gantt 'weekend' sets the starting day of a 2-day weekend and only accepts 'friday' (Fri–Sat) or 'saturday' (Sat–Sun), not '${val}'.`,
+        suggestion,
+      };
+    }
+  }
+
+  // `weekday <bad>` (requires full English day name)
+  const weekdayMatch = GANTT_WEEKDAY_LINE_RE.exec(line);
+  if (weekdayMatch) {
+    const val = weekdayMatch[2];
+    const lower = val.toLowerCase();
+    const fullDay = GANTT_WEEKDAY_ABBREVS[lower];
+    if (
+      lower !== 'monday' &&
+      lower !== 'tuesday' &&
+      lower !== 'wednesday' &&
+      lower !== 'thursday' &&
+      lower !== 'friday' &&
+      lower !== 'saturday' &&
+      lower !== 'sunday'
+    ) {
+      return {
+        code: 'GANTT_DIRECTIVE_SYNTAX',
+        line: lineNumber,
+        column: weekdayMatch[1].length + 1,
+        hint: `Gantt 'weekday' requires a full English weekday name ('monday' through 'sunday'), not '${val}'.`,
+        suggestion: fullDay ? `weekday ${fullDay}` : undefined,
+      };
+    }
+  }
+
+  // Bare directive missing required value at EOF
+  const bareDir = GANTT_BARE_DIRECTIVE_RE.exec(line);
+  if (bareDir) {
+    return {
+      code: 'GANTT_DIRECTIVE_SYNTAX',
+      line: lineNumber,
+      column: bareDir[1].length + 1,
+      hint: `Gantt '${bareDir[2].trim()}' requires a value after it.`,
+    };
+  }
+
+  return undefined;
+};
+
+const findGanttMissingColonMistake = (
+  line: string,
+  lineNumber: number,
+  rawToken: unknown,
+  hasPrevTask: boolean,
+  lastDateFormat: string
+): DiagnosticMistakeMatch | undefined => {
+  const effectiveFmt = lastDateFormat.trim() || 'YYYY-MM-DD';
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('%%')) {
+    return undefined;
+  }
+
+  // Empty metadata after `:` (`Design API :`)
+  if (rawToken === ':') {
+    const colonIdx = findGanttMetaColonIndex(line);
+    if (colonIdx > 0) {
+      const prefix = line.slice(0, colonIdx);
+      const afterColon = line.slice(colonIdx + 1).trim();
+      // Trailing `;` or `#` immediately after `:` (`Design API :;`) -> suppress Try
+      if (afterColon.startsWith(';') || afterColon.startsWith('#')) {
+        return {
+          code: 'GANTT_MISSING_COLON',
+          line: lineNumber,
+          column: colonIdx + 2,
+          hint: `Gantt task metadata cannot start with '${afterColon.charAt(0)}' (';' and '#' terminate task metadata). Provide a start date and duration after ':'.`,
+        };
+      }
+      let suggestedMeta: string | undefined;
+      if (hasPrevTask) {
+        suggestedMeta = '1d';
+      } else if (effectiveFmt === 'YYYY-MM-DD') {
+        suggestedMeta = '2026-01-01, 3d';
+      }
+      return {
+        code: 'GANTT_MISSING_COLON',
+        line: lineNumber,
+        column: colonIdx + 1,
+        hint: `Gantt task metadata after ':' cannot be empty. Provide a start date and duration (e.g. '${prefix.trim()} :2026-01-01, 3d').`,
+        suggestion:
+          suggestedMeta !== undefined
+            ? buildGatedGanttTaskSuggestion(prefix, suggestedMeta, hasPrevTask, lastDateFormat)
+            : undefined,
+      };
+    }
+  }
+
+  // Leading colon (`:a1, 2026-04-01, 5d`)
+  if (rawToken === 'taskData' && trimmed.startsWith(':')) {
+    const col = line.indexOf(':') + 1;
+    return {
+      code: 'GANTT_MISSING_COLON',
+      line: lineNumber,
+      column: col,
+      hint: `Gantt tasks require a task name before ':' (e.g. 'Task name ${trimmed}').`,
+      suggestion: buildGatedGanttTaskSuggestion(
+        'Task name ',
+        trimmed.slice(1),
+        hasPrevTask,
+        lastDateFormat
+      ),
+    };
+  }
+
+  // Bare ISO date (`2026-04-01`)
+  if (rawToken === 'date' && /^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    return {
+      code: 'GANTT_MISSING_COLON',
+      line: lineNumber,
+      column: line.length - line.trimStart().length + 1,
+      hint: `Dates in a Gantt chart must belong to a task line ('Task name :${trimmed}, 3d').`,
+      suggestion: buildGatedGanttTaskSuggestion(
+        'Task name ',
+        `${trimmed}, 3d`,
+        hasPrevTask,
+        lastDateFormat
+      ),
+    };
+  }
+
+  // Trailing `;` or `#` after valid task metadata or directive (`Design API :a1, 2026-04-01, 5d;`, `dateFormat YYYY-MM-DD;`)
+  if (
+    !/^\s*(?:title|section|acctitle\s*:|accdescr\s*:)/i.test(line) &&
+    (line.includes(';') || line.includes('#'))
+  ) {
+    const colonIdx = findGanttMetaColonIndex(line);
+    const searchFrom = colonIdx !== -1 ? colonIdx + 1 : 0;
+    const isTodayMarker = /^\s*todaymarker[\t\r ]+/i.test(line);
+    let stopIdx = -1;
+    for (let i = searchFrom; i < line.length; i++) {
+      const ch = line.charAt(i);
+      if (ch === ';' || (!isTodayMarker && ch === '#')) {
+        stopIdx = i;
+        break;
+      }
+    }
+    if (stopIdx !== -1) {
+      const badChar = line.charAt(stopIdx);
+      const beforeStop = line.slice(0, stopIdx).trimEnd();
+      let suggestion: string | undefined;
+      if (colonIdx !== -1) {
+        const metaBefore = beforeStop.slice(colonIdx + 1);
+        if (metaBefore.trim().length > 0) {
+          suggestion = buildGatedGanttTaskSuggestion(
+            line.slice(0, colonIdx),
+            metaBefore,
+            hasPrevTask,
+            lastDateFormat
+          );
+        }
+      } else if (
+        /^\s*(?:dateformat|axisformat|tickinterval|excludes|includes|todaymarker)[\t\r ]+\S/i.test(
+          beforeStop
+        )
+      ) {
+        suggestion = clampSuggestion(beforeStop.trim());
+      }
+      return {
+        code: 'GANTT_MISSING_COLON',
+        line: lineNumber,
+        column: stopIdx + 1,
+        hint: `Gantt statements do not allow '${badChar}' here (use '%%' on its own line for comments, and omit trailing ';').`,
+        suggestion,
+      };
+    }
+  }
+
+  // Skip valid non-task directives / click / accDescr lines so prior-line checks never blame them
+  if (
+    /^\s*(?:gantt(?:\s|$)|inclusiveenddates(?:\s|$)|topaxis(?:\s|$)|(?:dateformat|axisformat|tickinterval|includes|excludes|todaymarker|title|section)[\t\r ]+|acctitle\s*:|accdescr\s*[:{]|weekday[\t\r ]+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*$|weekend[\t\r ]+(?:friday|saturday)\s*$)/i.test(
+      line
+    ) ||
+    GANTT_CLICK_START_RE.test(line)
+  ) {
+    return undefined;
+  }
+
+  // Missing `:` separator on task line (`Design API 2026-04-01, 5d`) — strictly O(L) linear scan
+  if (findGanttMetaColonIndex(line) === -1 && !line.includes('：')) {
+    const metaStart = findGanttMissingColonSplit(line);
+    if (metaStart !== undefined) {
+      const taskTitle = line.slice(0, metaStart);
+      const metaText = line.slice(metaStart).trimEnd();
+      if (taskTitle.trim().length > 0 && metaText.length > 0) {
+        return {
+          code: 'GANTT_MISSING_COLON',
+          line: lineNumber,
+          column: metaStart + 1,
+          hint: `Gantt tasks require ':' between the task name and its metadata (e.g. '${taskTitle.trim()} :${metaText}').`,
+          suggestion: buildGatedGanttTaskSuggestion(
+            taskTitle,
+            metaText,
+            hasPrevTask,
+            lastDateFormat
+          ),
+        };
+      }
+    }
+    return {
+      code: 'GANTT_MISSING_COLON',
+      line: lineNumber,
+      column: line.length + 1,
+      hint: `Gantt tasks require ':' followed by a start date and duration (e.g. '${trimmed} :2026-01-01, 3d').`,
+    };
+  }
+
+  return undefined;
+};
+
+const detectGanttSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  isGanttEofError: boolean,
+  rawGanttToken: unknown,
+  ganttExpected: readonly string[] | undefined,
+  structure: GanttDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // Priority 1: Header syntax (`ganttDiagram`, `ganttChart`, `gantt;`, `gantt:`, `gantt：`, `gantt 甘特图`)
+  const headerMistake = findGanttHeaderSyntax(rawLines, headerIdx, mappedLine);
+  if (headerMistake) {
+    return headerMistake;
+  }
+
+  // Priority 2: Unclosed `accDescr {` at EOF — yield to Step 8 if standalone full-width `｝` exists
+  if (isGanttEofError && structure.unclosedAccDescrLine !== undefined) {
+    for (let i = structure.unclosedAccDescrLine; i < rawLines.length; i++) {
+      if (GANTT_FULLWIDTH_STANDALONE_CLOSE_BRACE_RE.test(rawLines[i])) {
+        return undefined;
+      }
+    }
+    const openLine = rawLines[structure.unclosedAccDescrLine - 1] ?? '';
+    const braceCol = openLine.indexOf('{') + 1;
+    return {
+      code: 'GANTT_DIRECTIVE_SYNTAX',
+      line: structure.unclosedAccDescrLine,
+      column: braceCol > 0 ? braceCol : 1,
+      hint: `Unclosed 'accDescr {' opened on line ${structure.unclosedAccDescrLine}. Add a closing '}' on its own line.`,
+      suggestion: '}',
+    };
+  }
+
+  // Priority 3: Unclosed multi-line `click` lexer states (gated strictly on scanner confirmation)
+  if (structure.unclosedClickHrefLine !== undefined) {
+    const clickLine = structure.unclosedClickHrefLine;
+    const rawLine = rawLines[clickLine - 1] ?? '';
+    const quoteCol = rawLine.indexOf('"') + 1;
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: clickLine,
+      column: quoteCol > 0 ? quoteCol : 1,
+      hint: `Unclosed '"' in Gantt 'click ... href' URL on line ${clickLine}. Close the URL with '"'.`,
+    };
+  }
+  if (structure.unclosedClickCallLine !== undefined) {
+    const clickLine = structure.unclosedClickCallLine;
+    const rawLine = rawLines[clickLine - 1] ?? '';
+    const callIdx = rawLine.toLowerCase().indexOf('call');
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: clickLine,
+      column: callIdx !== -1 ? callIdx + 1 : 1,
+      hint: `Gantt 'click ... call' requires parentheses after the callback name (e.g. 'click a1 call myCallback()').`,
+    };
+  }
+  if (structure.unclosedClickArgsLine !== undefined) {
+    const clickLine = structure.unclosedClickArgsLine;
+    const rawLine = rawLines[clickLine - 1] ?? '';
+    const openIdx = rawLine.indexOf('(');
+    return {
+      code: 'GANTT_CLICK_SYNTAX',
+      line: clickLine,
+      column: openIdx !== -1 ? openIdx + 1 : 1,
+      hint: `Unclosed '(' in Gantt 'click ... call' arguments on line ${clickLine}. Close the argument list with ')'.`,
+    };
+  }
+
+  const targetIdx = Math.max(headerIdx + 1, Math.min(mappedLine - 1, rawLines.length - 1));
+  const candidateIndices = targetIdx > headerIdx + 1 ? [targetIdx, targetIdx - 1] : [targetIdx];
+
+  for (const idx of candidateIndices) {
+    const ctx = structure.lineContexts[idx];
+    if (ctx?.inAccDescr || ctx?.inDirective) {
+      continue;
+    }
+    const line = rawLines[idx] ?? '';
+    const lineNumber = idx + 1;
+
+    // Priority 4.1: Click syntax (MUST run before missing-colon!)
+    const clickMistake = findGanttClickMistake(line, lineNumber, rawGanttToken, ganttExpected);
+    if (clickMistake) {
+      return clickMistake;
+    }
+
+    // Priority 4.2: Directive syntax (`section:`, `dateFormat：`, typos, `weekend sunday`, `weekday mon`, bare directive)
+    const dirMistake = findGanttDirectiveMistake(line, lineNumber);
+    if (dirMistake) {
+      return dirMistake;
+    }
+
+    // Priority 4.3: Missing colon / empty metadata / leading `:` / bare date / trailing `;` or `#`
+    const missingColon = findGanttMissingColonMistake(
+      line,
+      lineNumber,
+      rawGanttToken,
+      Boolean(ctx?.prevTask),
+      structure.lastDateFormat
+    );
+    if (missingColon) {
+      return missingColon;
+    }
+  }
+
+  return undefined;
+};
 
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
@@ -10328,24 +12209,32 @@ export function buildErrorDiagnostic(
   const classStructure = isClass ? scanClassDiagramStructure(rawLines, headerIdx) : undefined;
   const erStructure = isEr ? scanErDiagramStructure(rawLines, headerIdx) : undefined;
   const stateStructure = isState ? scanStateDiagramStructure(rawLines, headerIdx) : undefined;
+  const ganttStructure = isGantt ? scanGanttDiagramStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
   const isStateEofError = isEofError || rawStateToken === 1 || message.includes("got '1'");
+  const rawGanttToken = ganttJisonHash?.token;
+  const isGanttEofError = isEofError || rawGanttToken === 1 || message.includes("got '1'");
+  const ganttExpected = Array.isArray(ganttJisonHash?.expected)
+    ? ganttJisonHash.expected.filter((x): x is string => typeof x === 'string')
+    : undefined;
   const fullwidthOptions: FullwidthScanOptions = {
     isFlowchart,
     isSequence,
     isClass,
     isEr,
     isState,
+    isGantt,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
     erLineContexts: erStructure?.lineContexts,
     stateStructure,
+    ganttStructure,
   };
 
-  // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`; State multiword/group)
+  // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`; State multiword/group; Gantt db)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
@@ -10358,6 +12247,16 @@ export function buildErrorDiagnostic(
     ) ??
     (isState && stateStructure
       ? detectStateDomainErrors(message, rawLines, headerIdx, stateStructure)
+      : undefined) ??
+    (isGantt && ganttStructure
+      ? detectGanttDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          headerIdx,
+          parsedPos.hasExplicitPosition,
+          ganttStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -10424,6 +12323,16 @@ export function buildErrorDiagnostic(
       parsedPos.hasExplicitPosition,
       rawStateToken,
       stateStructure
+    );
+  } else if (isGantt && ganttStructure) {
+    syntaxMistake = detectGanttSyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      isGanttEofError,
+      rawGanttToken,
+      ganttExpected,
+      ganttStructure
     );
   }
   if (syntaxMistake) {
