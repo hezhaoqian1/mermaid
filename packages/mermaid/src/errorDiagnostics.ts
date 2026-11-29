@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth gitgraph guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar quadrantchart sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr designconstraint erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement quadrantchart requirementdiagram sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -1505,6 +1505,36 @@ const normalizeSankeyHeaderRest = (headerRest: string | undefined): string | und
   return undefined;
 };
 
+const normalizeRequirementHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    // Strip trailing whitespace: `requirementDiagram   \n` fails Jison (`\s+` swallows `NEWLINE`).
+    return '';
+  }
+  // Pure inline directive (`RequirementDiagram %%{init:{}}%%`) -> valid only with NO space before `%%{`
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return trimmed;
+  }
+  if (
+    !trimmed.startsWith('%%{') &&
+    (trimmed.startsWith('%%') || trimmed.startsWith('#') || trimmed.startsWith('%'))
+  ) {
+    return ` ${trimmed}`;
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?v\d+|diagram|chart)(?:[\t ]*[:;：；])?([\t ]*(?:%%(?!{)|#|%).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*(?:%%(?!{)|#|%).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1578,7 +1608,9 @@ const detectUnknownDiagramHeader = (
                       ? normalizeQuadrantHeaderRest(headerRest)
                       : canonical === 'sankey' || canonical === 'sankey-beta'
                         ? normalizeSankeyHeaderRest(headerRest)
-                        : headerRest;
+                        : canonical === 'requirementDiagram'
+                          ? normalizeRequirementHeaderRest(headerRest)
+                          : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1587,6 +1619,23 @@ const detectUnknownDiagramHeader = (
         suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
       };
     }
+  }
+
+  // Explicit requirement-diagram aliases checked BEFORE fuzzy Levenshtein so e.g. `ReqDiagram`
+  // never falsely matches `erDiagram` (edit distance 2).
+  if (
+    /^(?:requirement(?:[_-](?:diagram|chart)s?|charts?)?|requirements(?:[_-](?:diagram|chart)s?)?|req[_-]?diagram)$/i.test(
+      lowerToken
+    )
+  ) {
+    const normalizedRest = normalizeRequirementHeaderRest(headerRest);
+    return {
+      code: 'REQ_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Requirement Diagram header '${displayToken}'. Use 'requirementDiagram' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `requirementDiagram${normalizedRest}` : undefined,
+    };
   }
 
   if (lowerToken.length >= 3) {
@@ -1620,7 +1669,9 @@ const detectUnknownDiagramHeader = (
                       ? normalizeQuadrantHeaderRest(headerRest)
                       : bestKeyword === 'sankey' || bestKeyword === 'sankey-beta'
                         ? normalizeSankeyHeaderRest(headerRest)
-                        : headerRest;
+                        : bestKeyword === 'requirementDiagram'
+                          ? normalizeRequirementHeaderRest(headerRest)
+                          : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1927,6 +1978,27 @@ export function isSankeyDiagram(diagramType?: string, headerLine?: string): bool
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^sankey(?:$|[\s,:;：；-]|(?=%%)|[_-]?(?:beta|diagram|chart)\b)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Requirement Diagram (`requirementDiagram`). Guards strictly against
+ * `diagramType === 'error'` and unrelated identifiers such as `required` or `request`.
+ */
+export function isRequirementDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'requirement' || dt === 'requirementdiagram') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^(?:requirements?(?:$|[\s#%,:;：；-]|(?=%%)|[_-]?(?:diagram|chart)s?\b)|req[_-]?diagram\b)/i.test(
+      cleaned
+    );
   }
   return false;
 }
@@ -28627,6 +28699,1860 @@ const detectSankeySyntaxMistakes = (
   return undefined;
 };
 
+export type RequirementBlockKind = 'requirement' | 'element';
+
+export interface RequirementLineContext {
+  inDirective: boolean;
+  hasInlineDirective: boolean;
+  isComment: boolean;
+  inAccDescrMultiline: boolean;
+  inQuote: boolean;
+  blockKind: RequirementBlockKind | 'top';
+  isStyleLine: boolean;
+  incompleteStyleKind?: 'style' | 'classDef' | 'class';
+  hasDirectionHijack: boolean;
+}
+
+export interface RequirementDeclarationEntry {
+  name: string;
+  kind: RequirementBlockKind;
+  typeKeyword: string;
+  line: number;
+  col: number;
+}
+
+export interface RequirementRelationshipEntry {
+  src: string;
+  dst: string;
+  verb: string;
+  reverse: boolean;
+  line: number;
+  srcLine: number;
+  dstLine: number;
+  srcCol: number;
+  dstCol: number;
+  srcRawStart: number;
+  srcRawEnd: number;
+  dstRawStart: number;
+  dstRawEnd: number;
+  srcSingleLine: boolean;
+  dstSingleLine: boolean;
+}
+
+export interface RequirementUndefinedEndpoint {
+  line: number;
+  col: number;
+  missingName: string;
+  side: 'src' | 'dst';
+  hasInlineComment: boolean;
+  rawStart: number;
+  rawEnd: number;
+  singleLine: boolean;
+}
+
+export interface RequirementDiagramStructure {
+  valid: boolean;
+  headerIdx: number;
+  lineContexts: RequirementLineContext[];
+  validStatementLines: Set<number>;
+  requirements: Map<string, RequirementDeclarationEntry>;
+  elements: Map<string, RequirementDeclarationEntry>;
+  allDeclarations: Map<string, RequirementDeclarationEntry>;
+  duplicateReqElemCollisions: { name: string; firstLine: number; secondLine: number }[];
+  classDefs: Set<string>;
+  relationships: RequirementRelationshipEntry[];
+  undefinedEndpoints: RequirementUndefinedEndpoint[];
+  unclosedBlock?: { kind: RequirementBlockKind; name: string; line: number; col: number };
+  unclosedQuote?: { line: number; col: number };
+  unclosedAccDescr?: { line: number; col: number };
+  hasBareCommentBeforeHeader: boolean;
+  bareCommentBeforeHeaderLine?: number;
+  firstError?: { line: number; col: number };
+}
+
+type ReqTokenKind =
+  | 'EOF'
+  | 'NEWLINE'
+  | 'RD'
+  | 'DIRECTION'
+  | 'ACC_DIRECTIVE'
+  | 'TITLE_DEAD'
+  | 'STRUCT_START'
+  | 'STRUCT_STOP'
+  | 'STYLE_SEPARATOR'
+  | 'COLONSEP'
+  | 'COMMA'
+  | 'ID'
+  | 'TEXT'
+  | 'RISK'
+  | 'VERIFYMTHD'
+  | 'REQ_TYPE'
+  | 'RISK_LEVEL'
+  | 'VERIFY_TYPE'
+  | 'ELEMENT'
+  | 'REL_VERB'
+  | 'TYPE'
+  | 'DOCREF'
+  | 'STYLE'
+  | 'CLASSDEF'
+  | 'CLASS'
+  | 'END_ARROW_L'
+  | 'END_ARROW_R'
+  | 'LINE'
+  | 'QUOTED_STRING'
+  | 'UNQUOTED_STRING'
+  | 'STYLE_ALPHA'
+  | 'STYLE_COLON'
+  | 'STYLE_SEMICOLON'
+  | 'STYLE_PERCENT'
+  | 'STYLE_MINUS'
+  | 'STYLE_BRKT'
+  | 'LEX_ERROR';
+
+interface ReqToken {
+  kind: ReqTokenKind;
+  value: string;
+  line: number;
+  col: number;
+  endLine: number;
+  rawStart: number;
+  rawEnd: number;
+}
+
+const REQ_INITIAL_KEYWORDS = new Map<string, ReqTokenKind>([
+  ['requirementdiagram', 'RD'],
+  ['id', 'ID'],
+  ['text', 'TEXT'],
+  ['risk', 'RISK'],
+  ['verifymethod', 'VERIFYMTHD'],
+  ['requirement', 'REQ_TYPE'],
+  ['functionalrequirement', 'REQ_TYPE'],
+  ['interfacerequirement', 'REQ_TYPE'],
+  ['performancerequirement', 'REQ_TYPE'],
+  ['physicalrequirement', 'REQ_TYPE'],
+  ['designconstraint', 'REQ_TYPE'],
+  ['low', 'RISK_LEVEL'],
+  ['medium', 'RISK_LEVEL'],
+  ['high', 'RISK_LEVEL'],
+  ['analysis', 'VERIFY_TYPE'],
+  ['demonstration', 'VERIFY_TYPE'],
+  ['inspection', 'VERIFY_TYPE'],
+  ['test', 'VERIFY_TYPE'],
+  ['element', 'ELEMENT'],
+  ['contains', 'REL_VERB'],
+  ['copies', 'REL_VERB'],
+  ['derives', 'REL_VERB'],
+  ['satisfies', 'REL_VERB'],
+  ['verifies', 'REL_VERB'],
+  ['refines', 'REL_VERB'],
+  ['traces', 'REL_VERB'],
+  ['type', 'TYPE'],
+  ['docref', 'DOCREF'],
+  ['style', 'STYLE'],
+  ['classdef', 'CLASSDEF'],
+  ['class', 'CLASS'],
+]);
+
+const isReqAsciiWordCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  (code >= 0x30 && code <= 0x39) ||
+  code === 0x5f;
+
+const isReqUnqStopCode = (code: number): boolean =>
+  code === 0x3a || // :
+  code === 0x2c || // ,
+  code === 0x0d || // \r
+  code === 0x0a || // \n
+  code === 0x7b || // {
+  code === 0x3c || // <
+  code === 0x3e || // >
+  code === 0x2d || // -
+  code === 0x3d; // =
+
+const isReqWhitespaceCode = (code: number): boolean =>
+  code === 0x20 ||
+  code === 0x09 ||
+  code === 0x0b ||
+  code === 0x0c ||
+  code === 0xa0 ||
+  code === 0xfeff ||
+  code === 0x3000;
+
+/**
+ * Mirrors `utils.ts:998-1047` `stripTrailingStyleSemicolon` + `utils.ts:1053-1069` `encodeEntities`
+ * on a single line in strictly O(L), lazily maintaining `rawIdxOf` ONLY when the string length changes.
+ */
+const findReqStyleTrailingSemicolon = (line: string, keyword: string): number => {
+  const kwIdx = line.indexOf(keyword);
+  if (kwIdx === -1 || !line.includes(';', kwIdx + keyword.length)) {
+    return -1;
+  }
+  let inColonToken = false;
+  let hasColonHash = false;
+  let lastSemi = -1;
+  for (let i = kwIdx + keyword.length; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (hasColonHash) {
+      if (code === 0x3b) {
+        lastSemi = i;
+      }
+    } else if (code === 0x3a) {
+      inColonToken = true;
+    } else if (code === 0x23) {
+      if (inColonToken) {
+        hasColonHash = true;
+      }
+    } else if (inColonToken && isReqWhitespaceCode(code)) {
+      inColonToken = false;
+    }
+  }
+  return hasColonHash ? lastSemi : -1;
+};
+
+const encodeReqEntitiesLineWithMap = (
+  line: string,
+  prevMap: number[] | undefined,
+  baseOffset: number
+): { text: string; rawIdxOf: number[] | undefined } => {
+  if (!line.includes(';')) {
+    return { text: line, rawIdxOf: prevMap };
+  }
+  let curText = line;
+  let curMap = prevMap;
+  const ensureMap = (): number[] => {
+    curMap ??= Array.from({ length: curText.length }, (_, idx) => baseOffset + idx);
+    return curMap;
+  };
+
+  for (const kw of ['style', 'classDef'] as const) {
+    const semiIdx = findReqStyleTrailingSemicolon(curText, kw);
+    if (semiIdx !== -1) {
+      const m = ensureMap();
+      curText = `${curText.slice(0, semiIdx)}${curText.slice(semiIdx + 1)}`;
+      m.splice(semiIdx, 1);
+    }
+  }
+
+  if (curText.includes('#') && curText.includes(';')) {
+    const entityRe = /#\w+;/g;
+    let match = entityRe.exec(curText);
+    if (match) {
+      const srcMap = ensureMap();
+      let rebuilt = '';
+      const newMap: number[] = [];
+      let copiedFrom = 0;
+      while (match) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (start > copiedFrom) {
+          rebuilt += curText.slice(copiedFrom, start);
+          for (let j = copiedFrom; j < start; j++) {
+            newMap.push(srcMap[j]);
+          }
+        }
+        const inner = match[0].slice(1, -1);
+        const replacement = /^\+?\d+$/.test(inner) ? `ﬂ°°${inner}¶ß` : `ﬂ°${inner}¶ß`;
+        rebuilt += replacement;
+        const startRaw = srcMap[start];
+        const endRaw = srcMap[end - 1];
+        for (let r = 0; r < replacement.length; r++) {
+          newMap.push(r === replacement.length - 1 ? endRaw : startRaw);
+        }
+        copiedFrom = end;
+        match = entityRe.exec(curText);
+      }
+      if (copiedFrom < curText.length) {
+        rebuilt += curText.slice(copiedFrom);
+        for (let j = copiedFrom; j < curText.length; j++) {
+          newMap.push(srcMap[j]);
+        }
+      }
+      curText = rebuilt;
+      curMap = newMap;
+    }
+  }
+
+  return { text: curText, rawIdxOf: curMap };
+};
+
+const stripReqInlineDirectivesWithMap = (
+  text: string,
+  baseOffset: number
+): { text: string; rawIdxOf: number[] } => {
+  let out = '';
+  const rawIdxOf: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text.startsWith('%%{', i)) {
+      const closeDir = text.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    out += text.charAt(i);
+    rawIdxOf.push(baseOffset + i);
+  }
+  return { text: out, rawIdxOf };
+};
+
+/**
+ * Finds the last index of `direction\s+(?:tb|bt|rl|lr)` (case-insensitive, no trailing `\b`) on a line
+ * in strictly O(L) so `INITIAL` state checks Jison rules 26-29 in O(1).
+ */
+const findLastReqDirectionIdx = (line: string): number => {
+  const lower = line.toLowerCase();
+  let lastIdx = -1;
+  let searchFrom = 0;
+  while (searchFrom < lower.length) {
+    const idx = lower.indexOf('direction', searchFrom);
+    if (idx === -1) {
+      break;
+    }
+    let p = idx + 9;
+    if (p < lower.length && isReqWhitespaceCode(lower.charCodeAt(p))) {
+      while (p < lower.length && isReqWhitespaceCode(lower.charCodeAt(p))) {
+        p++;
+      }
+      const pair = lower.slice(p, p + 2);
+      if (pair === 'tb' || pair === 'bt' || pair === 'rl' || pair === 'lr') {
+        lastIdx = idx;
+      }
+    }
+    searchFrom = idx + 1;
+  }
+  return lastIdx;
+};
+
+const isReqStyleComponentKind = (kind: ReqTokenKind): boolean =>
+  kind === 'STYLE_ALPHA' ||
+  kind === 'STYLE_COLON' ||
+  kind === 'STYLE_BRKT' ||
+  kind === 'STYLE_MINUS' ||
+  kind === 'STYLE_SEMICOLON';
+
+const scanRequirementCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): RequirementDiagramStructure => {
+  const lineContexts: RequirementLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    hasInlineDirective: false,
+    isComment: false,
+    inAccDescrMultiline: false,
+    inQuote: false,
+    blockKind: 'top',
+    isStyleLine: false,
+    hasDirectionHijack: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const requirements = new Map<string, RequirementDeclarationEntry>();
+  const elements = new Map<string, RequirementDeclarationEntry>();
+  const allDeclarations = new Map<string, RequirementDeclarationEntry>();
+  const duplicateReqElemCollisions: { name: string; firstLine: number; secondLine: number }[] = [];
+  const classDefs = new Set<string>();
+  const relationships: RequirementRelationshipEntry[] = [];
+  const undefinedEndpoints: RequirementUndefinedEndpoint[] = [];
+
+  let valid = true;
+  let unclosedBlock: RequirementDiagramStructure['unclosedBlock'];
+  let unclosedQuote: RequirementDiagramStructure['unclosedQuote'];
+  let unclosedAccDescr: RequirementDiagramStructure['unclosedAccDescr'];
+  let firstError: { line: number; col: number } | undefined;
+  let hasBareCommentBeforeHeader = false;
+  let bareCommentBeforeHeaderLine: number | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  // Check for bare `%%` lines between YAML frontmatter and `headerIdx` (detectType strips bare `%%`,
+  // cleanupComments keeps it -> Jison emits NEWLINE before RD and fails on line 1!)
+  let scanPreStart = 0;
+  if (rawLines.length > 0 && rawLines[0].trim() === '---') {
+    for (let i = 1; i < rawLines.length; i++) {
+      if (rawLines[i].trim() === '---') {
+        scanPreStart = i + 1;
+        break;
+      }
+    }
+  }
+  for (let i = scanPreStart; i < safeStart; i++) {
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    const noDir = rawLineInput.includes('%%{')
+      ? stripInlineDirectivesLinear(rawLineInput)
+      : rawLineInput;
+    if (noDir.trim() === '%%') {
+      hasBareCommentBeforeHeader = true;
+      bareCommentBeforeHeaderLine = i + 1;
+      valid = false;
+      firstError ??= { line: i + 1, col: Math.max(1, rawLineInput.indexOf('%%') + 1) };
+      break;
+    }
+  }
+
+  // O(N) Pre-pass mirroring `preprocess.ts` (`normalizeHtmlTagQuotes`, `removeDirectives`, `cleanupComments`, `encodeEntities`)
+  const activeLines: {
+    lineNum: number;
+    text: string;
+    colOffset: number;
+    rawIdxOf?: number[];
+    lastDirIdx: number;
+  }[] = [];
+  let inDirective = false;
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    let processed = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let colOffset = 0;
+    let rawIdxOf: number[] | undefined;
+
+    if (processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = processed.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = processed.slice(closeDir + 3);
+        colOffset = closeDir + 3;
+        if (afterClose.includes('%%{')) {
+          const stripped = stripReqInlineDirectivesWithMap(afterClose, colOffset);
+          processed = stripped.text;
+          rawIdxOf = stripped.rawIdxOf;
+        } else {
+          processed = afterClose;
+        }
+        if (processed.length === 0) {
+          continue;
+        }
+        lineContexts[i].hasInlineDirective = true;
+      } else {
+        continue;
+      }
+    } else if (processed.includes('%%{')) {
+      const openDir = processed.indexOf('%%{');
+      const closeDir = processed.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = processed.slice(0, openDir);
+        if (processed.length === 0) {
+          continue;
+        }
+      } else {
+        const stripped = stripReqInlineDirectivesWithMap(processed, 0);
+        processed = stripped.text;
+        rawIdxOf = stripped.rawIdxOf;
+        if (processed.length === 0) {
+          lineContexts[i].inDirective = true;
+          continue;
+        }
+        lineContexts[i].hasInlineDirective = true;
+        colOffset = rawIdxOf[0] ?? 0;
+      }
+    }
+
+    // Mirror `cleanupComments` (`^\s*%%(?!{)[^\n]+\n?`): strips full-line `%%` only when trimmedStart.length > 2
+    const trimmedStart = processed.trimStart();
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    const encoded = encodeReqEntitiesLineWithMap(processed, rawIdxOf, colOffset);
+    processed = encoded.text;
+    rawIdxOf = encoded.rawIdxOf;
+    const lastDirIdx = findLastReqDirectionIdx(processed);
+    activeLines.push({
+      lineNum: i + 1,
+      text: processed,
+      colOffset,
+      rawIdxOf,
+      lastDirIdx,
+    });
+  }
+
+  const rawPosOf = (entry: (typeof activeLines)[number], p: number): number =>
+    entry.rawIdxOf ? (entry.rawIdxOf[p] ?? entry.colOffset + p) : entry.colOffset + p;
+
+  const rawEndOf = (entry: (typeof activeLines)[number], endExclusive: number): number =>
+    endExclusive > 0 && entry.rawIdxOf
+      ? (entry.rawIdxOf[endExclusive - 1] ?? entry.colOffset + endExclusive - 1) + 1
+      : entry.colOffset + endExclusive;
+
+  // O(N) Lexer mirroring `requirementDiagram.jison` states (`INITIAL`, `style`, `string`, `acc_title`, `acc_descr`, `acc_descr_multiline`)
+  let aIdx = 0;
+  let pos = 0;
+  let lexState: 'initial' | 'style' = 'initial';
+
+  // Skip leading whitespace on the first active line (mirrors `cleanupComments().trimStart()`)
+  while (aIdx < activeLines.length) {
+    const curText = activeLines[aIdx].text;
+    while (pos < curText.length && isReqWhitespaceCode(curText.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= curText.length) {
+      aIdx++;
+      pos = 0;
+      continue;
+    }
+    break;
+  }
+
+  const readQuotedString = (
+    openLineNum: number,
+    openCol: number,
+    openRawStart: number
+  ): ReqToken | undefined => {
+    // Advance past opening `"`
+    pos++;
+    let value = '';
+    while (aIdx < activeLines.length) {
+      const entry = activeLines[aIdx];
+      if (entry.lineNum > openLineNum) {
+        lineContexts[entry.lineNum - 1].inQuote = true;
+      }
+      const closeIdx = entry.text.indexOf('"', pos);
+      if (closeIdx !== -1) {
+        value += entry.text.slice(pos, closeIdx);
+        const rawEnd = rawEndOf(entry, closeIdx + 1);
+        pos = closeIdx + 1;
+        if (value.length === 0) {
+          // Empty `""`: `<string>["]` pops without emitting `qString`
+          return undefined;
+        }
+        return {
+          kind: 'QUOTED_STRING',
+          value,
+          line: openLineNum,
+          col: openCol,
+          endLine: entry.lineNum,
+          rawStart: openRawStart,
+          rawEnd,
+        };
+      }
+      value += `${entry.text.slice(pos)}\n`;
+      aIdx++;
+      pos = 0;
+    }
+    unclosedQuote ??= { line: openLineNum, col: openCol };
+    valid = false;
+    firstError ??= { line: openLineNum, col: openCol };
+    return {
+      kind: 'LEX_ERROR',
+      value: '"',
+      line: openLineNum,
+      col: openCol,
+      endLine: openLineNum,
+      rawStart: openRawStart,
+      rawEnd: openRawStart + 1,
+    };
+  };
+
+  const skipAllWhitespaceAcrossNewlines = (): void => {
+    while (aIdx < activeLines.length) {
+      const text = activeLines[aIdx].text;
+      while (pos < text.length && isReqWhitespaceCode(text.charCodeAt(pos))) {
+        pos++;
+      }
+      if (pos >= text.length) {
+        aIdx++;
+        pos = 0;
+        continue;
+      }
+      break;
+    }
+  };
+
+  const nextToken = (): ReqToken => {
+    while (aIdx < activeLines.length) {
+      const entry = activeLines[aIdx];
+      const text = entry.text;
+      const lineNum = entry.lineNum;
+
+      if (lexState === 'style') {
+        lineContexts[lineNum - 1].isStyleLine = true;
+        if (pos >= text.length) {
+          // `<style>\n { this.popState(); }` — pops to INITIAL without emitting NEWLINE
+          lexState = 'initial';
+          aIdx++;
+          pos = 0;
+          continue;
+        }
+        const ch = text.charAt(pos);
+        const code = text.charCodeAt(pos);
+        if (code === 0x20) {
+          pos++;
+          continue;
+        }
+        const rawStart = rawPosOf(entry, pos);
+        const col = rawStart + 1;
+        if (ch === '"') {
+          const qTok = readQuotedString(lineNum, col, rawStart);
+          if (qTok) {
+            return qTok;
+          }
+          continue;
+        }
+        if (ch === ',') {
+          pos++;
+          return {
+            kind: 'COMMA',
+            value: ',',
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: rawStart + 1,
+          };
+        }
+        if (ch === ':') {
+          pos++;
+          return {
+            kind: 'STYLE_COLON',
+            value: ':',
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: rawStart + 1,
+          };
+        }
+        if (ch === ';') {
+          pos++;
+          return {
+            kind: 'STYLE_SEMICOLON',
+            value: ';',
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: rawStart + 1,
+          };
+        }
+        if (ch === '%') {
+          pos++;
+          return {
+            kind: 'STYLE_PERCENT',
+            value: '%',
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: rawStart + 1,
+          };
+        }
+        if (ch === '-') {
+          pos++;
+          return {
+            kind: 'STYLE_MINUS',
+            value: '-',
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: rawStart + 1,
+          };
+        }
+        if (ch === '#') {
+          pos++;
+          return {
+            kind: 'STYLE_BRKT',
+            value: '#',
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: rawStart + 1,
+          };
+        }
+        if (isReqAsciiWordCode(code)) {
+          const startPos = pos;
+          while (pos < text.length && isReqAsciiWordCode(text.charCodeAt(pos))) {
+            pos++;
+          }
+          const val = text.slice(startPos, pos);
+          return {
+            kind: 'STYLE_ALPHA',
+            value: val,
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: entry.colOffset + pos,
+          };
+        }
+        // Any other char in `<style>` (`.`, `(`, `)`, `!`, `\t`, non-ASCII) -> Lexical error
+        pos++;
+        return {
+          kind: 'LEX_ERROR',
+          value: ch,
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 1,
+        };
+      }
+
+      // `INITIAL` state
+      if (pos >= text.length) {
+        // Rule 30: `(\r?\n)+` -> NEWLINE (standing directly at `\n`, not preceded by horizontal space)
+        aIdx++;
+        pos = 0;
+        while (aIdx < activeLines.length && activeLines[aIdx].text.length === 0) {
+          aIdx++;
+        }
+        return {
+          kind: 'NEWLINE',
+          value: '\n',
+          line: lineNum,
+          col: entry.colOffset + text.length + 1,
+          endLine: lineNum,
+          rawStart: entry.colOffset + text.length,
+          rawEnd: entry.colOffset + text.length,
+        };
+      }
+
+      const rawStart = rawPosOf(entry, pos);
+      const col = rawStart + 1;
+
+      // Rule 18: `"title"\s[^#\n;]+` (dead token -> Parse error)
+      if (
+        matchAsciiCaseInsensitiveAt(text, pos, 'title') &&
+        pos + 5 < text.length &&
+        isReqWhitespaceCode(text.charCodeAt(pos + 5)) &&
+        pos + 6 < text.length &&
+        text.charAt(pos + 6) !== '#' &&
+        text.charAt(pos + 6) !== ';'
+      ) {
+        let end = pos + 6;
+        while (end < text.length && text.charAt(end) !== '#' && text.charAt(end) !== ';') {
+          end++;
+        }
+        const val = text.slice(pos, end);
+        pos = end;
+        return {
+          kind: 'TITLE_DEAD',
+          value: val,
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: entry.colOffset + pos,
+        };
+      }
+
+      // Rules 19 & 21: `accTitle\s*:\s*` / `accDescr\s*:\s*`
+      if (
+        matchAsciiCaseInsensitiveAt(text, pos, 'acctitle') ||
+        matchAsciiCaseInsensitiveAt(text, pos, 'accdescr')
+      ) {
+        const isDescr = matchAsciiCaseInsensitiveAt(text, pos, 'accdescr');
+        let scan = pos + 8;
+        while (scan < text.length && isReqWhitespaceCode(text.charCodeAt(scan))) {
+          scan++;
+        }
+        if (scan < text.length && text.charAt(scan) === ':') {
+          pos = scan + 1;
+          skipAllWhitespaceAcrossNewlines();
+          if (aIdx >= activeLines.length) {
+            // Empty `accTitle:` / `accDescr:` at EOF -> numeric token === 1 error
+            valid = false;
+            firstError ??= { line: lineNum, col };
+            return {
+              kind: 'LEX_ERROR',
+              value: '',
+              line: lineNum,
+              col,
+              endLine: lineNum,
+              rawStart,
+              rawEnd: entry.colOffset + scan + 1,
+            };
+          }
+          const valEntry = activeLines[aIdx];
+          const valText = valEntry.text.slice(pos);
+          pos = valEntry.text.length;
+          return {
+            kind: 'ACC_DIRECTIVE',
+            value: valText,
+            line: lineNum,
+            col,
+            endLine: valEntry.lineNum,
+            rawStart,
+            rawEnd: valEntry.colOffset + valEntry.text.length,
+          };
+        }
+        // Rule 23: `accDescr\s*\{\s*`
+        if (isDescr && scan < text.length && text.charAt(scan) === '{') {
+          const braceCol = entry.colOffset + scan + 1;
+          pos = scan + 1;
+          skipAllWhitespaceAcrossNewlines();
+          let body = '';
+          let closed = false;
+          while (aIdx < activeLines.length) {
+            const cur = activeLines[aIdx];
+            if (cur.lineNum > lineNum) {
+              lineContexts[cur.lineNum - 1].inAccDescrMultiline = true;
+            }
+            const closeBrace = cur.text.indexOf('}', pos);
+            if (closeBrace !== -1) {
+              body += cur.text.slice(pos, closeBrace);
+              const endLineNum = cur.lineNum;
+              const endRaw = cur.colOffset + closeBrace + 1;
+              pos = closeBrace + 1;
+              closed = true;
+              if (body.length === 0) {
+                // Empty `accDescr {}` pops state without emitting a token
+                break;
+              }
+              return {
+                kind: 'ACC_DIRECTIVE',
+                value: body,
+                line: lineNum,
+                col,
+                endLine: endLineNum,
+                rawStart,
+                rawEnd: endRaw,
+              };
+            }
+            body += `${cur.text.slice(pos)}\n`;
+            aIdx++;
+            pos = 0;
+          }
+          if (closed) {
+            continue;
+          }
+          unclosedAccDescr ??= { line: lineNum, col: braceCol };
+          valid = false;
+          firstError ??= { line: lineNum, col: braceCol };
+          return {
+            kind: 'LEX_ERROR',
+            value: '{',
+            line: lineNum,
+            col: braceCol,
+            endLine: lineNum,
+            rawStart: entry.colOffset + scan,
+            rawEnd: entry.colOffset + scan + 1,
+          };
+        }
+      }
+
+      // Rules 26-29: `.*direction\s+(TB|BT|RL|LR)[^\n]*` (O(1) precomputed check!)
+      if (entry.lastDirIdx !== -1 && pos <= entry.lastDirIdx) {
+        const val = text.slice(pos);
+        if (val.trimStart().toLowerCase().startsWith('direction')) {
+          // Normal top-level direction statement
+        } else {
+          lineContexts[lineNum - 1].hasDirectionHijack = true;
+        }
+        pos = text.length;
+        return {
+          kind: 'DIRECTION',
+          value: val,
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: entry.colOffset + text.length,
+        };
+      }
+
+      const ch = text.charAt(pos);
+      const code = text.charCodeAt(pos);
+
+      // Rule 31: `\s+` skips horizontal whitespace AND swallows trailing `\n` (and subsequent blank lines)!
+      if (isReqWhitespaceCode(code)) {
+        skipAllWhitespaceAcrossNewlines();
+        continue;
+      }
+
+      // Rules 32-33: `#[^\n]*` and `%[^\n]*` skip to end of line (leaving cursor at `\n` so NEWLINE emits!)
+      if (ch === '#' || ch === '%') {
+        pos = text.length;
+        continue;
+      }
+
+      // Punctuation (rules 38-41, 91-93, 95, 103)
+      if (ch === '{') {
+        pos++;
+        return {
+          kind: 'STRUCT_START',
+          value: '{',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 1,
+        };
+      }
+      if (ch === '}') {
+        pos++;
+        return {
+          kind: 'STRUCT_STOP',
+          value: '}',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 1,
+        };
+      }
+      if (text.startsWith(':::', pos)) {
+        pos += 3;
+        return {
+          kind: 'STYLE_SEPARATOR',
+          value: ':::',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 3,
+        };
+      }
+      if (ch === ':') {
+        pos++;
+        return {
+          kind: 'COLONSEP',
+          value: ':',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 1,
+        };
+      }
+      if (text.startsWith('<-', pos)) {
+        pos += 2;
+        return {
+          kind: 'END_ARROW_L',
+          value: '<-',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 2,
+        };
+      }
+      if (text.startsWith('->', pos)) {
+        pos += 2;
+        return {
+          kind: 'END_ARROW_R',
+          value: '->',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 2,
+        };
+      }
+      if (ch === '-') {
+        pos++;
+        return {
+          kind: 'LINE',
+          value: '-',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 1,
+        };
+      }
+      if (ch === ',') {
+        pos++;
+        return {
+          kind: 'COMMA',
+          value: ',',
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: rawStart + 1,
+        };
+      }
+      if (ch === '"') {
+        const qTok = readQuotedString(lineNum, col, rawStart);
+        if (qTok) {
+          return qTok;
+        }
+        continue;
+      }
+
+      // Keywords (with `\b`) vs `unqString` (`[\w][^:,\r\n\{\<\>\-\=]*`)
+      if (isReqAsciiWordCode(code)) {
+        let wordEnd = pos;
+        while (wordEnd < text.length && isReqAsciiWordCode(text.charCodeAt(wordEnd))) {
+          wordEnd++;
+        }
+        const word = text.slice(pos, wordEnd);
+        const kwKind = REQ_INITIAL_KEYWORDS.get(word.toLowerCase());
+        if (kwKind !== undefined) {
+          pos = wordEnd;
+          if (kwKind === 'STYLE' || kwKind === 'CLASSDEF' || kwKind === 'CLASS') {
+            lexState = 'style';
+          }
+          return {
+            kind: kwKind,
+            value: word,
+            line: lineNum,
+            col,
+            endLine: lineNum,
+            rawStart,
+            rawEnd: entry.colOffset + pos,
+          };
+        }
+        let unqEnd = wordEnd;
+        while (unqEnd < text.length && !isReqUnqStopCode(text.charCodeAt(unqEnd))) {
+          unqEnd++;
+        }
+        const rawUnq = text.slice(pos, unqEnd);
+        const trimmedUnq = rawUnq.trim();
+        let scanBack = unqEnd;
+        while (scanBack > pos && isReqWhitespaceCode(text.charCodeAt(scanBack - 1))) {
+          scanBack--;
+        }
+        const trimmedRawEnd = rawEndOf(entry, scanBack);
+        pos = unqEnd;
+        return {
+          kind: 'UNQUOTED_STRING',
+          value: trimmedUnq,
+          line: lineNum,
+          col,
+          endLine: lineNum,
+          rawStart,
+          rawEnd: trimmedRawEnd,
+        };
+      }
+
+      // Any other character in `INITIAL` (non-ASCII start, `;`, `=`, `>`, `<`, `/`, `'`, etc.) -> Lexical error
+      pos++;
+      return {
+        kind: 'LEX_ERROR',
+        value: ch,
+        line: lineNum,
+        col,
+        endLine: lineNum,
+        rawStart,
+        rawEnd: rawStart + 1,
+      };
+    }
+
+    return {
+      kind: 'EOF',
+      value: '',
+      line: rawLines.length,
+      col: 1,
+      endLine: rawLines.length,
+      rawStart: 0,
+      rawEnd: 0,
+    };
+  };
+
+  // Single-token lookahead buffer (accessed via `peek()` so TypeScript never stale-narrows across `advance()`)
+  let curTok: ReqToken = nextToken();
+  const peek = (): ReqToken => curTok;
+  const advance = (): ReqToken => {
+    const prev = curTok;
+    curTok = nextToken();
+    return prev;
+  };
+  const markValidRange = (startLine: number, endLine: number): void => {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      if (ln >= 1 && ln <= rawLines.length) {
+        validStatementLines.add(ln);
+      }
+    }
+  };
+  const failAt = (tok: ReqToken): void => {
+    valid = false;
+    firstError ??= { line: tok.line, col: tok.col };
+  };
+
+  const parseIdList = (): { ids: string[]; endLine: number } | undefined => {
+    const first = peek();
+    if (
+      first.kind !== 'STYLE_ALPHA' &&
+      first.kind !== 'UNQUOTED_STRING' &&
+      first.kind !== 'QUOTED_STRING'
+    ) {
+      return undefined;
+    }
+    const ids: string[] = [first.value];
+    let endLine = first.endLine;
+    advance();
+    while (peek().kind === 'COMMA') {
+      advance();
+      const next = peek();
+      if (
+        next.kind !== 'STYLE_ALPHA' &&
+        next.kind !== 'UNQUOTED_STRING' &&
+        next.kind !== 'QUOTED_STRING'
+      ) {
+        failAt(next);
+        return undefined;
+      }
+      ids.push(next.value);
+      endLine = next.endLine;
+      advance();
+    }
+    return { ids, endLine };
+  };
+
+  const parseStylesOpt = (): number | undefined => {
+    if (!isReqStyleComponentKind(peek().kind)) {
+      return undefined;
+    }
+    let endLine = peek().endLine;
+    while (isReqStyleComponentKind(peek().kind)) {
+      endLine = peek().endLine;
+      advance();
+    }
+    while (peek().kind === 'COMMA') {
+      advance();
+      if (!isReqStyleComponentKind(peek().kind)) {
+        failAt(peek());
+        return undefined;
+      }
+      while (isReqStyleComponentKind(peek().kind)) {
+        endLine = peek().endLine;
+        advance();
+      }
+    }
+    return endLine;
+  };
+
+  // Grammar `start`: (directive NEWLINE?)* RD NEWLINE diagram EOF
+  while (peek().kind === 'ACC_DIRECTIVE') {
+    const dTok = advance();
+    markValidRange(dTok.line, dTok.endLine);
+    if (peek().kind === 'NEWLINE') {
+      advance();
+    }
+  }
+
+  // `requirementDetector.ts:10` requires exact lowercase `'requirement'` prefix (`RequirementDiagram` fails detection!)
+  if (peek().kind !== 'RD' || !peek().value.startsWith('requirement')) {
+    failAt(peek());
+  } else {
+    const rdTok = advance();
+    if (peek().kind !== 'NEWLINE') {
+      failAt(peek());
+    } else {
+      advance();
+      markValidRange(rdTok.line, rdTok.endLine);
+    }
+  }
+
+  // Grammar `diagram`: statements until EOF (continue scanning past errors to record blocks/contexts)
+  while (valid && peek().kind !== 'EOF') {
+    if (peek().kind === 'NEWLINE') {
+      advance();
+      continue;
+    }
+
+    if (peek().kind === 'ACC_DIRECTIVE' || peek().kind === 'DIRECTION') {
+      const tok = advance();
+      markValidRange(tok.line, tok.endLine);
+      continue;
+    }
+
+    if (peek().kind === 'REQ_TYPE') {
+      const typeTok = advance();
+      if (peek().kind !== 'UNQUOTED_STRING' && peek().kind !== 'QUOTED_STRING') {
+        failAt(peek());
+        break;
+      }
+      const nameTok = advance();
+      if (peek().kind === 'STYLE_SEPARATOR') {
+        advance();
+        if (!parseIdList()) {
+          failAt(peek());
+          break;
+        }
+      }
+      if (peek().kind !== 'STRUCT_START') {
+        failAt(peek());
+        break;
+      }
+      const braceTok = advance();
+      if (peek().kind !== 'NEWLINE') {
+        failAt(peek());
+        break;
+      }
+      advance();
+      markValidRange(typeTok.line, braceTok.endLine);
+
+      // Register requirement (first declaration wins; check element collision for `layout: 'grid'`)
+      const entry: RequirementDeclarationEntry = {
+        name: nameTok.value,
+        kind: 'requirement',
+        typeKeyword: typeTok.value,
+        line: typeTok.line,
+        col: nameTok.col,
+      };
+      if (!requirements.has(entry.name)) {
+        requirements.set(entry.name, entry);
+        const existingElem = elements.get(entry.name);
+        if (existingElem) {
+          duplicateReqElemCollisions.push({
+            name: entry.name,
+            firstLine: existingElem.line,
+            secondLine: entry.line,
+          });
+        }
+      }
+      if (!allDeclarations.has(entry.name)) {
+        allDeclarations.set(entry.name, entry);
+      }
+
+      // `requirementBody`
+      let bodyClosed = false;
+      while (peek().kind !== 'EOF') {
+        const bodyTok = peek();
+        if (bodyTok.line >= 1 && bodyTok.line <= rawLines.length) {
+          lineContexts[bodyTok.line - 1].blockKind = 'requirement';
+        }
+        if (bodyTok.kind === 'NEWLINE') {
+          advance();
+          continue;
+        }
+        if (bodyTok.kind === 'STRUCT_STOP') {
+          const closeTok = advance();
+          markValidRange(closeTok.line, closeTok.endLine);
+          bodyClosed = true;
+          break;
+        }
+        if (bodyTok.kind === 'ID' || bodyTok.kind === 'TEXT') {
+          const fieldTok = advance();
+          if (peek().kind !== 'COLONSEP') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          if (peek().kind !== 'UNQUOTED_STRING' && peek().kind !== 'QUOTED_STRING') {
+            failAt(peek());
+            break;
+          }
+          const valTok = advance();
+          if (peek().kind !== 'NEWLINE') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          markValidRange(fieldTok.line, valTok.endLine);
+          continue;
+        }
+        if (bodyTok.kind === 'RISK') {
+          const fieldTok = advance();
+          if (peek().kind !== 'COLONSEP') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          if (peek().kind !== 'RISK_LEVEL') {
+            failAt(peek());
+            break;
+          }
+          const valTok = advance();
+          if (peek().kind !== 'NEWLINE') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          markValidRange(fieldTok.line, valTok.endLine);
+          continue;
+        }
+        if (bodyTok.kind === 'VERIFYMTHD') {
+          const fieldTok = advance();
+          if (peek().kind !== 'COLONSEP') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          if (peek().kind !== 'VERIFY_TYPE') {
+            failAt(peek());
+            break;
+          }
+          const valTok = advance();
+          if (peek().kind !== 'NEWLINE') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          markValidRange(fieldTok.line, valTok.endLine);
+          continue;
+        }
+        failAt(bodyTok);
+        break;
+      }
+      if (!bodyClosed && valid) {
+        unclosedBlock ??= {
+          kind: 'requirement',
+          name: entry.name,
+          line: braceTok.line,
+          col: braceTok.col,
+        };
+        failAt(peek());
+      }
+      continue;
+    }
+
+    if (peek().kind === 'ELEMENT') {
+      const elemTok = advance();
+      if (peek().kind !== 'UNQUOTED_STRING' && peek().kind !== 'QUOTED_STRING') {
+        failAt(peek());
+        break;
+      }
+      const nameTok = advance();
+      if (peek().kind === 'STYLE_SEPARATOR') {
+        advance();
+        if (!parseIdList()) {
+          failAt(peek());
+          break;
+        }
+      }
+      if (peek().kind !== 'STRUCT_START') {
+        failAt(peek());
+        break;
+      }
+      const braceTok = advance();
+      if (peek().kind !== 'NEWLINE') {
+        failAt(peek());
+        break;
+      }
+      advance();
+      markValidRange(elemTok.line, braceTok.endLine);
+
+      const entry: RequirementDeclarationEntry = {
+        name: nameTok.value,
+        kind: 'element',
+        typeKeyword: elemTok.value,
+        line: elemTok.line,
+        col: nameTok.col,
+      };
+      if (!elements.has(entry.name)) {
+        elements.set(entry.name, entry);
+        const existingReq = requirements.get(entry.name);
+        if (existingReq) {
+          duplicateReqElemCollisions.push({
+            name: entry.name,
+            firstLine: existingReq.line,
+            secondLine: entry.line,
+          });
+        }
+      }
+      if (!allDeclarations.has(entry.name)) {
+        allDeclarations.set(entry.name, entry);
+      }
+
+      // `elementBody`
+      let bodyClosed = false;
+      while (peek().kind !== 'EOF') {
+        const bodyTok = peek();
+        if (bodyTok.line >= 1 && bodyTok.line <= rawLines.length) {
+          lineContexts[bodyTok.line - 1].blockKind = 'element';
+        }
+        if (bodyTok.kind === 'NEWLINE') {
+          advance();
+          continue;
+        }
+        if (bodyTok.kind === 'STRUCT_STOP') {
+          const closeTok = advance();
+          markValidRange(closeTok.line, closeTok.endLine);
+          bodyClosed = true;
+          break;
+        }
+        if (bodyTok.kind === 'TYPE' || bodyTok.kind === 'DOCREF') {
+          const fieldTok = advance();
+          if (peek().kind !== 'COLONSEP') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          if (peek().kind !== 'UNQUOTED_STRING' && peek().kind !== 'QUOTED_STRING') {
+            failAt(peek());
+            break;
+          }
+          const valTok = advance();
+          if (peek().kind !== 'NEWLINE') {
+            failAt(peek());
+            break;
+          }
+          advance();
+          markValidRange(fieldTok.line, valTok.endLine);
+          continue;
+        }
+        failAt(bodyTok);
+        break;
+      }
+      if (!bodyClosed && valid) {
+        unclosedBlock ??= {
+          kind: 'element',
+          name: entry.name,
+          line: braceTok.line,
+          col: braceTok.col,
+        };
+        failAt(peek());
+      }
+      continue;
+    }
+
+    if (peek().kind === 'STYLE' || peek().kind === 'CLASSDEF') {
+      const kwTok = advance();
+      const styleKind = kwTok.kind === 'STYLE' ? 'style' : 'classDef';
+      const idsRes = parseIdList();
+      if (!idsRes) {
+        lineContexts[kwTok.line - 1].incompleteStyleKind = styleKind;
+        failAt(peek());
+        break;
+      }
+      if (styleKind === 'classDef') {
+        for (const clsName of idsRes.ids) {
+          classDefs.add(clsName);
+        }
+      }
+      const stylesEnd = parseStylesOpt();
+      if (stylesEnd === undefined) {
+        lineContexts[kwTok.line - 1].incompleteStyleKind = styleKind;
+        failAt(peek());
+        break;
+      }
+      markValidRange(kwTok.line, stylesEnd);
+      continue;
+    }
+
+    if (peek().kind === 'CLASS') {
+      const kwTok = advance();
+      const targets = parseIdList();
+      if (!targets) {
+        lineContexts[kwTok.line - 1].incompleteStyleKind = 'class';
+        failAt(peek());
+        break;
+      }
+      const classes = parseIdList();
+      if (!classes) {
+        lineContexts[kwTok.line - 1].incompleteStyleKind = 'class';
+        failAt(peek());
+        break;
+      }
+      markValidRange(kwTok.line, classes.endLine);
+      continue;
+    }
+
+    // `relationshipDef` or `id ::: idList`
+    if (peek().kind === 'UNQUOTED_STRING' || peek().kind === 'QUOTED_STRING') {
+      const firstId = advance();
+      if (peek().kind === 'STYLE_SEPARATOR') {
+        advance();
+        const clsList = parseIdList();
+        if (!clsList) {
+          failAt(peek());
+          break;
+        }
+        markValidRange(firstId.line, clsList.endLine);
+        continue;
+      }
+      if (peek().kind === 'LINE') {
+        advance();
+        if (peek().kind !== 'REL_VERB') {
+          failAt(peek());
+          break;
+        }
+        const verbTok = advance();
+        if (peek().kind !== 'END_ARROW_R') {
+          failAt(peek());
+          break;
+        }
+        advance();
+        if (peek().kind !== 'UNQUOTED_STRING' && peek().kind !== 'QUOTED_STRING') {
+          failAt(peek());
+          break;
+        }
+        const secondId = advance();
+        relationships.push({
+          src: firstId.value,
+          dst: secondId.value,
+          verb: verbTok.value,
+          reverse: false,
+          line: firstId.line,
+          srcLine: firstId.line,
+          dstLine: secondId.line,
+          srcCol: firstId.col,
+          dstCol: secondId.col,
+          srcRawStart: firstId.rawStart,
+          srcRawEnd: firstId.rawEnd,
+          dstRawStart: secondId.rawStart,
+          dstRawEnd: secondId.rawEnd,
+          srcSingleLine: firstId.line === firstId.endLine,
+          dstSingleLine: secondId.line === secondId.endLine,
+        });
+        markValidRange(firstId.line, secondId.endLine);
+        continue;
+      }
+      if (peek().kind === 'END_ARROW_L') {
+        advance();
+        if (peek().kind !== 'REL_VERB') {
+          failAt(peek());
+          break;
+        }
+        const verbTok = advance();
+        if (peek().kind !== 'LINE') {
+          failAt(peek());
+          break;
+        }
+        advance();
+        if (peek().kind !== 'UNQUOTED_STRING' && peek().kind !== 'QUOTED_STRING') {
+          failAt(peek());
+          break;
+        }
+        const secondId = advance();
+        relationships.push({
+          src: secondId.value,
+          dst: firstId.value,
+          verb: verbTok.value,
+          reverse: true,
+          line: firstId.line,
+          srcLine: secondId.line,
+          dstLine: firstId.line,
+          srcCol: secondId.col,
+          dstCol: firstId.col,
+          srcRawStart: secondId.rawStart,
+          srcRawEnd: secondId.rawEnd,
+          dstRawStart: firstId.rawStart,
+          dstRawEnd: firstId.rawEnd,
+          srcSingleLine: secondId.line === secondId.endLine,
+          dstSingleLine: firstId.line === firstId.endLine,
+        });
+        markValidRange(firstId.line, secondId.endLine);
+        continue;
+      }
+      failAt(peek());
+      break;
+    }
+
+    failAt(peek());
+    break;
+  }
+
+  // Post-parse endpoint check (mirrors `requirementDb.getData()` exact `Map.get()` lookup)
+  for (const rel of relationships) {
+    if (!allDeclarations.has(rel.src)) {
+      undefinedEndpoints.push({
+        line: rel.srcLine,
+        col: rel.srcCol,
+        missingName: rel.src,
+        side: 'src',
+        hasInlineComment: rel.src.includes('%') || rel.src.includes('#'),
+        rawStart: rel.srcRawStart,
+        rawEnd: rel.srcRawEnd,
+        singleLine: rel.srcSingleLine,
+      });
+    }
+    if (!allDeclarations.has(rel.dst)) {
+      undefinedEndpoints.push({
+        line: rel.dstLine,
+        col: rel.dstCol,
+        missingName: rel.dst,
+        side: 'dst',
+        hasInlineComment: rel.dst.includes('%') || rel.dst.includes('#'),
+        rawStart: rel.dstRawStart,
+        rawEnd: rel.dstRawEnd,
+        singleLine: rel.dstSingleLine,
+      });
+    }
+  }
+
+  return {
+    valid,
+    headerIdx,
+    lineContexts,
+    validStatementLines,
+    requirements,
+    elements,
+    allDeclarations,
+    duplicateReqElemCollisions,
+    classDefs,
+    relationships,
+    undefinedEndpoints,
+    unclosedBlock,
+    unclosedQuote,
+    unclosedAccDescr,
+    hasBareCommentBeforeHeader,
+    bareCommentBeforeHeaderLine,
+    firstError,
+  };
+};
+
+/**
+ * Strictly O(N) live-parity structural scanner for `requirementDiagram`.
+ */
+export function scanRequirementStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): RequirementDiagramStructure {
+  return scanRequirementCore(rawLines, headerIdx);
+}
+
+/**
+ * Zero-allocation single-line `Try:` gate for `requirementDiagram`.
+ * When `requireCleanRender` is true, also enforces zero undefined relationship endpoints
+ * and zero duplicate requirement/element IDs (for `layout: 'grid'`).
+ */
+export function simulatePatchedRequirement(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string,
+  requireCleanRender = false
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  const result = scanRequirementCore(rawLines, headerIdx, lineNumber - 1, candidateLine);
+  return (
+    result.valid &&
+    (!requireCleanRender ||
+      (result.undefinedEndpoints.length === 0 && result.duplicateReqElemCollisions.length === 0))
+  );
+}
+
+const formatRequirementSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined,
+  requireCleanRender = false
+): string | undefined => {
+  if (!candidate) {
+    return undefined;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return simulatePatchedRequirement(rawLines, headerIdx, lineNumber, trimmed, requireCleanRender)
+    ? trimmed
+    : undefined;
+};
+
+const formatReqIdentifierForSource = (name: string): string | undefined => {
+  if (name.includes('"') || name.includes('\n') || name.includes('\r')) {
+    return undefined;
+  }
+  const needsQuotes =
+    name.length === 0 ||
+    name !== name.trim() ||
+    !isReqAsciiWordCode(name.charCodeAt(0)) ||
+    /^title\s/i.test(name) ||
+    /^acc(?:title|descr)\s*[:{]/i.test(name) ||
+    findLastReqDirectionIdx(name) !== -1;
+  if (needsQuotes) {
+    return `"${name}"`;
+  }
+  const firstWordMatch = /^\w+/.exec(name);
+  if (firstWordMatch && REQ_INITIAL_KEYWORDS.has(firstWordMatch[0].toLowerCase())) {
+    return `"${name}"`;
+  }
+  for (let i = 0; i < name.length; i++) {
+    if (isReqUnqStopCode(name.charCodeAt(i))) {
+      return `"${name}"`;
+    }
+  }
+  return name;
+};
+
+const findClosestRequirementDeclaration = (
+  missingName: string,
+  allDeclarations: ReadonlyMap<string, RequirementDeclarationEntry>
+): string | undefined => {
+  const lowerMissing = missingName.toLowerCase();
+  // Exact case-insensitive match first
+  for (const name of allDeclarations.keys()) {
+    if (name.toLowerCase() === lowerMissing && name !== missingName) {
+      return name;
+    }
+  }
+  // Closest Levenshtein <= 2 (bounded name length to keep strictly O(N))
+  if (lowerMissing.length >= 2 && lowerMissing.length <= 64) {
+    let best: string | undefined;
+    let bestDist = 3;
+    for (const name of allDeclarations.keys()) {
+      if (name.length > 64 || Math.abs(name.length - lowerMissing.length) > 2) {
+        continue;
+      }
+      const dist = levenshteinDistance(lowerMissing, name.toLowerCase());
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = name;
+      }
+    }
+    return best;
+  }
+  return undefined;
+};
+
+const restoreReqEntities = (text: string): string =>
+  text.includes('ﬂ°') ? text.replaceAll(/ﬂ°°?(\w+)¶ß/g, '#$1;') : text;
+
+const detectRequirementDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: RequirementDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. Grid layout duplicate `requirement` + `element` node ID collision
+  const dupMatch = /grid_invalid_containment:\s*duplicate node id\s+"([^"]+)"/i.exec(message);
+  if (
+    dupMatch ||
+    (structure.duplicateReqElemCollisions.length > 0 && /duplicate node id/i.test(message))
+  ) {
+    const dupName = dupMatch?.[1];
+    const collision =
+      (dupName
+        ? structure.duplicateReqElemCollisions.find(
+            (c) => c.name === dupName || restoreReqEntities(c.name) === restoreReqEntities(dupName)
+          )
+        : undefined) ?? structure.duplicateReqElemCollisions[0];
+    const displayName = truncateHintExcerpt(
+      restoreReqEntities(collision?.name ?? dupName ?? ''),
+      32
+    );
+    return {
+      code: 'REQ_DUPLICATE_NODE_ID',
+      line: collision ? collision.secondLine : headerIdx + 1,
+      column: 1,
+      hint: collision
+        ? `Duplicate node name '${displayName}' (already declared on line ${collision.firstLine}). A requirement and an element cannot share the same name under grid layout — rename one of them.`
+        : `Duplicate node id '${displayName}'. Requirements and elements must have unique names under grid layout.`,
+    };
+  }
+
+  // 2. Undefined relationship endpoint render crash across ELK, Dagre, Layered (fallback & strict), and Grid
+  const isUndefinedEndpointCrash =
+    /jsonimportexception[\S\s]*id must be a string or an integer:\s*'null'/i.test(message) ||
+    /grid_missing_endpoint:\s*missing endpoint for edge/i.test(message) ||
+    (structure.valid &&
+      structure.undefinedEndpoints.length > 0 &&
+      (/cannot read properties of undefined \(reading '(?:shape|parentid|filter)'\)/i.test(
+        message
+      ) ||
+        /undefined is not an object \(evaluating '[^']*\.(?:shape|parentid|filter)'\)/i.test(
+          message
+        ) ||
+        /\bis undefined\b/i.test(message)));
+
+  if (isUndefinedEndpointCrash) {
+    const missing = structure.undefinedEndpoints[0];
+    if (missing) {
+      const lineText = rawLines[missing.line - 1] ?? '';
+      const closest = findClosestRequirementDeclaration(
+        missing.missingName,
+        structure.allDeclarations
+      );
+
+      // Check inline comment absorption (`%%`, `#`, or single `%`) ONLY when stripping the comment
+      // yields a declared node, OR `%%` is present, OR (`#` is present and no close declared node matches).
+      // This avoids hijacking legitimate `#` node names like `Req #1` vs `Req #2`.
+      let strippedBase = '';
+      if (missing.hasInlineComment) {
+        const idxDoublePct = missing.missingName.indexOf('%%');
+        const idxHash = missing.missingName.indexOf('#');
+        const idxSinglePct = missing.missingName.indexOf(' %');
+        const commentIdx = Math.min(
+          idxDoublePct !== -1 ? idxDoublePct : Infinity,
+          idxHash !== -1 ? idxHash : Infinity,
+          idxSinglePct !== -1 ? idxSinglePct : Infinity
+        );
+        if (Number.isFinite(commentIdx) && commentIdx > 0) {
+          strippedBase = missing.missingName.slice(0, commentIdx).trim();
+        }
+      }
+      const isDeclaredStripped =
+        strippedBase.length > 0 && structure.allDeclarations.has(strippedBase);
+      const isLikelyInlineComment =
+        missing.hasInlineComment &&
+        (isDeclaredStripped ||
+          missing.missingName.includes('%%') ||
+          (missing.missingName.includes('#') && closest === undefined));
+
+      if (isLikelyInlineComment) {
+        let candidate: string | undefined;
+        if (
+          isDeclaredStripped &&
+          missing.singleLine &&
+          missing.rawStart >= 0 &&
+          missing.rawEnd <= lineText.length
+        ) {
+          const formatted = formatReqIdentifierForSource(restoreReqEntities(strippedBase));
+          if (formatted !== undefined) {
+            candidate = `${lineText.slice(0, missing.rawStart)}${formatted}${lineText.slice(missing.rawEnd)}`;
+          }
+        }
+        return {
+          code: 'REQ_UNDEFINED_ENDPOINT',
+          line: missing.line,
+          column: missing.col,
+          hint: `Unquoted relationship endpoint '${truncateHintExcerpt(restoreReqEntities(missing.missingName), 32)}' absorbs the inline comment into the node name. Move the comment onto its own line or wrap the node name in double quotes.`,
+          suggestion: formatRequirementSuggestion(
+            rawLines,
+            headerIdx,
+            missing.line,
+            candidate,
+            true
+          ),
+        };
+      }
+
+      const restoredClosest = closest ? restoreReqEntities(closest) : undefined;
+      let candidate: string | undefined;
+      if (
+        restoredClosest &&
+        missing.singleLine &&
+        missing.rawStart >= 0 &&
+        missing.rawEnd <= lineText.length
+      ) {
+        const formatted = formatReqIdentifierForSource(restoredClosest);
+        if (formatted !== undefined) {
+          candidate = `${lineText.slice(0, missing.rawStart)}${formatted}${lineText.slice(missing.rawEnd)}`;
+        }
+      }
+      const displayMissing = truncateHintExcerpt(restoreReqEntities(missing.missingName), 32);
+      return {
+        code: 'REQ_UNDEFINED_ENDPOINT',
+        line: missing.line,
+        column: missing.col,
+        hint: restoredClosest
+          ? `Relationship endpoint '${displayMissing}' is not declared (names are case-sensitive). Did you mean '${truncateHintExcerpt(restoredClosest, 32)}'?`
+          : `Relationship endpoint '${displayMissing}' is not declared as a requirement or element. Declare it before referencing it in a relationship.`,
+        suggestion: formatRequirementSuggestion(rawLines, headerIdx, missing.line, candidate, true),
+      };
+    }
+
+    return {
+      code: 'REQ_UNDEFINED_ENDPOINT',
+      line: headerIdx + 1,
+      column: 1,
+      hint: 'A relationship references an undeclared requirement or element. Declare every endpoint before linking it (names are case-sensitive).',
+    };
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -28704,6 +30630,7 @@ export function buildErrorDiagnostic(
   const isXyChart = isXyChartDiagram(options?.diagramType, headerLine);
   const isQuadrant = isQuadrantDiagram(options?.diagramType, headerLine);
   const isSankey = isSankeyDiagram(options?.diagramType, headerLine);
+  const isRequirement = isRequirementDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -28712,6 +30639,7 @@ export function buildErrorDiagnostic(
   const xyChartJisonHash = isXyChart ? extractJisonHash(error) : undefined;
   const quadrantJisonHash = isQuadrant ? extractJisonHash(error) : undefined;
   const sankeyJisonHash = isSankey ? extractJisonHash(error) : undefined;
+  const reqJisonHash = isRequirement ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -28737,6 +30665,17 @@ export function buildErrorDiagnostic(
     Array.isArray(sankeyJisonHash?.expected) &&
     sankeyJisonHash.expected.includes("'DQUOTE'") &&
     sankeyJisonHash.expected.includes("'NON_ESCAPED_TEXT'");
+  const isRequirementStatementBoundary =
+    Array.isArray(reqJisonHash?.expected) &&
+    ((reqJisonHash.expected.includes("'REQUIREMENT'") &&
+      reqJisonHash.expected.includes("'ELEMENT'") &&
+      !reqJisonHash.expected.includes("'END_ARROW_L'")) ||
+      (reqJisonHash.expected.includes("'ID'") &&
+        reqJisonHash.expected.includes("'VERIFYMTHD'") &&
+        reqJisonHash.expected.includes("'STRUCT_STOP'")) ||
+      (reqJisonHash.expected.includes("'TYPE'") &&
+        reqJisonHash.expected.includes("'DOCREF'") &&
+        reqJisonHash.expected.includes("'STRUCT_STOP'")));
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -28750,7 +30689,8 @@ export function buildErrorDiagnostic(
     (isJourney && isJourneyStatementBoundary) ||
     (isXyChart && isXyChartStatementBoundary) ||
     (isQuadrant && isQuadrantStatementBoundary) ||
-    (isSankey && isSankeyStatementBoundary);
+    (isSankey && isSankeyStatementBoundary) ||
+    (isRequirement && isRequirementStatementBoundary);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
@@ -28816,6 +30756,9 @@ export function buildErrorDiagnostic(
   const xyChartStructure = isXyChart ? scanXyChartStructure(rawLines, headerIdx) : undefined;
   const quadrantStructure = isQuadrant ? scanQuadrantStructure(rawLines, headerIdx) : undefined;
   const sankeyStructure = isSankey ? scanSankeyStructure(rawLines, headerIdx) : undefined;
+  const requirementStructure = isRequirement
+    ? scanRequirementStructure(rawLines, headerIdx)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -28929,6 +30872,9 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isSankey && sankeyStructure
       ? detectSankeyDomainErrors(message, rawLines, headerIdx, sankeyStructure)
+      : undefined) ??
+    (isRequirement && requirementStructure
+      ? detectRequirementDomainErrors(message, rawLines, headerIdx, requirementStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
