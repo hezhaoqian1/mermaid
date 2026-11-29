@@ -615,6 +615,128 @@ export interface BlockDiagramStructure {
   valid: boolean;
 }
 
+export interface C4DiagramLineContext {
+  inString: boolean;
+  inAccDescr: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  boundaryDepth: number;
+}
+
+export interface C4SwallowedMacro {
+  macro: string;
+  startLine: number;
+  startCol: number;
+  swallowedArgText: string;
+  swallowedArgStartLine: number;
+  swallowedArgStartCol: number;
+  hasFullwidthInSwallowed: boolean;
+  isBoundary: boolean;
+}
+
+export interface C4RelRecord {
+  macro: string;
+  line: number;
+  col: number;
+  from: string;
+  fromCol: number;
+  fromIsNamedObj: boolean;
+  to: string;
+  toCol: number;
+  toIsNamedObj: boolean;
+  labelIsNamedObj: boolean;
+  labelNamedKey?: string;
+  labelNamedVal?: string;
+  labelNamedCol?: number;
+}
+
+export interface C4BoundaryRecord {
+  macro: string;
+  alias: string;
+  line: number;
+  col: number;
+  openBraceLine?: number;
+  isSelfNested: boolean;
+}
+
+export interface C4NamedSlotError {
+  macro: string;
+  line: number;
+  col: number;
+  slotName: 'alias' | 'from' | 'to' | 'label';
+  key: string;
+  value: string;
+}
+
+export interface C4StyleTextOverwrite {
+  macro: 'UpdateElementStyle' | 'UpdateRelStyle';
+  line: number;
+  col: number;
+  target: string;
+  field: string;
+  value: string;
+  isPositionalTechn: boolean;
+}
+
+export interface C4InvalidShapeKeyword {
+  macro: string;
+  line: number;
+  col: number;
+  alias: string;
+  attrName: string;
+  badValue: string;
+}
+
+export interface C4DiagramStructure {
+  /** 0-based index of the header line in `rawLines` */
+  headerIdx: number;
+  /** Canonical C4 diagram kind if the header token parsed cleanly */
+  headerKind?: 'C4Context' | 'C4Container' | 'C4Component' | 'C4Dynamic' | 'C4Deployment';
+  /** Present when an inline `%%` comment on the header line swallowed the required newline */
+  headerInlineCommentCol?: number;
+  /** First `.*direction\s+(TB|BT|RL|LR)[^\n]*` match in `INITIAL` state */
+  directionDirective?: { line: number; col: number; dir: string };
+  /** True when a bare `%%` followed by a whitespace-only blank line precedes the header */
+  hasBareCommentBlankBeforeHeader: boolean;
+  bareCommentBeforeHeaderLine?: number;
+  /** True when the valid C4 header is followed by zero statements */
+  isEmptyBody: boolean;
+  /** First unclosed `"..."` or `$key="...` string reaching EOF */
+  unclosedString?: { line: number; col: number; isKv: boolean };
+  /** First unclosed `accDescr { ...` reaching EOF */
+  unclosedAccDescr?: { line: number; col: number };
+  /** Outermost-to-innermost unclosed boundary frames at EOF */
+  unclosedBoundaries: { macro: string; alias: string; line: number; col: number }[];
+  /** First empty boundary (`Boundary(...) { \n }`) */
+  emptyBoundary?: { macro: string; line: number; col: number; closeLine: number };
+  /** First stray `}` with no matching open boundary */
+  unmatchedClosingBrace?: { line: number; col: number };
+  /** Macros where Rule 80 `[^,]+` swallowed `)` and/or `\n` into an unquoted argument */
+  swallowedMacros: C4SwallowedMacro[];
+  /** All declared shape aliases mapped to first 1-based declaration line */
+  declaredShapes: Map<string, number>;
+  /** All declared boundary aliases (excluding implicit `'global'`) mapped to first 1-based line */
+  declaredBoundaries: Map<string, number>;
+  /** Boundaries whose redeclaration created a self/descendant cycle or targeted `'global'` */
+  brokenBoundaries: C4BoundaryRecord[];
+  /** All parsed relationship calls in document order */
+  rels: C4RelRecord[];
+  /** First named `$key="val"` passed into a required `label` slot that crashes render */
+  namedArgInRequiredSlot?: C4NamedSlotError;
+  /** First `UpdateElementStyle` / `UpdateRelStyle` overwriting a `{ text }` field with a raw string */
+  styleTextOverwrite?: C4StyleTextOverwrite;
+  /** First `$shape` / `$sprite` / `$tags` hitting an `Object.prototype` property (`constructor`, `__proto__`) */
+  invalidShapeKeyword?: C4InvalidShapeKeyword;
+  /** Per-line structural context indexed by 0-based raw line index */
+  lineContexts: C4DiagramLineContext[];
+  /** 1-based raw lines whose statements parsed cleanly */
+  validStatementLines: Set<number>;
+  /** First syntax/lex failure coordinate observed by the scanner */
+  firstError?: { line: number; col: number };
+  /** True iff live `c4Diagram.jison` parses this diagram cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -1607,6 +1729,92 @@ const normalizeRequirementHeaderRest = (headerRest: string | undefined): string 
 
 const BLOCK_EXCLUDED_HEADER_WORD_RE = /^block(?:chain|er|ing|ed|ade|buster|y)\b/i;
 
+const C4_CANONICAL_HEADERS = [
+  'C4Context',
+  'C4Container',
+  'C4Component',
+  'C4Dynamic',
+  'C4Deployment',
+] as const;
+
+type C4CanonicalHeader = (typeof C4_CANONICAL_HEADERS)[number];
+
+const C4_CANONICAL_BY_LOWER = new Map<string, C4CanonicalHeader>([
+  ['c4context', 'C4Context'],
+  ['c4container', 'C4Container'],
+  ['c4component', 'C4Component'],
+  ['c4dynamic', 'C4Dynamic'],
+  ['c4deployment', 'C4Deployment'],
+]);
+
+const C4_VARIANT_BY_KEY = new Map<string, C4CanonicalHeader>([
+  ['context', 'C4Context'],
+  ['container', 'C4Container'],
+  ['component', 'C4Component'],
+  ['dynamic', 'C4Dynamic'],
+  ['deployment', 'C4Deployment'],
+]);
+
+const OTHER_CANONICAL_DIAGRAM_LOWER = new Set<string>(
+  KNOWN_DIAGRAM_KEYWORDS.map((k) => k.toLowerCase()).filter((k) => !C4_CANONICAL_BY_LOWER.has(k))
+);
+
+const isC4CanonicalHeader = (keyword: string): keyword is C4CanonicalHeader =>
+  C4_CANONICAL_BY_LOWER.has(keyword.toLowerCase()) &&
+  C4_CANONICAL_BY_LOWER.get(keyword.toLowerCase()) === keyword;
+
+const normalizeC4HeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  // Pure inline directive (`C4Context %%{init:{}}%%`) is valid after directive removal
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  // Inline `%%` comment MUST be stripped because `c4Diagram.jison` Rule 13 swallows the trailing `\n`
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return '';
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?v\d+|diagram|chart)(?:[\t ]*[:;：；])?(?:[\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；](?:[\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    return '';
+  }
+  return undefined;
+};
+
+const resolveC4HeaderAlias = (lowerToken: string): C4CanonicalHeader | undefined => {
+  if (C4_CANONICAL_BY_LOWER.has(lowerToken)) {
+    return undefined;
+  }
+  if (
+    /^c4[_-]?(?:context|ctx|system(?:context)?)(?:[_-]?(?:diagram|chart|beta|v\d+)|s)?$/.test(
+      lowerToken
+    )
+  ) {
+    return 'C4Context';
+  }
+  if (/^c4[_-]?(?:container|cont)(?:[_-]?(?:diagram|chart|beta|v\d+)|s)?$/.test(lowerToken)) {
+    return 'C4Container';
+  }
+  if (/^c4[_-]?(?:component|comp)(?:[_-]?(?:diagram|chart|beta|v\d+)|s)?$/.test(lowerToken)) {
+    return 'C4Component';
+  }
+  if (/^c4[_-]?(?:dynamic|dyn)(?:[_-]?(?:diagram|chart|beta|v\d+)|s)?$/.test(lowerToken)) {
+    return 'C4Dynamic';
+  }
+  if (/^c4[_-]?(?:deployment|deploy)(?:[_-]?(?:diagram|chart|beta|v\d+)|s)?$/.test(lowerToken)) {
+    return 'C4Deployment';
+  }
+  return undefined;
+};
+
 const normalizeBlockHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
     return undefined;
@@ -1678,6 +1886,77 @@ const detectUnknownDiagramHeader = (
   const headerRest =
     headerLine.length <= MAX_SUGGESTION_LENGTH ? headerLine.slice(tokenMatch[0].length) : undefined;
 
+  // Catch full-width ASCII C4 headers (`Ｃ４Context`, `Ｃ４Context：`, `ｃ４context`) BEFORE case/fuzzy checks
+  {
+    let firstFwIdx = -1;
+    let asciiToken = '';
+    for (let i = 0; i < token.length; i++) {
+      const code = token.charCodeAt(i);
+      if (code >= 0xff01 && code <= 0xff5e) {
+        if (firstFwIdx === -1) {
+          firstFwIdx = i;
+        }
+        asciiToken += String.fromCharCode(code - 0xfee0);
+      } else {
+        asciiToken += token.charAt(i);
+      }
+    }
+    if (firstFwIdx !== -1) {
+      const strippedToken = asciiToken.replace(/[:;]+$/, '');
+      const strippedLower = strippedToken.toLowerCase();
+      const fwCanonical =
+        C4_CANONICAL_BY_LOWER.get(strippedLower) ?? resolveC4HeaderAlias(strippedLower);
+      if (fwCanonical !== undefined) {
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizeC4HeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in C4 diagram header '${displayToken}'. Use ASCII '${fwCanonical}'.`,
+          suggestion: normalizedRest !== undefined ? `${fwCanonical}${normalizedRest}` : undefined,
+        };
+      }
+    }
+  }
+
+  // Catch spaced C4 headers (`C4 Context`, `C4 Container Diagram`, `C4 Diagram`) BEFORE fuzzy Levenshtein
+  if (lowerToken === 'c4' && headerRest !== undefined) {
+    const spacedVariant =
+      /^[\t ]+(context|container|component|dynamic|deployment)(?:[\t ]+(?:diagram|chart))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedVariant) {
+      const canonical = C4_VARIANT_BY_KEY.get(spacedVariant[1].toLowerCase()) ?? 'C4Context';
+      const afterVariant = headerRest.slice(spacedVariant[0].length);
+      const normalizedRest = normalizeC4HeaderRest(afterVariant);
+      return {
+        code: 'C4_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `C4 diagram headers cannot contain spaces. Use '${canonical}' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+      };
+    }
+    const spacedGeneric =
+      /^[\t ]+(?:diagram|chart|graph|model|view|arch(?:itecture)?)(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedGeneric) {
+      const afterGeneric = headerRest.slice(spacedGeneric[0].length);
+      const normalizedRest = normalizeC4HeaderRest(afterGeneric);
+      return {
+        code: 'C4_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: "Invalid C4 diagram header. Start with one of 'C4Context', 'C4Container', 'C4Component', 'C4Dynamic', or 'C4Deployment' on its own line.",
+        suggestion: normalizedRest !== undefined ? `C4Context${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -1712,13 +1991,43 @@ const detectUnknownDiagramHeader = (
                           ? normalizeRequirementHeaderRest(headerRest)
                           : canonical === 'block' || canonical === 'block-beta'
                             ? normalizeBlockHeaderRest(headerRest)
-                            : headerRest;
+                            : isC4CanonicalHeader(canonical)
+                              ? normalizeC4HeaderRest(headerRest)
+                              : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
         column,
         hint: `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
         suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+      };
+    }
+  }
+
+  // Explicit C4 diagram aliases checked BEFORE fuzzy Levenshtein so e.g. `C4Diagram` never
+  // falsely matches `erDiagram`, `C4Chart` never matches `xychart`, and bare `C4` is caught.
+  {
+    const c4Alias = resolveC4HeaderAlias(lowerToken);
+    if (c4Alias !== undefined) {
+      const normalizedRest = normalizeC4HeaderRest(headerRest);
+      return {
+        code: 'C4_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid C4 diagram header '${displayToken}'. Use '${c4Alias}' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `${c4Alias}${normalizedRest}` : undefined,
+      };
+    }
+    if (
+      /^c4(?:[_-]?(?:diagram|chart|graph|model|view|arch(?:itecture)?|beta))?$/.test(lowerToken)
+    ) {
+      const normalizedRest = normalizeC4HeaderRest(headerRest);
+      return {
+        code: 'C4_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid C4 diagram header '${displayToken}'. Start with one of 'C4Context', 'C4Container', 'C4Component', 'C4Dynamic', or 'C4Deployment' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `C4Context${normalizedRest}` : undefined,
       };
     }
   }
@@ -1758,8 +2067,12 @@ const detectUnknownDiagramHeader = (
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
+    const startsWithC4 = lowerToken.startsWith('c4');
     for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
       if (canonical === 'block' && BLOCK_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
         continue;
       }
       if (Math.abs(lowerToken.length - canonical.length) > 2) {
@@ -1793,7 +2106,9 @@ const detectUnknownDiagramHeader = (
                           ? normalizeRequirementHeaderRest(headerRest)
                           : bestKeyword === 'block' || bestKeyword === 'block-beta'
                             ? normalizeBlockHeaderRest(headerRest)
-                            : headerRest;
+                            : isC4CanonicalHeader(bestKeyword)
+                              ? normalizeC4HeaderRest(headerRest)
+                              : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -2147,6 +2462,38 @@ export function isBlockDiagram(diagramType?: string, headerLine?: string): boole
   return dt === 'block' || dt === 'block-beta';
 }
 
+const C4_HEADER_FALLBACK_RE =
+  /^(?:c4|ｃ４|Ｃ４)(?:[\t ]+(?:context|container|component|dynamic|deployment)|[_-]?(?:context|container|component|dynamic|deployment|diagram|chart|graph|model|view|arch(?:itecture)?|system(?:context)?|ctx|cont|comp|dyn|deploy|beta))?(?:$|[\s:;_：；-]|(?=%%)|(?:diagram|chart|s)\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid C4 diagram (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`).
+ * Guards strictly against `diagramType === 'error'` and cross-diagram hijacks caused by
+ * `c4Detector.ts`'s unanchored alternation (`/^\s*C4Context|C4Container|.../`).
+ */
+export function isC4Diagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (cleaned.length > 0) {
+      const leadTok = /^([^\s(:;{（：；]+)/.exec(cleaned)?.[1]?.toLowerCase();
+      if (
+        leadTok !== undefined &&
+        (OTHER_CANONICAL_DIAGRAM_LOWER.has(leadTok) ||
+          /^(?:graph|flowchart)(?:td|tb|bt|rl|lr)$/.test(leadTok))
+      ) {
+        return false;
+      }
+    }
+    if (dt.length === 0) {
+      return C4_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'c4' || C4_CANONICAL_BY_LOWER.has(dt);
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -2225,6 +2572,9 @@ interface FullwidthScanOptions {
   isBlock?: boolean;
   blockStructure?: BlockDiagramStructure;
   blockRawLines?: readonly string[];
+  isC4?: boolean;
+  c4Structure?: C4DiagramStructure;
+  c4RawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -3026,6 +3376,9 @@ const scanLineForFullwidth = (
       options.blockStructure.headerIdx,
       options.blockStructure
     );
+  }
+  if (options.isC4) {
+    return undefined;
   }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
@@ -35807,6 +36160,2230 @@ const detectBlockSyntaxMistakes = (
   return undefined;
 };
 
+type C4MacroCategory = 'shape' | 'boundary' | 'rel' | 'style_el' | 'style_rel' | 'layout';
+
+interface C4MacroSpec {
+  name: string;
+  category: C4MacroCategory;
+  /** Boundary macros (`Enterprise_Boundary`, `System_Boundary`, `Container_Boundary`) splice a literal at index 2 */
+  spliceTypeAt2?: boolean;
+  /** `RelIndex` splices index 0 before forwarding to `addRel` */
+  spliceIndex0?: boolean;
+  /** `Container*` and `Component*` have `techn` at index 2 and `descr` at index 3; `Person*`/`System*` have `descr` at index 2 */
+  hasTechnSlot?: boolean;
+}
+
+const C4_MACRO_SPECS: readonly C4MacroSpec[] = [
+  // Ordered longest-first within shared prefixes; `\b` is always checked to match Jison quoted literals
+  { name: 'Person_Ext', category: 'shape' },
+  { name: 'Person', category: 'shape' },
+  { name: 'SystemQueue_Ext', category: 'shape' },
+  { name: 'SystemDb_Ext', category: 'shape' },
+  { name: 'System_Ext', category: 'shape' },
+  { name: 'SystemQueue', category: 'shape' },
+  { name: 'SystemDb', category: 'shape' },
+  { name: 'System', category: 'shape' },
+  { name: 'Boundary', category: 'boundary' },
+  { name: 'Enterprise_Boundary', category: 'boundary', spliceTypeAt2: true },
+  { name: 'System_Boundary', category: 'boundary', spliceTypeAt2: true },
+  { name: 'ContainerQueue_Ext', category: 'shape', hasTechnSlot: true },
+  { name: 'ContainerDb_Ext', category: 'shape', hasTechnSlot: true },
+  { name: 'Container_Ext', category: 'shape', hasTechnSlot: true },
+  { name: 'ContainerQueue', category: 'shape', hasTechnSlot: true },
+  { name: 'ContainerDb', category: 'shape', hasTechnSlot: true },
+  { name: 'Container_Boundary', category: 'boundary', spliceTypeAt2: true },
+  { name: 'Container', category: 'shape', hasTechnSlot: true },
+  { name: 'ComponentQueue_Ext', category: 'shape', hasTechnSlot: true },
+  { name: 'ComponentDb_Ext', category: 'shape', hasTechnSlot: true },
+  { name: 'Component_Ext', category: 'shape', hasTechnSlot: true },
+  { name: 'ComponentQueue', category: 'shape', hasTechnSlot: true },
+  { name: 'ComponentDb', category: 'shape', hasTechnSlot: true },
+  { name: 'Component', category: 'shape', hasTechnSlot: true },
+  { name: 'Deployment_Node', category: 'boundary' },
+  { name: 'Node_L', category: 'boundary' },
+  { name: 'Node_R', category: 'boundary' },
+  { name: 'Node', category: 'boundary' },
+  { name: 'Rel_Back', category: 'rel' },
+  { name: 'Rel_Up', category: 'rel' },
+  { name: 'Rel_U', category: 'rel' },
+  { name: 'Rel_Down', category: 'rel' },
+  { name: 'Rel_D', category: 'rel' },
+  { name: 'Rel_Left', category: 'rel' },
+  { name: 'Rel_L', category: 'rel' },
+  { name: 'Rel_Right', category: 'rel' },
+  { name: 'Rel_R', category: 'rel' },
+  { name: 'RelIndex', category: 'rel', spliceIndex0: true },
+  { name: 'Rel', category: 'rel' },
+  { name: 'BiRel', category: 'rel' },
+  { name: 'UpdateElementStyle', category: 'style_el' },
+  { name: 'UpdateRelStyle', category: 'style_rel' },
+  { name: 'UpdateLayoutConfig', category: 'layout' },
+];
+
+const C4_MACRO_BY_FIRST_CHAR = new Map<string, C4MacroSpec[]>();
+for (const spec of C4_MACRO_SPECS) {
+  const first = spec.name.charAt(0);
+  const bucket = C4_MACRO_BY_FIRST_CHAR.get(first);
+  if (bucket) {
+    bucket.push(spec);
+  } else {
+    C4_MACRO_BY_FIRST_CHAR.set(first, [spec]);
+  }
+}
+
+const C4_PROTOTYPE_SHAPE_KEYS = new Set<string>(['constructor', '__proto__']);
+const C4_BOUNDARY_TEXT_OVERWRITE_KEYS = new Set<string>(['label', 'type', 'descr']);
+const C4_SHAPE_TEXT_OVERWRITE_KEYS = new Set<string>(['label', 'typeC4Shape', 'descr']);
+const C4_REL_TEXT_OVERWRITE_KEYS = new Set<string>(['label', 'techn', 'descr']);
+
+const isC4WordCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
+const isC4HorizontalWsCode = (code: number): boolean =>
+  code === 0x20 ||
+  code === 0x09 ||
+  code === 0x0b ||
+  code === 0x0c ||
+  code === 0xa0 ||
+  code === 0x1680 ||
+  (code >= 0x2000 && code <= 0x200a) ||
+  code === 0x202f ||
+  code === 0x205f ||
+  code === 0x3000 ||
+  code === 0xfeff;
+
+const hasC4FullwidthPunctuation = (text: string): boolean => {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (
+      ch === '，' ||
+      ch === '“' ||
+      ch === '”' ||
+      ch === '‘' ||
+      ch === '’' ||
+      ch === '「' ||
+      ch === '」' ||
+      ch === '（' ||
+      ch === '）' ||
+      ch === '｛' ||
+      ch === '｝' ||
+      ch === '：' ||
+      ch === '；' ||
+      ch === '＝' ||
+      ch === '＄'
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+interface C4StreamLine {
+  rawIdx: number;
+  text: string;
+}
+
+interface C4ParsedArg {
+  isNamed: boolean;
+  value: string;
+  key?: string;
+  startLine: number;
+  startCol: number;
+}
+
+type C4ParsePhase =
+  | 'EXPECT_HEADER'
+  | 'EXPECT_HEADER_NL'
+  | 'TOP_NEED_STMT'
+  | 'TOP_AFTER_OTHER'
+  | 'TOP_AFTER_OTHER_NL'
+  | 'TOP_AFTER_DIAGRAM'
+  | 'TOP_AFTER_DIAGRAM_NL'
+  | 'AFTER_BOUNDARY_START'
+  | 'AFTER_BOUNDARY_LBRACE_SAME_LINE'
+  | 'AFTER_BOUNDARY_NL'
+  | 'AFTER_BOUNDARY_NL_LBRACE'
+  | 'IN_BOUNDARY_NEED_FIRST_DIAGRAM'
+  | 'IN_BOUNDARY_AFTER_DIAGRAM'
+  | 'IN_BOUNDARY_AFTER_DIAGRAM_NL'
+  | 'IN_BOUNDARY_AFTER_OTHER_NL';
+
+const scanC4Core = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  replaceIdx?: number,
+  replaceText?: string
+): C4DiagramStructure => {
+  const safeHeaderIdx = Math.max(0, Math.min(headerIdx, rawLines.length));
+  const lineContexts: C4DiagramLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inString: false,
+    inAccDescr: false,
+    inDirective: false,
+    isComment: false,
+    boundaryDepth: 0,
+  }));
+
+  const declaredShapes = new Map<string, number>();
+  const declaredBoundaries = new Map<string, number>();
+  const brokenBoundaries: C4BoundaryRecord[] = [];
+  const rels: C4RelRecord[] = [];
+  const swallowedMacros: C4SwallowedMacro[] = [];
+  const validStatementLines = new Set<number>();
+
+  let headerKind: C4CanonicalHeader | undefined;
+  let headerInlineCommentCol: number | undefined;
+  let directionDirective: { line: number; col: number; dir: string } | undefined;
+  let hasBareCommentBlankBeforeHeader = false;
+  let bareCommentBeforeHeaderLine: number | undefined;
+  let isEmptyBody = false;
+  let unclosedString: { line: number; col: number; isKv: boolean } | undefined;
+  let unclosedAccDescr: { line: number; col: number } | undefined;
+  let emptyBoundary: { macro: string; line: number; col: number; closeLine: number } | undefined;
+  let unmatchedClosingBrace: { line: number; col: number } | undefined;
+  let namedArgInRequiredSlot: C4NamedSlotError | undefined;
+  let styleTextOverwrite: C4StyleTextOverwrite | undefined;
+  let invalidShapeKeyword: C4InvalidShapeKeyword | undefined;
+  let firstError: { line: number; col: number } | undefined;
+
+  const getRawLine = (idx: number): string =>
+    replaceIdx !== undefined && idx === replaceIdx ? (replaceText ?? '') : (rawLines[idx] ?? '');
+
+  // Check for bare `%%` lines between frontmatter end and `headerIdx`
+  let scanStartIdx = safeHeaderIdx;
+  let earliestBarePctIdx = -1;
+  {
+    let inRevDir = false;
+    for (let i = safeHeaderIdx - 1; i >= 0; i--) {
+      const line = getRawLine(i);
+      const trim = line.trim();
+      if (trim === '---') {
+        break;
+      }
+      if (inRevDir) {
+        if (line.includes('%%{')) {
+          inRevDir = false;
+        }
+        continue;
+      }
+      if (trim.length === 0) {
+        continue;
+      }
+      if (trim === '%%') {
+        earliestBarePctIdx = i;
+        continue;
+      }
+      if (trim.startsWith('%%') && !trim.startsWith('%%{')) {
+        continue;
+      }
+      if (trim.endsWith('}%%')) {
+        if (!line.includes('%%{')) {
+          inRevDir = true;
+        }
+        continue;
+      }
+      break;
+    }
+    if (earliestBarePctIdx !== -1) {
+      scanStartIdx = earliestBarePctIdx;
+    }
+  }
+
+  // Pass 1 (O(N), zero full-doc concat): mirror `preprocessDiagram` (`normalizeHtmlTagQuotes` ->
+  // `removeDirectives` -> `cleanupComments` + `trimStart()`).
+  const streamLines: C4StreamLine[] = [];
+  let inDirective = false;
+  let seenNonEmptyContent = false;
+  let sawBarePctBeforeHeader = false;
+  let barePctRawLine = -1;
+
+  for (let rawIdx = scanStartIdx; rawIdx < rawLines.length; rawIdx++) {
+    const rawLine = getRawLine(rawIdx);
+    const ctx = lineContexts[rawIdx];
+    let text = rawLine;
+
+    if (inDirective) {
+      ctx.inDirective = true;
+      const closeDir = text.indexOf('}%%');
+      if (closeDir === -1) {
+        text = '';
+      } else {
+        inDirective = false;
+        text = text.slice(closeDir + 3);
+        if (text.includes('%%{')) {
+          text = stripInlineDirectivesLinear(text);
+          if (text.includes('%%{')) {
+            inDirective = true;
+            text = text.slice(0, text.indexOf('%%{'));
+          }
+        }
+      }
+    } else if (text.includes('%%{')) {
+      const openIdx = text.indexOf('%%{');
+      const closeDir = text.indexOf('}%%', openIdx + 3);
+      if (closeDir === -1) {
+        ctx.inDirective = text.slice(0, openIdx).trim().length === 0;
+        inDirective = true;
+        text = text.slice(0, openIdx);
+      } else {
+        const stripped = stripInlineDirectivesLinear(text);
+        if (stripped.trim().length === 0) {
+          ctx.inDirective = true;
+        }
+        if (stripped.includes('%%{')) {
+          inDirective = true;
+          text = stripped.slice(0, stripped.indexOf('%%{'));
+        } else {
+          text = stripped;
+        }
+      }
+    }
+
+    if (text.includes('<') && text.includes('="')) {
+      text = normalizeHtmlTagQuotes(text);
+    }
+
+    // Mirror `cleanupComments`: `/^\s*%%(?!{)[^\n]+\n?/gm` strips comment lines that have >= 1 char after `%%`.
+    // Bare `%%` (nothing after `%%`) is NOT stripped and stops `trimStart()`!
+    let wsEnd = 0;
+    while (wsEnd < text.length && isC4HorizontalWsCode(text.charCodeAt(wsEnd))) {
+      wsEnd++;
+    }
+    if (
+      wsEnd + 1 < text.length &&
+      text.charCodeAt(wsEnd) === 0x25 &&
+      text.charCodeAt(wsEnd + 1) === 0x25
+    ) {
+      if (wsEnd + 2 < text.length && text.charCodeAt(wsEnd + 2) !== 0x7b) {
+        ctx.isComment = true;
+        continue;
+      }
+      if (wsEnd + 2 === text.length && rawIdx < safeHeaderIdx) {
+        sawBarePctBeforeHeader = true;
+        if (barePctRawLine === -1) {
+          barePctRawLine = rawIdx + 1;
+        }
+      }
+    }
+
+    if (!seenNonEmptyContent) {
+      if (wsEnd === text.length) {
+        continue;
+      }
+      seenNonEmptyContent = true;
+      // `trimStart()` strips leading whitespace on the very first surviving line
+      if (wsEnd > 0) {
+        text = text.slice(wsEnd);
+      }
+    } else if (
+      sawBarePctBeforeHeader &&
+      rawIdx < safeHeaderIdx &&
+      text.length > 0 &&
+      wsEnd === text.length
+    ) {
+      hasBareCommentBlankBeforeHeader = true;
+      bareCommentBeforeHeaderLine = barePctRawLine;
+    }
+
+    streamLines.push({ rawIdx, text });
+  }
+
+  const recordFirstError = (line: number, col: number): void => {
+    firstError ??= { line, col: Math.max(1, col) };
+  };
+
+  if (streamLines.length === 0) {
+    recordFirstError(safeHeaderIdx + 1, 1);
+    return {
+      headerIdx: safeHeaderIdx,
+      hasBareCommentBlankBeforeHeader,
+      bareCommentBeforeHeaderLine,
+      isEmptyBody: true,
+      unclosedBoundaries: [],
+      swallowedMacros,
+      declaredShapes,
+      declaredBoundaries,
+      brokenBoundaries,
+      rels,
+      lineContexts,
+      validStatementLines,
+      firstError,
+      valid: false,
+    };
+  }
+
+  // Pass 2: Exact 1:1 cursor-based `c4Diagram.jison` lexer + grammar + DB simulation
+  // Virtual stream has `\n` after every line in `streamLines` (matching `Diagram.fromText`'s `+ '\n'`).
+  const lineCount = streamLines.length;
+  let li = 0;
+  let ci = 0;
+
+  const atEof = (): boolean => li >= lineCount;
+  const curText = (): string => (li < lineCount ? streamLines[li].text : '');
+  const curRawLine = (): number =>
+    li < lineCount
+      ? streamLines[li].rawIdx + 1
+      : (streamLines[lineCount - 1]?.rawIdx ?? safeHeaderIdx) + 1;
+
+  // Compute 1-based column in raw line (accounting for `trimStart()` on streamLines[0])
+  const curRawCol = (colInStream: number): number => {
+    if (li >= lineCount) {
+      return 1;
+    }
+    if (li === 0) {
+      const rawLine = getRawLine(streamLines[0].rawIdx);
+      const streamLen = streamLines[0].text.length;
+      if (rawLine.length > streamLen && rawLine.endsWith(streamLines[0].text)) {
+        return rawLine.length - streamLen + colInStream + 1;
+      }
+    }
+    return colInStream + 1;
+  };
+
+  // Match `.*direction\s+(TB|BT|RL|LR)[^\n]*` in strictly O(L) from current `(li, ci)`
+  const tryMatchDirectionRule = (): { line: number; col: number; dir: string } | undefined => {
+    if (li >= lineCount) {
+      return undefined;
+    }
+    const text = streamLines[li].text;
+    let searchFrom = ci;
+    while (searchFrom < text.length) {
+      const idx = text.indexOf('direction', searchFrom);
+      if (idx === -1) {
+        return undefined;
+      }
+      const p = idx + 9;
+      let sawWs = false;
+      let targetLi = li;
+      let targetP = p;
+      // Skip whitespace (`\s+`, which can cross `\n`)
+      while (targetLi < lineCount) {
+        const lineStr = streamLines[targetLi].text;
+        while (targetP < lineStr.length && isC4HorizontalWsCode(lineStr.charCodeAt(targetP))) {
+          sawWs = true;
+          targetP++;
+        }
+        if (targetP < lineStr.length) {
+          break;
+        }
+        // Cross virtual `\n`
+        sawWs = true;
+        targetLi++;
+        targetP = 0;
+      }
+      if (sawWs && targetLi < lineCount) {
+        const tLine = streamLines[targetLi].text;
+        const two = tLine.slice(targetP, targetP + 2);
+        if (two === 'TB' || two === 'BT' || two === 'RL' || two === 'LR') {
+          const matchLine = streamLines[li].rawIdx + 1;
+          const matchCol = curRawCol(idx);
+          // Consume `[^\n]*` on `targetLi`
+          li = targetLi;
+          ci = tLine.length;
+          return { line: matchLine, col: matchCol, dir: two };
+        }
+      }
+      searchFrom = idx + 9;
+    }
+    return undefined;
+  };
+
+  const boundaryFrames: { macro: string; alias: string; line: number; col: number }[] = [];
+  const boundaryAliasStack: string[] = ['global'];
+  const shapeRecordTypes = new Map<string, 'shape' | 'boundary'>();
+
+  let phase: C4ParsePhase = 'EXPECT_HEADER';
+  const getPhase = (): C4ParsePhase => phase;
+  let failed = false;
+  let lastNewlineSwallowedByHeaderComment = false;
+
+  const setBoundaryDepthForLine = (rawIdx: number): void => {
+    if (rawIdx >= 0 && rawIdx < lineContexts.length) {
+      lineContexts[rawIdx].boundaryDepth = boundaryFrames.length;
+    }
+  };
+
+  const checkInvalidShapeKeywordInValue = (
+    macroName: string,
+    line: number,
+    col: number,
+    alias: string,
+    attrName: string,
+    value: string
+  ): void => {
+    if (invalidShapeKeyword !== undefined || value.length === 0) {
+      return;
+    }
+    if (attrName === 'tags') {
+      for (const part of value.split(',')) {
+        const lower = part.trim().toLowerCase();
+        if (C4_PROTOTYPE_SHAPE_KEYS.has(lower)) {
+          invalidShapeKeyword = {
+            macro: macroName,
+            line,
+            col,
+            alias,
+            attrName,
+            badValue: part.trim(),
+          };
+          return;
+        }
+      }
+    } else {
+      const lower = value.trim().toLowerCase();
+      if (C4_PROTOTYPE_SHAPE_KEYS.has(lower)) {
+        invalidShapeKeyword = {
+          macro: macroName,
+          line,
+          col,
+          alias,
+          attrName,
+          badValue: value.trim(),
+        };
+      }
+    }
+  };
+
+  const applyMacroSemantics = (
+    spec: C4MacroSpec,
+    args: readonly C4ParsedArg[],
+    startLine: number,
+    startCol: number,
+    hadSwallow: boolean
+  ): void => {
+    if (spec.category === 'shape') {
+      const aliasArg = args[0];
+      const labelArg = args[1];
+      const alias = aliasArg && !aliasArg.isNamed ? aliasArg.value : '';
+      if (aliasArg && !aliasArg.isNamed && !declaredShapes.has(alias)) {
+        declaredShapes.set(alias, startLine);
+        shapeRecordTypes.set(alias, 'shape');
+      }
+      if (labelArg?.isNamed && namedArgInRequiredSlot === undefined) {
+        namedArgInRequiredSlot = {
+          macro: spec.name,
+          line: labelArg.startLine,
+          col: labelArg.startCol,
+          slotName: 'label',
+          key: labelArg.key ?? '',
+          value: labelArg.value,
+        };
+      }
+      // Check positional `sprite`/`tags` and named `$shape`/`$sprite`/`$tags` for prototype collisions
+      const spriteIdx = spec.hasTechnSlot ? 4 : 3;
+      const tagsIdx = spec.hasTechnSlot ? 5 : 4;
+      for (let idx = 2; idx < args.length; idx++) {
+        const arg = args[idx];
+        if (arg.isNamed) {
+          const k = arg.key ?? '';
+          if (k === 'shape' || k === 'sprite' || k === 'tags') {
+            checkInvalidShapeKeywordInValue(
+              spec.name,
+              arg.startLine,
+              arg.startCol,
+              alias,
+              k,
+              arg.value
+            );
+          }
+        } else if (idx === spriteIdx) {
+          checkInvalidShapeKeywordInValue(
+            spec.name,
+            arg.startLine,
+            arg.startCol,
+            alias,
+            'sprite',
+            arg.value
+          );
+        } else if (idx === tagsIdx) {
+          checkInvalidShapeKeywordInValue(
+            spec.name,
+            arg.startLine,
+            arg.startCol,
+            alias,
+            'tags',
+            arg.value
+          );
+        }
+      }
+      if (!hadSwallow && !labelArg?.isNamed) {
+        validStatementLines.add(startLine);
+      }
+      return;
+    }
+
+    if (spec.category === 'boundary') {
+      const effectiveArgs = [...args];
+      if (spec.spliceTypeAt2) {
+        effectiveArgs.splice(2, 0, {
+          isNamed: false,
+          value:
+            spec.name === 'Enterprise_Boundary'
+              ? 'ENTERPRISE'
+              : spec.name === 'System_Boundary'
+                ? 'SYSTEM'
+                : 'CONTAINER',
+          startLine,
+          startCol,
+        });
+      }
+      const aliasArg = effectiveArgs[0];
+      const labelArg = effectiveArgs[1];
+      const alias = aliasArg && !aliasArg.isNamed ? aliasArg.value : '';
+      const isSelfNested =
+        alias === 'global' || (alias.length > 0 && boundaryAliasStack.includes(alias));
+      if (isSelfNested) {
+        brokenBoundaries.push({
+          macro: spec.name,
+          alias,
+          line: startLine,
+          col: startCol,
+          isSelfNested: true,
+        });
+      } else if (aliasArg && !aliasArg.isNamed && !declaredBoundaries.has(alias)) {
+        declaredBoundaries.set(alias, startLine);
+        if (!shapeRecordTypes.has(alias)) {
+          shapeRecordTypes.set(alias, 'boundary');
+        }
+      }
+      if (labelArg?.isNamed && namedArgInRequiredSlot === undefined) {
+        namedArgInRequiredSlot = {
+          macro: spec.name,
+          line: labelArg.startLine,
+          col: labelArg.startCol,
+          slotName: 'label',
+          key: labelArg.key ?? '',
+          value: labelArg.value,
+        };
+      }
+      boundaryFrames.push({ macro: spec.name, alias, line: startLine, col: startCol });
+      boundaryAliasStack.push(alias);
+      if (!hadSwallow && !isSelfNested && !labelArg?.isNamed) {
+        validStatementLines.add(startLine);
+      }
+      return;
+    }
+
+    if (spec.category === 'rel') {
+      const offset = spec.spliceIndex0 ? 1 : 0;
+      const fromArg = args[offset];
+      const toArg = args[offset + 1];
+      const labelArg = args[offset + 2];
+      // Mirror `c4Db.ts:98-109`: if any of from/to/label is undefined, `addRel` returns early!
+      if (fromArg === undefined || toArg === undefined || labelArg === undefined) {
+        if (!hadSwallow) {
+          validStatementLines.add(startLine);
+        }
+        return;
+      }
+      const fromStr = fromArg.isNamed ? '[object Object]' : fromArg.value;
+      const toStr = toArg.isNamed ? '[object Object]' : toArg.value;
+      rels.push({
+        macro: spec.name,
+        line: startLine,
+        col: startCol,
+        from: fromStr,
+        fromCol: fromArg.startCol,
+        fromIsNamedObj: fromArg.isNamed,
+        to: toStr,
+        toCol: toArg.startCol,
+        toIsNamedObj: toArg.isNamed,
+        labelIsNamedObj: labelArg.isNamed,
+        labelNamedKey: labelArg.key,
+        labelNamedVal: labelArg.isNamed ? labelArg.value : undefined,
+        labelNamedCol: labelArg.isNamed ? labelArg.startCol : undefined,
+      });
+      if (labelArg.isNamed && headerKind !== 'C4Dynamic' && namedArgInRequiredSlot === undefined) {
+        namedArgInRequiredSlot = {
+          macro: spec.name,
+          line: labelArg.startLine,
+          col: labelArg.startCol,
+          slotName: 'label',
+          key: labelArg.key ?? '',
+          value: labelArg.value,
+        };
+      }
+      if (!hadSwallow && !fromArg.isNamed && !toArg.isNamed && !labelArg.isNamed) {
+        validStatementLines.add(startLine);
+      }
+      return;
+    }
+
+    if (spec.category === 'style_el') {
+      const targetArg = args[0];
+      const target = targetArg && !targetArg.isNamed ? targetArg.value : '';
+      const targetKind = shapeRecordTypes.get(target);
+      if (targetKind !== undefined) {
+        for (let idx = 1; idx < Math.min(args.length, 10); idx++) {
+          const arg = args[idx];
+          if (arg.isNamed) {
+            const k = arg.key ?? '';
+            if (k === 'shape' || k === 'sprite' || k === 'tags') {
+              checkInvalidShapeKeywordInValue(
+                spec.name,
+                arg.startLine,
+                arg.startCol,
+                target,
+                k,
+                arg.value
+              );
+            }
+            const crashesField =
+              targetKind === 'boundary'
+                ? C4_BOUNDARY_TEXT_OVERWRITE_KEYS.has(k)
+                : C4_SHAPE_TEXT_OVERWRITE_KEYS.has(k);
+            if (crashesField && styleTextOverwrite === undefined) {
+              styleTextOverwrite = {
+                macro: 'UpdateElementStyle',
+                line: arg.startLine,
+                col: arg.startCol,
+                target,
+                field: k,
+                value: arg.value,
+                isPositionalTechn: false,
+              };
+            }
+          } else if (idx === 5) {
+            checkInvalidShapeKeywordInValue(
+              spec.name,
+              arg.startLine,
+              arg.startCol,
+              target,
+              'shape',
+              arg.value
+            );
+          } else if (idx === 6) {
+            checkInvalidShapeKeywordInValue(
+              spec.name,
+              arg.startLine,
+              arg.startCol,
+              target,
+              'sprite',
+              arg.value
+            );
+          }
+        }
+      }
+      if (!hadSwallow) {
+        validStatementLines.add(startLine);
+      }
+      return;
+    }
+
+    if (spec.category === 'style_rel') {
+      const fromArg = args[0];
+      const toArg = args[1];
+      const from = fromArg && !fromArg.isNamed ? fromArg.value : '';
+      const to = toArg && !toArg.isNamed ? toArg.value : '';
+      const hasRel = rels.some((r) => r.from === from && r.to === to);
+      if (hasRel) {
+        for (let idx = 2; idx < Math.min(args.length, 6); idx++) {
+          const arg = args[idx];
+          if (arg.isNamed) {
+            const k = arg.key ?? '';
+            if (C4_REL_TEXT_OVERWRITE_KEYS.has(k) && styleTextOverwrite === undefined) {
+              styleTextOverwrite = {
+                macro: 'UpdateRelStyle',
+                line: arg.startLine,
+                col: arg.startCol,
+                target: `${from} -> ${to}`,
+                field: k,
+                value: arg.value,
+                isPositionalTechn: false,
+              };
+            }
+          }
+        }
+      }
+      if (!hadSwallow) {
+        validStatementLines.add(startLine);
+      }
+      return;
+    }
+
+    if (!hadSwallow) {
+      validStatementLines.add(startLine);
+    }
+  };
+
+  // Parse macro call arguments in exact `MACRO_OPEN` -> `ATTRIBUTE` -> `STRING` / `STRING_KV*` order
+  const parseMacroCall = (
+    spec: C4MacroSpec,
+    macroStartLine: number,
+    macroStartCol: number
+  ): boolean => {
+    if (atEof()) {
+      recordFirstError(macroStartLine, macroStartCol);
+      return false;
+    }
+    const openText = curText();
+    if (ci >= openText.length) {
+      // `\n` right after macro name fails in `MACRO_OPEN`
+      recordFirstError(macroStartLine, curRawCol(ci));
+      return false;
+    }
+    const openCh = openText.charAt(ci);
+    if (openCh === ')') {
+      // `Person)` pops twice with 0 attributes -> fails grammar (`attributes` requires >= 1)
+      ci++;
+      recordFirstError(macroStartLine, curRawCol(ci));
+      return false;
+    }
+    if (openCh !== '(') {
+      // Space or unexpected char before `(` fails in `MACRO_OPEN`
+      recordFirstError(curRawLine(), curRawCol(ci));
+      return false;
+    }
+    ci++; // consume `(`
+
+    const args: C4ParsedArg[] = [];
+    let hadSwallow = false;
+
+    // Rule `[(][ ]*[,]` emits initial `ATTRIBUTE_EMPTY` (ASCII space 0x20 ONLY!)
+    {
+      let p = ci;
+      while (p < openText.length && openText.charCodeAt(p) === 0x20) {
+        p++;
+      }
+      if (p < openText.length && openText.charCodeAt(p) === 0x2c) {
+        args.push({
+          isNamed: false,
+          value: '',
+          startLine: curRawLine(),
+          startCol: curRawCol(ci),
+        });
+        ci = p + 1;
+      }
+    }
+
+    // `<attribute>` loop
+    while (!atEof()) {
+      const lineStr = curText();
+      // Check end of current line: `\n` is NOT `,`, so Rule 80 `[^,]+` consumes across lines!
+      if (ci < lineStr.length) {
+        const ch = lineStr.charAt(ci);
+        // 1. `[)]` -> close macro call
+        if (ch === ')') {
+          ci++;
+          if (args.length === 0) {
+            recordFirstError(curRawLine(), curRawCol(ci - 1));
+            return false;
+          }
+          applyMacroSemantics(spec, args, macroStartLine, macroStartCol, hadSwallow);
+          return true;
+        }
+        // 2. `,,` -> `ATTRIBUTE_EMPTY`
+        if (ch === ',' && lineStr.charAt(ci + 1) === ',') {
+          args.push({
+            isNamed: false,
+            value: '',
+            startLine: curRawLine(),
+            startCol: curRawCol(ci),
+          });
+          ci += 2;
+          continue;
+        }
+        // 3. `,` -> skip
+        if (ch === ',') {
+          ci++;
+          continue;
+        }
+        // 4/5/6. `[ ]*["]["]`, `[ ]*["]`, `[ ]*[\$]` (ASCII space 0x20 ONLY!)
+        let sp = ci;
+        while (sp < lineStr.length && lineStr.charCodeAt(sp) === 0x20) {
+          sp++;
+        }
+        if (sp < lineStr.length) {
+          const afterSp = lineStr.charAt(sp);
+          // 4. `[ ]*["]["]`
+          if (afterSp === '"' && lineStr.charAt(sp + 1) === '"') {
+            args.push({
+              isNamed: false,
+              value: '',
+              startLine: curRawLine(),
+              startCol: curRawCol(sp),
+            });
+            ci = sp + 2;
+            continue;
+          }
+          // 5. `[ ]*["]` -> `<string>` (`[^"]*` across lines until `"`)
+          if (afterSp === '"') {
+            const strLine = curRawLine();
+            const strCol = curRawCol(sp);
+            ci = sp + 1;
+            const chunks: string[] = [];
+            let closed = false;
+            while (!atEof()) {
+              const sLine = curText();
+              const closeQ = sLine.indexOf('"', ci);
+              if (closeQ !== -1) {
+                chunks.push(sLine.slice(ci, closeQ));
+                ci = closeQ + 1;
+                closed = true;
+                break;
+              }
+              chunks.push(sLine.slice(ci));
+              chunks.push('\n');
+              li++;
+              ci = 0;
+              if (!atEof()) {
+                lineContexts[streamLines[li].rawIdx].inString = true;
+              }
+            }
+            if (!closed) {
+              unclosedString ??= { line: strLine, col: strCol, isKv: false };
+              recordFirstError(strLine, strCol);
+              return false;
+            }
+            args.push({
+              isNamed: false,
+              value: chunks.join('').trim(),
+              startLine: strLine,
+              startCol: strCol,
+            });
+            continue;
+          }
+          // 6. `[ ]*[\$]` -> `<string_kv>` (`[^=]*`) -> `<string_kv_key>` (`=[ ]*"`) -> `<string_kv_value>` (`[^"]+` then `"`)
+          if (afterSp === '$') {
+            const kvLine = curRawLine();
+            const kvCol = curRawCol(sp);
+            ci = sp + 1;
+            const keyChunks: string[] = [];
+            let foundEq = false;
+            while (!atEof()) {
+              const kLine = curText();
+              const eqIdx = kLine.indexOf('=', ci);
+              if (eqIdx !== -1) {
+                keyChunks.push(kLine.slice(ci, eqIdx));
+                ci = eqIdx;
+                foundEq = true;
+                break;
+              }
+              keyChunks.push(kLine.slice(ci));
+              keyChunks.push('\n');
+              li++;
+              ci = 0;
+            }
+            if (!foundEq || atEof()) {
+              recordFirstError(kvLine, kvCol);
+              return false;
+            }
+            const eqLine = curText();
+            // `<string_kv_key>` requires `[=][ ]*["]` (ASCII space 0x20 ONLY!)
+            let qPos = ci + 1;
+            while (qPos < eqLine.length && eqLine.charCodeAt(qPos) === 0x20) {
+              qPos++;
+            }
+            if (qPos >= eqLine.length || eqLine.charAt(qPos) !== '"') {
+              recordFirstError(curRawLine(), curRawCol(qPos));
+              return false;
+            }
+            ci = qPos + 1;
+            // `<string_kv_value>` requires `[^"]+` (at least 1 char before closing `"`)!
+            const valStartLine = curRawLine();
+            const valStartCol = curRawCol(qPos);
+            const valChunks: string[] = [];
+            let closedVal = false;
+            while (!atEof()) {
+              const vLine = curText();
+              const closeQ = vLine.indexOf('"', ci);
+              if (closeQ !== -1) {
+                valChunks.push(vLine.slice(ci, closeQ));
+                ci = closeQ + 1;
+                closedVal = true;
+                break;
+              }
+              valChunks.push(vLine.slice(ci));
+              valChunks.push('\n');
+              li++;
+              ci = 0;
+              if (!atEof()) {
+                lineContexts[streamLines[li].rawIdx].inString = true;
+              }
+            }
+            if (!closedVal) {
+              unclosedString ??= { line: valStartLine, col: valStartCol, isKv: true };
+              recordFirstError(valStartLine, valStartCol);
+              return false;
+            }
+            const rawVal = valChunks.join('');
+            if (rawVal.length === 0) {
+              // `$key=""` fails `[^"]+` so no `STR_VALUE` token is emitted!
+              recordFirstError(valStartLine, valStartCol);
+              return false;
+            }
+            args.push({
+              isNamed: true,
+              key: keyChunks.join('').trim(),
+              value: rawVal.trim(),
+              startLine: kvLine,
+              startCol: kvCol,
+            });
+            continue;
+          }
+        }
+      }
+
+      // 7. Rule 80: `<attribute>[^,]+` — swallows everything (including `)` and `\n`) until next `,` or EOF!
+      const swLine = curRawLine();
+      const swCol = curRawCol(ci);
+      const swChunks: string[] = [];
+      let crossedNewline = false;
+      let hitParen = false;
+      while (!atEof()) {
+        const uLine = curText();
+        const commaIdx = uLine.indexOf(',', ci);
+        if (commaIdx !== -1) {
+          const piece = uLine.slice(ci, commaIdx);
+          if (piece.includes(')')) {
+            hitParen = true;
+          }
+          swChunks.push(piece);
+          ci = commaIdx;
+          break;
+        }
+        const piece = uLine.slice(ci);
+        if (piece.includes(')')) {
+          hitParen = true;
+        }
+        swChunks.push(piece);
+        swChunks.push('\n');
+        crossedNewline = true;
+        li++;
+        ci = 0;
+      }
+      const rawSwallowed = swChunks.join('');
+      let leadingArgWs = 0;
+      while (
+        leadingArgWs < rawSwallowed.length &&
+        isC4HorizontalWsCode(rawSwallowed.charCodeAt(leadingArgWs))
+      ) {
+        leadingArgWs++;
+      }
+      const trimmedArgCol = swCol + leadingArgWs;
+      if (hitParen || crossedNewline) {
+        hadSwallow = true;
+        // Record only the line-1 portion (trimmed) for diagnostics; keep full info O(1)
+        const firstNl = rawSwallowed.indexOf('\n');
+        const firstLinePortion = firstNl === -1 ? rawSwallowed : rawSwallowed.slice(0, firstNl);
+        swallowedMacros.push({
+          macro: spec.name,
+          startLine: macroStartLine,
+          startCol: macroStartCol,
+          swallowedArgText: firstLinePortion,
+          swallowedArgStartLine: swLine,
+          swallowedArgStartCol: trimmedArgCol,
+          hasFullwidthInSwallowed: hasC4FullwidthPunctuation(firstLinePortion),
+          isBoundary: spec.category === 'boundary',
+        });
+      }
+      args.push({
+        isNamed: false,
+        value: rawSwallowed.trim(),
+        startLine: swLine,
+        startCol: trimmedArgCol,
+      });
+    }
+
+    // Reached EOF without closing `)`
+    recordFirstError(macroStartLine, macroStartCol);
+    return false;
+  };
+
+  const acceptToken = (
+    kind:
+      | 'DIRECTION'
+      | 'C4_HEADER'
+      | 'NEWLINE'
+      | 'OTHER_STMT'
+      | 'DIAGRAM_STMT'
+      | 'BOUNDARY_START'
+      | 'LBRACE'
+      | 'RBRACE'
+      | 'EOF',
+    tokLine: number,
+    tokCol: number
+  ): boolean => {
+    if (kind === 'DIRECTION') {
+      recordFirstError(tokLine, tokCol);
+      return false;
+    }
+
+    switch (phase) {
+      case 'EXPECT_HEADER':
+        if (kind === 'C4_HEADER') {
+          phase = 'EXPECT_HEADER_NL';
+          validStatementLines.add(tokLine);
+          return true;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'EXPECT_HEADER_NL':
+        if (kind === 'NEWLINE') {
+          phase = 'TOP_NEED_STMT';
+          return true;
+        }
+        if (kind === 'EOF') {
+          isEmptyBody = true;
+        }
+        if (lastNewlineSwallowedByHeaderComment && headerInlineCommentCol !== undefined) {
+          recordFirstError(safeHeaderIdx + 1, headerInlineCommentCol);
+        } else {
+          recordFirstError(tokLine, tokCol);
+        }
+        return false;
+
+      case 'TOP_NEED_STMT':
+        if (kind === 'OTHER_STMT') {
+          phase = 'TOP_AFTER_OTHER';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'EOF') {
+          isEmptyBody = true;
+          recordFirstError(safeHeaderIdx + 1, 1);
+          return false;
+        }
+        if (kind === 'RBRACE') {
+          unmatchedClosingBrace ??= { line: tokLine, col: tokCol };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'TOP_AFTER_OTHER':
+        if (kind === 'NEWLINE') {
+          phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_OTHER_NL' : 'TOP_AFTER_OTHER_NL';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_DIAGRAM' : 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'RBRACE') {
+          if (boundaryFrames.length > 0) {
+            boundaryFrames.pop();
+            if (boundaryAliasStack.length > 1) {
+              boundaryAliasStack.pop();
+            }
+            validStatementLines.add(tokLine);
+            phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_DIAGRAM' : 'TOP_AFTER_DIAGRAM';
+            return true;
+          }
+          unmatchedClosingBrace ??= { line: tokLine, col: tokCol };
+          recordFirstError(tokLine, tokCol);
+          return false;
+        }
+        if (kind === 'EOF') {
+          if (boundaryFrames.length === 0) {
+            return true;
+          }
+          const top = boundaryFrames[boundaryFrames.length - 1];
+          recordFirstError(top.line, top.col);
+          return false;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'TOP_AFTER_OTHER_NL':
+        if (kind === 'OTHER_STMT') {
+          phase = 'TOP_AFTER_OTHER';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'EOF') {
+          return true;
+        }
+        if (kind === 'RBRACE' && unmatchedClosingBrace === undefined) {
+          unmatchedClosingBrace = { line: tokLine, col: tokCol };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'TOP_AFTER_DIAGRAM':
+        if (kind === 'NEWLINE') {
+          phase = 'TOP_AFTER_DIAGRAM_NL';
+          return true;
+        }
+        if (kind === 'EOF') {
+          return true;
+        }
+        if (kind === 'RBRACE' && unmatchedClosingBrace === undefined) {
+          unmatchedClosingBrace = { line: tokLine, col: tokCol };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'TOP_AFTER_DIAGRAM_NL':
+        if (kind === 'OTHER_STMT') {
+          phase = 'TOP_AFTER_OTHER';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'EOF') {
+          return true;
+        }
+        if (kind === 'RBRACE' && unmatchedClosingBrace === undefined) {
+          unmatchedClosingBrace = { line: tokLine, col: tokCol };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'AFTER_BOUNDARY_START':
+        if (kind === 'LBRACE') {
+          phase = 'AFTER_BOUNDARY_LBRACE_SAME_LINE';
+          return true;
+        }
+        if (kind === 'NEWLINE') {
+          phase = 'AFTER_BOUNDARY_NL';
+          return true;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'AFTER_BOUNDARY_LBRACE_SAME_LINE':
+        if (kind === 'NEWLINE') {
+          phase = 'IN_BOUNDARY_NEED_FIRST_DIAGRAM';
+          return true;
+        }
+        if (kind === 'RBRACE' && emptyBoundary === undefined && boundaryFrames.length > 0) {
+          const top = boundaryFrames[boundaryFrames.length - 1];
+          emptyBoundary = { macro: top.macro, line: top.line, col: top.col, closeLine: tokLine };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'AFTER_BOUNDARY_NL':
+        if (kind === 'LBRACE') {
+          phase = 'AFTER_BOUNDARY_NL_LBRACE';
+          validStatementLines.add(tokLine);
+          return true;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'AFTER_BOUNDARY_NL_LBRACE':
+        if (kind === 'NEWLINE') {
+          phase = 'IN_BOUNDARY_NEED_FIRST_DIAGRAM';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'IN_BOUNDARY_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'RBRACE' && emptyBoundary === undefined && boundaryFrames.length > 0) {
+          const top = boundaryFrames[boundaryFrames.length - 1];
+          emptyBoundary = { macro: top.macro, line: top.line, col: top.col, closeLine: tokLine };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'IN_BOUNDARY_NEED_FIRST_DIAGRAM':
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'IN_BOUNDARY_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'RBRACE' && emptyBoundary === undefined && boundaryFrames.length > 0) {
+          const top = boundaryFrames[boundaryFrames.length - 1];
+          emptyBoundary = { macro: top.macro, line: top.line, col: top.col, closeLine: tokLine };
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'IN_BOUNDARY_AFTER_DIAGRAM':
+        if (kind === 'NEWLINE') {
+          phase = 'IN_BOUNDARY_AFTER_DIAGRAM_NL';
+          return true;
+        }
+        if (kind === 'RBRACE') {
+          boundaryFrames.pop();
+          if (boundaryAliasStack.length > 1) {
+            boundaryAliasStack.pop();
+          }
+          validStatementLines.add(tokLine);
+          phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_DIAGRAM' : 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'IN_BOUNDARY_AFTER_DIAGRAM_NL':
+        if (kind === 'OTHER_STMT') {
+          phase = 'TOP_AFTER_OTHER';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'IN_BOUNDARY_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'RBRACE') {
+          boundaryFrames.pop();
+          if (boundaryAliasStack.length > 1) {
+            boundaryAliasStack.pop();
+          }
+          validStatementLines.add(tokLine);
+          phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_DIAGRAM' : 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+
+      case 'IN_BOUNDARY_AFTER_OTHER_NL':
+        if (kind === 'OTHER_STMT') {
+          phase = 'TOP_AFTER_OTHER';
+          return true;
+        }
+        if (kind === 'DIAGRAM_STMT') {
+          phase = 'IN_BOUNDARY_AFTER_DIAGRAM';
+          return true;
+        }
+        if (kind === 'BOUNDARY_START') {
+          phase = 'AFTER_BOUNDARY_START';
+          return true;
+        }
+        if (kind === 'RBRACE') {
+          boundaryFrames.pop();
+          if (boundaryAliasStack.length > 1) {
+            boundaryAliasStack.pop();
+          }
+          validStatementLines.add(tokLine);
+          phase = boundaryFrames.length > 0 ? 'IN_BOUNDARY_AFTER_DIAGRAM' : 'TOP_AFTER_DIAGRAM';
+          return true;
+        }
+        recordFirstError(tokLine, tokCol);
+        return false;
+    }
+  };
+
+  // Main `INITIAL` lexer loop (exact first-match rule order of `c4Diagram.jison:81-186`)
+  let lineCheckedForDirection = -1;
+  while (!atEof() && !failed) {
+    setBoundaryDepthForLine(streamLines[li].rawIdx);
+    const lineStr = curText();
+
+    // Rules 0-3: `.*direction\s+(TB|BT|RL|LR)[^\n]*` (checked once per line segment in INITIAL)
+    if (lineCheckedForDirection !== li && ci < lineStr.length && lineStr.includes('direction')) {
+      lineCheckedForDirection = li;
+      const dirHit = tryMatchDirectionRule();
+      if (dirHit !== undefined) {
+        directionDirective ??= dirHit;
+        if (!acceptToken('DIRECTION', dirHit.line, dirHit.col)) {
+          failed = true;
+          break;
+        }
+        continue;
+      }
+    }
+
+    // Check Rule 15 `\s*(\r?\n)+` or Rule 16 `\s+` when at EOL or horizontal whitespace
+    if (ci >= lineStr.length || isC4HorizontalWsCode(lineStr.charCodeAt(ci))) {
+      const wsStartLine = curRawLine();
+      const wsStartCol = curRawCol(ci);
+      let scanLi = li;
+      let scanCi = ci;
+      let lastNlEndLi = -1;
+      while (scanLi < lineCount) {
+        const sText = streamLines[scanLi].text;
+        while (scanCi < sText.length && isC4HorizontalWsCode(sText.charCodeAt(scanCi))) {
+          scanCi++;
+        }
+        if (scanCi < sText.length) {
+          break;
+        }
+        // Consumed up to virtual `\n` at end of `scanLi`
+        scanLi++;
+        scanCi = 0;
+        lastNlEndLi = scanLi;
+      }
+      if (lastNlEndLi !== -1) {
+        // Matched `\s*(\r?\n)+` -> emit ONE `'NEWLINE'` token and position at start of `lastNlEndLi`
+        li = lastNlEndLi;
+        ci = 0;
+        if (!acceptToken('NEWLINE', wsStartLine, wsStartCol)) {
+          failed = true;
+          break;
+        }
+        continue;
+      }
+      // Horizontal whitespace only -> Rule 16 `\s+` skips it
+      ci = scanCi;
+      continue;
+    }
+
+    const tokLine = curRawLine();
+    const tokCol = curRawCol(ci);
+    const ch = lineStr.charAt(ci);
+
+    // Rule 4: `"title"\s[^#\n;]+`
+    if (ch === 't' && lineStr.startsWith('title', ci)) {
+      let p = ci + 5;
+      let matchedTitle = false;
+      if (p < lineStr.length && isC4HorizontalWsCode(lineStr.charCodeAt(p))) {
+        p++;
+        const contentStart = p;
+        while (p < lineStr.length && lineStr.charAt(p) !== '#' && lineStr.charAt(p) !== ';') {
+          p++;
+        }
+        if (p > contentStart) {
+          ci = p;
+          matchedTitle = true;
+        }
+      } else if (p === lineStr.length && li + 1 < lineCount) {
+        // `\s` matches `\n` -> swallows next line up to `#`, `;`, or `\n`!
+        const nextText = streamLines[li + 1].text;
+        let np = 0;
+        while (np < nextText.length && nextText.charAt(np) !== '#' && nextText.charAt(np) !== ';') {
+          np++;
+        }
+        if (np > 0) {
+          li++;
+          ci = np;
+          matchedTitle = true;
+        }
+      }
+      if (matchedTitle) {
+        if (!acceptToken('OTHER_STMT', tokLine, tokCol)) {
+          failed = true;
+          break;
+        }
+        validStatementLines.add(tokLine);
+        continue;
+      }
+    }
+
+    // Rule 5: `"accDescription"\s[^#\n;]+`
+    if (ch === 'a' && lineStr.startsWith('accDescription', ci)) {
+      let p = ci + 14;
+      let matchedAccDesc = false;
+      if (p < lineStr.length && isC4HorizontalWsCode(lineStr.charCodeAt(p))) {
+        p++;
+        const contentStart = p;
+        while (p < lineStr.length && lineStr.charAt(p) !== '#' && lineStr.charAt(p) !== ';') {
+          p++;
+        }
+        if (p > contentStart) {
+          ci = p;
+          matchedAccDesc = true;
+        }
+      } else if (p === lineStr.length && li + 1 < lineCount) {
+        const nextText = streamLines[li + 1].text;
+        let np = 0;
+        while (np < nextText.length && nextText.charAt(np) !== '#' && nextText.charAt(np) !== ';') {
+          np++;
+        }
+        if (np > 0) {
+          li++;
+          ci = np;
+          matchedAccDesc = true;
+        }
+      }
+      if (matchedAccDesc) {
+        if (!acceptToken('OTHER_STMT', tokLine, tokCol)) {
+          failed = true;
+          break;
+        }
+        validStatementLines.add(tokLine);
+        continue;
+      }
+    }
+
+    // Rules 6-12: `accTitle\s*:\s*`, `accDescr\s*:\s*`, `accDescr\s*\{\s*`
+    if (ch === 'a' && (lineStr.startsWith('accTitle', ci) || lineStr.startsWith('accDescr', ci))) {
+      const isAccTitle = lineStr.startsWith('accTitle', ci);
+      const kwEnd = ci + 8;
+      let scanLi = li;
+      let scanCi = kwEnd;
+      // `\s*` before `:` or `{`
+      while (scanLi < lineCount) {
+        const sText = streamLines[scanLi].text;
+        while (scanCi < sText.length && isC4HorizontalWsCode(sText.charCodeAt(scanCi))) {
+          scanCi++;
+        }
+        if (scanCi < sText.length) {
+          break;
+        }
+        scanLi++;
+        scanCi = 0;
+      }
+      if (scanLi < lineCount) {
+        const delim = streamLines[scanLi].text.charAt(scanCi);
+        if (delim === ':') {
+          // Skip `:` + trailing `\s*` (including `\n`!)
+          scanCi++;
+          while (scanLi < lineCount) {
+            const sText = streamLines[scanLi].text;
+            while (scanCi < sText.length && isC4HorizontalWsCode(sText.charCodeAt(scanCi))) {
+              scanCi++;
+            }
+            if (scanCi < sText.length) {
+              break;
+            }
+            scanLi++;
+            scanCi = 0;
+          }
+          if (scanLi >= lineCount) {
+            // `accTitle:` / `accDescr:` empty at EOF -> Jison fails with `got '1'`!
+            recordFirstError(tokLine, tokCol);
+            failed = true;
+            break;
+          }
+          // Consume `[^\n]*` on `scanLi` as value
+          li = scanLi;
+          ci = streamLines[scanLi].text.length;
+          if (!acceptToken('OTHER_STMT', tokLine, tokCol)) {
+            failed = true;
+            break;
+          }
+          validStatementLines.add(tokLine);
+          continue;
+        }
+        if (!isAccTitle && delim === '{') {
+          // `accDescr\s*\{\s*`
+          scanCi++;
+          while (scanLi < lineCount) {
+            const sText = streamLines[scanLi].text;
+            while (scanCi < sText.length && isC4HorizontalWsCode(sText.charCodeAt(scanCi))) {
+              scanCi++;
+            }
+            if (scanCi < sText.length) {
+              break;
+            }
+            scanLi++;
+            scanCi = 0;
+            if (scanLi < lineCount) {
+              lineContexts[streamLines[scanLi].rawIdx].inAccDescr = true;
+            }
+          }
+          if (scanLi >= lineCount) {
+            unclosedAccDescr ??= { line: tokLine, col: tokCol };
+            recordFirstError(tokLine, tokCol);
+            failed = true;
+            break;
+          }
+          // If immediately `}`, pops without emitting `acc_descr_multiline_value`!
+          if (streamLines[scanLi].text.charAt(scanCi) === '}') {
+            li = scanLi;
+            ci = scanCi + 1;
+            continue;
+          }
+          // Otherwise consume `[^}]*` until `}`
+          let closedBrace = false;
+          while (scanLi < lineCount) {
+            const sText = streamLines[scanLi].text;
+            const closeIdx = sText.indexOf('}', scanCi);
+            if (closeIdx !== -1) {
+              li = scanLi;
+              ci = closeIdx + 1;
+              closedBrace = true;
+              break;
+            }
+            scanLi++;
+            scanCi = 0;
+            if (scanLi < lineCount) {
+              lineContexts[streamLines[scanLi].rawIdx].inAccDescr = true;
+            }
+          }
+          if (!closedBrace) {
+            unclosedAccDescr ??= { line: tokLine, col: tokCol };
+            recordFirstError(tokLine, tokCol);
+            failed = true;
+            break;
+          }
+          if (!acceptToken('OTHER_STMT', tokLine, tokCol)) {
+            failed = true;
+            break;
+          }
+          validStatementLines.add(tokLine);
+          continue;
+        }
+      }
+    }
+
+    // Rule 13: `%%(?!\{)*[^\n]*(\r?\n?)+` — skips to EOL AND consecutive empty lines (length 0),
+    // stopping at the first line with `length > 0` (including space-only blank lines)!
+    if (ch === '%' && lineStr.charAt(ci + 1) === '%') {
+      if (getPhase() === 'EXPECT_HEADER_NL') {
+        headerInlineCommentCol = tokCol;
+        lastNewlineSwallowedByHeaderComment = true;
+      }
+      li++;
+      ci = 0;
+      while (li < lineCount && streamLines[li].text.length === 0) {
+        li++;
+      }
+      continue;
+    }
+
+    // Header keywords (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`) with `\b`
+    if (ch === 'C' && lineStr.charAt(ci + 1) === '4') {
+      let matchedHeader: C4CanonicalHeader | undefined;
+      for (const h of C4_CANONICAL_HEADERS) {
+        if (
+          lineStr.startsWith(h, ci) &&
+          (ci + h.length >= lineStr.length || !isC4WordCharCode(lineStr.charCodeAt(ci + h.length)))
+        ) {
+          matchedHeader = h;
+          break;
+        }
+      }
+      if (matchedHeader !== undefined) {
+        ci += matchedHeader.length;
+        headerKind ??= matchedHeader;
+        if (!acceptToken('C4_HEADER', tokLine, tokCol)) {
+          failed = true;
+          break;
+        }
+        continue;
+      }
+    }
+
+    // Macro keywords (all 38 macros in `c4Diagram.jison:109-159`, with `\b`)
+    const macroCandidates = C4_MACRO_BY_FIRST_CHAR.get(ch);
+    if (macroCandidates !== undefined) {
+      let matchedSpec: C4MacroSpec | undefined;
+      for (const spec of macroCandidates) {
+        const endPos = ci + spec.name.length;
+        if (
+          lineStr.startsWith(spec.name, ci) &&
+          (endPos >= lineStr.length || !isC4WordCharCode(lineStr.charCodeAt(endPos)))
+        ) {
+          matchedSpec = spec;
+          break;
+        }
+      }
+      if (matchedSpec !== undefined) {
+        ci += matchedSpec.name.length;
+        if (!parseMacroCall(matchedSpec, tokLine, tokCol)) {
+          failed = true;
+          break;
+        }
+        const tokKind = matchedSpec.category === 'boundary' ? 'BOUNDARY_START' : 'DIAGRAM_STMT';
+        if (!acceptToken(tokKind, tokLine, tokCol)) {
+          failed = true;
+          break;
+        }
+        continue;
+      }
+    }
+
+    // `{` and `}`
+    if (ch === '{') {
+      ci++;
+      if (!acceptToken('LBRACE', tokLine, tokCol)) {
+        failed = true;
+        break;
+      }
+      continue;
+    }
+    if (ch === '}') {
+      ci++;
+      if (!acceptToken('RBRACE', tokLine, tokCol)) {
+        failed = true;
+        break;
+      }
+      continue;
+    }
+
+    // Unrecognized character in `INITIAL` -> lex error
+    recordFirstError(tokLine, tokCol);
+    failed = true;
+    break;
+  }
+
+  if (!failed) {
+    const eofLine = (streamLines[lineCount - 1]?.rawIdx ?? safeHeaderIdx) + 1;
+    if (!acceptToken('EOF', eofLine, 1)) {
+      failed = true;
+    }
+  }
+
+  return {
+    headerIdx: safeHeaderIdx,
+    headerKind,
+    headerInlineCommentCol,
+    directionDirective,
+    hasBareCommentBlankBeforeHeader,
+    bareCommentBeforeHeaderLine,
+    isEmptyBody,
+    unclosedString,
+    unclosedAccDescr,
+    unclosedBoundaries: boundaryFrames,
+    emptyBoundary,
+    unmatchedClosingBrace,
+    swallowedMacros,
+    declaredShapes,
+    declaredBoundaries,
+    brokenBoundaries,
+    rels,
+    namedArgInRequiredSlot,
+    styleTextOverwrite,
+    invalidShapeKeyword,
+    lineContexts,
+    validStatementLines,
+    firstError,
+    valid: !failed,
+  };
+};
+
+/**
+ * Performs a single-pass O(N) live-parity structural scan of a Mermaid C4 diagram
+ * (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`).
+ */
+export function scanC4Structure(rawLines: readonly string[], headerIdx = 0): C4DiagramStructure {
+  return scanC4Core(rawLines, headerIdx);
+}
+
+const hasC4RuntimeErrors = (sim: C4DiagramStructure): boolean => {
+  if (
+    sim.directionDirective !== undefined ||
+    sim.swallowedMacros.length > 0 ||
+    sim.namedArgInRequiredSlot !== undefined ||
+    sim.styleTextOverwrite !== undefined ||
+    sim.invalidShapeKeyword !== undefined ||
+    sim.brokenBoundaries.length > 0
+  ) {
+    return true;
+  }
+  for (const rel of sim.rels) {
+    if (
+      rel.fromIsNamedObj ||
+      rel.toIsNamedObj ||
+      rel.from === 'global' ||
+      rel.to === 'global' ||
+      (!sim.declaredShapes.has(rel.from) && !sim.declaredBoundaries.has(rel.from)) ||
+      (!sim.declaredShapes.has(rel.to) && !sim.declaredBoundaries.has(rel.to))
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Simulates replacing a single 1-based raw line in a C4 diagram without duplicating
+ * the full diagram string. Returns `true` iff the patched diagram parses cleanly
+ * (and passes runtime render checks when `checkRuntime` is true).
+ */
+export function simulatePatchedC4(
+  rawLines: readonly string[],
+  headerIdx: number,
+  replaceLine: number,
+  replacementText: string,
+  checkRuntime = false
+): boolean {
+  if (replaceLine < 1 || replaceLine > rawLines.length) {
+    return false;
+  }
+  const sim = scanC4Core(rawLines, headerIdx, replaceLine - 1, replacementText);
+  if (!sim.valid) {
+    return false;
+  }
+  if (checkRuntime && hasC4RuntimeErrors(sim)) {
+    return false;
+  }
+  return true;
+}
+
+const formatC4Suggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  replaceLine: number,
+  candidateLine: string | undefined,
+  checkRuntime = false
+): string | undefined => {
+  if (candidateLine === undefined) {
+    return undefined;
+  }
+  const trimmed = candidateLine.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const original = rawLines[replaceLine - 1] ?? '';
+  if (trimmed === original.trim()) {
+    return undefined;
+  }
+  if (!simulatePatchedC4(rawLines, headerIdx, replaceLine, trimmed, checkRuntime)) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+const tryRepairSwallowedC4ArgLine = (
+  rawLine: string,
+  argStartCol: number
+): { patched: string; isFullwidthFix: boolean } | undefined => {
+  if (rawLine.includes('%%{')) {
+    return undefined;
+  }
+  const startIdx = Math.max(0, argStartCol - 1);
+  if (startIdx >= rawLine.length) {
+    return undefined;
+  }
+  // Find the closing `)` (or `）`) on this line (possibly followed by `{` for boundaries)
+  const closeParen = rawLine.lastIndexOf(')');
+  const closeFwParen = rawLine.lastIndexOf('）');
+  const closeIdx = Math.max(closeParen, closeFwParen);
+  if (closeIdx <= startIdx) {
+    return undefined;
+  }
+  const rawArgSlice = rawLine.slice(startIdx, closeIdx);
+  const argTrim = rawArgSlice.trim();
+  if (argTrim.length === 0) {
+    return undefined;
+  }
+  const leadingWsLen = rawArgSlice.length - rawArgSlice.trimStart().length;
+  const leadingWs = rawArgSlice.slice(0, leadingWsLen);
+  const afterClose = rawLine.slice(closeIdx + 1);
+  const fixedAfter = afterClose.replaceAll('｛', '{');
+
+  // If the swallowed argument uses curly quotes (`“...”` or `「...」`), convert to ASCII `"..."`
+  if (
+    (argTrim.startsWith('“') || argTrim.startsWith('「')) &&
+    (argTrim.endsWith('”') || argTrim.endsWith('」')) &&
+    argTrim.length >= 2
+  ) {
+    const inner = argTrim.slice(1, -1);
+    if (!inner.includes('"')) {
+      return {
+        patched: `${rawLine.slice(0, startIdx)}${leadingWs}"${inner}")${fixedAfter}`,
+        isFullwidthFix: true,
+      };
+    }
+  }
+  // If the swallowed argument contains full-width commas (`，`) splitting multiple args, normalize `，`/`“”`/`（）`
+  if (hasC4FullwidthPunctuation(rawArgSlice) || closeFwParen === closeIdx) {
+    const normalized = rawLine
+      .slice(startIdx)
+      .replaceAll('，', ',')
+      .replaceAll('“', '"')
+      .replaceAll('”', '"')
+      .replaceAll('「', '"')
+      .replaceAll('」', '"')
+      .replaceAll('（', '(')
+      .replaceAll('）', ')')
+      .replaceAll('｛', '{');
+    return {
+      patched: `${rawLine.slice(0, startIdx)}${normalized}`,
+      isFullwidthFix: true,
+    };
+  }
+  // Plain unquoted last argument (`Person(a, Alice)` -> `Person(a, "Alice")`)
+  if (!argTrim.includes('"')) {
+    return {
+      patched: `${rawLine.slice(0, startIdx)}${leadingWs}"${argTrim}")${fixedAfter}`,
+      isFullwidthFix: false,
+    };
+  }
+  return undefined;
+};
+
+const detectC4DomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: C4DiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `c4Diagram.jison:204-211`: `TypeError: yy.setDirection is not a function`
+  if (
+    structure.directionDirective !== undefined &&
+    /setdirection is not a function/i.test(message)
+  ) {
+    const dir = structure.directionDirective;
+    const rawLine = rawLines[dir.line - 1] ?? '';
+    let suggestion: string | undefined;
+    if (dir.line === headerIdx + 1) {
+      const lead = /^\s*(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)\b/.exec(rawLine);
+      if (lead) {
+        suggestion = formatC4Suggestion(rawLines, headerIdx, dir.line, lead[1], true);
+      }
+    }
+    return {
+      code: 'C4_DIRECTION_NOT_SUPPORTED',
+      line: dir.line,
+      column: dir.col,
+      hint: `C4 diagrams do not support 'direction ${dir.dir}'. Remove 'direction ${dir.dir}' and use UpdateLayoutConfig($c4ShapeInRow="...", $c4BoundaryInRow="...") or directional relations (Rel_Up, Rel_Down, Rel_Left, Rel_Right) instead.`,
+      suggestion,
+    };
+  }
+
+  // 2. `c4Renderer.ts:418-422`: `C4 rel "${from}" -> "${to}" references an unknown shape or boundary`
+  const relMatch =
+    /C4 rel "([\S\s]*?)" -> "([\S\s]*?)" references an unknown shape or boundary/.exec(message);
+  if (relMatch) {
+    const msgFrom = relMatch[1];
+    const msgTo = relMatch[2];
+
+    // Priority 1: Rule 80 `[^,]+` swallowed `)` + `\n` on an earlier macro, eating a shape declaration!
+    if (structure.swallowedMacros.length > 0) {
+      const sw = structure.swallowedMacros[0];
+      const swRawLine = rawLines[sw.swallowedArgStartLine - 1] ?? '';
+      const repaired = tryRepairSwallowedC4ArgLine(swRawLine, sw.swallowedArgStartCol);
+      const suggestion = repaired
+        ? formatC4Suggestion(rawLines, headerIdx, sw.swallowedArgStartLine, repaired.patched, true)
+        : undefined;
+      if (repaired?.isFullwidthFix) {
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: sw.swallowedArgStartLine,
+          column: sw.swallowedArgStartCol,
+          hint: `Full-width punctuation inside '${sw.macro}(...)' prevented the argument from closing and swallowed the next line, causing '${truncateHintExcerpt(msgFrom, 24)}' -> '${truncateHintExcerpt(msgTo, 24)}' to miss a declaration. Use ASCII quotes ("...") and commas (,).`,
+          suggestion,
+        };
+      }
+      return {
+        code: 'C4_UNQUOTED_LAST_ARG',
+        line: sw.swallowedArgStartLine,
+        column: sw.swallowedArgStartCol,
+        hint: `Unquoted final argument in '${sw.macro}(...)' swallowed ')' and the following line (which prevented a later element from being declared). Wrap the argument in double quotes ("...").`,
+        suggestion,
+      };
+    }
+
+    // Locate the matching relationship in document order
+    const matchedRel = structure.rels.find((r) => r.from === msgFrom && r.to === msgTo);
+
+    // Priority 2: Named `$key="val"` passed into required `from` or `to` slot (`"[object Object]"`)
+    if (matchedRel && (matchedRel.fromIsNamedObj || matchedRel.toIsNamedObj)) {
+      const slotName = matchedRel.fromIsNamedObj ? 'from' : 'to';
+      const slotCol = matchedRel.fromIsNamedObj ? matchedRel.fromCol : matchedRel.toCol;
+      return {
+        code: 'C4_NAMED_ARG_IN_REQUIRED_SLOT',
+        line: matchedRel.line,
+        column: slotCol,
+        hint: `The '${slotName}' argument in '${matchedRel.macro}(...)' cannot be a named '$key="value"' attribute. Pass the declared element or boundary alias directly (for example, Rel(user, system, "Uses")).`,
+      };
+    }
+
+    // Priority 3: True unknown endpoint (`from` or `to`)
+    const fromKnown =
+      msgFrom === 'global' ||
+      structure.declaredShapes.has(msgFrom) ||
+      structure.declaredBoundaries.has(msgFrom);
+    const missingAlias = fromKnown ? msgTo : msgFrom;
+    const missingRole = fromKnown ? 'target' : 'source';
+    const relLine = matchedRel?.line ?? headerIdx + 1;
+    const relCol = matchedRel ? (fromKnown ? matchedRel.toCol : matchedRel.fromCol) : 1;
+
+    const candidates: string[] = [];
+    for (const id of structure.declaredShapes.keys()) {
+      if (id.length > 0 && id !== missingAlias) {
+        candidates.push(id);
+      }
+    }
+    for (const id of structure.declaredBoundaries.keys()) {
+      if (id.length > 0 && id !== missingAlias && !structure.declaredShapes.has(id)) {
+        candidates.push(id);
+      }
+    }
+
+    let bestId: string | undefined;
+    const lowerMissing = missingAlias.toLowerCase();
+    for (const c of candidates) {
+      if (c.toLowerCase() === lowerMissing) {
+        bestId = c;
+        break;
+      }
+    }
+    if (bestId === undefined && candidates.length > 0) {
+      bestId = findClosestFromList(missingAlias, candidates, 2);
+    }
+    if (bestId === undefined && lowerMissing.length >= 6) {
+      let uniquePrefixMatch: string | undefined;
+      let matchCount = 0;
+      for (const c of candidates) {
+        const lowerC = c.toLowerCase();
+        const minLen = Math.min(lowerMissing.length, lowerC.length);
+        const lenDiff = Math.abs(lowerMissing.length - lowerC.length);
+        if (
+          minLen >= 6 &&
+          lenDiff <= 4 &&
+          (lowerMissing.startsWith(lowerC) || lowerC.startsWith(lowerMissing))
+        ) {
+          uniquePrefixMatch = c;
+          matchCount++;
+        }
+      }
+      if (matchCount === 1) {
+        bestId = uniquePrefixMatch;
+      }
+    }
+
+    let suggestion: string | undefined;
+    if (bestId !== undefined && matchedRel !== undefined) {
+      const rawLine = rawLines[relLine - 1] ?? '';
+      const startIdx = Math.max(0, relCol - 1);
+      if (!rawLine.includes('%%{')) {
+        if (rawLine.startsWith(missingAlias, startIdx)) {
+          const patched = `${rawLine.slice(0, startIdx)}${bestId}${rawLine.slice(startIdx + missingAlias.length)}`;
+          suggestion = formatC4Suggestion(rawLines, headerIdx, relLine, patched, true);
+        } else if (rawLine.startsWith(`"${missingAlias}"`, startIdx)) {
+          const patched = `${rawLine.slice(0, startIdx)}"${bestId}"${rawLine.slice(startIdx + missingAlias.length + 2)}`;
+          suggestion = formatC4Suggestion(rawLines, headerIdx, relLine, patched, true);
+        }
+      }
+    }
+
+    return {
+      code: 'C4_UNKNOWN_REL_ENDPOINT',
+      line: relLine,
+      column: relCol,
+      hint:
+        bestId !== undefined
+          ? `Unknown ${missingRole} alias '${truncateHintExcerpt(missingAlias, 32)}' in '${matchedRel?.macro ?? 'Rel'}(...)'. Did you mean '${bestId}'?`
+          : `Unknown ${missingRole} alias '${truncateHintExcerpt(missingAlias, 32)}' in '${matchedRel?.macro ?? 'Rel'}(...)'. Declare it with a Person, System, Container, Component, or Boundary macro first.`,
+      suggestion,
+    };
+  }
+
+  // 3. `c4Renderer.ts:366-370`: `C4 element "${alias}" has no intersect function`
+  const intersectMatch = /C4 element "([\S\s]*?)" has no intersect function/.exec(message);
+  if (intersectMatch) {
+    const alias = intersectMatch[1];
+    if (alias === 'global') {
+      const brokenGlobal = structure.brokenBoundaries.find((b) => b.alias === 'global');
+      if (brokenGlobal) {
+        return {
+          code: 'C4_RESERVED_GLOBAL_BOUNDARY',
+          line: brokenGlobal.line,
+          column: brokenGlobal.col,
+          hint: "'global' is reserved internally as the root C4 canvas boundary. Use a different alias (for example, 'globalBoundary').",
+        };
+      }
+      const globalRel = structure.rels.find((r) => r.from === 'global' || r.to === 'global');
+      return {
+        code: 'C4_RESERVED_GLOBAL_BOUNDARY',
+        line: globalRel?.line ?? headerIdx + 1,
+        column: globalRel ? (globalRel.from === 'global' ? globalRel.fromCol : globalRel.toCol) : 1,
+        hint: "'global' is an internal root boundary and cannot be used as a relationship endpoint. Connect declared elements or boundaries instead.",
+      };
+    }
+    const selfNested = structure.brokenBoundaries.find((b) => b.alias === alias);
+    if (selfNested) {
+      return {
+        code: 'C4_SELF_NESTED_BOUNDARY',
+        line: selfNested.line,
+        column: selfNested.col,
+        hint: `Boundary '${truncateHintExcerpt(alias, 32)}' is re-declared inside itself (or a nested child boundary), so it cannot be laid out or referenced by a relationship. Use a unique alias for each nested boundary.`,
+      };
+    }
+    const badRel = structure.rels.find((r) => r.from === alias || r.to === alias);
+    return {
+      code: 'C4_UNKNOWN_REL_ENDPOINT',
+      line: badRel?.line ?? headerIdx + 1,
+      column: badRel ? (badRel.from === alias ? badRel.fromCol : badRel.toCol) : 1,
+      hint: `C4 element '${truncateHintExcerpt(alias, 32)}' could not be laid out as a relationship endpoint. Ensure its alias is uniquely declared and not nested inside itself.`,
+    };
+  }
+
+  // 4. Named `$key="val"` passed in required `label` slot (`TypeError: text.split / label.split / textElement.text.split is not a function`)
+  if (
+    structure.namedArgInRequiredSlot !== undefined &&
+    /(?:text|label|textelement\.text)\.split is not a function|\.split is not a function/i.test(
+      message
+    )
+  ) {
+    const slot = structure.namedArgInRequiredSlot;
+    const rawLine = rawLines[slot.line - 1] ?? '';
+    let suggestion: string | undefined;
+    if (!rawLine.includes('%%{')) {
+      const idx = Math.max(0, slot.col - 1);
+      if (rawLine.charAt(idx) === '$') {
+        const patched = `${rawLine.slice(0, idx)}"", ${rawLine.slice(idx)}`;
+        suggestion = formatC4Suggestion(rawLines, headerIdx, slot.line, patched, true);
+      }
+    }
+    return {
+      code: 'C4_NAMED_ARG_IN_REQUIRED_SLOT',
+      line: slot.line,
+      column: slot.col,
+      hint: `Named attribute '$${truncateHintExcerpt(slot.key, 24)}="..."' was passed in the required positional 'label' slot of '${slot.macro}(...)'. Provide a quoted label (or empty "") before named attributes.`,
+      suggestion,
+    };
+  }
+
+  // 5. `UpdateElementStyle` / `UpdateRelStyle` overwriting `{ text }` field (`$label`, `$type`, `$descr`, `$techn`, `$typeC4Shape`)
+  if (
+    structure.styleTextOverwrite !== undefined &&
+    /cannot read properties of undefined \(reading '(?:split|replace|startswith)'\)|cannot create property 'text' on string|undefined is not an object.*(?:split|replace|startswith)/i.test(
+      message
+    )
+  ) {
+    const ov = structure.styleTextOverwrite;
+    const allowedAttrs =
+      ov.macro === 'UpdateElementStyle'
+        ? '$bgColor, $fontColor, $borderColor, $shadowing, $shape, $sprite, $legendText, $legendSprite'
+        : '$textColor, $lineColor, $offsetX, $offsetY';
+    return {
+      code: 'C4_STYLE_TEXT_OVERWRITE',
+      line: ov.line,
+      column: ov.col,
+      hint: `'${ov.macro}' cannot modify '$${truncateHintExcerpt(ov.field, 24)}' (it overwrites the element's internal text object). Set text fields in the element or Rel declaration instead; '${ov.macro}' accepts styling attributes (${allowedAttrs}).`,
+    };
+  }
+
+  // 6. `c4Renderer.ts:300-302` / `c4ShapeAdapter.ts:50-63`: `C4: no shape handler for "..."`
+  if (structure.invalidShapeKeyword !== undefined && /c4: no shape handler for/i.test(message)) {
+    const bad = structure.invalidShapeKeyword;
+    return {
+      code: 'C4_INVALID_SHAPE_KEYWORD',
+      line: bad.line,
+      column: bad.col,
+      hint: `Invalid shape keyword '${truncateHintExcerpt(bad.badValue, 24)}' in '$${bad.attrName}' on '${bad.macro}(${truncateHintExcerpt(bad.alias, 20)}, ...)'. Supported shape keywords are: person, box, rounded, cylinder, database, db, queue, pipe, component.`,
+    };
+  }
+
+  return undefined;
+};
+
+const detectC4SyntaxMistakes = (
+  rawLines: readonly string[],
+  _baseLine: number,
+  headerIdx: number,
+  isC4EofError: boolean,
+  structure: C4DiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // F1: Bare `%%` followed by whitespace-only blank line before header
+  if (
+    structure.hasBareCommentBlankBeforeHeader &&
+    structure.bareCommentBeforeHeaderLine !== undefined
+  ) {
+    const ln = structure.bareCommentBeforeHeaderLine;
+    const raw = rawLines[ln - 1] ?? '';
+    return {
+      code: 'C4_HEADER_SYNTAX',
+      line: ln,
+      column: Math.max(1, raw.indexOf('%%') + 1),
+      hint: "A bare '%%' line followed by a whitespace-only blank line before the C4 header causes a syntax error. Remove the bare '%%' line (or add comment text after '%% ').",
+    };
+  }
+
+  // F2: Unsupported `direction TB|BT|RL|LR` on any line (both line-1 runtime and line-2+ parse errors)
+  if (structure.directionDirective !== undefined) {
+    const dir = structure.directionDirective;
+    const rawLine = rawLines[dir.line - 1] ?? '';
+    let suggestion: string | undefined;
+    if (dir.line === headerIdx + 1) {
+      const lead = /^\s*(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)\b/.exec(rawLine);
+      if (lead) {
+        suggestion = formatC4Suggestion(rawLines, headerIdx, dir.line, lead[1], true);
+      }
+    }
+    return {
+      code: 'C4_DIRECTION_NOT_SUPPORTED',
+      line: dir.line,
+      column: dir.col,
+      hint: `C4 diagrams do not support 'direction ${dir.dir}'. Remove 'direction ${dir.dir}' and use UpdateLayoutConfig($c4ShapeInRow="...", $c4BoundaryInRow="...") or directional relations (Rel_Up, Rel_Down, Rel_Left, Rel_Right) instead.`,
+      suggestion,
+    };
+  }
+
+  // F3: Empty C4 diagram body (`C4Context` with no statements)
+  if (isC4EofError && structure.isEmptyBody) {
+    return {
+      code: 'C4_EMPTY_DIAGRAM',
+      line: headerIdx + 1,
+      column: 1,
+      hint: `This ${structure.headerKind ?? 'C4'} diagram has no elements or statements after the header. Add at least one element (for example, 'Person(user, "User")').`,
+    };
+  }
+
+  // F4: Malformed C4 header line that passed `c4Detector.ts` (e.g. `C4Context:`, `C4Context：`, `C4Context LR`, `C4ContextDiagram`, `C4Context %% comment`)
+  if (
+    structure.firstError?.line === headerIdx + 1 ||
+    structure.headerInlineCommentCol !== undefined
+  ) {
+    const rawHeader = rawLines[headerIdx] ?? '';
+    const cleanHeader = rawHeader.includes('%%{')
+      ? stripInlineDirectivesLinear(rawHeader)
+      : rawHeader;
+    const headerMatch =
+      /^(\s*)(C4Context|C4Container|C4Component|C4Dynamic|C4Deployment)([\S\s]*)$/.exec(
+        cleanHeader
+      );
+    if (headerMatch) {
+      const leadWs = headerMatch[1];
+      const canonical = headerMatch[2];
+      const rest = headerMatch[3];
+      const restTrim = rest.trim();
+      if (restTrim.length > 0) {
+        if (structure.headerInlineCommentCol !== undefined || restTrim.startsWith('%%')) {
+          const pctCol = rawHeader.indexOf('%%') + 1;
+          return {
+            code: 'C4_HEADER_SYNTAX',
+            line: headerIdx + 1,
+            column: pctCol > 0 ? pctCol : leadWs.length + canonical.length + 1,
+            hint: `Inline '%%' comments on the '${canonical}' header line swallow the required line break in C4's lexer. Move the comment onto its own line.`,
+            suggestion: formatC4Suggestion(rawLines, headerIdx, headerIdx + 1, canonical, true),
+          };
+        }
+        const normalizedRest = normalizeC4HeaderRest(rest);
+        const canonicalIdx = rawHeader.indexOf(canonical);
+        const rawRestCol =
+          canonicalIdx !== -1
+            ? canonicalIdx + canonical.length + 1
+            : leadWs.length + canonical.length + 1;
+        return {
+          code: 'C4_HEADER_SYNTAX',
+          line: headerIdx + 1,
+          column: rawRestCol,
+          hint: `Unexpected text '${truncateHintExcerpt(restTrim, 32)}' on the '${canonical}' header line. Place '${canonical}' alone on its own line.`,
+          suggestion:
+            normalizedRest !== undefined
+              ? formatC4Suggestion(
+                  rawLines,
+                  headerIdx,
+                  headerIdx + 1,
+                  `${canonical}${normalizedRest}`,
+                  true
+                )
+              : undefined,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -35886,6 +38463,7 @@ export function buildErrorDiagnostic(
   const isSankey = isSankeyDiagram(options?.diagramType, headerLine);
   const isRequirement = isRequirementDiagram(options?.diagramType, headerLine);
   const isBlock = isBlockDiagram(options?.diagramType, headerLine);
+  const isC4 = isC4Diagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -35896,12 +38474,16 @@ export function buildErrorDiagnostic(
   const sankeyJisonHash = isSankey ? extractJisonHash(error) : undefined;
   const reqJisonHash = isRequirement ? extractJisonHash(error) : undefined;
   const blockJisonHash = isBlock ? extractJisonHash(error) : undefined;
+  const c4JisonHash = isC4 ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
   const rawBlockToken = blockJisonHash?.token;
   const rawBlockTextHasNewline =
     typeof blockJisonHash?.text === 'string' && /[\n\r]/.test(blockJisonHash.text);
+  const rawC4Token = c4JisonHash?.token;
+  const rawC4TextHasNewline =
+    typeof c4JisonHash?.text === 'string' && /[\n\r]/.test(c4JisonHash.text);
   const isStateStatementBoundary =
     Array.isArray(stateJisonHash?.expected) && stateJisonHash.expected.includes("'HIDE_EMPTY'");
   const isGanttStatementBoundary =
@@ -35940,6 +38522,10 @@ export function buildErrorDiagnostic(
     ((blockJisonHash.expected.includes("'COLUMNS'") &&
       blockJisonHash.expected.includes("'SPACE_BLOCK'")) ||
       (blockJisonHash.expected.length === 1 && blockJisonHash.expected[0] === "'EOF'"));
+  const isC4StatementBoundary =
+    Array.isArray(c4JisonHash?.expected) &&
+    ((c4JisonHash.expected.includes("'PERSON'") && c4JisonHash.expected.includes("'SYSTEM'")) ||
+      (c4JisonHash.expected.length === 1 && c4JisonHash.expected[0] === "'EOF'"));
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -35955,7 +38541,8 @@ export function buildErrorDiagnostic(
     (isQuadrant && isQuadrantStatementBoundary) ||
     (isSankey && isSankeyStatementBoundary) ||
     (isRequirement && isRequirementStatementBoundary) ||
-    (isBlock && isBlockStatementBoundary && !rawBlockTextHasNewline);
+    (isBlock && isBlockStatementBoundary && !rawBlockTextHasNewline) ||
+    (isC4 && isC4StatementBoundary && !rawC4TextHasNewline);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
@@ -36057,6 +38644,7 @@ export function buildErrorDiagnostic(
     ? scanRequirementStructure(rawLines, headerIdx)
     : undefined;
   const blockStructure = isBlock ? scanBlockStructure(rawLines, headerIdx) : undefined;
+  const c4Structure = isC4 ? scanC4Structure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -36066,6 +38654,13 @@ export function buildErrorDiagnostic(
   const rawReqToken = reqJisonHash?.token;
   const isReqEofError = isEofError || rawReqToken === 1 || message.includes("got '1'");
   const isBlockEofError = isEofError || rawBlockToken === 1 || message.includes("got '1'");
+  const isC4EofError =
+    isEofError ||
+    rawC4Token === 1 ||
+    rawC4Token === 'EOF' ||
+    rawC4Token === 'EOF_IN_STRUCT' ||
+    message.includes("got '1'") ||
+    message.includes("got 'EOF_IN_STRUCT'");
   const ganttExpected = Array.isArray(ganttJisonHash?.expected)
     ? ganttJisonHash.expected.filter((x): x is string => typeof x === 'string')
     : undefined;
@@ -36086,6 +38681,7 @@ export function buildErrorDiagnostic(
     isSankey,
     isRequirement,
     isBlock,
+    isC4,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -36112,6 +38708,8 @@ export function buildErrorDiagnostic(
     requirementRawLines: rawLines,
     blockStructure,
     blockRawLines: rawLines,
+    c4Structure,
+    c4RawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -36185,6 +38783,9 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isBlock && blockStructure
       ? detectBlockDomainErrors(message, rawLines, headerIdx, blockStructure)
+      : undefined) ??
+    (isC4 && c4Structure
+      ? detectC4DomainErrors(message, rawLines, headerIdx, c4Structure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -36301,6 +38902,14 @@ export function buildErrorDiagnostic(
       headerIdx,
       isBlockEofError,
       blockStructure
+    );
+  } else if (isC4 && c4Structure) {
+    syntaxMistake = detectC4SyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      isC4EofError,
+      c4Structure
     );
   }
   if (syntaxMistake) {
