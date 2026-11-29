@@ -1526,6 +1526,9 @@ interface FullwidthScanOptions {
   isMindmap?: boolean;
   mindmapStructure?: MindmapDiagramStructure;
   mindmapRawLines?: readonly string[];
+  isPie?: boolean;
+  pieStructure?: PieDiagramStructure;
+  pieRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2254,6 +2257,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.mindmapStructure.headerIdx,
       options.mindmapStructure
+    );
+  }
+  if (options.isPie && options.pieStructure) {
+    return scanPieLineForFullwidth(
+      options.pieRawLines ?? [],
+      line,
+      lineNumber,
+      options.pieStructure.headerIdx,
+      options.pieStructure
     );
   }
   if (
@@ -18240,6 +18252,1152 @@ export function simulatePatchedPie(
   return scanPieCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
 }
 
+const PIE_FULLWIDTH_DIGIT_OFFSET = 0xff10 - 0x30;
+
+const formatPieSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined
+): string | undefined => {
+  if (!candidate || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return simulatePatchedPie(rawLines, headerIdx, lineNumber, candidate)
+    ? candidate.trim()
+    : undefined;
+};
+
+const splitPieCodeAndComment = (text: string): { code: string; comment: string } => {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (quote) {
+      if (ch === '\\' && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '%' && text.charAt(i + 1) === '%') {
+      if (text.charAt(i + 2) === '{') {
+        const closeDir = text.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      let commentStart = i;
+      while (commentStart > 0 && isPieHorizontalWs(text.charAt(commentStart - 1))) {
+        commentStart--;
+      }
+      return { code: text.slice(0, commentStart), comment: text.slice(commentStart) };
+    }
+  }
+  return { code: text, comment: '' };
+};
+
+const quotePieLabel = (label: string): string | undefined => {
+  if (label.length === 0 || label.endsWith('\\')) {
+    return undefined;
+  }
+  if (!label.includes('"')) {
+    return `"${label}"`;
+  }
+  if (!label.includes("'")) {
+    return `'${label}'`;
+  }
+  return undefined;
+};
+
+interface NormalizedPieValueResult {
+  cleaned?: string;
+  reason: string;
+}
+
+const PIE_THOUSANDS_COMMA_RE = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
+const PIE_SCIENTIFIC_RE = /^\d+(?:\.\d+)?[Ee][+-]?\d+$/;
+const PIE_CURRENCY_PREFIX_RE = /^(?:[$£¥€]|(?:usd|eur|gbp|cny|rmb)[\t ]+)/i;
+const PIE_CURRENCY_SUFFIXES = ['usd', 'eur', 'gbp', 'cny', 'rmb', 'pts', 'pt', 'px'] as const;
+
+const stripPieTrailingCurrencyOrUnit = (value: string): string | undefined => {
+  const lower = value.toLowerCase();
+  for (const suffix of PIE_CURRENCY_SUFFIXES) {
+    if (lower.endsWith(suffix) && value.length > suffix.length) {
+      const before = value.slice(0, value.length - suffix.length);
+      const prevChar = before.charAt(before.length - 1);
+      // Require digit or whitespace immediately before unit/currency suffix (never split arbitrary words)
+      if (isPieHorizontalWs(prevChar) || (prevChar >= '0' && prevChar <= '9')) {
+        return before.trimEnd();
+      }
+    }
+  }
+  return undefined;
+};
+
+const normalizePieNumericValue = (rawVal: string): NormalizedPieValueResult => {
+  const trimmed = rawVal.trim();
+  if (trimmed.length === 0) {
+    return { reason: 'missing' };
+  }
+
+  let work = trimmed;
+  let reason = 'non-numeric';
+
+  // Unwrap quoted number (`"45"` or `'45'`)
+  if (
+    work.length >= 2 &&
+    ((work.startsWith('"') && work.endsWith('"')) || (work.startsWith("'") && work.endsWith("'")))
+  ) {
+    work = work.slice(1, -1).trim();
+    reason = 'quoted';
+  }
+
+  // Strip trailing `;` or `,`
+  if (work.endsWith(';') || work.endsWith(',')) {
+    const stripped = work.slice(0, -1).trimEnd();
+    if (stripped.length > 0) {
+      work = stripped;
+      if (reason === 'non-numeric') {
+        reason = 'trailing-punctuation';
+      }
+    }
+  }
+
+  // Strip trailing `%`
+  if (work.endsWith('%')) {
+    work = work.slice(0, -1).trimEnd();
+    reason = 'percent';
+  }
+
+  // Strip leading currency symbol/code (`$100`, `€50`, `¥200`, `£75`, `USD 100`)
+  const prefixMatch = PIE_CURRENCY_PREFIX_RE.exec(work);
+  if (prefixMatch) {
+    work = work.slice(prefixMatch[0].length).trimStart();
+    if (reason === 'non-numeric') {
+      reason = 'currency';
+    }
+  }
+
+  // Strip trailing currency/unit code (`100 USD`, `40px`, `40pts`)
+  const strippedUnit = stripPieTrailingCurrencyOrUnit(work);
+  if (strippedUnit !== undefined) {
+    work = strippedUnit;
+    if (reason === 'non-numeric') {
+      reason = 'unit';
+    }
+  }
+
+  // Strip leading `+`
+  if (work.startsWith('+')) {
+    work = work.slice(1).trimStart();
+    if (reason === 'non-numeric') {
+      reason = 'leading-plus';
+    }
+  }
+
+  // Strip thousands separators (`1,200` / `1,200,500.50`)
+  if (PIE_THOUSANDS_COMMA_RE.test(work)) {
+    work = work.replaceAll(',', '');
+    if (reason === 'non-numeric') {
+      reason = 'thousands-comma';
+    }
+  }
+
+  // Leading decimal dot (`.5` -> `0.5`)
+  if (/^\.\d+$/.test(work)) {
+    work = `0${work}`;
+    if (reason === 'non-numeric') {
+      reason = 'leading-dot';
+    }
+  }
+
+  // Trailing decimal dot (`5.` -> `5`)
+  if (/^\d+\.$/.test(work)) {
+    work = work.slice(0, -1);
+    if (reason === 'non-numeric') {
+      reason = 'trailing-dot';
+    }
+  }
+
+  // Leading zero integer (`05` -> `5`, `00` -> `0`)
+  if (/^0\d+$/.test(work)) {
+    let idx = 0;
+    while (idx < work.length - 1 && work.charAt(idx) === '0') {
+      idx++;
+    }
+    work = work.slice(idx);
+    if (reason === 'non-numeric') {
+      reason = 'leading-zero';
+    }
+  }
+
+  // Scientific notation (`1e3` -> `1000`)
+  if (PIE_SCIENTIFIC_RE.test(work)) {
+    const parsed = Number(work);
+    const plain = Number.isFinite(parsed) && parsed >= 0 ? String(parsed) : '';
+    if (plain.length > 0 && !/[Ee]/.test(plain) && PIE_NUMBER_RE.test(plain)) {
+      work = plain;
+      if (reason === 'non-numeric') {
+        reason = 'scientific';
+      }
+    }
+  }
+
+  if (PIE_NUMBER_RE.test(work)) {
+    const fullMatch = PIE_NUMBER_RE.exec(work);
+    if (fullMatch && fullMatch[0] === work && Number(work) >= 0) {
+      return { cleaned: work, reason };
+    }
+  }
+
+  return { reason };
+};
+
+const detectPieDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  structure: PieDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!/negative values are not allowed in pie charts/i.test(message)) {
+    return undefined;
+  }
+
+  let line = baseLine;
+  let col = baseColumn;
+  const baseRaw = rawLines[baseLine - 1] ?? '';
+  if (baseRaw.charAt(baseColumn - 1) !== '-' && structure.firstNegativeSection) {
+    const fallbackRaw = rawLines[structure.firstNegativeSection.valueLine - 1] ?? '';
+    if (fallbackRaw.charAt(structure.firstNegativeSection.valueCol - 1) === '-') {
+      line = structure.firstNegativeSection.valueLine;
+      col = structure.firstNegativeSection.valueCol;
+    }
+  }
+
+  const targetRaw = rawLines[line - 1] ?? '';
+  let candidate: string | undefined;
+  if (targetRaw.charAt(col - 1) === '-') {
+    candidate = targetRaw.slice(0, col - 1) + targetRaw.slice(col);
+  }
+
+  return {
+    code: 'PIE_NEGATIVE_VALUE',
+    line,
+    column: col,
+    hint: "Pie chart slice values must be non-negative (>= 0). Remove the leading '-' or replace with a non-negative number.",
+    suggestion: formatPieSuggestion(rawLines, headerIdx, line, candidate),
+  };
+};
+
+const normalizePieFullwidthValue = (
+  rawValue: string,
+  valueStartOffset: number
+): {
+  fixed: string;
+  firstBadCol?: number;
+  issues: { col: number; token: string; ascii: string }[];
+} => {
+  const issues: { col: number; token: string; ascii: string }[] = [];
+  let out = '';
+  let lastCopied = 0;
+
+  for (let i = 0; i < rawValue.length; i++) {
+    const ch = rawValue.charAt(i);
+    const code = rawValue.charCodeAt(i);
+    if (code >= 0xff10 && code <= 0xff19) {
+      const ascii = String.fromCharCode(code - PIE_FULLWIDTH_DIGIT_OFFSET);
+      issues.push({ col: valueStartOffset + i + 1, token: ch, ascii });
+      out += rawValue.slice(lastCopied, i) + ascii;
+      lastCopied = i + 1;
+    } else if (ch === '．') {
+      issues.push({ col: valueStartOffset + i + 1, token: ch, ascii: '.' });
+      out += rawValue.slice(lastCopied, i) + '.';
+      lastCopied = i + 1;
+    } else if (ch === '－') {
+      issues.push({ col: valueStartOffset + i + 1, token: ch, ascii: '-' });
+      out += rawValue.slice(lastCopied, i) + '-';
+      lastCopied = i + 1;
+    } else if (ch === '。') {
+      const prevCode = i > 0 ? rawValue.charCodeAt(i - 1) : 0;
+      const nextCode = i + 1 < rawValue.length ? rawValue.charCodeAt(i + 1) : 0;
+      const prevIsDigit =
+        (prevCode >= 0x30 && prevCode <= 0x39) || (prevCode >= 0xff10 && prevCode <= 0xff19);
+      const nextIsDigit =
+        (nextCode >= 0x30 && nextCode <= 0x39) || (nextCode >= 0xff10 && nextCode <= 0xff19);
+      if (prevIsDigit && nextIsDigit) {
+        issues.push({ col: valueStartOffset + i + 1, token: ch, ascii: '.' });
+        out += rawValue.slice(lastCopied, i) + '.';
+        lastCopied = i + 1;
+      } else if (rawValue.slice(i + 1).trim().length === 0) {
+        issues.push({ col: valueStartOffset + i + 1, token: ch, ascii: '(remove)' });
+        out += rawValue.slice(lastCopied, i);
+        lastCopied = i + 1;
+      }
+    } else if (ch === '；' || ch === '，' || ch === '％') {
+      issues.push({ col: valueStartOffset + i + 1, token: ch, ascii: '(remove)' });
+      out += rawValue.slice(lastCopied, i);
+      lastCopied = i + 1;
+    }
+  }
+
+  const fixed = lastCopied === 0 ? rawValue : out + rawValue.slice(lastCopied);
+  return {
+    fixed: fixed.trimEnd(),
+    firstBadCol: issues[0]?.col,
+    issues,
+  };
+};
+
+const scanPieSliceForFullwidth = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  linePrefix: string,
+  sliceCode: string,
+  comment: string
+): DiagnosticMistakeMatch | undefined => {
+  const trimmedCode = sliceCode.trimEnd();
+  if (trimmedCode.length === 0) {
+    return undefined;
+  }
+
+  const baseOffset = linePrefix.length;
+  const issues: { col: number; token: string; ascii: string }[] = [];
+  const firstCh = trimmedCode.charAt(0);
+
+  let labelFixed = '';
+  let afterLabelIdx = -1;
+
+  if (firstCh === '"' || firstCh === "'") {
+    // ASCII opening quote: scan for matching ASCII closer, OR mixed full-width closing quote before `:`/`：`
+    let i = 1;
+    let closedAscii = false;
+    while (i < trimmedCode.length) {
+      const c = trimmedCode.charAt(i);
+      if (c === '\\' && i + 1 < trimmedCode.length) {
+        i += 2;
+        continue;
+      }
+      if (c === firstCh) {
+        closedAscii = true;
+        break;
+      }
+      i++;
+    }
+    if (closedAscii) {
+      labelFixed = trimmedCode.slice(0, i + 1);
+      afterLabelIdx = i + 1;
+    } else {
+      // Check for mixed full-width closing quote (`"苹果” : 40` or `'苹果’ : 40`)
+      const closeFullQuote = firstCh === '"' ? '”' : '’';
+      const altFullQuote = firstCh === '"' ? '“' : '‘';
+      let badCloseIdx = trimmedCode.lastIndexOf(closeFullQuote);
+      if (badCloseIdx <= 0) {
+        badCloseIdx = trimmedCode.lastIndexOf(altFullQuote);
+      }
+      if (badCloseIdx > 0) {
+        const tailAfterQuote = trimmedCode.slice(badCloseIdx + 1).trimStart();
+        if (tailAfterQuote.startsWith(':') || tailAfterQuote.startsWith('：')) {
+          issues.push({
+            col: baseOffset + badCloseIdx + 1,
+            token: trimmedCode.charAt(badCloseIdx),
+            ascii: firstCh,
+          });
+          labelFixed = trimmedCode.slice(0, badCloseIdx) + firstCh;
+          afterLabelIdx = badCloseIdx + 1;
+        }
+      }
+    }
+  } else if (firstCh === '“' || firstCh === '”' || firstCh === '‘' || firstCh === '’') {
+    const asciiQuote = firstCh === '‘' || firstCh === '’' ? "'" : '"';
+    const closeCandidates =
+      asciiQuote === '"' ? (['”', '“', '"'] as const) : (['’', '‘', "'"] as const);
+    let closeIdx = -1;
+    for (let i = 1; i < trimmedCode.length; i++) {
+      const c = trimmedCode.charAt(i);
+      if (c === closeCandidates[0] || c === closeCandidates[1] || c === closeCandidates[2]) {
+        const after = trimmedCode.slice(i + 1).trimStart();
+        if (after.startsWith(':') || after.startsWith('：')) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx !== -1) {
+      issues.push({ col: baseOffset + 1, token: firstCh, ascii: asciiQuote });
+      const closeCh = trimmedCode.charAt(closeIdx);
+      if (closeCh !== asciiQuote) {
+        issues.push({ col: baseOffset + closeIdx + 1, token: closeCh, ascii: asciiQuote });
+      }
+      labelFixed = `${asciiQuote}${trimmedCode.slice(1, closeIdx)}${asciiQuote}`;
+      afterLabelIdx = closeIdx + 1;
+    }
+  }
+
+  if (afterLabelIdx === -1) {
+    // Unquoted label with full-width `：` separator (`苹果 ： 40`)
+    const fullColonIdx = trimmedCode.indexOf('：');
+    if (fullColonIdx <= 0) {
+      return undefined;
+    }
+    const rawLabel = trimmedCode.slice(0, fullColonIdx).trimEnd();
+    if (
+      rawLabel.length === 0 ||
+      rawLabel.includes(':') ||
+      /^(?:title|acctitle|accdescr)(?:[\t :]|$)/i.test(rawLabel)
+    ) {
+      return undefined;
+    }
+    const afterColonRaw = trimmedCode.slice(fullColonIdx + 1);
+    const valNorm = normalizePieFullwidthValue(afterColonRaw, baseOffset + fullColonIdx + 1);
+    const valueTrimmed = valNorm.fixed.trim();
+    const cleanedNum = normalizePieNumericValue(valueTrimmed).cleaned;
+    if (!cleanedNum) {
+      return undefined;
+    }
+    const quoted = quotePieLabel(rawLabel);
+    issues.push({ col: baseOffset + fullColonIdx + 1, token: '：', ascii: ':' });
+    for (const vIssue of valNorm.issues) {
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push(vIssue);
+      }
+    }
+    const candidate = quoted ? `${linePrefix}${quoted} : ${cleanedNum}${comment}` : undefined;
+    const issueLines = issues.map(
+      (item) =>
+        `  line ${lineNumber}, col ${item.col}: full-width '${item.token}' -> use '${item.ascii}'`
+    );
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: issues[0].col,
+      hint: `Full-width punctuation detected in pie slice:\n${issueLines.join('\n')}`,
+      suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Scan separator and value after the closed label
+  let sepIdx = afterLabelIdx;
+  while (sepIdx < trimmedCode.length && isPieHorizontalWs(trimmedCode.charAt(sepIdx))) {
+    sepIdx++;
+  }
+  const sepWs = trimmedCode.slice(afterLabelIdx, sepIdx);
+  const sepCh = trimmedCode.charAt(sepIdx);
+  if (sepCh !== ':' && sepCh !== '：') {
+    return undefined;
+  }
+  if (sepCh === '：') {
+    issues.push({ col: baseOffset + sepIdx + 1, token: '：', ascii: ':' });
+  }
+
+  const afterSepRaw = trimmedCode.slice(sepIdx + 1);
+  const valNorm = normalizePieFullwidthValue(afterSepRaw, baseOffset + sepIdx + 1);
+  for (const vIssue of valNorm.issues) {
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push(vIssue);
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  const candidate = `${linePrefix}${labelFixed}${sepWs}:${valNorm.fixed}${comment}`;
+  const issueLines = issues.map(
+    (item) =>
+      `  line ${lineNumber}, col ${item.col}: full-width '${item.token}' -> use '${item.ascii}'`
+  );
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].col,
+    hint: `Full-width punctuation detected in pie slice:\n${issueLines.join('\n')}`,
+    suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+  };
+};
+
+const scanPieLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: PieDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber < headerIdx + 1 || structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr || ctx?.inMultilineString) {
+    return undefined;
+  }
+
+  const { prefix, rest } = splitLeadingInlineDirectives(line);
+  if (rest.length === 0) {
+    return undefined;
+  }
+  const { code, comment } = splitPieCodeAndComment(rest);
+  const trimmedCode = code.trimEnd();
+  if (trimmedCode.length === 0) {
+    return undefined;
+  }
+
+  // Header line (`pie ...`): NEVER flag full-width punctuation inside a valid `title ...`
+  if (lineNumber === headerIdx + 1) {
+    if (!/^pie(?:(?=%%)|(?!\S)|[，：；])/i.test(trimmedCode)) {
+      return undefined;
+    }
+    let pos = 3;
+    while (pos < trimmedCode.length && isPieHorizontalWs(trimmedCode.charAt(pos))) {
+      pos++;
+    }
+    const chAfterPie = trimmedCode.charAt(pos);
+    if (chAfterPie === '：' || chAfterPie === '；' || chAfterPie === '，') {
+      const afterBad = trimmedCode.slice(pos + 1).trim();
+      const candidate =
+        afterBad.length === 0
+          ? `${prefix}pie${comment}`
+          : /^showdata$/i.test(afterBad)
+            ? `${prefix}pie showData${comment}`
+            : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: prefix.length + pos + 1,
+        hint: `Full-width '${chAfterPie}' is not allowed after 'pie'. Remove '${chAfterPie}' from the header line.`,
+        suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+
+    if (/^showdata(?:(?=%%)|(?!\S)|[，：；])/i.test(trimmedCode.slice(pos))) {
+      pos += 8;
+      while (pos < trimmedCode.length && isPieHorizontalWs(trimmedCode.charAt(pos))) {
+        pos++;
+      }
+      const chAfterShow = trimmedCode.charAt(pos);
+      if (chAfterShow === '：' || chAfterShow === '；' || chAfterShow === '，') {
+        const afterBad = trimmedCode.slice(pos + 1).trim();
+        const candidate = afterBad.length === 0 ? `${prefix}pie showData${comment}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: prefix.length + pos + 1,
+          hint: `Full-width '${chAfterShow}' is not allowed after 'showData'. Remove '${chAfterShow}' from the header line.`,
+          suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+    }
+
+    const headerTail = trimmedCode.slice(pos);
+    if (headerTail.length === 0) {
+      return undefined;
+    }
+    // Free-text `title ...` on header line: preserve all Chinese/full-width punctuation!
+    if (/^title(?:[\t ]|$)/i.test(headerTail)) {
+      return undefined;
+    }
+    // Glued full-width `title：...` on header line
+    if (/^title：/i.test(headerTail)) {
+      const body = headerTail.slice(6).trimStart();
+      const headPrefix = `${prefix}${trimmedCode.slice(0, pos)}`;
+      const candidate = `${headPrefix}title ${body}${comment}`;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: prefix.length + pos + 6,
+        hint: "Full-width '：' after 'title' breaks the pie parser. Use a space instead ('title ...').",
+        suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    // Inline slice on header line (`pie “苹果” ： 40`)
+    return scanPieSliceForFullwidth(
+      rawLines,
+      headerIdx,
+      lineNumber,
+      `${prefix}${trimmedCode.slice(0, pos)}`,
+      headerTail,
+      comment
+    );
+  }
+
+  // Body free-text directives: NEVER flag full-width punctuation inside valid `title` / `accTitle:` / `accDescr:` / `accDescr {`
+  if (
+    /^title(?:[\t ]|$)/i.test(trimmedCode) ||
+    /^acctitle[\t ]*:/i.test(trimmedCode) ||
+    /^accdescr[\t ]*[:{]/i.test(trimmedCode)
+  ) {
+    return undefined;
+  }
+
+  // Glued full-width `title：...`
+  if (/^title：/i.test(trimmedCode)) {
+    const body = trimmedCode.slice(6).trimStart();
+    const candidate = `${prefix}title ${body}${comment}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: prefix.length + 6,
+      hint: "Full-width '：' after 'title' breaks the pie parser. Use a space instead ('title ...').",
+      suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Full-width `accTitle：...` or `accDescr：...`
+  const fullDirectiveColon = /^(acctitle|accdescr)([\t ]*)：/i.exec(trimmedCode);
+  if (fullDirectiveColon) {
+    const canonicalKw =
+      fullDirectiveColon[1].toLowerCase() === 'acctitle' ? 'accTitle' : 'accDescr';
+    const colonCol =
+      prefix.length + fullDirectiveColon[1].length + fullDirectiveColon[2].length + 1;
+    const afterColon = trimmedCode.slice(fullDirectiveColon[0].length);
+    const spacedAfter =
+      afterColon.length > 0 && !isPieHorizontalWs(afterColon.charAt(0))
+        ? ` ${afterColon}`
+        : afterColon;
+    const candidate = `${prefix}${canonicalKw}:${spacedAfter}${comment}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: colonCol,
+      hint: `Full-width '：' in '${canonicalKw}' directive. Use ASCII ':' instead.`,
+      suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Full-width `accDescr ｛...｝`
+  const fullAccBrace = /^(accdescr[\t ]*)｛/i.exec(trimmedCode);
+  if (fullAccBrace) {
+    const braceCol = prefix.length + fullAccBrace[1].length + 1;
+    let bodyAfter = trimmedCode.slice(fullAccBrace[0].length);
+    if (bodyAfter.endsWith('｝')) {
+      bodyAfter = `${bodyAfter.slice(0, -1)}}`;
+    }
+    const candidate = `${prefix}accDescr {${bodyAfter}${comment}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: braceCol,
+      hint: "Full-width '｛' in 'accDescr' block. Use ASCII '{' and '}' instead.",
+      suggestion: formatPieSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  return scanPieSliceForFullwidth(rawLines, headerIdx, lineNumber, prefix, trimmedCode, comment);
+};
+
+const detectPieHeaderSyntaxMistake = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: PieDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLineNumber = headerIdx + 1;
+  if (structure.validStatementLines.has(headerLineNumber)) {
+    return undefined;
+  }
+  const rawHeader = rawLines[headerIdx] ?? '';
+  const { prefix, rest } = splitLeadingInlineDirectives(rawHeader);
+  const { code, comment } = splitPieCodeAndComment(rest);
+  const trimmed = code.trimEnd();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // Invalid glued header keyword (`pieChart`, `pie-chart`, `pieDiagram`)
+  const gluedMatch = /^(pie(?:chart|diagram|-chart|-diagram|-v\d+))\b(.*)$/i.exec(trimmed);
+  if (gluedMatch) {
+    const afterGlued = gluedMatch[2].trim();
+    const candidate = afterGlued.length === 0 ? `${prefix}pie${comment}` : undefined;
+    return {
+      code: 'PIE_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: prefix.length + 1,
+      hint: `Invalid pie header '${truncateHintExcerpt(gluedMatch[1])}'. Use 'pie' (optionally followed by 'showData' or 'title ...').`,
+      suggestion: formatPieSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+    };
+  }
+
+  if (!/^pie(?:[\s:;-]|$)/i.test(trimmed)) {
+    return undefined;
+  }
+
+  const afterPie = trimmed.slice(3);
+  const afterPieTrim = afterPie.trimStart();
+  const afterPieCol = prefix.length + 3 + (afterPie.length - afterPieTrim.length) + 1;
+
+  // Stray punctuation or flowchart direction/extra word (`pie:`, `pie ;`, `pie chart`, `pie TD`)
+  if (/^(?:[:;]|(?:chart|diagram|td|tb|lr|rl|bt)(?:[\t :;]|$))/i.test(afterPieTrim)) {
+    const pureStraySuffix = /^(?:[:;][\t ]*)?(?:chart|diagram|td|tb|lr|rl|bt)?[\t :;]*$/i.test(
+      afterPieTrim
+    );
+    const candidate = pureStraySuffix ? `${prefix}pie${comment}` : undefined;
+    return {
+      code: 'PIE_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: afterPieCol,
+      hint: `Unexpected '${truncateHintExcerpt(afterPieTrim, 24)}' on the 'pie' header line. Start with 'pie' (or 'pie showData').`,
+      suggestion: formatPieSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+    };
+  }
+
+  // Misspelled/mis-cased `showData` (`show_data` / `show-data` / `show data`) + optional `title ...`
+  const badShowData = /^(show[\t _-]?data)(?:[\t ]+(title)(?:(:)|(?=[\t ]|$))[\t ]*(.*))?$/i.exec(
+    afterPieTrim
+  );
+  if (badShowData) {
+    const rawShow = badShowData[1];
+    const rawTitleKw = badShowData[2];
+    const titleColon = badShowData[3] ?? '';
+    const titleBody = (badShowData[4] ?? '').trimStart();
+    if (rawShow !== 'showData') {
+      const titlePart = rawTitleKw ? (titleBody.length > 0 ? ` title ${titleBody}` : ' title') : '';
+      const candidate = `${prefix}pie showData${titlePart}${comment}`;
+      return {
+        code: 'PIE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: afterPieCol,
+        hint: `Invalid option '${rawShow}' on the 'pie' header. Use exact camelCase 'showData' ('pie showData').`,
+        suggestion: formatPieSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+      };
+    }
+    if (rawTitleKw && (rawTitleKw !== 'title' || titleColon === ':')) {
+      const titleCol =
+        prefix.length + 3 + (afterPie.length - afterPieTrim.length) + rawShow.length + 2;
+      const titlePart = titleBody.length > 0 ? ` title ${titleBody}` : ' title';
+      const candidate = `${prefix}pie showData${titlePart}${comment}`;
+      return {
+        code: 'PIE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: titleCol,
+        hint:
+          titleColon === ':'
+            ? "Pie 'title' takes a space, not a colon. Write 'pie showData title ...' instead of 'title:'."
+            : `'title' in pie charts is case-sensitive lowercase ('title', not '${rawTitleKw}').`,
+        suggestion: formatPieSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+      };
+    }
+  }
+
+  // `pie title: Sales` or `pie Title Sales`
+  const headerTitleMatch = /^(title)(?:(:)|(?=[\t ]|$))[\t ]*(.*)$/i.exec(afterPieTrim);
+  if (headerTitleMatch) {
+    const rawTitleKw = headerTitleMatch[1];
+    const titleColon = headerTitleMatch[2];
+    const titleBody = (headerTitleMatch[3] ?? '').trimStart();
+    if (titleColon === ':' || rawTitleKw !== 'title') {
+      const titlePart = titleBody.length > 0 ? ` title ${titleBody}` : ' title';
+      const candidate = `${prefix}pie${titlePart}${comment}`;
+      return {
+        code: 'PIE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: titleColon === ':' ? afterPieCol + rawTitleKw.length : afterPieCol,
+        hint:
+          titleColon === ':'
+            ? "Pie 'title' takes a space, not a colon. Write 'pie title ...' instead of 'pie title:'."
+            : `'title' in pie charts is case-sensitive lowercase ('title', not '${rawTitleKw}').`,
+        suggestion: formatPieSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const detectPieSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: PieDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const primaryLine = Math.max(headerLine, Math.min(mappedLine, rawLines.length));
+
+  // P0a: Unclosed quoted slice label (`"Apples : 45` or inline `pie "Apples : 45`)
+  if (structure.unclosedString) {
+    const { line, col, quote } = structure.unclosedString;
+    const openRaw = rawLines[line - 1] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(openRaw);
+    const { code, comment } = splitPieCodeAndComment(rest);
+    const trimmed = code.trimEnd();
+    let candidate: string | undefined;
+    const quoteIdxInTrimmed = Math.max(0, col - 1 - prefix.length);
+    if (trimmed.charAt(quoteIdxInTrimmed) === quote) {
+      const beforeQuote = trimmed.slice(0, quoteIdxInTrimmed);
+      const colonIdx = trimmed.indexOf(':', quoteIdxInTrimmed + 1);
+      if (colonIdx > quoteIdxInTrimmed + 1) {
+        const rawLabelPart = trimmed.slice(quoteIdxInTrimmed + 1, colonIdx).trimEnd();
+        const rawValPart = trimmed.slice(colonIdx + 1).trim();
+        const normVal = normalizePieNumericValue(rawValPart);
+        if (rawLabelPart.length > 0 && normVal.cleaned) {
+          candidate = `${prefix}${beforeQuote}${quote}${rawLabelPart}${quote} : ${normVal.cleaned}${comment}`;
+        }
+      }
+    }
+    return {
+      code: 'PIE_UNCLOSED_STRING',
+      line,
+      column: col,
+      hint: `Unclosed quoted slice label (${quote}...${quote}) opened on line ${line}. Close the label with '${quote}' before ': <value>'.`,
+      suggestion: formatPieSuggestion(rawLines, headerIdx, line, candidate),
+    };
+  }
+
+  // P0b: Unclosed `accDescr {` block
+  if (structure.unclosedAccDescrLine !== undefined) {
+    const openRaw = rawLines[structure.unclosedAccDescrLine - 1] ?? '';
+    const openCol = Math.max(1, openRaw.indexOf('{') + 1);
+    return {
+      code: 'PIE_HEADER_SYNTAX',
+      line: structure.unclosedAccDescrLine,
+      column: openCol,
+      hint: `Unclosed 'accDescr {' block opened on line ${structure.unclosedAccDescrLine}. Add a closing '}' on its own line.`,
+    };
+  }
+
+  // P1a: Header-line syntax mistakes (`pie:`, `pieChart`, `pie TD`, wrong-case `showData`, `pie title: ...`)
+  const headerHit = detectPieHeaderSyntaxMistake(rawLines, headerIdx, structure);
+  if (headerHit) {
+    return headerHit;
+  }
+
+  const candidateLines = [primaryLine];
+  if (primaryLine - 1 >= headerLine) {
+    candidateLines.push(primaryLine - 1);
+  }
+
+  for (const lineNum of candidateLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr || ctx?.inMultilineString) {
+      continue;
+    }
+
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawLine);
+    const { code, comment } = splitPieCodeAndComment(rest);
+    let trimmed = code.trimEnd();
+    let slicePrefix = prefix;
+
+    // On header line with inline slice (e.g. `pie Apples : 45` or `pie "A" : 45%`), peel `pie` [+ `showData`]
+    if (lineNum === headerLine) {
+      if (!/^pie[\t ]+/i.test(trimmed)) {
+        continue;
+      }
+      let pos = 3;
+      while (pos < trimmed.length && isPieHorizontalWs(trimmed.charAt(pos))) {
+        pos++;
+      }
+      if (/^showData[\t ]+/.test(trimmed.slice(pos))) {
+        pos += 8;
+        while (pos < trimmed.length && isPieHorizontalWs(trimmed.charAt(pos))) {
+          pos++;
+        }
+      }
+      slicePrefix = `${prefix}${trimmed.slice(0, pos)}`;
+      trimmed = trimmed.slice(pos);
+    }
+
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    const baseOffset = slicePrefix.length;
+
+    // P1b: Body directive mistakes (`showData` on its own line, `title:`, `Title`, `accTitle` missing `:`, `accDescr` missing `:`)
+    if (lineNum > headerLine) {
+      if (/^show[\t _-]?data$/i.test(trimmed)) {
+        return {
+          code: 'PIE_HEADER_SYNTAX',
+          line: lineNum,
+          column: baseOffset + 1,
+          hint: "'showData' must appear on the 'pie' header line ('pie showData'), not on a separate line.",
+        };
+      }
+
+      const bodyTitleMatch = /^(title)(?:(:)|(?=[\t ]|$))[\t ]*(.*)$/i.exec(trimmed);
+      if (bodyTitleMatch) {
+        const rawKw = bodyTitleMatch[1];
+        const hasColon = bodyTitleMatch[2] === ':';
+        const body = (bodyTitleMatch[3] ?? '').trimStart();
+        if (hasColon || rawKw !== 'title') {
+          const candidate =
+            body.length > 0
+              ? `${slicePrefix}title ${body}${comment}`
+              : `${slicePrefix}title${comment}`;
+          return {
+            code: 'PIE_HEADER_SYNTAX',
+            line: lineNum,
+            column: hasColon ? baseOffset + rawKw.length + 1 : baseOffset + 1,
+            hint: hasColon
+              ? "Pie 'title' takes a space, not a colon. Write 'title ...' instead of 'title:'."
+              : `'title' in pie charts is case-sensitive lowercase ('title', not '${rawKw}').`,
+            suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      const accDirMatch = /^(acctitle|accdescr)(?:([\t ]*)(:)([\t ]*.*)|[\t ]+([^\t {].*))$/i.exec(
+        trimmed
+      );
+      if (accDirMatch) {
+        const rawKw = accDirMatch[1];
+        const canonicalKw = rawKw.toLowerCase() === 'acctitle' ? 'accTitle' : 'accDescr';
+        if (accDirMatch[3] === ':' && rawKw !== canonicalKw) {
+          const candidate = `${slicePrefix}${canonicalKw}${accDirMatch[2]}:${accDirMatch[4]}${comment}`;
+          return {
+            code: 'PIE_HEADER_SYNTAX',
+            line: lineNum,
+            column: baseOffset + 1,
+            hint: `'${canonicalKw}' is case-sensitive. Use exact camelCase '${canonicalKw}: ...'.`,
+            suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        if (accDirMatch[5] !== undefined) {
+          const candidate = `${slicePrefix}${canonicalKw}: ${accDirMatch[5]}${comment}`;
+          return {
+            code: 'PIE_HEADER_SYNTAX',
+            line: lineNum,
+            column: baseOffset + rawKw.length + 1,
+            hint: `'${canonicalKw}' requires a colon (':') before its text. Write '${canonicalKw}: ...'.`,
+            suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+    }
+
+    // Check whether line starts with an ASCII quoted slice label (`"..."` or `'...'`)
+    const firstCh = trimmed.charAt(0);
+    if (firstCh === '"' || firstCh === "'") {
+      let closeIdx = -1;
+      let trailingBackslash = false;
+      for (let i = 1; i < trimmed.length; i++) {
+        const c = trimmed.charAt(i);
+        if (c === '\\') {
+          if (i + 1 >= trimmed.length) {
+            trailingBackslash = true;
+            break;
+          }
+          i++;
+          continue;
+        }
+        if (c === firstCh) {
+          closeIdx = i;
+          break;
+        }
+      }
+      if (trailingBackslash) {
+        return {
+          code: 'PIE_UNCLOSED_STRING',
+          line: lineNum,
+          column: baseOffset + trimmed.length,
+          hint: "A pie slice label cannot end a line with a trailing backslash ('\\'). Escape it as '\\\\' or remove the trailing backslash.",
+        };
+      }
+      if (closeIdx === -1) {
+        // Multi-slice unclosed quote (`"Apples : 45\n  "Oranges" : 55`): next slice's `"` closed
+        // `openString` in `scanPieCore`, so diagnose here when line has `: <valid-number>`
+        const unclosedColonIdx = trimmed.indexOf(':', 1);
+        if (unclosedColonIdx > 1) {
+          const rawLabelPart = trimmed.slice(1, unclosedColonIdx).trimEnd();
+          const rawValPart = trimmed.slice(unclosedColonIdx + 1).trim();
+          const normVal = normalizePieNumericValue(rawValPart);
+          if (rawLabelPart.length > 0 && normVal.cleaned) {
+            const candidate = `${slicePrefix}${firstCh}${rawLabelPart}${firstCh} : ${normVal.cleaned}${comment}`;
+            return {
+              code: 'PIE_UNCLOSED_STRING',
+              line: lineNum,
+              column: baseOffset + 1,
+              hint: `Unclosed quoted slice label (${firstCh}...${firstCh}) opened on line ${lineNum}. Close the label with '${firstCh}' before ': <value>'.`,
+              suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+      if (closeIdx !== -1) {
+        const labelToken = trimmed.slice(0, closeIdx + 1);
+        const labelInner = trimmed.slice(1, closeIdx);
+        let pos = closeIdx + 1;
+        while (pos < trimmed.length && isPieHorizontalWs(trimmed.charAt(pos))) {
+          pos++;
+        }
+
+        // P2: `PIE_INVALID_VALUE` (`"Label" : <bad-value>`)
+        if (trimmed.charAt(pos) === ':') {
+          let valPos = pos + 1;
+          while (valPos < trimmed.length && isPieHorizontalWs(trimmed.charAt(valPos))) {
+            valPos++;
+          }
+          const rawVal = trimmed.slice(valPos);
+          const norm = normalizePieNumericValue(rawVal);
+          const candidate = norm.cleaned
+            ? `${slicePrefix}${labelToken} : ${norm.cleaned}${comment}`
+            : undefined;
+          let hint: string;
+          if (norm.reason === 'missing') {
+            hint = `Missing numeric value after ':' for slice '${truncateHintExcerpt(labelInner, 32)}'. Provide a non-negative number (e.g. '${truncateHintExcerpt(labelToken, 24)} : 40').`;
+          } else if (norm.reason === 'percent') {
+            hint =
+              "Pie chart slice values must be plain numbers without '%'. Mermaid calculates percentages automatically.";
+          } else if (norm.reason === 'thousands-comma') {
+            hint =
+              "Pie chart slice values cannot contain thousands commas (','). Use a plain number (e.g. '1200' instead of '1,200').";
+          } else if (norm.reason === 'currency' || norm.reason === 'unit') {
+            hint =
+              "Pie chart slice values must be plain numbers without currency symbols or units (e.g. '100' instead of '$100').";
+          } else if (norm.reason === 'leading-zero') {
+            hint = `Leading zeros are not allowed in pie integer values ('${truncateHintExcerpt(rawVal, 24)}'). Use '${norm.cleaned ?? '0'}' instead.`;
+          } else if (norm.reason === 'leading-dot' || norm.reason === 'trailing-dot') {
+            hint = `Decimal values in pie charts require digits on both sides of '.' (use '${norm.cleaned ?? '0.5'}' instead of '${truncateHintExcerpt(rawVal, 24)}').`;
+          } else if (norm.reason === 'quoted') {
+            hint = `Pie chart slice values must be unquoted numbers (use '${norm.cleaned ?? '40'}' instead of '${truncateHintExcerpt(rawVal, 24)}').`;
+          } else if (norm.reason === 'leading-plus') {
+            hint = `Leading '+' is not allowed in pie slice values. Use '${norm.cleaned ?? '40'}' instead.`;
+          } else if (norm.reason === 'scientific') {
+            hint = `Scientific notation ('${truncateHintExcerpt(rawVal, 24)}') is not supported in pie slice values. Use plain decimal '${norm.cleaned ?? '1000'}'.`;
+          } else if (norm.reason === 'trailing-punctuation') {
+            hint = `Remove trailing punctuation after the pie slice value (use '${norm.cleaned ?? '40'}').`;
+          } else {
+            hint = `Invalid pie slice value '${truncateHintExcerpt(rawVal, 32)}'. Slice values must be plain non-negative numbers (e.g. '42' or '42.5').`;
+          }
+          return {
+            code: 'PIE_INVALID_VALUE',
+            line: lineNum,
+            column: baseOffset + (rawVal.length > 0 ? valPos + 1 : pos + 1),
+            hint,
+            suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // P3: `PIE_MISSING_COLON` (`"Label" 45`, `"Label" = 45`, `"Label" -> 45`, `"Label"`)
+        const restAfterLabel = trimmed.slice(pos);
+        if (restAfterLabel.length === 0) {
+          return {
+            code: 'PIE_MISSING_COLON',
+            line: lineNum,
+            column: baseOffset + closeIdx + 2,
+            hint: `Missing ': <value>' after slice label '${truncateHintExcerpt(labelInner, 32)}'. Pie slices use the format '"Label" : 40'.`,
+          };
+        }
+        const wrongSepMatch = /^(?:=>|->|[,;=-])[\t ]*(.+)$/.exec(restAfterLabel);
+        if (wrongSepMatch) {
+          const norm = normalizePieNumericValue(wrongSepMatch[1]);
+          const sepToken = /^=>|^->|^[,;=-]/.exec(restAfterLabel)?.[0] ?? '=';
+          const candidate = norm.cleaned
+            ? `${slicePrefix}${labelToken} : ${norm.cleaned}${comment}`
+            : undefined;
+          return {
+            code: 'PIE_MISSING_COLON',
+            line: lineNum,
+            column: baseOffset + pos + 1,
+            hint: `Pie slices use ':' to separate label and value, not '${sepToken}'. Write '${truncateHintExcerpt(labelToken, 24)} : ${norm.cleaned ?? '40'}'.`,
+            suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        const directValNorm = normalizePieNumericValue(restAfterLabel);
+        if (directValNorm.cleaned) {
+          const candidate = `${slicePrefix}${labelToken} : ${directValNorm.cleaned}${comment}`;
+          return {
+            code: 'PIE_MISSING_COLON',
+            line: lineNum,
+            column: baseOffset + pos + 1,
+            hint: `Missing ':' between slice label and value. Pie slices use the format '"Label" : <value>'.`,
+            suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+    }
+
+    // P4: `PIE_UNQUOTED_LABEL` (`Apples : 45`, `North America : 32.5%`, `Apples = 45`)
+    const unquotedColonIdx = trimmed.indexOf(':');
+    if (unquotedColonIdx > 0) {
+      const rawLabel = trimmed.slice(0, unquotedColonIdx).trimEnd();
+      const rawVal = trimmed.slice(unquotedColonIdx + 1).trim();
+      if (
+        rawLabel.length > 0 &&
+        !/^(?:title|acctitle|accdescr|showdata)$/i.test(rawLabel) &&
+        !rawLabel.startsWith('"') &&
+        !rawLabel.startsWith("'")
+      ) {
+        const norm = normalizePieNumericValue(rawVal);
+        const quoted = quotePieLabel(rawLabel);
+        const candidate =
+          quoted && norm.cleaned
+            ? `${slicePrefix}${quoted} : ${norm.cleaned}${comment}`
+            : undefined;
+        return {
+          code: 'PIE_UNQUOTED_LABEL',
+          line: lineNum,
+          column: baseOffset + 1,
+          hint: `Pie chart slice labels must be wrapped in quotes. Wrap '${truncateHintExcerpt(rawLabel, 36)}' in double quotes (e.g. '"${truncateHintExcerpt(rawLabel, 28)}" : ${norm.cleaned ?? '40'}').`,
+          suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // Unquoted label with wrong separator (`Apples = 45`, `Apples -> 45`, `Apples, 45`, `Apples - 45`)
+    // Strictly O(L) single-pass scan (zero regex backtracking).
+    let wrongSepIdx = -1;
+    let wrongSepLen = 0;
+    for (let i = 1; i < trimmed.length; i++) {
+      const c = trimmed.charAt(i);
+      if ((c === '=' || c === '-') && trimmed.charAt(i + 1) === '>') {
+        wrongSepIdx = i;
+        wrongSepLen = 2;
+        break;
+      }
+      if (c === '=' || c === ',' || c === ';') {
+        wrongSepIdx = i;
+        wrongSepLen = 1;
+        break;
+      }
+      if (
+        c === '-' &&
+        isPieHorizontalWs(trimmed.charAt(i - 1)) &&
+        i + 1 < trimmed.length &&
+        isPieHorizontalWs(trimmed.charAt(i + 1))
+      ) {
+        wrongSepIdx = i;
+        wrongSepLen = 1;
+        break;
+      }
+    }
+    if (wrongSepIdx > 0) {
+      const rawLabel = trimmed.slice(0, wrongSepIdx).trim();
+      const rawVal = trimmed.slice(wrongSepIdx + wrongSepLen).trim();
+      const norm = normalizePieNumericValue(rawVal);
+      if (
+        rawLabel.length > 0 &&
+        norm.cleaned &&
+        !/^(?:title|acctitle|accdescr|showdata)$/i.test(rawLabel)
+      ) {
+        const quoted = quotePieLabel(rawLabel);
+        const candidate = quoted
+          ? `${slicePrefix}${quoted} : ${norm.cleaned}${comment}`
+          : undefined;
+        return {
+          code: 'PIE_UNQUOTED_LABEL',
+          line: lineNum,
+          column: baseOffset + 1,
+          hint: `Pie chart slices require a quoted label followed by ': <value>'. Write '"${truncateHintExcerpt(rawLabel, 28)}" : ${norm.cleaned}'.`,
+          suggestion: formatPieSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -18311,6 +19469,7 @@ export function buildErrorDiagnostic(
   const isGantt = isGanttDiagram(options?.diagramType, headerLine);
   const isGitGraph = isGitGraphDiagram(options?.diagramType, headerLine);
   const isMindmap = isMindmapDiagram(options?.diagramType, headerLine);
+  const isPie = isPieDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -18388,6 +19547,7 @@ export function buildErrorDiagnostic(
   const ganttStructure = isGantt ? scanGanttDiagramStructure(rawLines, headerIdx) : undefined;
   const gitGraphStructure = isGitGraph ? scanGitGraphStructure(rawLines, headerIdx) : undefined;
   const mindmapStructure = isMindmap ? scanMindmapStructure(rawLines, headerIdx) : undefined;
+  const pieStructure = isPie ? scanPieStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -18406,6 +19566,7 @@ export function buildErrorDiagnostic(
     isGantt,
     isGitGraph,
     isMindmap,
+    isPie,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -18416,9 +19577,11 @@ export function buildErrorDiagnostic(
     gitGraphHeaderLine: headerIdx + 1,
     mindmapStructure,
     mindmapRawLines: rawLines,
+    pieStructure,
+    pieRawLines: rawLines,
   };
 
-  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap)
+  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
@@ -18454,6 +19617,9 @@ export function buildErrorDiagnostic(
           headerIdx,
           mindmapStructure
         )
+      : undefined) ??
+    (isPie && pieStructure
+      ? detectPieDomainErrors(message, rawLines, baseLine, baseColumn, headerIdx, pieStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -18543,6 +19709,8 @@ export function buildErrorDiagnostic(
       mindmapJisonHash,
       mindmapStructure
     );
+  } else if (isPie && pieStructure) {
+    syntaxMistake = detectPieSyntaxMistakes(rawLines, baseLine, headerIdx, pieStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

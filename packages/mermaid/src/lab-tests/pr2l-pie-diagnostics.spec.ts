@@ -369,4 +369,301 @@ describe('PR #2L-1: pie diagnostics foundation', () => {
       expect(isPieDiagram('error', 'pie%%comment')).toBe(false);
     });
   });
+
+  describe('PR #2L-2: pie top mistake detectors & zero-FP CJK full-width rules', () => {
+    const applyLinePatch = (code: string, line: number, replacement: string): string => {
+      const lines = code.split('\n');
+      lines[line - 1] = replacement;
+      return lines.join('\n');
+    };
+
+    it('diagnoses PIE_NEGATIVE_VALUE with exact CST span and live-verified Try suggestion (flagship #33)', async () => {
+      const code = [
+        '---',
+        'title: Budget Share',
+        '---',
+        'pie showData',
+        '  %% Invalid negative slice below',
+        '  "Infra" : 60',
+        '  "Refunds" : -15.5',
+        '  "Ops" : 25',
+      ].join('\n');
+      const { error, diagnostic } = await parseAndCaptureError(code);
+      expect(error.message).toContain('Negative values are not allowed in pie charts');
+      expect(diagnostic.code).toBe('PIE_NEGATIVE_VALUE');
+      expect(diagnostic.line).toBe(7);
+      expect(diagnostic.column).toBe(15);
+      expect(diagnostic.endColumn).toBe(20);
+      expect(diagnostic.suggestion).toBe('"Refunds" : 15.5');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(code, diagnostic.line, `  ${diagnostic.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      // Multiple negative slices: keeps PIE_NEGATIVE_VALUE but omits invalid single-line Try
+      const twoNeg = 'pie\n  "A" : -10\n  "B" : -20';
+      const { diagnostic: d2 } = await parseAndCaptureError(twoNeg);
+      expect(d2.code).toBe('PIE_NEGATIVE_VALUE');
+      expect(d2.line).toBe(2);
+      expect(d2.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses PIE_UNQUOTED_LABEL for colon and wrong-separator slices (flagship #34)', async () => {
+      const cases = [
+        { code: 'pie\n  Apples : 45\n  "Oranges" : 55', line: 2, expected: '"Apples" : 45' },
+        {
+          code: 'pie\n  North America : 32.5%\n  "EMEA" : 67.5',
+          line: 2,
+          expected: '"North America" : 32.5',
+        },
+        { code: 'pie\n  Revenue = $1,200\n  "Cost" : 800', line: 2, expected: '"Revenue" : 1200' },
+        { code: 'pie\n  Apples -> 45', line: 2, expected: '"Apples" : 45' },
+        { code: 'pie\n  Apples - 45', line: 2, expected: '"Apples" : 45' },
+        // Chinese unquoted label with valid Chinese parens must NOT trigger CJK FP!
+        { code: 'pie\n  苹果（红富士） : 40', line: 2, expected: '"苹果（红富士）" : 40' },
+      ];
+      for (const tc of cases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected PIE_UNQUOTED_LABEL for:\n${tc.code}`).toBe(
+          'PIE_UNQUOTED_LABEL'
+        );
+        expect(diagnostic.line).toBe(tc.line);
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, `  ${diagnostic.suggestion}`))
+        ).resolves.toBeTruthy();
+      }
+    });
+
+    it('diagnoses PIE_INVALID_VALUE across %, commas, currency, leading zero/dot/plus, scientific, quoted & missing values (flagship #35)', async () => {
+      const fixableCases = [
+        { code: 'pie\n  "Mobile" : 45%\n  "Desktop" : 55', expected: '"Mobile" : 45' },
+        { code: 'pie\n  "Revenue" : 1,200', expected: '"Revenue" : 1200' },
+        { code: 'pie\n  "Sales" : $100', expected: '"Sales" : 100' },
+        { code: 'pie\n  "Cost" : 100 USD', expected: '"Cost" : 100' },
+        { code: 'pie\n  "Small" : .5', expected: '"Small" : 0.5' },
+        { code: 'pie\n  "Whole" : 5.', expected: '"Whole" : 5' },
+        { code: 'pie\n  "Padded" : 05', expected: '"Padded" : 5' },
+        { code: 'pie\n  "Gain" : +45', expected: '"Gain" : 45' },
+        { code: 'pie\n  "Large" : 1e3', expected: '"Large" : 1000' },
+        { code: 'pie\n  "Quoted" : "45"', expected: '"Quoted" : 45' },
+        { code: 'pie\n  "Semi" : 45;', expected: '"Semi" : 45' },
+      ];
+      for (const tc of fixableCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected PIE_INVALID_VALUE for:\n${tc.code}`).toBe(
+          'PIE_INVALID_VALUE'
+        );
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, `  ${diagnostic.suggestion}`))
+        ).resolves.toBeTruthy();
+      }
+
+      const unfixable = ['pie\n  "Apples" :', 'pie\n  "Apples" : forty'];
+      for (const code of unfixable) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('PIE_INVALID_VALUE');
+        expect(diagnostic.suggestion).toBeUndefined();
+      }
+    });
+
+    it('diagnoses PIE_MISSING_COLON and wrong separators on quoted labels', async () => {
+      const cases = [
+        { code: 'pie\n  "Apples" 45', expected: '"Apples" : 45' },
+        { code: 'pie\n  "Apples" = 45', expected: '"Apples" : 45' },
+        { code: 'pie\n  "Apples" -> 45%', expected: '"Apples" : 45' },
+        { code: 'pie\n  "Apples" , 45', expected: '"Apples" : 45' },
+      ];
+      for (const tc of cases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code).toBe('PIE_MISSING_COLON');
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, `  ${diagnostic.suggestion}`))
+        ).resolves.toBeTruthy();
+      }
+
+      const loneLabel = await parseAndCaptureError('pie\n  "Apples"');
+      expect(loneLabel.diagnostic.code).toBe('PIE_MISSING_COLON');
+      expect(loneLabel.diagnostic.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses PIE_HEADER_SYNTAX and PIE_UNCLOSED_STRING cleanly', async () => {
+      const headerCases = [
+        { code: 'pie:\n  "A" : 50', line: 1, expected: 'pie' },
+        { code: 'pie TD\n  "A" : 50', line: 1, expected: 'pie' },
+        { code: 'pieChart\n  "A" : 50', line: 1, expected: 'pie' },
+        { code: 'pie showdata\n  "A" : 50', line: 1, expected: 'pie showData' },
+        { code: 'pie show_data title Q1\n  "A" : 50', line: 1, expected: 'pie showData title Q1' },
+        { code: 'pie title: Q1\n  "A" : 50', line: 1, expected: 'pie title Q1' },
+        { code: 'pie showData TITLE Q1\n  "A" : 50', line: 1, expected: 'pie showData title Q1' },
+        { code: 'pie\n  title: Q1\n  "A" : 50', line: 2, expected: 'title Q1' },
+        { code: 'pie\n  Title Q1\n  "A" : 50', line: 2, expected: 'title Q1' },
+        { code: 'pie\n  accTitle My Chart\n  "A" : 50', line: 2, expected: 'accTitle: My Chart' },
+        { code: 'pie\n  acctitle: My Chart\n  "A" : 50', line: 2, expected: 'accTitle: My Chart' },
+      ];
+      for (const tc of headerCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected PIE_HEADER_SYNTAX for:\n${tc.code}`).toBe(
+          'PIE_HEADER_SYNTAX'
+        );
+        expect(diagnostic.line).toBe(tc.line);
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, diagnostic.suggestion!))
+        ).resolves.toBeTruthy();
+      }
+
+      const bodyShowData = await parseAndCaptureError('pie\n  showData\n  "A" : 50');
+      expect(bodyShowData.diagnostic.code).toBe('PIE_HEADER_SYNTAX');
+      expect(bodyShowData.diagnostic.line).toBe(2);
+
+      const unclosedAcc = await parseAndCaptureError('pie\n  accDescr {\n    desc\n  "A" : 50');
+      expect(unclosedAcc.diagnostic.code).toBe('PIE_HEADER_SYNTAX');
+      expect(unclosedAcc.diagnostic.line).toBe(2);
+
+      const unclosedStr = await parseAndCaptureError('pie\n  "Apples : 45');
+      expect(unclosedStr.diagnostic.code).toBe('PIE_UNCLOSED_STRING');
+      expect(unclosedStr.diagnostic.line).toBe(2);
+      expect(unclosedStr.diagnostic.column).toBe(3);
+      expect(unclosedStr.diagnostic.suggestion).toBe('"Apples" : 45');
+      await expect(
+        mermaidAPI.parse(
+          applyLinePatch('pie\n  "Apples : 45', 2, `  ${unclosedStr.diagnostic.suggestion}`)
+        )
+      ).resolves.toBeTruthy();
+    });
+
+    it('fixes live CJK FP hijack on Chinese titles and detects full-width pie delimiters accurately (flagship #36)', async () => {
+      // Previously hijacked on line 1 `（` by generic full-width scanner!
+      const cjkTitleWithPct = 'pie title 销售分布（2026年）\n  "苹果" : 40%\n  "橙子" : 60';
+      const { diagnostic: dPct } = await parseAndCaptureError(cjkTitleWithPct);
+      expect(dPct.code).toBe('PIE_INVALID_VALUE');
+      expect(dPct.line).toBe(2);
+      expect(dPct.suggestion).toBe('"苹果" : 40');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(cjkTitleWithPct, dPct.line, `  ${dPct.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      // Valid Chinese parens inside quoted label must NOT trigger CJK FP
+      const cjkQuotedWithPct = 'pie\n  "苹果（红富士）：一等品" : 40%';
+      const { diagnostic: dQuoted } = await parseAndCaptureError(cjkQuotedWithPct);
+      expect(dQuoted.code).toBe('PIE_INVALID_VALUE');
+      expect(dQuoted.suggestion).toBe('"苹果（红富士）：一等品" : 40');
+
+      const cjkCases = [
+        {
+          code: 'pie title 销售分布（2026年）\n  "苹果" ： 40\n  "橙子" : 60',
+          line: 2,
+          expected: '"苹果" : 40',
+        },
+        { code: 'pie\n  “苹果” ： 40\n  "橙子" : 60', line: 2, expected: '"苹果" : 40' },
+        { code: "pie\n  ‘苹果’ ： 40\n  '橙子' : 60", line: 2, expected: "'苹果' : 40" },
+        { code: 'pie\n  "苹果” : 40', line: 2, expected: '"苹果" : 40' },
+        { code: 'pie\n  "苹果" : ４０', line: 2, expected: '"苹果" : 40' },
+        { code: 'pie\n  "苹果" ： 40％', line: 2, expected: '"苹果" : 40' },
+        { code: 'pie\n  "苹果" : 40；', line: 2, expected: '"苹果" : 40' },
+        { code: 'pie\n  苹果 ： 40', line: 2, expected: '"苹果" : 40' },
+        { code: 'pie\n  title：销售分布\n  "苹果" : 40', line: 2, expected: 'title 销售分布' },
+        {
+          code: 'pie\n  accTitle：销售分布\n  "苹果" : 40',
+          line: 2,
+          expected: 'accTitle: 销售分布',
+        },
+        {
+          code: 'pie\n  accDescr ｛季度占比｝\n  "苹果" : 40',
+          line: 2,
+          expected: 'accDescr {季度占比}',
+        },
+        { code: 'pie：\n  "苹果" : 40', line: 1, expected: 'pie' },
+        { code: 'pie “苹果” ： 40', line: 1, expected: 'pie "苹果" : 40' },
+      ];
+      for (const tc of cjkCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected FULLWIDTH_PUNCTUATION for:\n${tc.code}`).toBe(
+          'FULLWIDTH_PUNCTUATION'
+        );
+        expect(diagnostic.line).toBe(tc.line);
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, diagnostic.suggestion!)),
+          `round-trip failed for:\n${tc.code} -> ${diagnostic.suggestion}`
+        ).resolves.toBeTruthy();
+      }
+    });
+
+    it('keeps full PR #2L-2 buildErrorDiagnostic strictly O(N) on 50KB adversarial inputs (< 250ms)', () => {
+      const payloads = [
+        `pie\n  ${'a '.repeat(25_000)}`,
+        `pie\n  "A" : ${' '.repeat(45_000)}!`,
+        `pie\n  accTitle${' '.repeat(45_000)}{`,
+        `pie\n  ${'“'.repeat(25_000)} : 40`,
+      ];
+      for (const payload of payloads) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Lexer error on line 2'), payload, {
+          diagramType: 'pie',
+        });
+        expect(diag.line).toBeGreaterThanOrEqual(1);
+        expect(performance.now() - t0).toBeLessThan(250);
+      }
+    });
+
+    it('guards audit edge cases (Title-prefix slices, non-destructive header suffix, CJK directive colons, multi-space accDescr, multi-slice unclosed quote, digit ideographic period & spaced pie full-width colon)', async () => {
+      // P1 #1: `Titles : 45` must be PIE_UNQUOTED_LABEL, never hijacked as `title s : 45`
+      const titleSlice = await parseAndCaptureError('pie\n  Titles : 45\n  "Other" : 55');
+      expect(titleSlice.diagnostic.code).toBe('PIE_UNQUOTED_LABEL');
+      expect(titleSlice.diagnostic.suggestion).toBe('"Titles" : 45');
+      const titlebar = await parseAndCaptureError('pie Titlebar\n  "A" : 45');
+      expect(titlebar.diagnostic.suggestion).toBeUndefined();
+
+      // P1 #2: `pie: title My Sales` / `pie: showData` must NOT emit destructive `Try: pie`
+      for (const destructiveHeader of [
+        'pie: title My Sales\n  "A" : 50',
+        'pie: showData\n  "A" : 50',
+        'pie chart showData\n  "A" : 50',
+      ]) {
+        const res = await parseAndCaptureError(destructiveHeader);
+        expect(res.diagnostic.code).toBe('PIE_HEADER_SYNTAX');
+        expect(res.diagnostic.suggestion).toBeUndefined();
+      }
+
+      // P1 #3: directive mistakes containing CJK `：` + trailing number must NOT become pie slices
+      const dirCjkTitle = await parseAndCaptureError('pie\n  title: 季度：2026\n  "苹果" : 40');
+      expect(dirCjkTitle.diagnostic.code).toBe('PIE_HEADER_SYNTAX');
+      expect(dirCjkTitle.diagnostic.suggestion).toBe('title 季度：2026');
+      const dirCjkAcc = await parseAndCaptureError('pie\n  accTitle 季度：2026\n  "苹果" : 40');
+      expect(dirCjkAcc.diagnostic.code).toBe('PIE_HEADER_SYNTAX');
+      expect(dirCjkAcc.diagnostic.suggestion).toBe('accTitle: 季度：2026');
+
+      // P1 #4: multi-space `accDescr   { desc } extra` must NOT turn into single-line `accDescr:`
+      const multiSpaceAcc = await parseAndCaptureError(
+        'pie\n  accDescr   { desc } extra\n  "A" : 40'
+      );
+      expect(multiSpaceAcc.diagnostic.suggestion).not.toBe('accDescr:  { desc } extra');
+
+      // P2 #1: multi-slice unclosed quote & inline header unclosed quote
+      const multiUnclosed = await parseAndCaptureError('pie\n  "Apples : 45\n  "Oranges" : 55');
+      expect(multiUnclosed.diagnostic.code).toBe('PIE_UNCLOSED_STRING');
+      expect(multiUnclosed.diagnostic.line).toBe(2);
+      expect(multiUnclosed.diagnostic.suggestion).toBe('"Apples" : 45');
+      const inlineUnclosed = await parseAndCaptureError('pie "Apples : 45');
+      expect(inlineUnclosed.diagnostic.code).toBe('PIE_UNCLOSED_STRING');
+      expect(inlineUnclosed.diagnostic.suggestion).toBe('pie "Apples" : 45');
+
+      // P2 #2: `40。5` converts ideographic period between digits to decimal `.` (never `405`)
+      const dotDecimal = await parseAndCaptureError('pie\n  "苹果" : 40。5');
+      expect(dotDecimal.diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(dotDecimal.diagnostic.suggestion).toBe('"苹果" : 40.5');
+
+      // P2 #3: spaced `pie ：` and `pie showData ：`
+      const spacedPieColon = await parseAndCaptureError('pie ：\n  "苹果" : 40');
+      expect(spacedPieColon.diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(spacedPieColon.diagnostic.suggestion).toBe('pie');
+      const spacedShowColon = await parseAndCaptureError('pie showData ：\n  "苹果" : 40');
+      expect(spacedShowColon.diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(spacedShowColon.diagnostic.suggestion).toBe('pie showData');
+    });
+  });
 });
