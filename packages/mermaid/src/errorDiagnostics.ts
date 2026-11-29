@@ -3018,10 +3018,14 @@ const scanLineForFullwidth = (
       options.requirementStructure
     );
   }
-  if (options.isBlock) {
-    // Dedicated zero-FP block-beta full-width scanner is wired in PR #2S-2;
-    // bypass generic scanner because unquoted CJK/full-width NODE_IDs are valid in block-beta.
-    return undefined;
+  if (options.isBlock && options.blockStructure) {
+    return scanBlockLineForFullwidth(
+      options.blockRawLines ?? [],
+      line,
+      lineNumber,
+      options.blockStructure.headerIdx,
+      options.blockStructure
+    );
   }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
@@ -34219,6 +34223,26 @@ const detectBlockDomainErrors = (
         hint: `block-beta's 'style' statement only supports a single block ID (multi-target '${truncateHintExcerpt(err.targetId, 32)}' is looked up as one literal ID). Split into separate 'style' lines or use 'classDef' + 'class ${truncateHintExcerpt(err.targetId, 24)} <className>'.`,
       };
     }
+    // Check if `<STYLE_STMNT>` silently truncated a dotted/hyphenated/non-`\w` ID (`style a.b fill:#f00`, `style my-node fill:#f00`):
+    // `a` matched `\w+` and `.b fill:#f00` became `stylesStr` -> crash on truncated ID `'a'`!
+    const afterTargetIdx = err.col - 1 + err.targetId.length;
+    if (
+      afterTargetIdx < rawLine.length &&
+      !isReqWhitespaceCode(rawLine.charCodeAt(afterTargetIdx)) &&
+      !rawLine.startsWith('%%{', afterTargetIdx)
+    ) {
+      let fullIdEnd = afterTargetIdx;
+      while (fullIdEnd < rawLine.length && !isReqWhitespaceCode(rawLine.charCodeAt(fullIdEnd))) {
+        fullIdEnd++;
+      }
+      const fullBadId = rawLine.slice(Math.max(0, err.col - 1), fullIdEnd);
+      return {
+        code: 'BLOCK_STYLE_INVALID_ID',
+        line: err.line,
+        column: afterTargetIdx + 1,
+        hint: `Block ID '${truncateHintExcerpt(fullBadId, 28)}' in 'style' contains '${rawLine.charAt(afterTargetIdx)}', which truncates the ID to '${err.targetId}' in block-beta's style lexer. Only ASCII letters, digits, and underscores are allowed in 'style' target IDs.`,
+      };
+    }
     if (err.declaredLaterLine !== undefined) {
       return {
         code: 'BLOCK_STYLE_FORWARD_REF',
@@ -34296,13 +34320,648 @@ const detectBlockDomainErrors = (
   return undefined;
 };
 
-const detectBlockFoundationHeaderErrors = (
+const isBlockSingleLineValid = (line: string, isCompositeOpener = false): boolean => {
+  const probe = isCompositeOpener ? ['block-beta', line, '  _probe', 'end'] : ['block-beta', line];
+  return scanBlockCore(probe, 0).valid;
+};
+
+const BLK_ARROW_DIR_ALIASES = new Map<string, string>([
+  ['right', 'right'],
+  ['left', 'left'],
+  ['up', 'up'],
+  ['down', 'down'],
+  ['x', 'x'],
+  ['y', 'y'],
+  ['top', 'up'],
+  ['north', 'up'],
+  ['bottom', 'down'],
+  ['south', 'down'],
+  ['east', 'right'],
+  ['west', 'left'],
+  ['horizontal', 'x'],
+  ['horiz', 'x'],
+  ['vertical', 'y'],
+  ['vert', 'y'],
+]);
+
+const BLK_SHAPE_OPENERS: readonly { open: string; closes: readonly string[] }[] = [
+  { open: '<[', closes: [']>'] },
+  { open: '(((', closes: [')))'] },
+  { open: '((', closes: ['))'] },
+  { open: '{{', closes: ['}}'] },
+  { open: '([', closes: ['])'] },
+  { open: '[[', closes: [']]'] },
+  { open: '[(', closes: [')]'] },
+  { open: '[/', closes: ['/]', '\\]'] },
+  { open: '[\\', closes: ['\\]', '/]'] },
+  { open: '[', closes: [']'] },
+  { open: '(', closes: [')'] },
+  { open: '{', closes: ['}'] },
+  { open: '>', closes: [']'] },
+];
+
+const BLK_UNIQUE_CLOSE_TOKENS = [
+  ']>',
+  ')))',
+  '))',
+  '}}',
+  '])',
+  ']]',
+  ')]',
+  '/]',
+  '\\]',
+  ']',
+  ')',
+  '}',
+] as const;
+
+const maskDoubleQuotedSpans = (text: string): string => {
+  const firstQ = text.indexOf('"');
+  if (firstQ === -1) {
+    return text;
+  }
+  const lastQ = text.lastIndexOf('"');
+  if (lastQ <= firstQ) {
+    return text;
+  }
+  let out = '';
+  let copiedFrom = 0;
+  let i = firstQ;
+  while (i < lastQ) {
+    const closeQ = text.indexOf('"', i + 1);
+    if (closeQ === -1) {
+      break;
+    }
+    out += text.slice(copiedFrom, i + 1) + ' '.repeat(closeQ - i - 1);
+    copiedFrom = closeQ;
+    const nextQ = text.indexOf('"', closeQ + 1);
+    if (nextQ === -1) {
+      break;
+    }
+    i = nextQ;
+  }
+  return out + text.slice(copiedFrom);
+};
+
+const isBlockNodeIdStopChar = (code: number): boolean =>
+  code <= 0x20 ||
+  code === 0x28 || // (
+  code === 0x29 || // )
+  code === 0x2d || // -
+  code === 0x3a || // :
+  code === 0x3c || // <
+  code === 0x3d || // =
+  code === 0x3e || // >
+  code === 0x5b || // [
+  code === 0x7b || // {
+  code === 0x7d || // }
+  code === 0x3000;
+
+/**
+ * Zero-FP full-width / CJK punctuation scanner for `block-beta`.
+ * Respects all positions that PASS live `block.jison` (unquoted CJK/full-width `NODE_ID`s,
+ * `"..."` labels, style/class RHS, `U+3000` whitespace, comments, inline directives) and
+ * gates every detection on live-parity `simulatePatchedBlock` / `isBlockSingleLineValid`.
+ */
+const scanBlockLineForFullwidth = (
   rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: BlockDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber < headerIdx + 1) {
+    return undefined;
+  }
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inString) {
+    return undefined;
+  }
+  const trimmed = line.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const replacements: { idx: number; len: number; replacement: string }[] = [];
+  const canRebuild = line.length <= MAX_SUGGESTION_LENGTH;
+  const recordIssue = (idx: number, token: string, ascii: string): void => {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: idx + 1, token, ascii });
+    }
+    if (canRebuild) {
+      replacements.push({ idx, len: token.length, replacement: ascii });
+    }
+  };
+
+  // State-tracked O(L) scan across `<NODE>`, `<BLOCK_ARROW>`, `<ARROW_DIR>`, `<LLABEL>`, and unclosed `<string>`
+  {
+    const lastAsciiQuote = line.lastIndexOf('"');
+    let state: 'INITIAL' | 'NODE' | 'BLOCK_ARROW' | 'ARROW_DIR' | 'LLABEL' = 'INITIAL';
+    let inAsciiQuote = false;
+    let inCurlyQuote = false;
+
+    for (let i = 0; i < line.length; i++) {
+      if (!inAsciiQuote && !inCurlyQuote && line.startsWith('%%{', i)) {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+        break;
+      }
+
+      const ch = line.charAt(i);
+
+      if (inAsciiQuote) {
+        if (ch === '"') {
+          inAsciiQuote = false;
+        } else if ((ch === '”' || ch === '」') && lastAsciiQuote <= i) {
+          recordIssue(i, ch, '"');
+          inAsciiQuote = false;
+        }
+        continue;
+      }
+
+      if (inCurlyQuote) {
+        if (ch === '”' || ch === '」') {
+          recordIssue(i, ch, '"');
+          inCurlyQuote = false;
+        } else if (ch === '"') {
+          inCurlyQuote = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inAsciiQuote = true;
+        continue;
+      }
+
+      if (state === 'INITIAL') {
+        if (line.startsWith('<[', i) && i > 0 && !isBlockNodeIdStopChar(line.charCodeAt(i - 1))) {
+          state = 'BLOCK_ARROW';
+          i += 1;
+          continue;
+        }
+        if (
+          (ch === '[' || ch === '(' || ch === '{' || ch === '>') &&
+          i > 0 &&
+          !isBlockNodeIdStopChar(line.charCodeAt(i - 1))
+        ) {
+          // Consume multi-char shape opener (`(((`, `((`, `[[`, `([`, `[(`, `{{`, `[/`, `[\`)
+          if (
+            line.startsWith('(((', i) ||
+            line.startsWith('((', i) ||
+            line.startsWith('{{', i) ||
+            line.startsWith('([', i) ||
+            line.startsWith('[[', i) ||
+            line.startsWith('[(', i) ||
+            line.startsWith('[/', i) ||
+            line.startsWith('[\\', i)
+          ) {
+            i += line.startsWith('(((', i) ? 2 : 1;
+          }
+          state = 'NODE';
+          continue;
+        }
+        if (line.startsWith('-- ', i) || line.startsWith('== ', i) || line.startsWith('-. ', i)) {
+          state = 'LLABEL';
+          i += 2;
+          continue;
+        }
+        if (line.startsWith('——>', i)) {
+          recordIssue(i, '——>', '-->');
+          i += 2;
+          continue;
+        }
+        if (line.startsWith('—>', i)) {
+          recordIssue(i, '—>', '-->');
+          i += 1;
+          continue;
+        }
+        continue;
+      }
+
+      if (state === 'NODE') {
+        if (ch === '“' || ch === '「') {
+          recordIssue(i, ch, '"');
+          inCurlyQuote = true;
+          continue;
+        }
+        if (ch === '”' || ch === '」') {
+          recordIssue(i, ch, '"');
+          continue;
+        }
+        if (ch === '】') {
+          recordIssue(i, '】', ']');
+          state = 'INITIAL';
+          continue;
+        }
+        if (ch === '）') {
+          recordIssue(i, '）', ')');
+          state = 'INITIAL';
+          continue;
+        }
+        if (ch === '｝') {
+          recordIssue(i, '｝', '}');
+          state = 'INITIAL';
+          continue;
+        }
+        if (ch === ']' || ch === ')' || ch === '}') {
+          if (
+            line.startsWith(')))', i) ||
+            line.startsWith('))', i) ||
+            line.startsWith('}}', i) ||
+            line.startsWith(']]', i) ||
+            line.startsWith('])', i) ||
+            line.startsWith(')]', i)
+          ) {
+            i += line.startsWith(')))', i) ? 2 : 1;
+          }
+          state = 'INITIAL';
+        }
+        continue;
+      }
+
+      if (state === 'BLOCK_ARROW') {
+        if (ch === '“' || ch === '「') {
+          recordIssue(i, ch, '"');
+          inCurlyQuote = true;
+          continue;
+        }
+        if (ch === '”' || ch === '」') {
+          recordIssue(i, ch, '"');
+          continue;
+        }
+        if (ch === '】') {
+          recordIssue(i, '】', ']');
+          continue;
+        }
+        if (ch === '＞') {
+          recordIssue(i, '＞', '>');
+          continue;
+        }
+        if (ch === '（') {
+          recordIssue(i, '（', '(');
+          state = 'ARROW_DIR';
+          continue;
+        }
+        if (ch === '(') {
+          state = 'ARROW_DIR';
+          continue;
+        }
+        continue;
+      }
+
+      if (state === 'ARROW_DIR') {
+        if (ch === '，') {
+          recordIssue(i, '，', ',');
+          continue;
+        }
+        if (ch === '）') {
+          recordIssue(i, '）', ')');
+          state = 'INITIAL';
+          continue;
+        }
+        if (ch === ')') {
+          state = 'INITIAL';
+        }
+        continue;
+      }
+
+      if (state === 'LLABEL') {
+        if (ch === '“' || ch === '「') {
+          recordIssue(i, ch, '"');
+          inCurlyQuote = true;
+          continue;
+        }
+        if (ch === '”' || ch === '」') {
+          recordIssue(i, ch, '"');
+          continue;
+        }
+        if (line.startsWith('——>', i)) {
+          recordIssue(i, '——>', '-->');
+          i += 2;
+          state = 'INITIAL';
+          continue;
+        }
+        if (line.startsWith('—>', i)) {
+          recordIssue(i, '—>', '-->');
+          i += 1;
+          state = 'INITIAL';
+          continue;
+        }
+        if (
+          line.startsWith('-->', i) ||
+          line.startsWith('==>', i) ||
+          line.startsWith('-.->', i) ||
+          line.startsWith('---', i)
+        ) {
+          state = 'INITIAL';
+          i += 2;
+        }
+      }
+    }
+  }
+
+  if (issues.length === 0 || !canRebuild) {
+    return undefined;
+  }
+
+  let rebuilt = '';
+  let copiedFrom = 0;
+  for (const r of replacements) {
+    rebuilt += line.slice(copiedFrom, r.idx) + r.replacement;
+    copiedFrom = r.idx + r.len;
+  }
+  rebuilt += line.slice(copiedFrom);
+
+  const isCompositeOpener = /^\s*block(?::\S.*)?$/i.test(rebuilt);
+  const suggestion = formatBlockSuggestion(rawLines, headerIdx, lineNumber, rebuilt, true);
+  if (suggestion === undefined && !isBlockSingleLineValid(rebuilt, isCompositeOpener)) {
+    return undefined;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+interface BlockShapeRepairResult {
+  kind: 'unquoted' | 'empty' | 'markdown' | 'escaped_quote';
+  firstCol: number;
+  detail: string;
+  rebuiltLine: string;
+}
+
+const inspectAndRepairBlockShapeLabels = (clean: string): BlockShapeRepairResult | undefined => {
+  // Precompute last occurrence of EVERY full closing delimiter in O(L) so repeated unclosed
+  // multi-char openers (e.g. `'A[['.repeat(20_000) + ']'`) never trigger O(L^2) rescans!
+  const lastCloseByToken = new Map<string, number>();
+  for (const tok of BLK_UNIQUE_CLOSE_TOKENS) {
+    lastCloseByToken.set(tok, clean.lastIndexOf(tok));
+  }
+
+  let out = '';
+  let copiedFrom = 0;
+  let firstKind: BlockShapeRepairResult['kind'] | undefined;
+  let firstCol = -1;
+  let detail = '';
+
+  let i = 0;
+  let inOuterQuote = false;
+  while (i < clean.length) {
+    const ch = clean.charAt(i);
+    if (ch === '"') {
+      inOuterQuote = !inOuterQuote;
+      i++;
+      continue;
+    }
+    if (inOuterQuote) {
+      i++;
+      continue;
+    }
+    // A shape opener must immediately follow a valid `NODE_ID` character (not whitespace/arrow)
+    if (i === 0 || isBlockNodeIdStopChar(clean.charCodeAt(i - 1))) {
+      i++;
+      continue;
+    }
+    // Skip arrow tokens starting with `>` or `-`
+    if (ch === '>' && i >= 2 && clean.charAt(i - 1) === '-') {
+      i++;
+      continue;
+    }
+    let matchedOpener: { open: string; closes: readonly string[] } | undefined;
+    for (const opener of BLK_SHAPE_OPENERS) {
+      if (clean.startsWith(opener.open, i)) {
+        matchedOpener = opener;
+        break;
+      }
+    }
+    if (!matchedOpener) {
+      i++;
+      continue;
+    }
+    const contentStart = i + matchedOpener.open.length;
+
+    // Fast-path: valid double-quoted label (`A["Array[0]"]`, `A["a (b)"]`) — scan past the matching `"`
+    // BEFORE looking for the closing shape delimiter so brackets inside quotes never truncate the match!
+    if (
+      clean.charAt(contentStart) === '"' &&
+      !clean.startsWith('"`', contentStart) &&
+      !clean.startsWith('""', contentStart)
+    ) {
+      const qEnd = clean.indexOf('"', contentStart + 1);
+      if (qEnd > contentStart + 1 && clean.charAt(qEnd - 1) !== '\\') {
+        let validCloserLen = 0;
+        for (const closeTok of matchedOpener.closes) {
+          if (clean.startsWith(closeTok, qEnd + 1)) {
+            validCloserLen = closeTok.length;
+            break;
+          }
+        }
+        if (validCloserLen > 0) {
+          i = qEnd + 1 + validCloserLen;
+          continue;
+        }
+      }
+    }
+
+    // Find earliest matching closer token among allowed closers (supports trapezoids `[/...\]` & `[\.../]`)
+    let closeIdx = -1;
+    let closeLen = 0;
+    for (const closeTok of matchedOpener.closes) {
+      if ((lastCloseByToken.get(closeTok) ?? -1) < contentStart) {
+        continue;
+      }
+      const idx = clean.indexOf(closeTok, contentStart);
+      if (idx !== -1 && (closeIdx === -1 || idx < closeIdx)) {
+        closeIdx = idx;
+        closeLen = closeTok.length;
+      }
+    }
+    if (closeIdx === -1) {
+      i += matchedOpener.open.length;
+      continue;
+    }
+    const inner = clean.slice(contentStart, closeIdx);
+    const innerTrim = inner.trim();
+
+    // Valid double-quoted non-empty label with no surrounding spaces and no inner `"` or markdown `` "` ``
+    if (
+      inner.length >= 3 &&
+      inner.startsWith('"') &&
+      inner.endsWith('"') &&
+      !inner.startsWith('"`') &&
+      inner.indexOf('"', 1) === inner.length - 1
+    ) {
+      i = closeIdx + closeLen;
+      continue;
+    }
+
+    let kind: BlockShapeRepairResult['kind'] | undefined;
+    let replacementInner: string | undefined;
+
+    if (innerTrim === '""') {
+      kind = 'empty';
+      replacementInner = '" "';
+    } else if (innerTrim.startsWith('"`') && innerTrim.endsWith('`"') && innerTrim.length >= 4) {
+      kind = 'markdown';
+      const stripped = innerTrim.slice(2, -2);
+      replacementInner =
+        stripped.length > 0 && !stripped.includes('"') ? `"${stripped}"` : undefined;
+    } else if (
+      innerTrim.startsWith('"') &&
+      innerTrim.endsWith('"') &&
+      innerTrim.length >= 3 &&
+      (innerTrim.includes('\\"') || innerTrim.indexOf('"', 1) !== innerTrim.length - 1)
+    ) {
+      kind = 'escaped_quote';
+      const core = innerTrim.slice(1, -1).replaceAll('\\"', "'").replaceAll('"', "'");
+      replacementInner = core.length > 0 ? `"${core}"` : undefined;
+    } else if (innerTrim.length > 0) {
+      kind = 'unquoted';
+      if (
+        innerTrim.startsWith('"') &&
+        innerTrim.endsWith('"') &&
+        innerTrim.indexOf('"', 1) === innerTrim.length - 1
+      ) {
+        // Space-padded quoted label: `A[ "Label" ]` -> `A["Label"]`
+        replacementInner = innerTrim;
+      } else if (
+        innerTrim.startsWith("'") &&
+        innerTrim.endsWith("'") &&
+        innerTrim.length >= 3 &&
+        !innerTrim.slice(1, -1).includes('"')
+      ) {
+        // Single-quoted label: `A['Label']` -> `A["Label"]`
+        replacementInner = `"${innerTrim.slice(1, -1)}"`;
+      } else if (!innerTrim.includes('"')) {
+        replacementInner = `"${innerTrim}"`;
+      }
+    }
+
+    if (kind !== undefined) {
+      if (firstKind === undefined) {
+        firstKind = kind;
+        firstCol = contentStart + 1;
+        detail = innerTrim;
+      }
+      if (replacementInner !== undefined) {
+        out += clean.slice(copiedFrom, contentStart) + replacementInner;
+        copiedFrom = closeIdx;
+      }
+    }
+    i = closeIdx + closeLen;
+  }
+
+  if (firstKind === undefined) {
+    return undefined;
+  }
+  out += clean.slice(copiedFrom);
+  return { kind: firstKind, firstCol, detail, rebuiltLine: out };
+};
+
+const findHyphenatedBlockIdError = (
+  clean: string
+): { hyphenIdx: number; badId: string; rebuiltLine: string } | undefined => {
+  let inQ = false;
+  let firstHyphen = -1;
+  let firstBadId = '';
+  let rebuilt = '';
+  let copiedFrom = 0;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean.charAt(i);
+    if (ch === '"') {
+      inQ = !inQ;
+      continue;
+    }
+    if (inQ) {
+      continue;
+    }
+    if (ch !== '-') {
+      continue;
+    }
+    // Skip arrows / shape openers / negative numbers: must be surrounded by non-stop ID characters
+    const prevCode = i > 0 ? clean.charCodeAt(i - 1) : 0;
+    const nextCode = i + 1 < clean.length ? clean.charCodeAt(i + 1) : 0;
+    if (
+      prevCode === 0 ||
+      nextCode === 0 ||
+      isBlockNodeIdStopChar(prevCode) ||
+      isBlockNodeIdStopChar(nextCode) ||
+      nextCode === 0x2e // `.` (`-.->`)
+    ) {
+      continue;
+    }
+    // Skip `block-beta` keyword at token start
+    let start = i - 1;
+    while (start > 0 && !isBlockNodeIdStopChar(clean.charCodeAt(start - 1))) {
+      start--;
+    }
+    let end = i + 1;
+    while (end < clean.length && !isBlockNodeIdStopChar(clean.charCodeAt(end))) {
+      end++;
+    }
+    // Extend across consecutive `-word` segments (`my-api-gateway`)
+    while (
+      end + 1 < clean.length &&
+      clean.charAt(end) === '-' &&
+      !isBlockNodeIdStopChar(clean.charCodeAt(end + 1))
+    ) {
+      end++;
+      while (end < clean.length && !isBlockNodeIdStopChar(clean.charCodeAt(end))) {
+        end++;
+      }
+    }
+    const token = clean.slice(start, end);
+    if (token === 'block-beta') {
+      i = end - 1;
+      continue;
+    }
+    if (firstHyphen === -1) {
+      firstHyphen = i;
+      firstBadId = token;
+    }
+    rebuilt += clean.slice(copiedFrom, start) + token.replaceAll('-', '_');
+    copiedFrom = end;
+    i = end - 1;
+  }
+
+  if (firstHyphen === -1) {
+    return undefined;
+  }
+  rebuilt += clean.slice(copiedFrom);
+  return { hyphenIdx: firstHyphen, badId: firstBadId, rebuiltLine: rebuilt };
+};
+
+const detectBlockSyntaxMistakes = (
+  rawLines: readonly string[],
+  baseLine: number,
   headerIdx: number,
   isBlockEofError: boolean,
   structure: BlockDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
-  // Bare `%%` before header (`detectType` skips it, `cleanupComments` keeps it -> parse error on line 1)
+  // P0a: Bare `%%` before header (`detectType` skips it, `cleanupComments` keeps it -> parse error on line 1)
   if (structure.hasBareCommentBeforeHeader && structure.bareCommentBeforeHeaderLine !== undefined) {
     const ln = structure.bareCommentBeforeHeaderLine;
     const raw = rawLines[ln - 1] ?? '';
@@ -34314,7 +34973,7 @@ const detectBlockFoundationHeaderErrors = (
     };
   }
 
-  // Empty diagram body (`block-beta` with no blocks or statements)
+  // P0b: Empty diagram body (`block-beta` with no blocks or statements)
   if (isBlockEofError && structure.isEmptyBody) {
     return {
       code: 'BLOCK_EMPTY_DIAGRAM',
@@ -34324,12 +34983,89 @@ const detectBlockFoundationHeaderErrors = (
     };
   }
 
-  // Header-line syntax errors ONLY when the scanner actually failed on the header line itself
+  // P0c: Unclosed double-quoted or markdown string reaching EOF
+  if (structure.unclosedString !== undefined) {
+    return {
+      code: 'BLOCK_UNCLOSED_QUOTE',
+      line: structure.unclosedString.line,
+      column: structure.unclosedString.col,
+      hint: structure.unclosedString.isMarkdown
+        ? 'Unclosed markdown string in block-beta. Note that block-beta does not support markdown strings ("`...`") — use standard double quotes ("...") instead.'
+        : "Unclosed double-quoted string in block-beta. Add a matching closing '\"'.",
+    };
+  }
+
+  // P0d: Empty composite block (`block\nend` or `block:id\nend`)
+  if (structure.emptyComposite !== undefined) {
+    const empty = structure.emptyComposite;
+    return {
+      code: 'BLOCK_EMPTY_COMPOSITE',
+      line: empty.endLine,
+      column: Math.max(1, (rawLines[empty.endLine - 1] ?? '').search(/\bend\b/) + 1),
+      hint: `Empty composite block opened on line ${empty.line} — a composite 'block' container must have at least one inner block or 'space' before 'end'.`,
+    };
+  }
+
+  // P0e: Stray `end` with no matching open composite block
+  // First check if an earlier line used Flowchart `subgraph ...` (which lexed as valid `NODE_ID`s until `end` failed!)
+  if (
+    structure.unmatchedEnd !== undefined &&
+    structure.firstError?.line === structure.unmatchedEnd.line
+  ) {
+    for (let ln = headerIdx + 2; ln < structure.unmatchedEnd.line; ln++) {
+      if (structure.lineContexts[ln - 1]?.isComment || structure.lineContexts[ln - 1]?.inString) {
+        continue;
+      }
+      const subRaw = rawLines[ln - 1] ?? '';
+      const subClean = subRaw.includes('%%{') ? stripInlineDirectivesLinear(subRaw) : subRaw;
+      const subTrim = subClean.trim();
+      const subMatch = /^subgraph(?:\s+([\S\s]+))?$/i.exec(subTrim);
+      if (subMatch && !subTrim.startsWith('subgraph[')) {
+        const subIndent = subRaw.slice(0, subRaw.length - subRaw.trimStart().length);
+        const subArg = (subMatch[1] ?? '').trim();
+        let candidate: string | undefined;
+        if (subArg.length === 0) {
+          candidate = `${subIndent}block`;
+        } else {
+          const idOnly = /^([A-Z_a-z]\w*)$/.exec(subArg);
+          if (idOnly) {
+            candidate = `${subIndent}block:${idOnly[1]}`;
+          }
+        }
+        return {
+          code: 'BLOCK_SUBGRAPH_NOT_SUPPORTED',
+          line: ln,
+          column: subIndent.length + 1,
+          hint: "block-beta does not support 'subgraph'. Use 'block:<id> ... end' (or anonymous 'block ... end') to group blocks.",
+          suggestion: formatBlockSuggestion(rawLines, headerIdx, ln, candidate),
+        };
+      }
+    }
+    return {
+      code: 'BLOCK_UNMATCHED_END',
+      line: structure.unmatchedEnd.line,
+      column: structure.unmatchedEnd.col,
+      hint: "Unexpected 'end' with no matching open 'block' or 'block:<id>' container.",
+    };
+  }
+
+  // P0f: Unclosed composite `block` / `block:<id>` at EOF
+  if (isBlockEofError && structure.unclosedComposites.length > 0) {
+    const open = structure.unclosedComposites[structure.unclosedComposites.length - 1];
+    const nameDesc = open.id ? ` 'block:${truncateHintExcerpt(open.id, 28)}'` : " 'block'";
+    return {
+      code: 'BLOCK_UNCLOSED_COMPOSITE',
+      line: open.line,
+      column: open.col,
+      hint: `Unclosed composite${nameDesc} opened on line ${open.line}. Add a matching 'end' statement.`,
+    };
+  }
+
+  // P1: Header-line syntax errors ONLY when the scanner actually failed on the header line itself
   // (avoids hijacking body errors on valid `block-beta;`, `block-beta：`, `block-beta；` headers!)
   if (structure.firstError?.line === headerIdx + 1) {
     const headerRaw = rawLines[headerIdx] ?? '';
     const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(headerRaw);
-    // `block:<id>` placed on line 1 instead of inside a `block-beta` / `block` diagram
     if (/^block:\S/i.test(hRest)) {
       return {
         code: 'BLOCK_HEADER_SYNTAX',
@@ -34339,8 +35075,6 @@ const detectBlockFoundationHeaderErrors = (
       };
     }
 
-    // Lowercase wrong aliases that matched `blockDetector.ts` (`/^\s*block(-beta)?/` without `\b`):
-    // `blockDiagram`, `block_beta`, `blockChart`, `block-diagram`, `blocks`, etc.
     const aliasMatch = /^([^\s:;{]+)([\S\s]*)$/.exec(hRest);
     if (
       aliasMatch &&
@@ -34361,7 +35095,6 @@ const detectBlockFoundationHeaderErrors = (
       };
     }
 
-    // `block-beta:` on line 1 (`:` fails lexing; `;`/`：`/`；` are valid NODE_IDs so they don't fail on line 1)
     const headerSuffixMatch = /^(block(?:-beta)?)([\t ]*[:;：；][\t ]*)$/.exec(hRest);
     if (headerSuffixMatch) {
       const kw = headerSuffixMatch[1];
@@ -34372,6 +35105,701 @@ const detectBlockFoundationHeaderErrors = (
         column: hPrefix.length + kw.length + 1,
         hint: `Unexpected punctuation '${headerSuffixMatch[2].trim()}' on the '${kw}' header line. Use '${kw}' alone on its line.`,
         suggestion: formatBlockSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+  }
+
+  // P2: Ordered unique candidate lines prioritizing scanner firstError & baseLine
+  const candidateLines: number[] = [];
+  const pushCandidate = (ln: number | undefined): void => {
+    if (
+      ln !== undefined &&
+      ln >= headerIdx + 1 &&
+      ln <= rawLines.length &&
+      !candidateLines.includes(ln)
+    ) {
+      candidateLines.push(ln);
+    }
+  };
+  pushCandidate(structure.firstError?.line);
+  pushCandidate(baseLine);
+  pushCandidate(baseLine - 1);
+  pushCandidate(baseLine + 1);
+
+  for (const lineNum of candidateLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inString) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    if (rawLine.trim().length === 0) {
+      continue;
+    }
+    const { text: clean, rawIdxOf } = rawLine.includes('%%{')
+      ? stripReqInlineDirectivesWithMap(rawLine, 0)
+      : { text: rawLine, rawIdxOf: undefined };
+    const cleanTrim = clean.trim();
+    if (cleanTrim.length === 0) {
+      continue;
+    }
+    const rawColOf = (cleanIdx: number): number =>
+      (rawIdxOf ? (rawIdxOf[cleanIdx] ?? cleanIdx) : cleanIdx) + 1;
+    const indentLen = clean.length - clean.trimStart().length;
+    const indent = rawLine.slice(0, rawColOf(indentLen) - 1);
+    // Length-preserving O(L) mask of paired `"..."` spans so operators inside valid quoted
+    // labels (`A["foo:::bar"]`, `A["a -> b"]`, `A["100%%"]`) NEVER hijack real errors!
+    const unquotedClean = clean.includes('"') ? maskDoubleQuotedSpans(clean) : clean;
+    const unquotedTrim = unquotedClean.slice(indentLen, indentLen + cleanTrim.length);
+
+    // P2a: Flowchart `subgraph ...` (not supported in block-beta — use `block:<id> ... end`)
+    const subMatch = /^subgraph(?:\s+([\S\s]+))?$/i.exec(cleanTrim);
+    if (subMatch && !cleanTrim.startsWith('subgraph[')) {
+      const subArg = (subMatch[1] ?? '').trim();
+      let candidate: string | undefined;
+      if (subArg.length === 0) {
+        candidate = `${indent}block`;
+      } else {
+        const idOnly = /^([A-Z_a-z]\w*)$/.exec(subArg);
+        if (idOnly) {
+          candidate = `${indent}block:${idOnly[1]}`;
+        }
+      }
+      return {
+        code: 'BLOCK_SUBGRAPH_NOT_SUPPORTED',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "block-beta does not support 'subgraph'. Use 'block:<id> ... end' (or anonymous 'block ... end') to group blocks.",
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2b: Unsupported / dead lexer statements (`accTitle:`, `accDescr:`, `accDescr {`, `linkStyle`, `interpolate`, `classDef DEFAULT ...`)
+    const deadStmtMatch = /^(accTitle\s*:|accDescr\s*[:{]|linkStyle\b|interpolate\b)/.exec(
+      cleanTrim
+    );
+    if (deadStmtMatch) {
+      const kw = deadStmtMatch[1].replace(/\s*[:{]$/, '');
+      return {
+        code: 'BLOCK_UNSUPPORTED_STATEMENT',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: `'${kw}' is not supported by block-beta's grammar. Remove this statement.`,
+      };
+    }
+    const classDefDefaultMatch = /^(classDef[\t ]+)(DEFAULT)([\t ]+[\S\s]+)$/.exec(cleanTrim);
+    if (classDefDefaultMatch) {
+      const candidate = `${indent}${classDefDefaultMatch[1]}default${classDefDefaultMatch[3]}`;
+      return {
+        code: 'BLOCK_UNSUPPORTED_STATEMENT',
+        line: lineNum,
+        column: rawColOf(indentLen + classDefDefaultMatch[1].length),
+        hint: "'classDef DEFAULT ...' triggers a parser bug in block-beta (lexer emits 'DEFAULT_CLASSDEF_ID'). Use lowercase 'default' or a named class instead.",
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2c: `classDef`, `class`, `style` syntax errors (EOF `%x` traps, missing styles, hyphen/dot/non-ASCII IDs)
+    const styleStmtMatch = /^(classDef|class|style)(?=\s|$)([\S\s]*)$/.exec(cleanTrim);
+    if (styleStmtMatch) {
+      const kw = styleStmtMatch[1];
+      const restTrim = styleStmtMatch[2].trim();
+      if (restTrim.length === 0) {
+        return {
+          code: 'BLOCK_INCOMPLETE_STYLE_STMT',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint:
+            kw === 'class'
+              ? "Incomplete 'class' statement — provide target block ID(s) and a class name (for example, 'class A highlight')."
+              : `Incomplete '${kw}' statement — provide an identifier and CSS styles (for example, '${kw} ${kw === 'classDef' ? 'hot' : 'A'} fill:#f9f').`,
+        };
+      }
+      const firstSpace = restTrim.search(/[\t ]/);
+      const idToken = firstSpace === -1 ? restTrim : restTrim.slice(0, firstSpace);
+      const afterId = firstSpace === -1 ? '' : restTrim.slice(firstSpace);
+
+      if (kw === 'classDef') {
+        if (!/^\w+$/.test(idToken)) {
+          const idColIdx = clean.indexOf(idToken, indentLen + kw.length);
+          const sanitized = idToken.replaceAll('-', '_');
+          const candidate =
+            /^\w+$/.test(sanitized) && afterId.trim().length > 0
+              ? `${indent}classDef ${sanitized}${afterId}`
+              : undefined;
+          return {
+            code: 'BLOCK_CLASSDEF_INVALID_ID',
+            line: lineNum,
+            column: rawColOf(idColIdx !== -1 ? idColIdx : indentLen),
+            hint: `Class name '${truncateHintExcerpt(idToken, 24)}' in 'classDef' must contain only ASCII letters, digits, or underscores (no hyphens or non-ASCII characters).`,
+            suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        if (afterId.trim().length === 0) {
+          return {
+            code: 'BLOCK_CLASSDEF_MISSING_STYLES',
+            line: lineNum,
+            column: rawColOf(clean.trimEnd().length),
+            hint: `'classDef ${idToken}' is missing CSS style properties (for example, 'classDef ${idToken} fill:#f9f,stroke:#333').`,
+          };
+        }
+      } else if (!/^\w+(?:,\s*\w+)*$/.test(idToken)) {
+        const idColIdx = clean.indexOf(idToken, indentLen + kw.length);
+        const badCharIdx = idToken.search(/[^\w ,]/);
+        return {
+          code: 'BLOCK_STYLE_INVALID_ID',
+          line: lineNum,
+          column: rawColOf(
+            idColIdx !== -1 ? idColIdx + Math.max(0, badCharIdx) : indentLen + kw.length
+          ),
+          hint: `Identifier '${truncateHintExcerpt(idToken, 28)}' in '${kw}' must contain only ASCII letters, digits, or underscores (hyphens, dots, and non-ASCII characters are rejected by block-beta's '${kw}' lexer).`,
+        };
+      }
+    }
+
+    // P2d: `columns` syntax mistakes (`columns -1`, `columns: 2`, `columns = 2`)
+    const badColMatch = /^columns(?:([\t ]*[:=][\t ]*)(\d+|auto)|[\t ]+(-\d+))$/.exec(cleanTrim);
+    if (badColMatch) {
+      const val = badColMatch[2] ?? badColMatch[3];
+      const isNeg = badColMatch[3] !== undefined;
+      const candidate = isNeg ? `${indent}columns auto` : `${indent}columns ${val}`;
+      const colPos = isNeg ? clean.indexOf('-', indentLen + 7) : clean.search(/[:=]/);
+      return {
+        code: 'BLOCK_COLUMNS_SYNTAX',
+        line: lineNum,
+        column: rawColOf(colPos !== -1 ? colPos : indentLen + 7),
+        hint: isNeg
+          ? `Negative column count '${val}' is not valid in block-beta. Use a positive integer (for example, 'columns 3') or 'columns auto'.`
+          : `Omit '${badColMatch[1].trim()}' in 'columns' statements — write 'columns ${val}' instead.`,
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // P2e: Flowchart `:::` inline class shorthand (`A:::myClass`) — checked outside quotes!
+    const tripleColonIdx = unquotedClean.indexOf(':::');
+    if (tripleColonIdx !== -1) {
+      return {
+        code: 'BLOCK_TRIPLE_COLON_UNSUPPORTED',
+        line: lineNum,
+        column: rawColOf(tripleColonIdx),
+        hint: "block-beta does not support ':::' inline class shorthand. Apply classes on a separate line with 'class <id> <className>'.",
+      };
+    }
+
+    // P2f: Flowchart v11 `@{ ... }` shape syntax (`A@{ shape: rect }`) — checked outside quotes!
+    const v11Idx = unquotedClean.indexOf('@{');
+    if (v11Idx !== -1) {
+      return {
+        code: 'BLOCK_V11_SHAPE_UNSUPPORTED',
+        line: lineNum,
+        column: rawColOf(v11Idx),
+        hint: 'block-beta does not support flowchart v11 "@{ ... }" shape syntax. Use classic quoted shapes such as \'A["Label"]\', \'A(("Circle"))\', or \'A[("DB")]\'.',
+      };
+    }
+
+    // P2g: Reserved keywords used as node IDs (`default`, `default --> A`, `default["x"]`, `block["x"]`, `space["x"]`, `end["x"]`)
+    const reservedMatch = /^(default)(?=\s|$|[(<[{])|^(block|space|end)(?=[(<[{])/.exec(cleanTrim);
+    if (reservedMatch) {
+      const kw = reservedMatch[1] ?? reservedMatch[2];
+      return {
+        code: 'BLOCK_RESERVED_KEYWORD_ID',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: `'${kw}' is a reserved keyword in block-beta and cannot be used as a block ID. Rename the ID (for example, '${kw}Node').`,
+      };
+    }
+
+    // P2h: Block arrow `<["Label"]>(...)` syntax errors (missing/invalid direction, unclosed `(`) — checked outside quotes!
+    const blockArrowIdx = unquotedClean.indexOf('<[');
+    if (blockArrowIdx !== -1) {
+      const afterArrowClose = unquotedClean.indexOf(']>', blockArrowIdx + 2);
+      if (afterArrowClose !== -1) {
+        const tail = clean.slice(afterArrowClose + 2);
+        const tailTrim = tail.trim();
+        // Missing direction list completely (`arr<["Go"]>` or `arr<["Go"]>()`)
+        if (tailTrim.length === 0 || /^\(\s*\)$/.test(tailTrim)) {
+          const candidate = !rawLine.includes('%%{')
+            ? `${clean.slice(0, afterArrowClose + 2)}(right)`
+            : undefined;
+          return {
+            code: 'BLOCK_ARROW_SYNTAX',
+            line: lineNum,
+            column: rawColOf(afterArrowClose + 2),
+            hint: "Block arrows require a direction in parentheses after ']>': right, left, up, down, x, or y (for example, 'arr<[\"Go\"]>(right)').",
+            suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        // Unclosed `(` (`arr<["Go"]>(right`)
+        const openDirParen = tail.indexOf('(');
+        if (openDirParen !== -1 && !tail.includes(')', openDirParen + 1)) {
+          const rawDirs = tail
+            .slice(openDirParen + 1)
+            .split(',')
+            .map((d) => d.trim())
+            .filter(Boolean);
+          const mappedDirs = rawDirs.map((d) => BLK_ARROW_DIR_ALIASES.get(d.toLowerCase()));
+          const allMapped = mappedDirs.length > 0 && mappedDirs.every((d) => d !== undefined);
+          const candidate =
+            !rawLine.includes('%%{') && allMapped
+              ? `${clean.slice(0, afterArrowClose + 2)}(${mappedDirs.join(', ')})`
+              : undefined;
+          return {
+            code: 'BLOCK_ARROW_SYNTAX',
+            line: lineNum,
+            column: rawColOf(clean.trimEnd().length),
+            hint: "Unclosed direction list '(' on block arrow — add a closing ')' (valid directions: right, left, up, down, x, y).",
+            suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        // Invalid or uppercase direction (`arr<["Go"]>(top)`, `arr<["Go"]>(RIGHT)`)
+        const closeDirParen = openDirParen !== -1 ? tail.indexOf(')', openDirParen + 1) : -1;
+        if (openDirParen !== -1 && closeDirParen !== -1) {
+          const dirBody = tail.slice(openDirParen + 1, closeDirParen);
+          const rawDirs = dirBody
+            .split(',')
+            .map((d) => d.trim())
+            .filter(Boolean);
+          const invalidDir = rawDirs.find(
+            (d) =>
+              d !== 'right' && d !== 'left' && d !== 'up' && d !== 'down' && d !== 'x' && d !== 'y'
+          );
+          if (invalidDir !== undefined) {
+            const mappedDirs = rawDirs.map((d) => BLK_ARROW_DIR_ALIASES.get(d.toLowerCase()));
+            const allMapped = mappedDirs.length > 0 && mappedDirs.every((d) => d !== undefined);
+            const candidate =
+              !rawLine.includes('%%{') && allMapped
+                ? `${clean.slice(0, afterArrowClose + 2 + openDirParen + 1)}${mappedDirs.join(', ')}${tail.slice(closeDirParen)}`
+                : undefined;
+            const invIdx = tail.indexOf(invalidDir, openDirParen + 1);
+            const sugDir = BLK_ARROW_DIR_ALIASES.get(invalidDir.toLowerCase());
+            return {
+              code: 'BLOCK_ARROW_SYNTAX',
+              line: lineNum,
+              column: rawColOf(afterArrowClose + 2 + (invIdx !== -1 ? invIdx : openDirParen + 1)),
+              hint:
+                sugDir !== undefined
+                  ? `Invalid block arrow direction '${invalidDir}'. Did you mean '${sugDir}'? Valid directions are: right, left, up, down, x, y (lowercase).`
+                  : `Invalid block arrow direction '${truncateHintExcerpt(invalidDir, 24)}'. Valid directions are: right, left, up, down, x, y (lowercase).`,
+              suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+    }
+
+    // P2i: Shape label mistakes (`A[Label]`, `A[""]`, ``A["`bold`"]``, `A['Label']`, `A[ "Label" ]`, `A["a \"b\""]`)
+    const shapeRepair = inspectAndRepairBlockShapeLabels(clean);
+    if (shapeRepair) {
+      const candidate = !rawLine.includes('%%{') ? shapeRepair.rebuiltLine : undefined;
+      const suggestion = formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate);
+      if (shapeRepair.kind === 'markdown') {
+        return {
+          code: 'BLOCK_MARKDOWN_STRING_UNSUPPORTED',
+          line: lineNum,
+          column: rawColOf(shapeRepair.firstCol - 1),
+          hint: 'block-beta does not support markdown strings ("`...`") in block labels. Use plain double quotes ("...") instead.',
+          suggestion,
+        };
+      }
+      if (shapeRepair.kind === 'empty') {
+        return {
+          code: 'BLOCK_EMPTY_LABEL',
+          line: lineNum,
+          column: rawColOf(shapeRepair.firstCol - 1),
+          hint: 'Empty quoted label \'""\' is not allowed in block-beta. Provide non-empty text (or a space \'" "\') inside the quotes.',
+          suggestion,
+        };
+      }
+      if (shapeRepair.kind === 'escaped_quote') {
+        return {
+          code: 'BLOCK_UNESCAPED_QUOTE_IN_LABEL',
+          line: lineNum,
+          column: rawColOf(shapeRepair.firstCol - 1),
+          hint: "Double-quoted labels in block-beta cannot contain raw '\"' or '\\\"' escapes. Use single quotes ('') or '#quot;' inside double quotes.",
+          suggestion,
+        };
+      }
+      // `unquoted`: check if hyphenated ID appears BEFORE the shape error (e.g. `api-gateway[API]`)
+      const hyphenBeforeShape = findHyphenatedBlockIdError(clean);
+      if (
+        hyphenBeforeShape &&
+        hyphenBeforeShape.hyphenIdx + 1 < shapeRepair.firstCol &&
+        suggestion === undefined
+      ) {
+        // Also repair both hyphen and label so `Try:` is 100% live-valid!
+        const bothFixed = inspectAndRepairBlockShapeLabels(hyphenBeforeShape.rebuiltLine);
+        const bothCandidate =
+          !rawLine.includes('%%{') && bothFixed ? bothFixed.rebuiltLine : undefined;
+        return {
+          code: 'BLOCK_HYPHEN_IN_ID',
+          line: lineNum,
+          column: rawColOf(hyphenBeforeShape.hyphenIdx),
+          hint: `Hyphens '-' are not allowed in block-beta IDs ('${truncateHintExcerpt(hyphenBeforeShape.badId, 28)}'), and block labels must be wrapped in double quotes ("...").`,
+          suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, bothCandidate),
+        };
+      }
+      return {
+        code: 'BLOCK_UNQUOTED_LABEL',
+        line: lineNum,
+        column: rawColOf(shapeRepair.firstCol - 1),
+        hint: 'Block labels in block-beta must be wrapped in double quotes with no space between the bracket and quote (for example, \'A["My Label"]\').',
+        suggestion,
+      };
+    }
+
+    // P2j: Edge label mistakes (strictly O(L) `indexOf` scanning on `unquotedTrim` — never hijacked by quoted labels!)
+    // 1. Flowchart pipe label (`A -->|label| B`, `A ==>|label| B`, `A -.->|label| B`)
+    const gtPipeIdx = unquotedTrim.indexOf('>|');
+    if (gtPipeIdx > 0) {
+      const closePipeIdx = unquotedTrim.indexOf('|', gtPipeIdx + 2);
+      if (closePipeIdx > gtPipeIdx + 2) {
+        let arrowStart = -1;
+        let arrowTok = '';
+        if (unquotedTrim.slice(0, gtPipeIdx + 1).endsWith('-.->')) {
+          arrowStart = gtPipeIdx - 3;
+          arrowTok = '-.->';
+        } else if (unquotedTrim.slice(0, gtPipeIdx + 1).endsWith('-->')) {
+          arrowStart = gtPipeIdx - 2;
+          arrowTok = '-->';
+        } else if (unquotedTrim.slice(0, gtPipeIdx + 1).endsWith('==>')) {
+          arrowStart = gtPipeIdx - 2;
+          arrowTok = '==>';
+        }
+        if (arrowStart > 0) {
+          const leftPart = cleanTrim.slice(0, arrowStart).trim();
+          const labelText = cleanTrim
+            .slice(gtPipeIdx + 2, closePipeIdx)
+            .trim()
+            .replace(/^["']|["']$/g, '')
+            .trim();
+          const rightPart = cleanTrim.slice(closePipeIdx + 1).trim();
+          if (leftPart.length > 0 && labelText.length > 0 && rightPart.length > 0) {
+            const startArrow = arrowTok === '==>' ? '==' : arrowTok === '-.->' ? '-.' : '--';
+            const candidate = !labelText.includes('"')
+              ? `${indent}${leftPart} ${startArrow} "${labelText}" ${arrowTok} ${rightPart}`
+              : undefined;
+            return {
+              code: 'BLOCK_UNQUOTED_EDGE_LABEL',
+              line: lineNum,
+              column: rawColOf(indentLen + gtPipeIdx + 1),
+              hint: "block-beta does not support flowchart '-->|label|' pipe edge labels. Use quoted inline syntax: 'A -- \"label\" --> B'.",
+              suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Unquoted / single-quoted / empty / markdown inline edge label (`A -- text --> B`)
+    {
+      const openLinkCandidates = [' -- ', ' == ', ' -. '] as const;
+      let openIdx = -1;
+      let openLink = '';
+      for (const linkToken of openLinkCandidates) {
+        const idx = unquotedTrim.indexOf(linkToken);
+        if (idx > 0 && (openIdx === -1 || idx < openIdx)) {
+          openIdx = idx;
+          openLink = linkToken.trim();
+        }
+      }
+      if (openIdx > 0) {
+        const closeLinkCandidates = [
+          ' --> ',
+          ' ==> ',
+          ' -.-> ',
+          ' --- ',
+          ' === ',
+          ' -.- ',
+          ' --x ',
+          ' --o ',
+        ] as const;
+        let closeIdx = -1;
+        let closeLink = '';
+        for (const linkToken of closeLinkCandidates) {
+          const idx = unquotedTrim.indexOf(linkToken, openIdx + openLink.length + 2);
+          if (idx !== -1 && (closeIdx === -1 || idx < closeIdx)) {
+            closeIdx = idx;
+            closeLink = linkToken.trim();
+          }
+        }
+        if (closeIdx !== -1) {
+          const leftPart = cleanTrim.slice(0, openIdx).trim();
+          const rawLbl = cleanTrim.slice(openIdx + openLink.length + 2, closeIdx).trim();
+          const rightPart = cleanTrim.slice(closeIdx + closeLink.length + 2).trim();
+          if (leftPart.length > 0 && rawLbl.length > 0 && rightPart.length > 0) {
+            const lblIdx = clean.indexOf(rawLbl, indentLen + openIdx + openLink.length);
+            if (rawLbl === '""') {
+              return {
+                code: 'BLOCK_EMPTY_LABEL',
+                line: lineNum,
+                column: rawColOf(lblIdx !== -1 ? lblIdx : indentLen),
+                hint: 'Empty edge label \'""\' is not allowed in block-beta. Omit the label or provide non-empty text.',
+                suggestion: formatBlockSuggestion(
+                  rawLines,
+                  headerIdx,
+                  lineNum,
+                  `${indent}${leftPart} ${closeLink} ${rightPart}`
+                ),
+              };
+            }
+            if (rawLbl.startsWith('"`') && rawLbl.endsWith('`"') && rawLbl.length >= 4) {
+              const inner = rawLbl.slice(2, -2);
+              const candidate =
+                inner.length > 0 && !inner.includes('"')
+                  ? `${indent}${leftPart} ${openLink} "${inner}" ${closeLink} ${rightPart}`
+                  : undefined;
+              return {
+                code: 'BLOCK_MARKDOWN_STRING_UNSUPPORTED',
+                line: lineNum,
+                column: rawColOf(lblIdx !== -1 ? lblIdx : indentLen),
+                hint: 'block-beta does not support markdown strings ("`...`") in edge labels. Use standard double quotes ("...") instead.',
+                suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+            if (!rawLbl.startsWith('"') || !rawLbl.endsWith('"')) {
+              const cleanedLbl =
+                rawLbl.startsWith("'") && rawLbl.endsWith("'") && rawLbl.length >= 3
+                  ? rawLbl.slice(1, -1)
+                  : rawLbl;
+              const candidate = !cleanedLbl.includes('"')
+                ? `${indent}${leftPart} ${openLink} "${cleanedLbl}" ${closeLink} ${rightPart}`
+                : undefined;
+              return {
+                code: 'BLOCK_UNQUOTED_EDGE_LABEL',
+                line: lineNum,
+                column: rawColOf(lblIdx !== -1 ? lblIdx : indentLen),
+                hint: 'Edge labels in block-beta must be wrapped in double quotes (for example, \'A -- "label" --> B\').',
+                suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+          }
+        }
+      }
+    }
+
+    // P2k: Span syntax errors (`A: 2`, `A["x"]: 2`, `A("x"): 2`, `A:-1`, `A:abc`, `A:2:3`, `A --> B:2`, `space: 2`)
+    // Strictly O(L): scan around `:` occurrences outside double quotes (bounded at 16 colons)
+    if (unquotedClean.includes(':')) {
+      let colonsSeen = 0;
+      for (let i = 0; i < unquotedClean.length && colonsSeen < 16; i++) {
+        if (unquotedClean.charAt(i) !== ':') {
+          continue;
+        }
+        colonsSeen++;
+        if (i === 0) {
+          continue;
+        }
+        const prevCh = unquotedClean.charAt(i - 1);
+        let idEnd = i;
+        // Walk back past a preceding shaped node (`A["x"]: 2`, `A("x"): 2`, `A{"x"}: 2`, `arr<["x"]>(right): 2`)
+        if (prevCh === ']' || prevCh === ')' || prevCh === '}') {
+          let k = i - 1;
+          let depth = 0;
+          while (k >= 0) {
+            const c = unquotedClean.charAt(k);
+            if (c === ']' || c === ')' || c === '}') {
+              depth++;
+            } else if (c === '[' || c === '(' || c === '{') {
+              depth--;
+              if (depth <= 0) {
+                idEnd = k;
+                if (idEnd > 0 && unquotedClean.charAt(idEnd - 1) === '<') {
+                  idEnd--;
+                }
+                break;
+              }
+            }
+            k--;
+          }
+          if (idEnd > 0 && unquotedClean.charAt(idEnd - 1) === '>') {
+            const arrowOpen = unquotedClean.lastIndexOf('<[', idEnd - 1);
+            if (arrowOpen !== -1) {
+              idEnd = arrowOpen;
+            }
+          }
+        } else if (isBlockNodeIdStopChar(unquotedClean.charCodeAt(i - 1))) {
+          continue;
+        }
+        if (idEnd === 0 || isBlockNodeIdStopChar(unquotedClean.charCodeAt(idEnd - 1))) {
+          continue;
+        }
+        let idStart = idEnd - 1;
+        while (idStart > 0 && !isBlockNodeIdStopChar(unquotedClean.charCodeAt(idStart - 1))) {
+          idStart--;
+        }
+        const idWord = clean.slice(idStart, idEnd);
+        if (idWord === 'block') {
+          continue;
+        }
+        const afterColon = clean.slice(i + 1, Math.min(clean.length, i + 40));
+        const badAfter = /^(\s+\d+|\s*-\d+|[A-Z_a-z]\w*|\d+:\d+)/.exec(afterColon);
+        if (badAfter) {
+          const spanText = `:${badAfter[1]}`;
+          const spacedDigits = /^:\s+(\d+)$/.exec(spanText);
+          const candidate =
+            !rawLine.includes('%%{') && spacedDigits
+              ? `${clean.slice(0, i)}:${spacedDigits[1]}${clean.slice(i + spanText.length)}`
+              : undefined;
+          return {
+            code: 'BLOCK_SPAN_SYNTAX',
+            line: lineNum,
+            column: rawColOf(i),
+            hint: spacedDigits
+              ? `Remove the space after ':' in column span '${idWord}${spanText}' (write '${idWord}:${spacedDigits[1]}').`
+              : `Invalid column span '${idWord}${spanText}'. Column spans must be a single non-negative integer immediately after ':' (for example, '${idWord}:2').`,
+            suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        // Valid `:digits` placed on RHS of an edge (`A --> B:2`)
+        const validDigits = /^(\d+)(?:\s|$)/.exec(afterColon);
+        if (validDigits) {
+          const beforeId = unquotedClean.slice(0, idStart).trimEnd();
+          if (
+            beforeId.endsWith('-->') ||
+            beforeId.endsWith('==>') ||
+            beforeId.endsWith('-.->') ||
+            beforeId.endsWith('---') ||
+            beforeId.endsWith('===') ||
+            beforeId.endsWith('-.-') ||
+            beforeId.endsWith('<--')
+          ) {
+            const spanLen = 1 + validDigits[1].length;
+            const candidate = !rawLine.includes('%%{')
+              ? `${clean.slice(0, i)}${clean.slice(i + spanLen)}`
+              : undefined;
+            return {
+              code: 'BLOCK_SPAN_SYNTAX',
+              line: lineNum,
+              column: rawColOf(i),
+              hint: `Column span ':${validDigits[1]}' cannot be placed on the right-hand node of an edge. Declare '${idWord}:${validDigits[1]}' on its own line first, then connect it.`,
+              suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+    }
+
+    // P2l: Leading edge (`--> B`), dangling edge (`A -->`, `A --`), or invalid arrow (`->`, `=>`, `<-`, `<=>`) — checked outside quotes!
+    if (
+      /^(?:[<ox]?--+[>ox-]|[<ox]?==+[=>ox]|[<ox]?-?\.+-[>ox]?|->|<-|=>|<=>)(?:\s|$)/.test(
+        unquotedTrim
+      )
+    ) {
+      return {
+        code: 'BLOCK_LEADING_EDGE',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "An edge arrow cannot appear at the start of a line without a source block ID (for example, 'A --> B').",
+      };
+    }
+    {
+      // Strictly O(L) trailing token check (never use unanchored `\s+...$`!)
+      let lastWs = unquotedTrim.length - 1;
+      while (lastWs >= 0 && !isReqWhitespaceCode(unquotedTrim.charCodeAt(lastWs))) {
+        lastWs--;
+      }
+      if (lastWs > 0) {
+        const tailTok = unquotedTrim.slice(lastWs + 1);
+        if (
+          tailTok === '-->' ||
+          tailTok === '==>' ||
+          tailTok === '-.->' ||
+          tailTok === '---' ||
+          tailTok === '===' ||
+          tailTok === '-.-' ||
+          tailTok === '<-->' ||
+          tailTok === '<==>' ||
+          tailTok === '<-' ||
+          tailTok === '->' ||
+          tailTok === '--' ||
+          tailTok === '==' ||
+          tailTok === '-.'
+        ) {
+          const arrIdx = unquotedClean.lastIndexOf(tailTok);
+          return {
+            code: 'BLOCK_DANGLING_EDGE',
+            line: lineNum,
+            column: rawColOf(arrIdx !== -1 ? arrIdx : indentLen),
+            hint: `Incomplete edge ending in '${tailTok}' — add a target block ID after the arrow (for example, 'A --> B').`,
+          };
+        }
+      }
+    }
+    if (
+      unquotedClean.includes('->') ||
+      unquotedClean.includes('<-') ||
+      unquotedClean.includes('=>')
+    ) {
+      const badArrows: readonly [string, string][] = [
+        ['<=>', '<==>'],
+        ['-.>', '-.->'],
+        ['->', '-->'],
+        ['<-', '<---'],
+        ['=>', '==>'],
+      ];
+      let foundBad: { idx: number; bad: string; fixed: string } | undefined;
+      for (const [bad, fixed] of badArrows) {
+        let searchFrom = indentLen;
+        while (searchFrom < unquotedClean.length) {
+          const idx = unquotedClean.indexOf(bad, searchFrom);
+          if (idx === -1) {
+            break;
+          }
+          const prevWs = idx > indentLen && isReqWhitespaceCode(unquotedClean.charCodeAt(idx - 1));
+          const nextWs =
+            idx + bad.length < unquotedClean.length &&
+            isReqWhitespaceCode(unquotedClean.charCodeAt(idx + bad.length));
+          if (prevWs && nextWs) {
+            if (foundBad === undefined || idx < foundBad.idx) {
+              foundBad = { idx, bad, fixed };
+            }
+            break;
+          }
+          searchFrom = idx + bad.length;
+        }
+      }
+      if (foundBad) {
+        const candidate = !rawLine.includes('%%{')
+          ? `${clean.slice(0, foundBad.idx)}${foundBad.fixed}${clean.slice(foundBad.idx + foundBad.bad.length)}`
+          : undefined;
+        return {
+          code: 'BLOCK_INVALID_ARROW',
+          line: lineNum,
+          column: rawColOf(foundBad.idx),
+          hint: `Invalid arrow '${foundBad.bad}' in block-beta. Use '${foundBad.fixed}' instead (supported arrows: -->, <--, <--> , ==>, -.->, ---).`,
+          suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P2m: Hyphen inside block / composite ID (`my-block`, `api-gateway["API"]`, `block:sub-group`, `my-a --> my-b`)
+    // Strictly gated by full-diagram `formatBlockSuggestion` so unclosed composites never emit broken `Try:`!
+    const hyphenErr = findHyphenatedBlockIdError(clean);
+    if (hyphenErr) {
+      const candidate = !rawLine.includes('%%{') ? hyphenErr.rebuiltLine : undefined;
+      return {
+        code: 'BLOCK_HYPHEN_IN_ID',
+        line: lineNum,
+        column: rawColOf(hyphenErr.hyphenIdx),
+        hint: `Hyphens '-' are not allowed in block-beta identifiers ('${truncateHintExcerpt(hyphenErr.badId, 28)}'). Replace '-' with '_' (for example, '${truncateHintExcerpt(hyphenErr.badId.replaceAll('-', '_'), 28)}').`,
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2n: Inline `%%` comment after code on a failing line (`A["Ok"] %% note (v1)`) — checked outside quotes!
+    const inlinePctIdx = unquotedClean.indexOf('%%');
+    if (inlinePctIdx > indentLen && !unquotedClean.startsWith('%%{', inlinePctIdx)) {
+      const candidate = !rawLine.includes('%%{')
+        ? clean.slice(0, inlinePctIdx).trimEnd()
+        : undefined;
+      return {
+        code: 'BLOCK_INLINE_COMMENT_SYNTAX',
+        line: lineNum,
+        column: rawColOf(inlinePctIdx),
+        hint: "Inline '%%' comments on the same line as a block statement are not stripped by Mermaid's comment preprocessor. Move the comment onto its own line.",
+        suggestion: formatBlockSuggestion(rawLines, headerIdx, lineNum, candidate),
       };
     }
   }
@@ -34867,8 +36295,9 @@ export function buildErrorDiagnostic(
       requirementStructure
     );
   } else if (isBlock && blockStructure) {
-    syntaxMistake = detectBlockFoundationHeaderErrors(
+    syntaxMistake = detectBlockSyntaxMistakes(
       rawLines,
+      baseLine,
       headerIdx,
       isBlockEofError,
       blockStructure

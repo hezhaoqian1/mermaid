@@ -503,12 +503,16 @@ describe('PR #2S-1: block-beta Diagnostics Foundation', () => {
   });
 
   describe('O(N) ReDoS resilience on adversarial 50KB block-beta payloads', () => {
-    it('scans and diagnoses 50KB space/style/identifier payloads in under 250ms each', () => {
+    it('scans and diagnoses 50KB space/style/identifier/bracket payloads in under 250ms each', () => {
       const payloads = [
         `block-beta\n  style ${'a'.repeat(50_000)}!`,
         `block-beta\n  class ${'a,'.repeat(20_000)}!`,
         `block-beta\n  A["${'x'.repeat(50_000)}`,
         `block-beta\n  ${'A '.repeat(20_000)}end`,
+        `block-beta\n  A${' '.repeat(45_000)}B[Unquoted]`,
+        `block-beta\n  ${'A['.repeat(20_000)}`,
+        `block-beta\n  ${'A[['.repeat(20_000)}]`,
+        `block-beta\n  A["${'”'.repeat(50_000)}"]\n  B[Unquoted]`,
       ];
       for (const payload of payloads) {
         const t0 = performance.now();
@@ -518,6 +522,433 @@ describe('PR #2S-1: block-beta Diagnostics Foundation', () => {
         expect(diag.line).toBeGreaterThanOrEqual(1);
         expect(performance.now() - t0).toBeLessThan(250);
       }
+    });
+  });
+
+  describe('PR #2S-2: block-beta Common Mistakes & Zero-FP CJK Full-Width', () => {
+    it('diagnoses unquoted, single-quoted, space-padded, empty, markdown, and escaped-quote shape labels with live-verified Try:', async () => {
+      const labelCases = [
+        {
+          code: 'block-beta\n  A[API Gateway]',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A["API Gateway"]',
+        },
+        {
+          code: 'block-beta\n  A(Rounded Box)',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A("Rounded Box")',
+        },
+        {
+          code: 'block-beta\n  A((Circle))',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A(("Circle"))',
+        },
+        {
+          code: 'block-beta\n  A{Decision}',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A{"Decision"}',
+        },
+        {
+          code: 'block-beta\n  A[(Database)]',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A[("Database")]',
+        },
+        {
+          code: "block-beta\n  A['Single Quoted']",
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A["Single Quoted"]',
+        },
+        {
+          code: 'block-beta\n  A[ "Spaced" ]',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A["Spaced"]',
+        },
+        {
+          code: 'block-beta\n  A[One] B[Two]',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A["One"] B["Two"]',
+        },
+        {
+          code: 'block-beta\n  arr<[Forward]>(right)',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'arr<["Forward"]>(right)',
+        },
+        { code: 'block-beta\n  A[""]', wantCode: 'BLOCK_EMPTY_LABEL', wantTry: 'A[" "]' },
+        {
+          code: 'block-beta\n  A["`bold text`"]',
+          wantCode: 'BLOCK_MARKDOWN_STRING_UNSUPPORTED',
+          wantTry: 'A["bold text"]',
+        },
+        {
+          code: 'block-beta\n  A["Say \\"hi\\""]',
+          wantCode: 'BLOCK_UNESCAPED_QUOTE_IN_LABEL',
+          wantTry: `A["Say 'hi'"]`,
+        },
+      ];
+      for (const { code, wantCode, wantTry } of labelCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Wrong code for:\n${code}`).toBe(wantCode);
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('diagnoses hyphenated IDs in nodes, composite openers, edges, and combined hyphen+unquoted labels', async () => {
+      const hyphenCases = [
+        { code: 'block-beta\n  my-block', wantTry: 'my_block' },
+        { code: 'block-beta\n  api-gateway["API Gateway"]', wantTry: 'api_gateway["API Gateway"]' },
+        { code: 'block-beta\n  api-gateway[API Gateway]', wantTry: 'api_gateway["API Gateway"]' },
+        {
+          code: 'block-beta\n  block:sub-group\n    A["Inner"]\n  end',
+          wantTry: 'block:sub_group',
+        },
+        { code: 'block-beta\n  my-a --> my-b', wantTry: 'my_a --> my_b' },
+      ];
+      for (const { code, wantTry } of hyphenCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected BLOCK_HYPHEN_IN_ID for:\n${code}`).toBe(
+          'BLOCK_HYPHEN_IN_ID'
+        );
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('diagnoses structural composite, quote, and subgraph mistakes accurately', async () => {
+      const { diagnostic: dUnclosed } = await parseAndCaptureError(
+        'block-beta\n  block:grp\n    A["Inside"]'
+      );
+      expect(dUnclosed.code).toBe('BLOCK_UNCLOSED_COMPOSITE');
+      expect(dUnclosed.line).toBe(2);
+
+      const { diagnostic: dEmptyComp } = await parseAndCaptureError(
+        'block-beta\n  block:grp\n  end'
+      );
+      expect(dEmptyComp.code).toBe('BLOCK_EMPTY_COMPOSITE');
+      expect(dEmptyComp.line).toBe(3);
+
+      const { diagnostic: dStrayEnd } = await parseAndCaptureError('block-beta\n  A["Ok"]\n  end');
+      expect(dStrayEnd.code).toBe('BLOCK_UNMATCHED_END');
+      expect(dStrayEnd.line).toBe(3);
+
+      const { diagnostic: dUnclosedQ } = await parseAndCaptureError('block-beta\n  A["Unclosed');
+      expect(dUnclosedQ.code).toBe('BLOCK_UNCLOSED_QUOTE');
+      expect(dUnclosedQ.line).toBe(2);
+
+      const subCode = 'block-beta\n  subgraph Backend\n    A["API"]\n  end';
+      const { diagnostic: dSub } = await parseAndCaptureError(subCode);
+      expect(dSub.code).toBe('BLOCK_SUBGRAPH_NOT_SUPPORTED');
+      expect(dSub.line).toBe(2);
+      expect(dSub.suggestion).toBe('block:Backend');
+      await applySuggestionAndVerifyParse(subCode, dSub.line, dSub.suggestion);
+    });
+
+    it('diagnoses arrow, edge label, block arrow direction, and column span mistakes with live-verified Try:', async () => {
+      const arrowAndSpanCases = [
+        { code: 'block-beta\n  A -> B', wantCode: 'BLOCK_INVALID_ARROW', wantTry: 'A --> B' },
+        { code: 'block-beta\n  A => B', wantCode: 'BLOCK_INVALID_ARROW', wantTry: 'A ==> B' },
+        { code: 'block-beta\n  A <- B', wantCode: 'BLOCK_INVALID_ARROW', wantTry: 'A <--- B' },
+        {
+          code: 'block-beta\n  A -->|calls (v1)| B',
+          wantCode: 'BLOCK_UNQUOTED_EDGE_LABEL',
+          wantTry: 'A -- "calls (v1)" --> B',
+        },
+        {
+          code: 'block-beta\n  A -- calls --> B',
+          wantCode: 'BLOCK_UNQUOTED_EDGE_LABEL',
+          wantTry: 'A -- "calls" --> B',
+        },
+        {
+          code: "block-beta\n  A -- 'calls' --> B",
+          wantCode: 'BLOCK_UNQUOTED_EDGE_LABEL',
+          wantTry: 'A -- "calls" --> B',
+        },
+        {
+          code: 'block-beta\n  A == calls ==> B',
+          wantCode: 'BLOCK_UNQUOTED_EDGE_LABEL',
+          wantTry: 'A == "calls" ==> B',
+        },
+        { code: 'block-beta\n  A -- "" --> B', wantCode: 'BLOCK_EMPTY_LABEL', wantTry: 'A --> B' },
+        {
+          code: 'block-beta\n  arr<["Go"]>(top)',
+          wantCode: 'BLOCK_ARROW_SYNTAX',
+          wantTry: 'arr<["Go"]>(up)',
+        },
+        {
+          code: 'block-beta\n  arr<["Go"]>(RIGHT)',
+          wantCode: 'BLOCK_ARROW_SYNTAX',
+          wantTry: 'arr<["Go"]>(right)',
+        },
+        {
+          code: 'block-beta\n  arr<["Go"]>(right',
+          wantCode: 'BLOCK_ARROW_SYNTAX',
+          wantTry: 'arr<["Go"]>(right)',
+        },
+        {
+          code: 'block-beta\n  arr<["Go"]>()',
+          wantCode: 'BLOCK_ARROW_SYNTAX',
+          wantTry: 'arr<["Go"]>(right)',
+        },
+        { code: 'block-beta\n  A: 2', wantCode: 'BLOCK_SPAN_SYNTAX', wantTry: 'A:2' },
+        { code: 'block-beta\n  A --> B:2', wantCode: 'BLOCK_SPAN_SYNTAX', wantTry: 'A --> B' },
+        {
+          code: 'block-beta\n  columns: 2\n  A["Box"]',
+          wantCode: 'BLOCK_COLUMNS_SYNTAX',
+          wantTry: 'columns 2',
+        },
+        {
+          code: 'block-beta\n  columns -1\n  A["Box"]',
+          wantCode: 'BLOCK_COLUMNS_SYNTAX',
+          wantTry: 'columns auto',
+        },
+      ];
+      for (const { code, wantCode, wantTry } of arrowAndSpanCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Wrong code for:\n${code}`).toBe(wantCode);
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const { diagnostic: dLead } = await parseAndCaptureError('block-beta\n  --> B');
+      expect(dLead.code).toBe('BLOCK_LEADING_EDGE');
+      expect(dLead.line).toBe(2);
+
+      const { diagnostic: dDang } = await parseAndCaptureError('block-beta\n  A --');
+      expect(dDang.code).toBe('BLOCK_DANGLING_EDGE');
+      expect(dDang.line).toBe(2);
+
+      const { diagnostic: dNegSpan } = await parseAndCaptureError('block-beta\n  A:-1');
+      expect(dNegSpan.code).toBe('BLOCK_SPAN_SYNTAX');
+      expect(dNegSpan.line).toBe(2);
+
+      const { diagnostic: dDblSpan } = await parseAndCaptureError('block-beta\n  A:2:3');
+      expect(dDblSpan.code).toBe('BLOCK_SPAN_SYNTAX');
+      expect(dDblSpan.line).toBe(2);
+    });
+
+    it('diagnoses unsupported statements, style/classDef EOF traps, :::, @{...}, reserved IDs, and inline comments', async () => {
+      const { diagnostic: dAcc } = await parseAndCaptureError(
+        'block-beta\n  accTitle: My Title\n  A'
+      );
+      expect(dAcc.code).toBe('BLOCK_UNSUPPORTED_STATEMENT');
+      expect(dAcc.line).toBe(2);
+
+      const { diagnostic: dLinkStyle } = await parseAndCaptureError(
+        'block-beta\n  A --> B\n  linkStyle 0 stroke:red'
+      );
+      expect(dLinkStyle.code).toBe('BLOCK_UNSUPPORTED_STATEMENT');
+      expect(dLinkStyle.line).toBe(3);
+
+      const defClassCode = 'block-beta\n  A\n  classDef DEFAULT fill:#f00';
+      const { diagnostic: dDefCls } = await parseAndCaptureError(defClassCode);
+      expect(dDefCls.code).toBe('BLOCK_UNSUPPORTED_STATEMENT');
+      expect(dDefCls.line).toBe(3);
+      expect(dDefCls.suggestion).toBe('classDef default fill:#f00');
+      await applySuggestionAndVerifyParse(defClassCode, dDefCls.line, dDefCls.suggestion);
+
+      const { diagnostic: dClsMiss } = await parseAndCaptureError(
+        'block-beta\n  A\n  classDef hot'
+      );
+      expect(dClsMiss.code).toBe('BLOCK_CLASSDEF_MISSING_STYLES');
+      expect(dClsMiss.line).toBe(3);
+
+      const badClsId = 'block-beta\n  A\n  classDef my-cls fill:#f00';
+      const { diagnostic: dBadCls } = await parseAndCaptureError(badClsId);
+      expect(dBadCls.code).toBe('BLOCK_CLASSDEF_INVALID_ID');
+      expect(dBadCls.line).toBe(3);
+      expect(dBadCls.suggestion).toBe('classDef my_cls fill:#f00');
+      await applySuggestionAndVerifyParse(badClsId, dBadCls.line, dBadCls.suggestion);
+
+      const { diagnostic: dBareStyle } = await parseAndCaptureError('block-beta\n  A\n  style');
+      expect(dBareStyle.code).toBe('BLOCK_INCOMPLETE_STYLE_STMT');
+      expect(dBareStyle.line).toBe(3);
+
+      const { diagnostic: dStyleDot } = await parseAndCaptureError(
+        'block-beta\n  A\n  style a.b fill:#f00'
+      );
+      expect(dStyleDot.code).toBe('BLOCK_STYLE_INVALID_ID');
+      expect(dStyleDot.line).toBe(3);
+
+      const { diagnostic: dStyleCjk } = await parseAndCaptureError(
+        'block-beta\n  A\n  style 节点 fill:#f00'
+      );
+      expect(dStyleCjk.code).toBe('BLOCK_STYLE_INVALID_ID');
+      expect(dStyleCjk.line).toBe(3);
+
+      const { diagnostic: dTriple } = await parseAndCaptureError('block-beta\n  A:::hot');
+      expect(dTriple.code).toBe('BLOCK_TRIPLE_COLON_UNSUPPORTED');
+      expect(dTriple.line).toBe(2);
+
+      const { diagnostic: dV11 } = await parseAndCaptureError('block-beta\n  A@{ shape: rect }');
+      expect(dV11.code).toBe('BLOCK_V11_SHAPE_UNSUPPORTED');
+      expect(dV11.line).toBe(2);
+
+      const { diagnostic: dRes } = await parseAndCaptureError('block-beta\n  default["Fallback"]');
+      expect(dRes.code).toBe('BLOCK_RESERVED_KEYWORD_ID');
+      expect(dRes.line).toBe(2);
+
+      const inlineCmt = 'block-beta\n  A["Ok"] %% note (v1)';
+      const { diagnostic: dInline } = await parseAndCaptureError(inlineCmt);
+      expect(dInline.code).toBe('BLOCK_INLINE_COMMENT_SYNTAX');
+      expect(dInline.line).toBe(2);
+      expect(dInline.suggestion).toBe('A["Ok"]');
+      await applySuggestionAndVerifyParse(inlineCmt, dInline.line, dInline.suggestion);
+    });
+
+    it('detects full-width CJK punctuation in failing block constructs while maintaining 0% FP on valid CJK NODE_IDs', async () => {
+      const fwCases = [
+        { code: 'block-beta\n  A[“网关”]', wantLine: 2, wantTry: 'A["网关"]' },
+        { code: 'block-beta\n  A["网关”]', wantLine: 2, wantTry: 'A["网关"]' },
+        { code: 'block-beta\n  A["网关”】', wantLine: 2, wantTry: 'A["网关"]' },
+        {
+          code: 'block-beta\n  arr<[“流向”]>(right，down)',
+          wantLine: 2,
+          wantTry: 'arr<["流向"]>(right,down)',
+        },
+        {
+          code: 'block-beta\n  A["前端"]\n  B["后端"]\n  A -- “请求” ——> B',
+          wantLine: 4,
+          wantTry: 'A -- "请求" --> B',
+        },
+        {
+          code: 'block-beta\n  arr<["流向”]>（right）',
+          wantLine: 2,
+          wantTry: 'arr<["流向"]>(right)',
+        },
+      ];
+      for (const { code, wantLine, wantTry } of fwCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected FULLWIDTH_PUNCTUATION for:\n${code}`).toBe(
+          'FULLWIDTH_PUNCTUATION'
+        );
+        expect(diagnostic.line).toBe(wantLine);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Zero-FP: valid CJK/full-width NODE_IDs (`前端（主）`, `A【"标签"】`, `A：2`, `style A fill：#f00`) must NEVER false-positive!
+      const zeroFpContext = [
+        'block-beta',
+        '  %% 中文架构说明（2026）',
+        '  前端（主）["网关（核心）"]',
+        '  A【"标签"】',
+        '  A：2',
+        '  B[未加引号]',
+      ].join('\n');
+      const { diagnostic: dZeroFp } = await parseAndCaptureError(zeroFpContext);
+      expect(dZeroFp.code).toBe('BLOCK_UNQUOTED_LABEL');
+      expect(dZeroFp.line).toBe(6);
+      expect(dZeroFp.suggestion).toBe('B["未加引号"]');
+      await applySuggestionAndVerifyParse(zeroFpContext, dZeroFp.line, dZeroFp.suggestion);
+    });
+
+    it('guards against quoted-label hijacks, arrow->NODE state leaks, trapezoid shapes, unclosed hyphenated composites, inline directives on undeclared style, and shaped-node spans', async () => {
+      // P1 #1: Quoted labels containing `]`, `:::`, `@{`, `-->|x|`, ` -- `, `->`, `%%` must NEVER hijack real errors!
+      const quotedHijacks = [
+        {
+          code: 'block-beta\n  A["Array[0]"] B[Unquoted]',
+          wantCode: 'BLOCK_UNQUOTED_LABEL',
+          wantTry: 'A["Array[0]"] B["Unquoted"]',
+        },
+        {
+          code: 'block-beta\n  A["a [0]"] -> B',
+          wantCode: 'BLOCK_INVALID_ARROW',
+          wantTry: 'A["a [0]"] --> B',
+        },
+        {
+          code: 'block-beta\n  A["foo:::bar"] -> B',
+          wantCode: 'BLOCK_INVALID_ARROW',
+          wantTry: 'A["foo:::bar"] --> B',
+        },
+        {
+          code: 'block-beta\n  A["user@{host}"] -> B',
+          wantCode: 'BLOCK_INVALID_ARROW',
+          wantTry: 'A["user@{host}"] --> B',
+        },
+        {
+          code: 'block-beta\n  A["a -->|x| b"] -> B',
+          wantCode: 'BLOCK_INVALID_ARROW',
+          wantTry: 'A["a -->|x| b"] --> B',
+        },
+        {
+          code: 'block-beta\n  A["x -- y --> z"] -> B',
+          wantCode: 'BLOCK_INVALID_ARROW',
+          wantTry: 'A["x -- y --> z"] --> B',
+        },
+        {
+          code: 'block-beta\n  A["a -> b"] my-id',
+          wantCode: 'BLOCK_HYPHEN_IN_ID',
+          wantTry: 'A["a -> b"] my_id',
+        },
+      ];
+      for (const { code, wantCode, wantTry } of quotedHijacks) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Quoted label hijacked:\n${code}`).toBe(wantCode);
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+      const { diagnostic: dPctQuoted } = await parseAndCaptureError('block-beta\n  A["100%%"] = B');
+      expect(dPctQuoted.code).not.toBe('BLOCK_INLINE_COMMENT_SYNTAX');
+
+      // P1 #2: `>` of `-->` must NOT switch full-width scanner into `NODE` state!
+      const arrowCjk1 = 'block-beta\n  A\n  B（主）\n  A --> B（主） C[“标签”]';
+      const { diagnostic: dArrCjk1 } = await parseAndCaptureError(arrowCjk1);
+      expect(dArrCjk1.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(dArrCjk1.line).toBe(4);
+      expect(dArrCjk1.suggestion).toBe('A --> B（主） C["标签"]');
+      await applySuggestionAndVerifyParse(arrowCjk1, dArrCjk1.line, dArrCjk1.suggestion);
+
+      const arrowCjk2 = 'block-beta\n  A\n  A --> arr<[“Go”]>(right，down)';
+      const { diagnostic: dArrCjk2 } = await parseAndCaptureError(arrowCjk2);
+      expect(dArrCjk2.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(dArrCjk2.line).toBe(3);
+      expect(dArrCjk2.suggestion).toBe('A --> arr<["Go"]>(right,down)');
+      await applySuggestionAndVerifyParse(arrowCjk2, dArrCjk2.line, dArrCjk2.suggestion);
+
+      // P1 #3: Unclosed hyphenated composite must NEVER emit broken `Try:`!
+      const { diagnostic: dUnclosedHyphen } = await parseAndCaptureError(
+        'block-beta\n  block:sub-group\n    A'
+      );
+      expect(dUnclosedHyphen.code).toBe('BLOCK_HYPHEN_IN_ID');
+      expect(dUnclosedHyphen.suggestion).toBeUndefined();
+
+      // P1 #4: Trapezoid alternate closers (`[/...\]`, `[\.../]`)
+      for (const { code, wantTry } of [
+        { code: 'block-beta\n  A[/Trapezoid\\]', wantTry: 'A[/"Trapezoid"\\]' },
+        { code: 'block-beta\n  A[\\AltTrap/]', wantTry: 'A[\\"AltTrap"/]' },
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('BLOCK_UNQUOTED_LABEL');
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // P1 #5: Inline `%%{init:{}}%%` after undeclared style ID must report BLOCK_STYLE_UNDECLARED (not INVALID_ID)
+      const { diagnostic: dDirStyle } = await parseAndCaptureError(
+        'block-beta\n  A\n  style Missing%%{init:{}}%% fill:#f00'
+      );
+      expect(dDirStyle.code).toBe('BLOCK_STYLE_UNDECLARED');
+      expect(dDirStyle.line).toBe(3);
+
+      // P2 #1 & #2: Shaped-node spans (`A["x"]: 2`, `A("x"): 2`) and `default --> A`
+      for (const { code, wantTry } of [
+        { code: 'block-beta\n  A["x"]: 2', wantTry: 'A["x"]:2' },
+        { code: 'block-beta\n  A("x"): 2', wantTry: 'A("x"):2' },
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('BLOCK_SPAN_SYNTAX');
+        expect(diagnostic.hint).toContain("write 'A:2'");
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const { diagnostic: dDefEdge } = await parseAndCaptureError('block-beta\n  default --> A');
+      expect(dDefEdge.code).toBe('BLOCK_RESERVED_KEYWORD_ID');
+      expect(dDefEdge.line).toBe(2);
     });
   });
 });
