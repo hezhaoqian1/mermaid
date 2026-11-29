@@ -2000,6 +2000,9 @@ interface FullwidthScanOptions {
   isQuadrant?: boolean;
   quadrantStructure?: QuadrantDiagramStructure;
   quadrantRawLines?: readonly string[];
+  isSankey?: boolean;
+  sankeyStructure?: SankeyDiagramStructure;
+  sankeyRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2773,6 +2776,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.quadrantStructure.headerIdx,
       options.quadrantStructure
+    );
+  }
+  if (options.isSankey && options.sankeyStructure) {
+    return scanSankeyLineForFullwidth(
+      options.sankeyRawLines ?? [],
+      line,
+      lineNumber,
+      options.sankeyStructure.headerIdx,
+      options.sankeyStructure
     );
   }
   if (
@@ -27520,6 +27532,1101 @@ export function simulatePatchedSankey(
   return result.valid && (!requireAcyclic || result.firstCycle === undefined);
 }
 
+const formatSankeySuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined,
+  requireAcyclic = false
+): string | undefined => {
+  if (!candidate) {
+    return undefined;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return simulatePatchedSankey(rawLines, headerIdx, lineNumber, trimmed, requireAcyclic)
+    ? trimmed
+    : undefined;
+};
+
+const isSankeySingleRowValid = (candidate: string | undefined): boolean =>
+  candidate !== undefined && scanSankeyCore(['sankey-beta', candidate], 0).valid;
+
+const SANKEY_FULLWIDTH_MAP = new Map<string, string>([
+  ['，', ','],
+  ['；', ';'],
+  ['：', ':'],
+  ['（', '('],
+  ['）', ')'],
+  ['【', '['],
+  ['】', ']'],
+  ['［', '['],
+  ['］', ']'],
+  ['．', '.'],
+  ['－', '-'],
+  ['　', ' '],
+]);
+
+const mapSankeyFullwidthChar = (ch: string, inAsciiQuote: boolean): string | undefined => {
+  if (ch === '“' || ch === '”') {
+    return inAsciiQuote ? '""' : '"';
+  }
+  const direct = SANKEY_FULLWIDTH_MAP.get(ch);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const code = ch.charCodeAt(0);
+  // Full-width ASCII digits (`０`-`９`), uppercase (`Ａ`-`Ｚ`), lowercase (`ａ`-`ｚ`)
+  if (
+    (code >= 0xff10 && code <= 0xff19) ||
+    (code >= 0xff21 && code <= 0xff3a) ||
+    (code >= 0xff41 && code <= 0xff5a)
+  ) {
+    return String.fromCharCode(code - 0xfee0);
+  }
+  return undefined;
+};
+
+const scanSankeyLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: SankeyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective) {
+    return undefined;
+  }
+  if (line.trim().length === 0) {
+    return undefined;
+  }
+
+  // Case A: Failing Sankey header with full-width punctuation (`sankey-beta：`, `sankey；`, `sankey-beta，`)
+  if (lineNumber === headerIdx + 1) {
+    const { prefix, rest: trimmed } = splitLeadingInlineDirectives(line);
+    const headerFull = /^(sankey(?:-beta)?)([\t ]*)([，：；])[\t ]*$/i.exec(trimmed);
+    if (headerFull?.[1].startsWith('sankey')) {
+      const badChar = headerFull[3];
+      const badCol = prefix.length + headerFull[1].length + headerFull[2].length + 1;
+      const candidate = `${prefix}${headerFull[1]}`;
+      if (scanSankeyCore([candidate, 'A,B,10'], 0).valid) {
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: badCol,
+          hint: `Full-width '${badChar}' is not allowed on the '${headerFull[1]}' header line. Remove '${badChar}'.`,
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+    }
+  }
+
+  // Case B: Strictly O(L) scan skipping inline `%%{...}%%` directives (which natively allow CJK!).
+  // Gated strictly by `simulatePatchedSankey` so rows with remaining non-ASCII CJK text (`能源，发电，10`)
+  // or structural errors (`A,B，C,10`, `A——>B,10`) yield cleanly to Step 7 root-cause diagnostics.
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const replacements: { idx: number; len: number; replacement: string }[] = [];
+  let inAsciiQuote = ctx?.inQuote ?? false;
+
+  for (let i = 0; i < line.length; i++) {
+    if (line.startsWith('%%{', i)) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    const ch = line.charAt(i);
+    if (ch === '"') {
+      if (inAsciiQuote && line.charAt(i + 1) === '"') {
+        i++;
+        continue;
+      }
+      inAsciiQuote = !inAsciiQuote;
+      continue;
+    }
+    const mapped = mapSankeyFullwidthChar(ch, inAsciiQuote);
+    if (mapped !== undefined) {
+      totalIssues++;
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push({ column: i + 1, token: ch, ascii: mapped });
+      }
+      replacements.push({ idx: i, len: 1, replacement: mapped });
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  let candidate: string | undefined;
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    let rebuilt = '';
+    let copiedFrom = 0;
+    for (const r of replacements) {
+      rebuilt += line.slice(copiedFrom, r.idx) + r.replacement;
+      copiedFrom = r.idx + r.len;
+    }
+    rebuilt += line.slice(copiedFrom);
+    candidate = rebuilt;
+  }
+
+  const singleLineValid =
+    lineNumber === headerIdx + 1
+      ? candidate !== undefined && scanSankeyCore([candidate, 'A,B,10'], 0).valid
+      : isSankeySingleRowValid(candidate);
+  const suggestion = formatSankeySuggestion(rawLines, headerIdx, lineNumber, candidate);
+  if (!singleLineValid && suggestion === undefined) {
+    return undefined;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+/**
+ * Parses a single-line valid 3-column Sankey CSV record in strictly O(L) to locate the exact
+ * character span of the 2nd field (`target`) so `SANKEY_CIRCULAR_LINK` can rename only the target
+ * while preserving the source, numeric value, and any inline `%%{...}%%` directive.
+ */
+const buildSankeyCycleBreakCandidate = (line: string, targetName: string): string | undefined => {
+  const commaIndices: number[] = [];
+  let inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    if (!inQ && line.startsWith('%%{', i)) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    const ch = line.charAt(i);
+    if (ch === '"') {
+      if (inQ && line.charAt(i + 1) === '"') {
+        i++;
+        continue;
+      }
+      inQ = !inQ;
+      continue;
+    }
+    if (!inQ && ch === ',') {
+      commaIndices.push(i);
+    }
+  }
+  if (inQ || commaIndices.length !== 2) {
+    return undefined;
+  }
+  const renamedRaw = targetName.length > 0 ? `${targetName} (return)` : 'return';
+  const needsQuotes = renamedRaw.includes(',') || renamedRaw.includes('"');
+  const formattedTarget = needsQuotes ? `"${renamedRaw.replaceAll('"', '""')}"` : renamedRaw;
+  return `${line.slice(0, commaIndices[0] + 1)}${formattedTarget}${line.slice(commaIndices[1])}`;
+};
+
+const detectSankeyDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: SankeyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `d3-sankey` cycle error: `Error("circular link")`
+  if (/circular link/i.test(message)) {
+    const cycle = structure.firstCycle;
+    if (cycle) {
+      const displayHops = cycle.path
+        .slice(0, 6)
+        .map((n) => truncateHintExcerpt(n || '(empty)', 24));
+      const pathDisplay =
+        cycle.path.length > 6 ? `${displayHops.join(' -> ')} -> ...` : displayHops.join(' -> ');
+      const lineText = rawLines[cycle.backEdgeLine - 1] ?? '';
+      const candidate = buildSankeyCycleBreakCandidate(lineText, cycle.target);
+      const isSelfLoop = cycle.source === cycle.target;
+      return {
+        code: 'SANKEY_CIRCULAR_LINK',
+        line: cycle.backEdgeLine,
+        column: 1,
+        hint: isSelfLoop
+          ? `Self-loop detected ('${truncateHintExcerpt(cycle.source || '(empty)', 24)}' -> itself). Sankey diagrams must be acyclic (DAG) — rename the target node or remove this link.`
+          : `Circular link detected (${pathDisplay}). Sankey diagrams must be acyclic (DAG) — rename the feedback target node or remove this cycle-closing link.`,
+        suggestion: formatSankeySuggestion(
+          rawLines,
+          headerIdx,
+          cycle.backEdgeLine,
+          candidate,
+          true
+        ),
+      };
+    }
+    return {
+      code: 'SANKEY_CIRCULAR_LINK',
+      line: headerIdx + 1,
+      column: 1,
+      hint: 'Circular link detected. Sankey diagrams must be acyclic (DAG) — break cycles by renaming feedback target nodes or removing cycle-closing links.',
+    };
+  }
+
+  // 2. Invalid `config.sankey.nodeAlignment` runtime TypeError from `d3-sankey`
+  if (
+    structure.valid &&
+    structure.firstCycle === undefined &&
+    /cannot read properties of undefined \(reading 'length'\)/i.test(message)
+  ) {
+    let alignLine = headerIdx + 1;
+    let alignCol = 1;
+    for (const [i, rawLine] of rawLines.entries()) {
+      const idx = rawLine.indexOf('nodeAlignment');
+      if (idx !== -1) {
+        alignLine = i + 1;
+        alignCol = idx + 1;
+        break;
+      }
+    }
+    return {
+      code: 'SANKEY_INVALID_ALIGNMENT',
+      line: alignLine,
+      column: alignCol,
+      hint: "Invalid Sankey 'nodeAlignment' option. Supported values are: 'left', 'right', 'center', or 'justify'.",
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Removes inline `%%{...}%%` directives while keeping an index map back to raw 0-based columns.
+ */
+const stripSankeyInlineDirectivesWithMap = (
+  line: string
+): { clean: string; rawIdxOf: number[] } => {
+  let clean = '';
+  const rawIdxOf: number[] = [];
+  for (let i = 0; i < line.length; i++) {
+    if (line.startsWith('%%{', i)) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    clean += line.charAt(i);
+    rawIdxOf.push(i);
+  }
+  return { clean, rawIdxOf };
+};
+
+/**
+ * Strips spaces directly adjacent to `"` at CSV field boundaries (`^[ ]+"`, `,[ ]+"`, `"[ ]+,`, `"[ ]+$`)
+ * outside inline `%%{...}%%` directives. Returns `{ patched, firstSpaceCol }` if any space was removed.
+ */
+const stripSankeySpacesAroundQuotes = (
+  line: string
+): { patched: string; firstSpaceCol: number } | undefined => {
+  let out = '';
+  let firstSpaceCol = -1;
+  let i = 0;
+  let inQ = false;
+  let atFieldStart = true;
+
+  while (i < line.length) {
+    if (!inQ && line.startsWith('%%{', i)) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        out += line.slice(i, closeDir + 3);
+        i = closeDir + 3;
+        continue;
+      }
+    }
+    if (inQ) {
+      const ch = line.charAt(i);
+      if (ch === '"') {
+        if (line.charAt(i + 1) === '"') {
+          out += '""';
+          i += 2;
+          continue;
+        }
+        inQ = false;
+        out += '"';
+        i++;
+        // Check for spaces immediately after closing `"` before `,`, `%%{`, or EOL
+        let spEnd = i;
+        while (spEnd < line.length && line.charAt(spEnd) === ' ') {
+          spEnd++;
+        }
+        if (
+          spEnd > i &&
+          (spEnd >= line.length || line.charAt(spEnd) === ',' || line.startsWith('%%{', spEnd))
+        ) {
+          if (firstSpaceCol === -1) {
+            firstSpaceCol = i + 1;
+          }
+          i = spEnd;
+        }
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (atFieldStart && line.charAt(i) === ' ') {
+      let spEnd = i;
+      while (spEnd < line.length && line.charAt(spEnd) === ' ') {
+        spEnd++;
+      }
+      if (line.charAt(spEnd) === '"') {
+        if (firstSpaceCol === -1) {
+          firstSpaceCol = i + 1;
+        }
+        i = spEnd;
+        continue;
+      }
+      out += line.slice(i, spEnd);
+      i = spEnd;
+      atFieldStart = false;
+      continue;
+    }
+
+    const ch = line.charAt(i);
+    if (ch === '"' && atFieldStart) {
+      inQ = true;
+      atFieldStart = false;
+      out += '"';
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      atFieldStart = true;
+      out += ',';
+      i++;
+      continue;
+    }
+    atFieldStart = false;
+    out += ch;
+    i++;
+  }
+
+  return firstSpaceCol !== -1 ? { patched: out, firstSpaceCol } : undefined;
+};
+
+const isValidSankeyQuotedField = (field: string): boolean => {
+  if (field.length < 3 || !field.startsWith('"') || !field.endsWith('"')) {
+    return false;
+  }
+  for (let i = 1; i < field.length - 1; i++) {
+    if (field.charAt(i) === '"') {
+      if (i + 1 < field.length - 1 && field.charAt(i + 1) === '"') {
+        i++;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+};
+
+const tryFixSankeyInnerQuotes = (line: string): string | undefined => {
+  if (line.includes('%%{')) {
+    return undefined;
+  }
+  const parts = line.split(',');
+  if (parts.length !== 3) {
+    return undefined;
+  }
+  let changed = false;
+  const fixed: string[] = [];
+  for (const rawField of parts) {
+    if (!rawField.includes('"') || isValidSankeyQuotedField(rawField)) {
+      fixed.push(rawField);
+      continue;
+    }
+    const trimmed = rawField.trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 3) {
+      // Unescaped inner quotes like `"Say "Hi""` -> `"Say ""Hi"""`
+      const inner = trimmed.slice(1, -1);
+      const escaped = inner.replaceAll('""', '"').replaceAll('"', '""');
+      fixed.push(`"${escaped}"`);
+      changed = true;
+      continue;
+    }
+    if (!trimmed.startsWith('"')) {
+      // Mid-field quotes like `A "x" B` -> `"A ""x"" B"`
+      const escaped = trimmed.replaceAll('"', '""');
+      fixed.push(`"${escaped}"`);
+      changed = true;
+      continue;
+    }
+    // Field starts with `"` and has trailing text after closing `"` (e.g. `"A" extra` or `"10" %% note`)
+    return undefined;
+  }
+  return changed ? fixed.join(',') : undefined;
+};
+
+const SANKEY_ARROW_TOKENS = ['<-->', '-->', '->', '=>', '——>', '—>'] as const;
+
+/**
+ * Strictly O(L), zero-backtracking detector for arrow-style links (`A -> B: 10`, `A --> B, 10`, `A -> B`).
+ */
+const matchSankeyArrowSeparator = (
+  clean: string
+): { arrowTok: string; arrowIdx: number; src: string; tgt: string; val?: string } | undefined => {
+  let bestIdx = -1;
+  let bestTok = '';
+  let inQ = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean.charAt(i);
+    if (ch === '"') {
+      if (inQ && clean.charAt(i + 1) === '"') {
+        i++;
+        continue;
+      }
+      inQ = !inQ;
+      continue;
+    }
+    if (inQ) {
+      continue;
+    }
+    for (const tok of SANKEY_ARROW_TOKENS) {
+      if (clean.startsWith(tok, i)) {
+        bestIdx = i;
+        bestTok = tok;
+        break;
+      }
+    }
+    if (bestIdx !== -1) {
+      break;
+    }
+  }
+  if (bestIdx === -1) {
+    return undefined;
+  }
+  const src = clean.slice(0, bestIdx).trim();
+  const right = clean.slice(bestIdx + bestTok.length).trim();
+  if (
+    src.length === 0 ||
+    right.length === 0 ||
+    src.includes(',') ||
+    src.includes('\t') ||
+    src.includes(';')
+  ) {
+    return undefined;
+  }
+  // Find first `:` or `,` outside quotes on the right side (`B: 10` or `B, 10`)
+  let sepIdx = -1;
+  let rightInQ = false;
+  for (let i = 0; i < right.length; i++) {
+    const ch = right.charAt(i);
+    if (ch === '"') {
+      if (rightInQ && right.charAt(i + 1) === '"') {
+        i++;
+        continue;
+      }
+      rightInQ = !rightInQ;
+      continue;
+    }
+    if (!rightInQ && (ch === ':' || ch === ',')) {
+      sepIdx = i;
+      break;
+    }
+  }
+  if (sepIdx === -1) {
+    if (right.includes('\t') || right.includes(';')) {
+      return undefined;
+    }
+    return { arrowTok: bestTok, arrowIdx: bestIdx, src, tgt: right };
+  }
+  const tgt = right.slice(0, sepIdx).trim();
+  const val = right.slice(sepIdx + 1).trim();
+  if (
+    tgt.length === 0 ||
+    val.length === 0 ||
+    tgt.includes('\t') ||
+    val.includes('\t') ||
+    val.includes(',')
+  ) {
+    return undefined;
+  }
+  return { arrowTok: bestTok, arrowIdx: bestIdx, src, tgt, val };
+};
+
+interface SankeyCleanCsvAnalysis {
+  fields: string[];
+  commaPositions: number[];
+  firstEmptyQuotedIdx: number;
+  firstMalformedQuoteIdx: number;
+}
+
+/**
+ * Strictly O(L) quote-aware CSV field analysis on directive-stripped, HTML-quote-normalized text.
+ */
+const analyzeSankeyCleanCsv = (clean: string): SankeyCleanCsvAnalysis => {
+  const fields: string[] = [];
+  const commaPositions: number[] = [];
+  let firstEmptyQuotedIdx = -1;
+  let firstMalformedQuoteIdx = -1;
+  let pos = 0;
+
+  while (pos <= clean.length) {
+    const fieldStart = pos;
+    if (pos < clean.length && clean.charAt(pos) === '"') {
+      pos++;
+      let closed = false;
+      let hasContent = false;
+      while (pos < clean.length) {
+        if (clean.charAt(pos) === '"') {
+          if (clean.charAt(pos + 1) === '"') {
+            hasContent = true;
+            pos += 2;
+            continue;
+          }
+          closed = true;
+          pos++;
+          break;
+        }
+        hasContent = true;
+        pos++;
+      }
+      if (closed && !hasContent && (pos >= clean.length || clean.charAt(pos) === ',')) {
+        if (firstEmptyQuotedIdx === -1) {
+          firstEmptyQuotedIdx = fieldStart;
+        }
+      } else if (!closed || (pos < clean.length && clean.charAt(pos) !== ',')) {
+        if (firstMalformedQuoteIdx === -1) {
+          firstMalformedQuoteIdx = pos < clean.length ? pos : fieldStart;
+        }
+        while (pos < clean.length && clean.charAt(pos) !== ',') {
+          pos++;
+        }
+      }
+      fields.push(clean.slice(fieldStart, pos));
+    } else {
+      while (pos < clean.length && clean.charAt(pos) !== ',') {
+        if (clean.charAt(pos) === '"' && firstMalformedQuoteIdx === -1) {
+          firstMalformedQuoteIdx = pos;
+        }
+        pos++;
+      }
+      fields.push(clean.slice(fieldStart, pos));
+    }
+
+    if (pos < clean.length && clean.charAt(pos) === ',') {
+      commaPositions.push(pos);
+      pos++;
+      continue;
+    }
+    break;
+  }
+
+  return { fields, commaPositions, firstEmptyQuotedIdx, firstMalformedQuoteIdx };
+};
+
+/**
+ * Splits a Sankey row on an unquoted delimiter (`;` or `:`) when it has no CSV commas,
+ * preserving valid quoted fields like `"Sales, Q1";Revenue;10`.
+ */
+const splitSankeyByUnquotedDelimiter = (
+  text: string,
+  delim: ';' | ':'
+): { parts: string[]; firstDelimIdx: number } | undefined => {
+  const parts: string[] = [];
+  let firstDelimIdx = -1;
+  let start = 0;
+  let inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (ch === '"') {
+      if (inQ && text.charAt(i + 1) === '"') {
+        i++;
+        continue;
+      }
+      inQ = !inQ;
+      continue;
+    }
+    if (!inQ && ch === delim) {
+      if (firstDelimIdx === -1) {
+        firstDelimIdx = i;
+      }
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (inQ || firstDelimIdx === -1) {
+    return undefined;
+  }
+  parts.push(text.slice(start));
+  return { parts, firstDelimIdx };
+};
+
+const detectSankeySyntaxMistakes = (
+  rawLines: readonly string[],
+  baseLine: number,
+  headerIdx: number,
+  structure: SankeyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // P0: Unclosed double-quoted CSV field
+  if (structure.unclosedQuoteLine !== undefined) {
+    const qLineNum = structure.unclosedQuoteLine;
+    const qLine = rawLines[qLineNum - 1] ?? '';
+    const openIdx = qLine.indexOf('"');
+    return {
+      code: 'SANKEY_UNCLOSED_QUOTE',
+      line: qLineNum,
+      column: openIdx !== -1 ? openIdx + 1 : 1,
+      hint: "Unclosed double-quoted CSV field in sankey-beta. Add a matching closing '\"' (and escape literal quotes inside quoted fields as '\"\"').",
+    };
+  }
+
+  // P1a: Empty Sankey diagram (valid header, zero links, no row error)
+  if (
+    structure.validStatementLines.has(headerIdx + 1) &&
+    structure.links.length === 0 &&
+    structure.firstError === undefined
+  ) {
+    return {
+      code: 'SANKEY_HEADER_SYNTAX',
+      line: headerIdx + 1,
+      column: 1,
+      hint: "Sankey diagram requires at least one CSV data row below the header (for example, 'Source,Target,10').",
+    };
+  }
+
+  // P1b: Failing header line (`sankey-beta   `, `sankey-beta:`, `sankey-beta TD`, `sankey-beta %% note`, `sankey-beta %%{...}%%`, `sankey-beta A,B,10`)
+  if (!structure.validStatementLines.has(headerIdx + 1)) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(headerRaw);
+    const headerKwMatch = /^(sankey(?:-beta)?)(.*)$/i.exec(hRest);
+    if (headerKwMatch?.[1].startsWith('sankey')) {
+      const kw = headerKwMatch[1];
+      const tail = headerKwMatch[2];
+      const tailCol = hPrefix.length + kw.length + 1;
+      if (tail.length > 0 && tail.trim().length === 0) {
+        const candidate = `${hPrefix}${kw}`;
+        return {
+          code: 'SANKEY_HEADER_SYNTAX',
+          line: headerIdx + 1,
+          column: tailCol,
+          hint: `Remove trailing spaces after '${kw}' on the header line (sankey-beta requires a newline immediately after '${kw}').`,
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+        };
+      }
+      if (/^[\t ]+%%{/.test(tail) && stripInlineDirectivesLinear(tail).trim().length === 0) {
+        const candidate = `${hPrefix}${kw}${tail.trim()}`;
+        return {
+          code: 'SANKEY_HEADER_SYNTAX',
+          line: headerIdx + 1,
+          column: tailCol,
+          hint: `Remove spaces between '${kw}' and inline '%%{...}%%' directive (or move the directive onto its own line).`,
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+        };
+      }
+      if (tail.includes(',')) {
+        return {
+          code: 'SANKEY_HEADER_SYNTAX',
+          line: headerIdx + 1,
+          column: tailCol,
+          hint: `Place CSV data rows on new lines below '${kw}' rather than on the header line.`,
+        };
+      }
+      const candidate =
+        normalizeSankeyHeaderRest(tail) !== undefined ? `${hPrefix}${kw}` : undefined;
+      return {
+        code: 'SANKEY_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: tailCol,
+        hint: `The Sankey header line must contain only '${kw}' (remove '${truncateHintExcerpt(tail.trim(), 32)}').`,
+        suggestion: formatSankeySuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+  }
+
+  // Ordered unique candidate lines prioritizing baseLine, scanner firstError, and firstDisallowedChar
+  const candidateLines: number[] = [];
+  const pushCandidate = (ln: number | undefined): void => {
+    if (
+      ln !== undefined &&
+      ln >= headerIdx + 1 &&
+      ln <= rawLines.length &&
+      !candidateLines.includes(ln)
+    ) {
+      candidateLines.push(ln);
+    }
+  };
+  pushCandidate(baseLine);
+  pushCandidate(structure.firstError?.line);
+  pushCandidate(structure.firstDisallowedChar?.line);
+  pushCandidate(baseLine - 1);
+  pushCandidate(baseLine + 1);
+
+  for (const lineNum of candidateLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.isComment || ctx?.inDirective) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    if (rawLine.length === 0) {
+      continue;
+    }
+
+    const { clean, rawIdxOf } = stripSankeyInlineDirectivesWithMap(rawLine);
+    const cleanTrim = clean.trim();
+
+    // P3a: Interior whitespace-only blank line (`   ` / `\t` / indented `  %%{init:{}}%%`)
+    if (clean.length > 0 && cleanTrim.length === 0) {
+      const hasDir = rawLine.includes('%%{');
+      if (hasDir) {
+        const strippedTrim = rawLine.trim();
+        return {
+          code: 'SANKEY_WHITESPACE_LINE',
+          line: lineNum,
+          column: 1,
+          hint: "Remove leading spaces before '%%{...}%%' in sankey-beta (leftover spaces break CSV parsing).",
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, strippedTrim),
+        };
+      }
+      return {
+        code: 'SANKEY_WHITESPACE_LINE',
+        line: lineNum,
+        column: 1,
+        hint: 'Blank lines inside sankey-beta must be completely empty — remove spaces or tabs on this line.',
+      };
+    }
+
+    // P3b: Comment syntax (`//`, `#`, bare `%%`) & unsupported directives (`title`, `accTitle`, `accDescr`)
+    if (cleanTrim === '%%') {
+      const col = rawLine.indexOf('%%') + 1;
+      return {
+        code: 'SANKEY_COMMENT_SYNTAX',
+        line: lineNum,
+        column: col,
+        hint: "Sankey '%%' comments require at least one space or character after '%%' (a bare '%%' line is parsed as CSV).",
+      };
+    }
+    if (
+      cleanTrim.startsWith('//') ||
+      (cleanTrim.startsWith('#') &&
+        matchSankeyEncodedEntityEnd(cleanTrim, 0) === -1 &&
+        (!cleanTrim.includes(',') || cleanTrim.startsWith('# ')))
+    ) {
+      const tok = cleanTrim.startsWith('//') ? '//' : '#';
+      const tokIdx = clean.indexOf(tok);
+      const col = (rawIdxOf[tokIdx] ?? 0) + 1;
+      const commentBody = cleanTrim.slice(tok.length).trim();
+      const candidate = commentBody.length > 0 ? `%% ${commentBody}` : undefined;
+      return {
+        code: 'SANKEY_COMMENT_SYNTAX',
+        line: lineNum,
+        column: col,
+        hint: `Sankey comments must start with '%% ' (not '${tok}').`,
+        suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+    const unsupportedDirMatch = /^(title|acctitle|accdescr)(?=[\t :;{]|$)/i.exec(cleanTrim);
+    if (unsupportedDirMatch && !cleanTrim.includes(',')) {
+      const kw = unsupportedDirMatch[1];
+      return {
+        code: 'SANKEY_UNSUPPORTED_DIRECTIVE',
+        line: lineNum,
+        column: (rawIdxOf[clean.indexOf(kw)] ?? 0) + 1,
+        hint: `Sankey does not support '${kw}' inside the diagram body. Use YAML frontmatter ('---\\ntitle: ...\\n---') for titles and 3-column CSV rows ('source,target,value') for links.`,
+      };
+    }
+
+    // P5a (before non-ASCII so `A——>B,10` gets wrong-separator with verified Try!):
+    // Strictly O(L) arrow separator check (`->`, `-->`, `=>`, `<-->`, `—>`, `——>`)
+    const arrowInfo = matchSankeyArrowSeparator(clean);
+    if (arrowInfo) {
+      const col = (rawIdxOf[arrowInfo.arrowIdx] ?? 0) + 1;
+      const candidate =
+        arrowInfo.val !== undefined && !rawLine.includes('%%{')
+          ? `${arrowInfo.src},${arrowInfo.tgt},${arrowInfo.val}`
+          : undefined;
+      return {
+        code: 'SANKEY_WRONG_SEPARATOR',
+        line: lineNum,
+        column: col,
+        hint: `Sankey uses 3 comma-separated CSV columns ('source,target,value'), not '${arrowInfo.arrowTok}' arrows.`,
+        suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2: Disallowed characters outside inline directives: `#\w+;` entity, `\t` (TSV vs stray tab), non-ASCII / control
+    let entityPos = -1;
+    let entityToken = '';
+    let tabPos = -1;
+    let nonAsciiPos = -1;
+    let nonAsciiCp = 0;
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean.charAt(i);
+      const code = clean.charCodeAt(i);
+      if (entityPos === -1 && ch === '#') {
+        const entityEnd = matchSankeyEncodedEntityEnd(clean, i);
+        if (entityEnd !== -1) {
+          entityPos = i;
+          entityToken = clean.slice(i, entityEnd);
+        }
+      }
+      if (tabPos === -1 && code === 0x09) {
+        tabPos = i;
+      }
+      if (nonAsciiPos === -1 && (code < 0x20 || code > 0x7e) && code !== 0x09) {
+        nonAsciiPos = i;
+        nonAsciiCp = clean.codePointAt(i) ?? code;
+      }
+    }
+
+    if (entityPos !== -1) {
+      return {
+        code: 'SANKEY_NON_ASCII_CHAR',
+        line: lineNum,
+        column: (rawIdxOf[entityPos] ?? entityPos) + 1,
+        hint: `Mermaid encodes '${truncateHintExcerpt(entityToken, 32)}' into internal non-ASCII placeholders that sankey-beta's ASCII CSV parser rejects. Avoid '#name;' entity syntax in Sankey labels.`,
+      };
+    }
+
+    if (tabPos !== -1) {
+      // Check 3-column TSV (`A\tB\t10`)
+      if (!clean.includes(',')) {
+        const tsvParts = clean.trim().split(/\t+/);
+        if (tsvParts.length === 3) {
+          const candidate = !rawLine.includes('%%{')
+            ? tsvParts.map((p) => p.trim()).join(',')
+            : undefined;
+          return {
+            code: 'SANKEY_WRONG_SEPARATOR',
+            line: lineNum,
+            column: (rawIdxOf[tabPos] ?? tabPos) + 1,
+            hint: "Sankey requires comma-separated CSV ('source,target,value'), not tab-separated values.",
+            suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+      const candidate = rawLine.replace(/^\t+/, '').replaceAll('\t', ' ');
+      return {
+        code: 'SANKEY_TAB_CHARACTER',
+        line: lineNum,
+        column: (rawIdxOf[tabPos] ?? tabPos) + 1,
+        hint: 'Tab characters are not allowed in sankey-beta CSV rows (only ASCII spaces U+0020 are permitted). Replace tabs with spaces.',
+        suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    if (nonAsciiPos !== -1) {
+      const hex = nonAsciiCp.toString(16).toUpperCase().padStart(4, '0');
+      const isControlOrNonChar =
+        nonAsciiCp < 0x20 || nonAsciiCp === 0x7f || nonAsciiCp === 0xfffe || nonAsciiCp === 0xffff;
+      const charDesc = isControlOrNonChar
+        ? `Control character U+${hex}`
+        : `Non-ASCII character '${String.fromCodePoint(nonAsciiCp)}' (U+${hex})`;
+      return {
+        code: 'SANKEY_NON_ASCII_CHAR',
+        line: lineNum,
+        column: (rawIdxOf[nonAsciiPos] ?? nonAsciiPos) + 1,
+        hint: `Mermaid's sankey-beta CSV parser currently only supports printable ASCII characters (U+0020–U+007E). ${charDesc} cannot be parsed in Sankey labels (even inside quotes).`,
+      };
+    }
+
+    // Quote-aware CSV analysis (length-preserving HTML tag quote normalization matches parser)
+    const cleanForCsv =
+      clean.includes('<') && clean.includes('="') ? normalizeHtmlTagQuotes(clean) : clean;
+    const csvInfo = analyzeSankeyCleanCsv(cleanForCsv);
+
+    // P4a: Spaces directly before or after `"` at CSV field boundaries (`A, "B", 10`, `"A" ,B,10`, ` "A",B,10`)
+    if (cleanForCsv.includes('"')) {
+      const quoteSpaceFix = stripSankeySpacesAroundQuotes(rawLine);
+      if (quoteSpaceFix) {
+        const suggestion = formatSankeySuggestion(
+          rawLines,
+          headerIdx,
+          lineNum,
+          quoteSpaceFix.patched
+        );
+        if (suggestion !== undefined || isSankeySingleRowValid(quoteSpaceFix.patched)) {
+          return {
+            code: 'SANKEY_QUOTED_SPACE',
+            line: lineNum,
+            column: quoteSpaceFix.firstSpaceCol,
+            hint: "Remove spaces directly before or after '\"' in CSV fields — sankey-beta requires quotes to sit flush against ',' and line edges.",
+            suggestion,
+          };
+        }
+      }
+
+      // P4b: Empty quoted field `""` (`"",B,10`, `A,"",10`, `A,B,""`)
+      if (csvInfo.firstEmptyQuotedIdx !== -1) {
+        return {
+          code: 'SANKEY_QUOTE_SYNTAX',
+          line: lineNum,
+          column: (rawIdxOf[csvInfo.firstEmptyQuotedIdx] ?? csvInfo.firstEmptyQuotedIdx) + 1,
+          hint: 'Quoted CSV fields in sankey-beta cannot be empty (\'""\'). Provide a non-empty value inside quotes.',
+        };
+      }
+    }
+
+    // P5b: Semicolon or colon 3-column separators (`A;B;10`, `"Sales, Q1";Revenue;10`, `A: B: 10`) when no unquoted CSV commas
+    if (csvInfo.commaPositions.length === 0) {
+      const semiSplit = splitSankeyByUnquotedDelimiter(cleanForCsv, ';');
+      if (
+        semiSplit &&
+        semiSplit.parts.length === 3 &&
+        semiSplit.parts.every((p) => p.trim().length > 0)
+      ) {
+        const col = (rawIdxOf[semiSplit.firstDelimIdx] ?? 0) + 1;
+        const candidate = !rawLine.includes('%%{')
+          ? semiSplit.parts.map((p) => p.trim()).join(',')
+          : undefined;
+        return {
+          code: 'SANKEY_WRONG_SEPARATOR',
+          line: lineNum,
+          column: col,
+          hint: "Sankey uses commas ',' to separate columns ('source,target,value'), not ';'.",
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+      const colonSplit = splitSankeyByUnquotedDelimiter(cleanForCsv, ':');
+      if (
+        colonSplit &&
+        colonSplit.parts.length === 3 &&
+        colonSplit.parts.every((p) => p.trim().length > 0)
+      ) {
+        const col = (rawIdxOf[colonSplit.firstDelimIdx] ?? 0) + 1;
+        const candidate = !rawLine.includes('%%{')
+          ? colonSplit.parts.map((p) => p.trim()).join(',')
+          : undefined;
+        return {
+          code: 'SANKEY_WRONG_SEPARATOR',
+          line: lineNum,
+          column: col,
+          hint: "Sankey uses commas ',' to separate columns ('source,target,value'), not ':'.",
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P4c: Malformed quotes ONLY (`"Say "Hi"",B,10`, `A "x" B,C,10`, `"A" extra,B,10`, `A,B,"10" %% note`)
+    if (csvInfo.firstMalformedQuoteIdx !== -1) {
+      const innerQuoteCandidate = tryFixSankeyInnerQuotes(rawLine);
+      return {
+        code: 'SANKEY_QUOTE_SYNTAX',
+        line: lineNum,
+        column: (rawIdxOf[csvInfo.firstMalformedQuoteIdx] ?? csvInfo.firstMalformedQuoteIdx) + 1,
+        hint: "Double quotes inside a Sankey CSV field must be wrapped in outer quotes and escaped as '\"\"' (RFC 4180), with no trailing text after the closing '\"'.",
+        suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, innerQuoteCandidate),
+      };
+    }
+
+    // P6: Quote-aware column count & empty field errors
+    const { commaPositions, fields } = csvInfo;
+
+    if (commaPositions.length >= 3) {
+      // Trailing stray comma (`A,B,10,`, `"Sales, Q1",Revenue,10,`)
+      if (
+        commaPositions.length === 3 &&
+        (fields[3] ?? '').trim().length === 0 &&
+        (fields[2] ?? '').trim().length > 0
+      ) {
+        const lastCommaRaw = rawIdxOf[commaPositions[2]] ?? commaPositions[2];
+        const candidate = `${rawLine.slice(0, lastCommaRaw)}${rawLine.slice(lastCommaRaw + 1)}`;
+        return {
+          code: 'SANKEY_EXTRA_COLUMNS',
+          line: lineNum,
+          column: lastCommaRaw + 1,
+          hint: "Remove the trailing ',' — Sankey rows require exactly 3 columns ('source,target,value').",
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+      // Thousands-separator comma in numeric value (`A,B,1,000`, `"Sales, Q1",Revenue,1,234,567.5`)
+      const valParts = fields.slice(2).map((p) => p.trim());
+      if (
+        valParts.length >= 2 &&
+        /^\d{1,3}$/.test(valParts[0]) &&
+        valParts.slice(1, -1).every((p) => /^\d{3}$/.test(p)) &&
+        /^\d{3}(?:\.\d+)?$/.test(valParts.at(-1) ?? '')
+      ) {
+        const joinedNum = valParts.join('');
+        const thirdCommaRaw = rawIdxOf[commaPositions[2]] ?? commaPositions[2];
+        const secondCommaRaw = rawIdxOf[commaPositions[1]] ?? commaPositions[1];
+        const trimmedCleanEnd = clean.trimEnd().length;
+        const tailRawStart =
+          trimmedCleanEnd > 0 ? (rawIdxOf[trimmedCleanEnd - 1] ?? rawLine.length - 1) + 1 : 0;
+        const hasMidDirective = rawLine.slice(secondCommaRaw + 1, tailRawStart).includes('%%{');
+        const candidate = hasMidDirective
+          ? undefined
+          : `${rawLine.slice(0, secondCommaRaw + 1)}${joinedNum}${rawLine.slice(tailRawStart)}`;
+        return {
+          code: 'SANKEY_EXTRA_COLUMNS',
+          line: lineNum,
+          column: thirdCommaRaw + 1,
+          hint: `Remove thousands-separator commas from numeric values (use '${truncateHintExcerpt(joinedNum, 32)}' without commas; quoting '"1,000"' would parse as 1).`,
+          suggestion: formatSankeySuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+      // General 4+ columns (unquoted comma inside node label)
+      const thirdCommaRaw = rawIdxOf[commaPositions[2]] ?? commaPositions[2];
+      return {
+        code: 'SANKEY_EXTRA_COLUMNS',
+        line: lineNum,
+        column: thirdCommaRaw + 1,
+        hint: `Sankey rows require exactly 3 columns ('source,target,value'), but found ${fields.length}. Wrap any label containing ',' in double quotes (for example, '"Sales, Q1",Revenue,100').`,
+      };
+    }
+
+    if (commaPositions.length === 2) {
+      // One of the 3 fields is empty (`,B,10`, `A,,10`, `A,B,`, `"Sales, Q1",,10`, or last-line `A,B, `)
+      const c0 = commaPositions[0];
+      const c1 = commaPositions[1];
+      let emptyCol = 1;
+      if (c0 === 0) {
+        emptyCol = (rawIdxOf[0] ?? 0) + 1;
+      } else if (c1 === c0 + 1) {
+        emptyCol = (rawIdxOf[c1] ?? c1) + 1;
+      } else {
+        emptyCol = (rawIdxOf[c1] ?? c1) + 2;
+      }
+      return {
+        code: 'SANKEY_MISSING_COLUMNS',
+        line: lineNum,
+        column: emptyCol,
+        hint: "Sankey CSV fields cannot be empty — provide all 3 non-empty columns ('source,target,value').",
+      };
+    }
+
+    // 0 or 1 comma (`A,B`, `"Sales, Q1",Revenue`, or `A`)
+    const foundCols = commaPositions.length + 1;
+    return {
+      code: 'SANKEY_MISSING_COLUMNS',
+      line: lineNum,
+      column: (rawIdxOf[0] ?? 0) + 1,
+      hint: `Sankey rows require exactly 3 comma-separated columns: 'source,target,value' (found ${foundCols}).`,
+    };
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -27708,6 +28815,7 @@ export function buildErrorDiagnostic(
   const journeyStructure = isJourney ? scanJourneyStructure(rawLines, headerIdx) : undefined;
   const xyChartStructure = isXyChart ? scanXyChartStructure(rawLines, headerIdx) : undefined;
   const quadrantStructure = isQuadrant ? scanQuadrantStructure(rawLines, headerIdx) : undefined;
+  const sankeyStructure = isSankey ? scanSankeyStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -27731,6 +28839,7 @@ export function buildErrorDiagnostic(
     isJourney,
     isXyChart,
     isQuadrant,
+    isSankey,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -27751,6 +28860,8 @@ export function buildErrorDiagnostic(
     xyChartRawLines: rawLines,
     quadrantStructure,
     quadrantRawLines: rawLines,
+    sankeyStructure,
+    sankeyRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -27815,6 +28926,9 @@ export function buildErrorDiagnostic(
           headerIdx,
           quadrantStructure
         )
+      : undefined) ??
+    (isSankey && sankeyStructure
+      ? detectSankeyDomainErrors(message, rawLines, headerIdx, sankeyStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -27914,6 +29028,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectXyChartSyntaxMistakes(rawLines, baseLine, headerIdx, xyChartStructure);
   } else if (isQuadrant && quadrantStructure) {
     syntaxMistake = detectQuadrantSyntaxMistakes(rawLines, baseLine, headerIdx, quadrantStructure);
+  } else if (isSankey && sankeyStructure) {
+    syntaxMistake = detectSankeySyntaxMistakes(rawLines, baseLine, headerIdx, sankeyStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
