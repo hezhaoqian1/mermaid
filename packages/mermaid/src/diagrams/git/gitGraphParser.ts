@@ -1,6 +1,7 @@
 import type { GitGraph } from '@mermaid-js/parser';
 import { parse } from '@mermaid-js/parser';
 import type { ParserDefinition } from '../../diagram-api/types.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
 import { populateCommonDb } from '../common/populateCommonDb.js';
 import { db } from './gitGraphAst.js';
@@ -18,6 +19,31 @@ import type {
   CherryPickDB,
 } from './gitGraphTypes.js';
 
+const stripUnquotedTrailingComment = (line: string): string => {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (quote) {
+      if (ch === '\\' && i + 1 < line.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+};
+
 const populate = (ast: GitGraph, db: GitGraphDBParseProvider) => {
   populateCommonDb(ast, db);
   // @ts-ignore: this wont exist if the direction is not specified
@@ -26,7 +52,22 @@ const populate = (ast: GitGraph, db: GitGraphDBParseProvider) => {
     db.setDirection(ast.dir);
   }
   for (const statement of ast.statements) {
-    parseStatement(statement, db);
+    try {
+      parseStatement(statement, db);
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && statement.$cstNode) {
+        const { start } = statement.$cstNode.range;
+        const rawFirstLine = statement.$cstNode.text.split(/\r?\n/, 1)[0] ?? '';
+        const firstLine = stripUnquotedTrailingComment(rawFirstLine).trimEnd();
+        registerDiagnosticLocation(error, {
+          first_line: start.line + 1,
+          first_column: start.character,
+          last_line: start.line + 1,
+          last_column: start.character + firstLine.length,
+        });
+      }
+      throw error;
+    }
   }
 };
 

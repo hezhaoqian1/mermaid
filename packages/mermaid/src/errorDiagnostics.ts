@@ -172,6 +172,61 @@ export interface GanttDiagramStructure {
   unclosedClickArgsLine?: number;
 }
 
+export interface GitGraphLineContext {
+  /** Whether the line starts inside an open `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Whether the line starts inside an open `%%{ ... }%%` directive */
+  inDirective: boolean;
+}
+
+export interface GitGraphToken {
+  /** Raw token text (including quotes for quoted string tokens) */
+  raw: string;
+  /** Unquoted value for string tokens, or `raw` for unquoted tokens */
+  value: string;
+  /** Whether the token was quoted with `"` or `'` */
+  quoted: boolean;
+  /** 0-based start character index in the raw line */
+  start: number;
+  /** 0-based exclusive end character index in the raw line */
+  end: number;
+}
+
+export type GitGraphParsedEvent =
+  | { kind: 'commit'; line: number; id?: string; hasExplicitId: boolean }
+  | { kind: 'branch'; line: number; name: string; order?: number }
+  | { kind: 'checkout'; line: number; branch: string }
+  | { kind: 'merge'; line: number; branch: string; id?: string }
+  | { kind: 'cherry-pick'; line: number; id?: string; parent?: string };
+
+export interface GitGraphSimCommit {
+  id: string;
+  branch: string;
+  parents: string[];
+  isMerge: boolean;
+}
+
+export interface GitGraphSimState {
+  currBranch: string;
+  headId: string | null;
+  branches: Map<string, string | null>;
+  commits: Map<string, GitGraphSimCommit>;
+  seq: number;
+}
+
+export interface GitGraphDiagramStructure {
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: GitGraphLineContext[];
+  /** Effective configured main branch name (from frontmatter/directive, default `'main'`) */
+  mainBranchName: string;
+  /** Compact parsed statement events in source order for O(N) simulation */
+  events: GitGraphParsedEvent[];
+  /** First declared 1-based raw line for every explicitly declared branch */
+  allDeclaredBranches: Map<string, number>;
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -209,13 +264,16 @@ interface LangiumLexerErrorLike {
   column?: unknown;
 }
 
+interface LangiumTokenLike {
+  startLine?: unknown;
+  startColumn?: unknown;
+  endLine?: unknown;
+  endColumn?: unknown;
+}
+
 interface LangiumParserErrorLike {
-  token?: {
-    startLine?: unknown;
-    startColumn?: unknown;
-    endLine?: unknown;
-    endColumn?: unknown;
-  };
+  token?: LangiumTokenLike;
+  previousToken?: LangiumTokenLike;
 }
 
 interface DiagnosticMistakeMatch {
@@ -432,13 +490,24 @@ const extractLangiumPosition = (error: unknown): ExtractedParserPosition | undef
   if (error === null || typeof error !== 'object') {
     return undefined;
   }
-  const obj = error as { lexerErrors?: unknown; parserErrors?: unknown };
+  const outer = error as {
+    result?: unknown;
+    lexerErrors?: unknown;
+    parserErrors?: unknown;
+  };
+  const source =
+    outer.result !== null &&
+    typeof outer.result === 'object' &&
+    ('lexerErrors' in outer.result || 'parserErrors' in outer.result)
+      ? (outer.result as { lexerErrors?: unknown; parserErrors?: unknown })
+      : outer;
 
-  if (Array.isArray(obj.lexerErrors) && obj.lexerErrors.length > 0) {
-    const first = obj.lexerErrors[0] as LangiumLexerErrorLike | undefined;
+  let lexerPos: ExtractedParserPosition | undefined;
+  if (Array.isArray(source.lexerErrors) && source.lexerErrors.length > 0) {
+    const first = source.lexerErrors[0] as LangiumLexerErrorLike | undefined;
     const line = toPositiveIntOrUndefined(first?.line);
     if (line !== undefined) {
-      return {
+      lexerPos = {
         cleanedLine: line,
         column: toPositiveIntOrUndefined(first?.column) ?? 1,
         hasExplicitPosition: true,
@@ -446,22 +515,50 @@ const extractLangiumPosition = (error: unknown): ExtractedParserPosition | undef
     }
   }
 
-  if (Array.isArray(obj.parserErrors) && obj.parserErrors.length > 0) {
-    const first = obj.parserErrors[0] as LangiumParserErrorLike | undefined;
+  let parserPos: ExtractedParserPosition | undefined;
+  if (Array.isArray(source.parserErrors) && source.parserErrors.length > 0) {
+    const first = source.parserErrors[0] as LangiumParserErrorLike | undefined;
     const token = first?.token;
     const line = toPositiveIntOrUndefined(token?.startLine);
     if (line !== undefined) {
-      return {
+      const startCol = toPositiveIntOrUndefined(token?.startColumn) ?? 1;
+      const rawEndLine = toPositiveIntOrUndefined(token?.endLine);
+      const rawEndCol = toPositiveIntOrUndefined(token?.endColumn);
+      const validEnd =
+        rawEndLine !== undefined &&
+        rawEndLine >= line &&
+        (rawEndLine > line || (rawEndCol !== undefined && rawEndCol >= startCol));
+      parserPos = {
         cleanedLine: line,
-        column: toPositiveIntOrUndefined(token?.startColumn) ?? 1,
-        endLine: toPositiveIntOrUndefined(token?.endLine),
-        endColumn: toPositiveIntOrUndefined(token?.endColumn),
+        column: startCol,
+        endLine: validEnd ? rawEndLine : undefined,
+        endColumn: validEnd ? rawEndCol : undefined,
         hasExplicitPosition: true,
       };
+    } else if (first?.previousToken) {
+      const prev = first.previousToken;
+      const prevEndLine = toPositiveIntOrUndefined(prev.endLine);
+      const prevStartLine = toPositiveIntOrUndefined(prev.startLine);
+      const prevLine = prevEndLine ?? prevStartLine;
+      if (prevLine !== undefined) {
+        const sameLine =
+          prevEndLine === undefined || prevStartLine === undefined || prevEndLine === prevStartLine;
+        const prevEndCol =
+          toPositiveIntOrUndefined(prev.endColumn) ??
+          (sameLine ? toPositiveIntOrUndefined(prev.startColumn) : undefined);
+        parserPos = {
+          cleanedLine: prevLine,
+          column: prevEndCol !== undefined ? prevEndCol + 1 : 1,
+          hasExplicitPosition: true,
+        };
+      }
     }
   }
 
-  return undefined;
+  if (lexerPos && parserPos) {
+    return parserPos.cleanedLine < lexerPos.cleanedLine ? parserPos : lexerPos;
+  }
+  return lexerPos ?? parserPos;
 };
 
 const isCommentRawLine = (line: string): boolean => {
@@ -855,6 +952,30 @@ const findUnclosedFrontmatter = (
   return undefined;
 };
 
+const normalizeGitGraphHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || (trimmed.startsWith('%%') && !trimmed.startsWith('%%{'))) {
+    return headerRest;
+  }
+  if (/^[:：](?:\s*%%.*)?$/.test(trimmed)) {
+    return ':';
+  }
+  const dirMatch = /^(?:[:：]\s*)?(lr|tb|bt|td|rl)(?:\s*[:：])?(\s*%%.*)?$/i.exec(trimmed);
+  if (dirMatch) {
+    const dir = dirMatch[1].toUpperCase();
+    if (dir === 'RL') {
+      return undefined;
+    }
+    const normalizedDir = dir === 'TD' ? 'TB' : dir;
+    const trailingComment = dirMatch[2] ?? '';
+    return ` ${normalizedDir}:${trailingComment}`;
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -911,12 +1032,14 @@ const detectUnknownDiagramHeader = (
 
   for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
     if (canonical.toLowerCase() === lowerToken && canonical !== token) {
+      const normalizedRest =
+        canonical === 'gitGraph' ? normalizeGitGraphHeaderRest(headerRest) : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
         column,
         hint: `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
-        suggestion: headerRest !== undefined ? `${canonical}${headerRest}` : undefined,
+        suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
       };
     }
   }
@@ -935,12 +1058,14 @@ const detectUnknownDiagramHeader = (
       }
     }
     if (bestKeyword && bestDist <= 2) {
+      const normalizedRest =
+        bestKeyword === 'gitGraph' ? normalizeGitGraphHeaderRest(headerRest) : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
         column,
         hint: `Unknown diagram type '${displayToken}'. Did you mean '${bestKeyword}'?`,
-        suggestion: headerRest !== undefined ? `${bestKeyword}${headerRest}` : undefined,
+        suggestion: normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined,
       };
     }
   }
@@ -1061,6 +1186,25 @@ export function isGanttDiagram(diagramType?: string, headerLine?: string): boole
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^gantt(?:$|[\s:;：-]|diagram\b|chart\b|td\b|lr\b|_v2\b)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid GitGraph diagram (`gitGraph`). Guards strictly against `diagramType === 'error'` and
+ * unrelated diagram types.
+ */
+export function isGitGraphDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'gitgraph') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^gitgraph(?:$|[\s:;：；-]|(?:lr|tb|bt|rl|td)\b|diagram\b|chart\b)/i.test(cleaned);
   }
   return false;
 }
@@ -7859,14 +8003,29 @@ const finalizeDiagnostic = (params: {
   const pointer = buildPointer(visualColumn);
   const suggestion = normalizeSuggestion(params.suggestion, params.preserveSuggestionIndent);
 
+  // Guard against inverted or mismatched diagnostic spans (e.g. detector shifted line/col)
+  let safeEndLine = params.endLine;
+  let safeEndColumn = params.endColumn;
+  if (safeEndLine !== undefined && safeEndLine < safeLine) {
+    safeEndLine = undefined;
+    safeEndColumn = undefined;
+  } else if (
+    safeEndColumn !== undefined &&
+    (safeEndLine === undefined || safeEndLine === safeLine) &&
+    safeEndColumn < safeColumn
+  ) {
+    safeEndLine = undefined;
+    safeEndColumn = undefined;
+  }
+
   const diagnostic: MermaidErrorDiagnostic = {
     code: params.code,
     message: params.message,
     line: safeLine,
     column: safeColumn,
     visualColumn,
-    endLine: params.endLine,
-    endColumn: params.endColumn,
+    endLine: safeEndLine,
+    endColumn: safeEndColumn,
     sourceLine,
     pointer,
     hint: params.hint,
@@ -12069,6 +12228,709 @@ const detectGanttSyntaxMistakes = (
 
   return undefined;
 };
+
+const GITGRAPH_EXACT_RESERVED_KEYWORDS = new Set([
+  'commit',
+  'branch',
+  'merge',
+  'checkout',
+  'switch',
+  'cherry-pick',
+  'gitGraph',
+  'LR',
+  'TB',
+  'BT',
+  'NORMAL',
+  'REVERSE',
+  'HIGHLIGHT',
+]);
+
+const GITGRAPH_REF_BASE_RE = /^\w(?:[\w./-]*[\w-])?$/;
+const GITGRAPH_VALID_DIGIT_REF_RE = /^[1-9]\.[\w./-]*[\w-]$/;
+
+/**
+ * Empirically exact validator matching `@mermaid-js/parser`'s Chevrotain lexer precedence
+ * (`REFERENCE`, `INT`, `TITLE`, and exact-case keywords). Returns `true` iff `name` parses
+ * cleanly as an unquoted branch/checkout/merge reference in `gitGraph`.
+ */
+export function isValidUnquotedGitGraphRef(name: string): boolean {
+  if (!GITGRAPH_REF_BASE_RE.test(name)) {
+    return false;
+  }
+  if (GITGRAPH_EXACT_RESERVED_KEYWORDS.has(name)) {
+    return false;
+  }
+  if (name.startsWith('title')) {
+    return false;
+  }
+  const first = name.charAt(0);
+  if (first >= '0' && first <= '9') {
+    return GITGRAPH_VALID_DIGIT_REF_RE.test(name);
+  }
+  return true;
+}
+
+/**
+ * Formats a `gitGraph` branch name for safe emission in `Try:` suggestions: emits unquoted
+ * when `isValidUnquotedGitGraphRef(name)` is true, otherwise wraps in double quotes with escapes.
+ */
+export function formatGitGraphBranchRef(name: string): string {
+  if (isValidUnquotedGitGraphRef(name)) {
+    return name;
+  }
+  return `"${name.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+const unescapeGitGraphString = (rawQuoted: string): string => {
+  const quote = rawQuoted.charAt(0);
+  const inner = rawQuoted.slice(1, -1);
+  if (!inner.includes('\\')) {
+    return inner;
+  }
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner.charAt(i);
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner.charAt(i + 1);
+      if (next === quote || next === '\\') {
+        out += next;
+        i++;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+};
+
+/**
+ * Single-pass O(L) tokenizer for a raw `gitGraph` statement line. Skips inline `%%{...}%%`
+ * directives, stops at unquoted `%%` comments, and preserves exact 0-based token spans.
+ */
+export function tokenizeGitGraphLine(
+  line: string,
+  startOffset = 0
+): { tokens: GitGraphToken[]; commentIdx: number; unclosedQuoteIdx: number } {
+  const tokens: GitGraphToken[] = [];
+  let commentIdx = -1;
+  let unclosedQuoteIdx = -1;
+  let i = Math.max(0, startOffset);
+
+  while (i < line.length) {
+    const ch = line.charAt(i);
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir === -1) {
+          break;
+        }
+        i = closeDir + 3;
+        continue;
+      }
+      commentIdx = i;
+      break;
+    }
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      const quote = ch;
+      i++;
+      let closed = false;
+      while (i < line.length) {
+        const c = line.charAt(i);
+        if (c === '\\' && i + 1 < line.length) {
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        unclosedQuoteIdx = start;
+        tokens.push({
+          raw: line.slice(start),
+          value: line.slice(start + 1),
+          quoted: true,
+          start,
+          end: line.length,
+        });
+        break;
+      }
+      const raw = line.slice(start, i);
+      tokens.push({
+        raw,
+        value: unescapeGitGraphString(raw),
+        quoted: true,
+        start,
+        end: i,
+      });
+      continue;
+    }
+    const start = i;
+    while (i < line.length) {
+      const c = line.charAt(i);
+      if (c === ' ' || c === '\t' || c === '\r' || c === '"' || c === "'") {
+        break;
+      }
+      if (c === '%' && line.charAt(i + 1) === '%') {
+        break;
+      }
+      if (c === ':') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    const raw = line.slice(start, i);
+    tokens.push({ raw, value: raw, quoted: false, start, end: i });
+  }
+
+  return { tokens, commentIdx, unclosedQuoteIdx };
+}
+
+const GITGRAPH_MAIN_BRANCH_QUOTED_RE = /["']?mainBranchName["']?\s*:\s*["']([^\n\r"']+)["']/;
+const GITGRAPH_MAIN_BRANCH_YAML_RE = /^\s*["']?mainBranchName["']?\s*:\s*([^\n\r"#'{}]+)/;
+const GITGRAPH_HEADER_INLINE_RE = /^\s*gitGraph(?:(?:\s+(?:LR|TB|BT))?\s*:|\s+|$)/;
+const GITGRAPH_INT_RE = /^(?:0|[1-9]\d*)$/;
+
+const extractGitGraphMainBranchName = (
+  line: string,
+  allowUnquotedYaml: boolean
+): string | undefined => {
+  const quoted = GITGRAPH_MAIN_BRANCH_QUOTED_RE.exec(line);
+  if (quoted) {
+    const val = quoted[1].trim();
+    return val.length > 0 ? val : undefined;
+  }
+  if (!allowUnquotedYaml) {
+    return undefined;
+  }
+  const unquoted = GITGRAPH_MAIN_BRANCH_YAML_RE.exec(line);
+  if (unquoted) {
+    const val = unquoted[1].trim();
+    return val.length > 0 ? val : undefined;
+  }
+  return undefined;
+};
+
+const parseGitGraphTokensToEvent = (
+  tokens: readonly GitGraphToken[],
+  lineNumber: number
+): GitGraphParsedEvent | undefined => {
+  if (tokens.length === 0 || tokens[0].quoted) {
+    return undefined;
+  }
+  const cmd = tokens[0].raw;
+
+  if (cmd === 'commit') {
+    let id: string | undefined;
+    let hasExplicitId = false;
+    let idx = 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok.quoted && tok.raw === 'id:') {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        id = next.value;
+        hasExplicitId = true;
+        idx += 2;
+        continue;
+      }
+      if (!tok.quoted && (tok.raw === 'msg:' || tok.raw === 'tag:')) {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        idx += 2;
+        continue;
+      }
+      if (!tok.quoted && tok.raw === 'type:') {
+        const next = tokens[idx + 1];
+        if (
+          !next ||
+          next.quoted ||
+          (next.raw !== 'NORMAL' && next.raw !== 'REVERSE' && next.raw !== 'HIGHLIGHT')
+        ) {
+          return undefined;
+        }
+        idx += 2;
+        continue;
+      }
+      if (tok.quoted) {
+        idx++;
+        continue;
+      }
+      return undefined;
+    }
+    return { kind: 'commit', line: lineNumber, ...(id !== undefined ? { id } : {}), hasExplicitId };
+  }
+
+  if (cmd === 'branch') {
+    const nameTok = tokens[1];
+    if (!nameTok || (!nameTok.quoted && !isValidUnquotedGitGraphRef(nameTok.raw))) {
+      return undefined;
+    }
+    let order: number | undefined;
+    if (tokens.length === 4 && !tokens[2].quoted && tokens[2].raw === 'order:') {
+      const ordTok = tokens[3];
+      if (ordTok.quoted || !GITGRAPH_INT_RE.test(ordTok.raw)) {
+        return undefined;
+      }
+      order = Number.parseInt(ordTok.raw, 10);
+    } else if (tokens.length !== 2) {
+      return undefined;
+    }
+    return {
+      kind: 'branch',
+      line: lineNumber,
+      name: nameTok.value,
+      ...(order !== undefined ? { order } : {}),
+    };
+  }
+
+  if (cmd === 'checkout' || cmd === 'switch') {
+    const branchTok = tokens[1];
+    if (
+      tokens.length !== 2 ||
+      !branchTok ||
+      (!branchTok.quoted && !isValidUnquotedGitGraphRef(branchTok.raw))
+    ) {
+      return undefined;
+    }
+    return { kind: 'checkout', line: lineNumber, branch: branchTok.value };
+  }
+
+  if (cmd === 'merge') {
+    const branchTok = tokens[1];
+    if (!branchTok || (!branchTok.quoted && !isValidUnquotedGitGraphRef(branchTok.raw))) {
+      return undefined;
+    }
+    let id: string | undefined;
+    let idx = 2;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok.quoted && tok.raw === 'id:') {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        id = next.value;
+        idx += 2;
+        continue;
+      }
+      if (!tok.quoted && tok.raw === 'tag:') {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        idx += 2;
+        continue;
+      }
+      if (!tok.quoted && tok.raw === 'type:') {
+        const next = tokens[idx + 1];
+        if (
+          !next ||
+          next.quoted ||
+          (next.raw !== 'NORMAL' && next.raw !== 'REVERSE' && next.raw !== 'HIGHLIGHT')
+        ) {
+          return undefined;
+        }
+        idx += 2;
+        continue;
+      }
+      return undefined;
+    }
+    return { kind: 'merge', line: lineNumber, branch: branchTok.value, ...(id ? { id } : {}) };
+  }
+
+  if (cmd === 'cherry-pick') {
+    let id: string | undefined;
+    let parent: string | undefined;
+    let idx = 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok.quoted && tok.raw === 'id:') {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        id = next.value;
+        idx += 2;
+        continue;
+      }
+      if (!tok.quoted && tok.raw === 'parent:') {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        parent = next.value;
+        idx += 2;
+        continue;
+      }
+      if (!tok.quoted && tok.raw === 'tag:') {
+        const next = tokens[idx + 1];
+        if (!next?.quoted) {
+          return undefined;
+        }
+        idx += 2;
+        continue;
+      }
+      return undefined;
+    }
+    return {
+      kind: 'cherry-pick',
+      line: lineNumber,
+      ...(id !== undefined ? { id } : {}),
+      ...(parent !== undefined ? { parent } : {}),
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Single-pass O(N) structural scanner for Mermaid `gitGraph` diagrams. Extracts configured
+ * `mainBranchName` (frontmatter or `%%{init}%%`), tracks O(1)/line `accDescr { ... }` and
+ * `%%{ ... }%%` directive contexts, records all declared branch lines, and emits a compact
+ * event stream for exact O(N) semantic simulation.
+ */
+export function scanGitGraphStructure(
+  rawLines: readonly string[],
+  startLineIndex = 0
+): GitGraphDiagramStructure {
+  const safeStart = Number.isFinite(startLineIndex)
+    ? Math.max(0, Math.min(Math.floor(startLineIndex), rawLines.length))
+    : 0;
+
+  let mainBranchName = 'main';
+  const lineContexts: GitGraphLineContext[] = [];
+  for (let i = 0; i < safeStart; i++) {
+    lineContexts.push({ inAccDescr: false, inDirective: false });
+    const fmMain = extractGitGraphMainBranchName(rawLines[i], true);
+    if (fmMain) {
+      mainBranchName = fmMain;
+    }
+  }
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let accDescrOpenLine: number | undefined;
+  let seenHeader = false;
+  const events: GitGraphParsedEvent[] = [];
+  const allDeclaredBranches = new Map<string, number>();
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const lineNumber = i + 1;
+
+    lineContexts.push({ inAccDescr, inDirective });
+
+    let sliceStart = 0;
+    if (inDirective) {
+      const initMain = extractGitGraphMainBranchName(line, false);
+      if (initMain) {
+        mainBranchName = initMain;
+      }
+      const closeDir = line.indexOf('}%%');
+      if (closeDir === -1) {
+        continue;
+      }
+      inDirective = false;
+      sliceStart = closeDir + 3;
+    }
+
+    if (inAccDescr) {
+      const closeAcc = line.indexOf('}', sliceStart);
+      if (closeAcc === -1) {
+        continue;
+      }
+      inAccDescr = false;
+      accDescrOpenLine = undefined;
+      sliceStart = closeAcc + 1;
+    }
+
+    const segment = sliceStart === 0 ? line : line.slice(sliceStart);
+    const segmentTrimStart = segment.trimStart();
+    if (segmentTrimStart.startsWith('%%') && !segmentTrimStart.startsWith('%%{')) {
+      continue;
+    }
+
+    let effective = segment;
+    if (segment.includes('%%{')) {
+      let cleaned = '';
+      let scanPos = 0;
+      while (scanPos < segment.length) {
+        const openDir = segment.indexOf('%%{', scanPos);
+        if (openDir === -1) {
+          cleaned += segment.slice(scanPos);
+          break;
+        }
+        const prefix = segment.slice(scanPos, openDir);
+        const commentBeforeDir = tokenizeGitGraphLine(prefix).commentIdx;
+        if (commentBeforeDir !== -1) {
+          cleaned += segment.slice(scanPos);
+          break;
+        }
+        cleaned += prefix;
+        const closeDir = segment.indexOf('}%%', openDir + 3);
+        const dirText =
+          closeDir === -1 ? segment.slice(openDir) : segment.slice(openDir, closeDir + 3);
+        const initMain = extractGitGraphMainBranchName(dirText, false);
+        if (initMain) {
+          mainBranchName = initMain;
+        }
+        if (closeDir === -1) {
+          inDirective = true;
+          break;
+        }
+        scanPos = closeDir + 3;
+      }
+      effective = cleaned;
+    }
+
+    const trimmed = effective.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('%%')) {
+      continue;
+    }
+
+    // Check first non-empty diagram header line (including inline `gitGraph:commit ...` or `gitGraph LR:commit ...`)
+    let stmtSlice = effective;
+    if (!seenHeader) {
+      seenHeader = true;
+      const hdrMatch = GITGRAPH_HEADER_INLINE_RE.exec(effective);
+      if (!hdrMatch) {
+        continue;
+      }
+      stmtSlice = effective.slice(hdrMatch[0].length);
+      const stmtTrimmed = stmtSlice.trim();
+      if (stmtTrimmed.length === 0 || stmtTrimmed.startsWith('%%')) {
+        continue;
+      }
+    }
+
+    // Handle `accDescr { ... }` (single-line or multi-line matching `common.langium:14`)
+    const accOpen = /^\s*accDescr\s*{/.exec(stmtSlice);
+    if (accOpen) {
+      if (!stmtSlice.includes('}', accOpen[0].length)) {
+        inAccDescr = true;
+        accDescrOpenLine = lineNumber;
+      }
+      continue;
+    }
+
+    if (/^\s*(?:title(?:\s|$)|accTitle\s*:|accDescr\s*:)/.test(stmtSlice)) {
+      continue;
+    }
+
+    const { tokens, unclosedQuoteIdx } = tokenizeGitGraphLine(stmtSlice);
+    if (unclosedQuoteIdx !== -1 || tokens.length === 0) {
+      continue;
+    }
+    const event = parseGitGraphTokensToEvent(tokens, lineNumber);
+    if (event) {
+      events.push(event);
+      if (event.kind === 'branch' && !allDeclaredBranches.has(event.name)) {
+        allDeclaredBranches.set(event.name, lineNumber);
+      }
+    }
+  }
+
+  return {
+    lineContexts,
+    mainBranchName,
+    events,
+    allDeclaredBranches,
+    ...(inAccDescr && accDescrOpenLine !== undefined
+      ? { unclosedAccDescrLine: accDescrOpenLine }
+      : {}),
+  };
+}
+
+const applyGitGraphEventToSimState = (
+  sim: GitGraphSimState,
+  event: GitGraphParsedEvent
+): boolean => {
+  if (event.kind === 'commit') {
+    const id = event.id && event.id.length > 0 ? event.id : `${sim.seq}-auto`;
+    const parents = sim.headId !== null ? [sim.headId] : [];
+    sim.seq++;
+    const commit: GitGraphSimCommit = {
+      id,
+      branch: sim.currBranch,
+      parents,
+      isMerge: false,
+    };
+    sim.commits.set(id, commit);
+    sim.branches.set(sim.currBranch, id);
+    sim.headId = id;
+    return true;
+  }
+
+  if (event.kind === 'branch') {
+    if (sim.branches.has(event.name)) {
+      return false;
+    }
+    sim.branches.set(event.name, sim.headId);
+    sim.currBranch = event.name;
+    return true;
+  }
+
+  if (event.kind === 'checkout') {
+    if (!sim.branches.has(event.branch)) {
+      return false;
+    }
+    sim.currBranch = event.branch;
+    sim.headId = sim.branches.get(event.branch) ?? null;
+    return true;
+  }
+
+  if (event.kind === 'merge') {
+    const currHeadId = sim.branches.get(sim.currBranch) ?? null;
+    const otherHeadId = sim.branches.get(event.branch) ?? null;
+    const currCommit = currHeadId ? sim.commits.get(currHeadId) : undefined;
+    const otherCommit = otherHeadId ? sim.commits.get(otherHeadId) : undefined;
+
+    if (currCommit && otherCommit && currCommit.branch === event.branch) {
+      return false;
+    }
+    if (sim.currBranch === event.branch) {
+      return false;
+    }
+    if (!currCommit) {
+      return false;
+    }
+    if (!sim.branches.has(event.branch)) {
+      return false;
+    }
+    if (!otherCommit) {
+      return false;
+    }
+    if (currCommit === otherCommit) {
+      return false;
+    }
+    if (event.id && sim.commits.has(event.id)) {
+      return false;
+    }
+    const id = event.id && event.id.length > 0 ? event.id : `${sim.seq}-auto`;
+    sim.seq++;
+    const mergeCommit: GitGraphSimCommit = {
+      id,
+      branch: sim.currBranch,
+      parents: [currCommit.id, otherCommit.id],
+      isMerge: true,
+    };
+    sim.commits.set(id, mergeCommit);
+    sim.branches.set(sim.currBranch, id);
+    sim.headId = id;
+    return true;
+  }
+
+  // cherry-pick
+  if (!event.id || !sim.commits.has(event.id)) {
+    return false;
+  }
+  const sourceCommit = sim.commits.get(event.id)!;
+  if (event.parent && !sourceCommit.parents.includes(event.parent)) {
+    return false;
+  }
+  if (sourceCommit.isMerge && !event.parent) {
+    return false;
+  }
+  if (sourceCommit.branch === sim.currBranch) {
+    return false;
+  }
+  const currHeadId = sim.branches.get(sim.currBranch) ?? null;
+  if (!currHeadId || !sim.commits.has(currHeadId)) {
+    return false;
+  }
+  const id = `${sim.seq}-auto`;
+  sim.seq++;
+  const cpCommit: GitGraphSimCommit = {
+    id,
+    branch: sim.currBranch,
+    parents: [currHeadId, sourceCommit.id],
+    isMerge: false,
+  };
+  sim.commits.set(id, cpCommit);
+  sim.branches.set(sim.currBranch, id);
+  sim.headId = id;
+  return true;
+};
+
+const createInitialGitGraphSimState = (mainBranchName: string): GitGraphSimState => ({
+  currBranch: mainBranchName,
+  headId: null,
+  branches: new Map([[mainBranchName, null]]),
+  commits: new Map(),
+  seq: 0,
+});
+
+/**
+ * Replays parsed `gitGraph` events strictly before `targetLine` in O(N) to reconstruct the exact
+ * branch heads, active branch, and commit table at `targetLine`.
+ */
+export function simulateGitGraphStateBefore(
+  structure: GitGraphDiagramStructure,
+  targetLine: number
+): GitGraphSimState {
+  const sim = createInitialGitGraphSimState(structure.mainBranchName);
+  for (const event of structure.events) {
+    if (event.line >= targetLine) {
+      break;
+    }
+    if (!applyGitGraphEventToSimState(sim, event)) {
+      break;
+    }
+  }
+  return sim;
+}
+
+/**
+ * Replays the full `gitGraph` event stream with `targetLine` replaced by `replacementEvent`
+ * (or removed if `null`) and returns `true` iff every event — at `targetLine` and all subsequent
+ * lines — succeeds without triggering any of `gitGraphAst.ts`'s 16 semantic throws.
+ */
+export function simulatePatchedGitGraph(
+  structure: GitGraphDiagramStructure,
+  targetLine: number,
+  replacementEvent: GitGraphParsedEvent | null
+): boolean {
+  const sim = createInitialGitGraphSimState(structure.mainBranchName);
+  let inserted = false;
+  for (const event of structure.events) {
+    if (event.line === targetLine) {
+      if (!inserted && replacementEvent !== null) {
+        inserted = true;
+        if (!applyGitGraphEventToSimState(sim, replacementEvent)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (!inserted && event.line > targetLine && replacementEvent !== null) {
+      inserted = true;
+      if (!applyGitGraphEventToSimState(sim, replacementEvent)) {
+        return false;
+      }
+    }
+    if (!applyGitGraphEventToSimState(sim, event)) {
+      return false;
+    }
+  }
+  if (!inserted && replacementEvent !== null) {
+    return applyGitGraphEventToSimState(sim, replacementEvent);
+  }
+  return true;
+}
 
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
