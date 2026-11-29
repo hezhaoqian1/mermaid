@@ -1414,6 +1414,17 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  if (/^user[_-]?journey$/i.test(lowerToken)) {
+    const normalizedRest = normalizeJourneyHeaderRest(headerRest);
+    return {
+      code: 'JOURNEY_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid User Journey header '${displayToken}'. Use 'journey' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `journey${normalizedRest}` : undefined,
+    };
+  }
+
   return {
     code: 'UNKNOWN_DIAGRAM',
     line: headerLineNumber,
@@ -1693,6 +1704,9 @@ interface FullwidthScanOptions {
   isTimeline?: boolean;
   timelineStructure?: TimelineDiagramStructure;
   timelineRawLines?: readonly string[];
+  isJourney?: boolean;
+  journeyStructure?: JourneyDiagramStructure;
+  journeyRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2439,6 +2453,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.timelineStructure.headerIdx,
       options.timelineStructure
+    );
+  }
+  if (options.isJourney && options.journeyStructure) {
+    return scanJourneyLineForFullwidth(
+      options.journeyRawLines ?? [],
+      line,
+      lineNumber,
+      options.journeyStructure.headerIdx,
+      options.journeyStructure
     );
   }
   if (
@@ -20982,6 +21005,798 @@ export function simulatePatchedJourney(
   return scanJourneyCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
 }
 
+const formatJourneySuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined
+): string | undefined => {
+  if (!candidate || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return simulatePatchedJourney(rawLines, headerIdx, lineNumber, candidate)
+    ? candidate.trim()
+    : undefined;
+};
+
+const JOURNEY_NUMERIC_SCORE_RE = /^[\t ]*-?\d+(?:\.\d+)?[\t ]*$/;
+
+const isJourneyCjkWrapperOpen = (ch: string): string | undefined => {
+  switch (ch) {
+    case '（':
+      return '）';
+    case '「':
+      return '」';
+    case '『':
+      return '』';
+    case '【':
+      return '】';
+    case '《':
+      return '》';
+    case '“':
+      return '”';
+    case '(':
+      return ')';
+    case '"':
+      return '"';
+    default:
+      return undefined;
+  }
+};
+
+const scanJourneyLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: JourneyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber < headerIdx + 1) {
+    return undefined;
+  }
+
+  // Case A: Unclosed `accDescr {` — detect full-width `｝` closer (standalone, single-line, or EOL)
+  if (
+    structure.unclosedAccDescrLine !== undefined &&
+    lineNumber >= structure.unclosedAccDescrLine
+  ) {
+    const trimmedEnd = line.trimEnd();
+    let badCloseIdx = -1;
+    const firstFullClose = line.indexOf('｝');
+    if (firstFullClose !== -1 && line.slice(0, firstFullClose).trim().length === 0) {
+      badCloseIdx = firstFullClose;
+    } else if (
+      trimmedEnd.endsWith('｝') &&
+      countCharOccurrences(trimmedEnd, '｝') > countCharOccurrences(trimmedEnd, '｛')
+    ) {
+      badCloseIdx = trimmedEnd.length - 1;
+    }
+    if (badCloseIdx !== -1) {
+      const candidate = `${line.slice(0, badCloseIdx)}}${line.slice(badCloseIdx + 1)}`;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCloseIdx + 1,
+        hint: "Full-width '｝' cannot close an 'accDescr {' block. Use ASCII '}' instead.",
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    return undefined;
+  }
+
+  // Protect every valid line (including Chinese titles, sections, and valid tasks with CJK parens)
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr) {
+    return undefined;
+  }
+
+  const { prefix, rest } = splitLeadingInlineDirectives(line);
+  const trimmed = rest.trimEnd();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // Case B: Failing `journey` header line with full-width punctuation (`journey：`, `journey；`, `journey，`)
+  if (lineNumber === headerIdx + 1) {
+    const headerFullMark = /^(journey)([\t ]*)([，：；])(.*)$/i.exec(trimmed);
+    if (headerFullMark) {
+      const badChar = headerFullMark[3];
+      const badCol = prefix.length + headerFullMark[1].length + headerFullMark[2].length + 1;
+      const tail = headerFullMark[4].trim();
+      const candidate =
+        tail.length === 0 ||
+        (tail.startsWith('%%') && !tail.startsWith('%%{')) ||
+        tail.startsWith('#')
+          ? `${prefix}journey${tail.length > 0 ? ` ${tail}` : ''}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width '${badChar}' is not allowed on the 'journey' header line. Remove '${badChar}'.`,
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+  }
+
+  // Extract statement body (slicing past `journey ` if an inline task sits on the header line)
+  let bodyStart = 0;
+  if (lineNumber === headerIdx + 1 && JOURNEY_KEYWORD_BOUNDARY_RE.test(trimmed)) {
+    bodyStart = 7;
+    while (bodyStart < trimmed.length && isPieHorizontalWs(trimmed.charAt(bodyStart))) {
+      bodyStart++;
+    }
+  }
+  const body = trimmed.slice(bodyStart);
+  const bodyColBase = prefix.length + bodyStart;
+  if (body.length === 0) {
+    return undefined;
+  }
+
+  // Case C: `accTitle：` / `accDescr：` / `accDescr｛`
+  const accColon = /^(acctitle|accdescr)([\t ]*)(：)(.*)$/i.exec(body);
+  if (accColon) {
+    const col = bodyColBase + accColon[1].length + accColon[2].length + 1;
+    const candidate = `${line.slice(0, bodyColBase)}${accColon[1]}${accColon[2]}:${accColon[4]}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: `Full-width '：' is not allowed after '${accColon[1]}'. Use ASCII ':' instead.`,
+      suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+  const accOpen = /^(accdescr)([\t ]*)(｛)(.*)$/i.exec(body);
+  if (accOpen) {
+    const col = bodyColBase + accOpen[1].length + accOpen[2].length + 1;
+    let tail = accOpen[4];
+    const trimmedTail = tail.trimEnd();
+    if (
+      trimmedTail.endsWith('｝') &&
+      countCharOccurrences(trimmedTail, '｝') > countCharOccurrences(trimmedTail, '｛')
+    ) {
+      tail = `${trimmedTail.slice(0, -1)}}`;
+    }
+    const candidate = `${line.slice(0, bodyColBase)}${accOpen[1]}${accOpen[2]}{${tail}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: "Full-width '｛' cannot open an 'accDescr' block. Use ASCII '{' instead.",
+      suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Case C2: `title：我的旅程` or `section：第一阶段` (valid `title 我的旅程：2026` is already skipped via `validStatementLines`)
+  const titleSectionFullColon = /^(title|section)([\t ]*)(：)(.*)$/i.exec(body);
+  if (titleSectionFullColon) {
+    const kw = titleSectionFullColon[1].toLowerCase();
+    const col = bodyColBase + titleSectionFullColon[1].length + titleSectionFullColon[2].length + 1;
+    const tail = titleSectionFullColon[4].trimStart();
+    const candidate =
+      tail.trim().length > 0 ? `${line.slice(0, bodyColBase)}${kw} ${tail}` : undefined;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: `User Journey '${kw}' takes a space, not full-width '：'. Replace '：' with a space.`,
+      suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Never rewrite `title` or `section` lines as tasks
+  if (/^(?:title|section)(?:$|[\t :])/i.test(body)) {
+    return undefined;
+  }
+
+  // Case D: Failing task line with full-width `：` separators (and NO ASCII `:` before `#`/`;`)
+  let limit = body.length;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charAt(i);
+    if (ch === '#' || ch === ';') {
+      limit = i;
+      break;
+    }
+    if (ch === ':') {
+      // Line already has an ASCII `:` separator; failure is not caused by full-width `：`
+      return undefined;
+    }
+  }
+
+  // Collect structural `：` outside balanced CJK/ASCII wrapper pairs (`（...）`, `「...」`, etc.)
+  // Cache each closer's lastIndexOf at most once (<= 8 distinct wrappers) so scanning stays strictly O(L)
+  const colonIndices: number[] = [];
+  const lastCloserCache = new Map<string, number>();
+  let activeClose: string | undefined;
+  for (let i = 0; i < limit; i++) {
+    const ch = body.charAt(i);
+    if (activeClose !== undefined) {
+      if (ch === activeClose) {
+        activeClose = undefined;
+      }
+      continue;
+    }
+    const closer = isJourneyCjkWrapperOpen(ch);
+    if (closer !== undefined) {
+      let lastClose = lastCloserCache.get(closer);
+      if (lastClose === undefined) {
+        lastClose = body.lastIndexOf(closer, limit - 1);
+        lastCloserCache.set(closer, lastClose);
+      }
+      if (lastClose > i) {
+        activeClose = closer;
+        continue;
+      }
+    }
+    if (ch === '：') {
+      colonIndices.push(i);
+    }
+  }
+
+  if (colonIndices.length === 0) {
+    return undefined;
+  }
+
+  const firstColon = colonIndices[0];
+  const taskNamePart = body.slice(0, firstColon).trim();
+  if (taskNamePart.length === 0) {
+    return undefined;
+  }
+  const scoreEnd = colonIndices.length >= 2 ? colonIndices[1] : limit;
+  const scorePart = body.slice(firstColon + 1, scoreEnd);
+  if (scorePart.trim().length === 0) {
+    return undefined;
+  }
+  // Require either a numeric score (`任务：5`) or 2+ structural `：` (`任务：评分：角色`) to avoid prose FPs
+  if (colonIndices.length === 1 && !JOURNEY_NUMERIC_SCORE_RE.test(scorePart)) {
+    return undefined;
+  }
+
+  // Only the first two `：` are structural delimiters (`Task: Score: Actors`; `journeyDb` drops a 3rd `:`)
+  const structuralColons = colonIndices.slice(0, 2);
+  // Also normalize full-width `，` inside the actors list (after the 2nd `：`)
+  const actorsStart = structuralColons.length >= 2 ? structuralColons[1] + 1 : limit;
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const replacements: { idx: number; replacement: string }[] = [];
+
+  for (const idx of structuralColons) {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: bodyColBase + idx + 1, token: '：', ascii: ':' });
+    }
+    const nextCh = idx + 1 < limit ? body.charAt(idx + 1) : '';
+    const needSpace = nextCh.length > 0 && !isPieHorizontalWs(nextCh);
+    replacements.push({ idx, replacement: needSpace ? ': ' : ':' });
+  }
+
+  for (let i = actorsStart; i < limit; i++) {
+    if (body.charAt(i) === '，') {
+      totalIssues++;
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push({ column: bodyColBase + i + 1, token: '，', ascii: ',' });
+      }
+      const nextCh = i + 1 < limit ? body.charAt(i + 1) : '';
+      const needSpace = nextCh.length > 0 && !isPieHorizontalWs(nextCh);
+      replacements.push({ idx: i, replacement: needSpace ? ', ' : ',' });
+    }
+  }
+
+  issues.sort((a, b) => a.column - b.column);
+
+  let candidate: string | undefined;
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    replacements.sort((a, b) => a.idx - b.idx);
+    let rebuiltBody = '';
+    let copiedFrom = 0;
+    for (const r of replacements) {
+      rebuiltBody += body.slice(copiedFrom, r.idx) + r.replacement;
+      copiedFrom = r.idx + 1;
+    }
+    rebuiltBody += body.slice(copiedFrom);
+    candidate = `${line.slice(0, bodyColBase)}${rebuiltBody}`;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected in journey task:\n${issueLines.join('\n')}`,
+    suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNumber, candidate),
+  };
+};
+
+const findTrailingJourneyWrongSepScore = (
+  effective: string
+): { sepIdx: number; sepChar: string; taskName: string; scoreStr: string } | undefined => {
+  // Strictly O(L) backward scan for `<TaskName> - <score>`, `<TaskName> = <score>`, or `<TaskName>, <score>`
+  let end = effective.length;
+  while (end > 0 && isPieHorizontalWs(effective.charAt(end - 1))) {
+    end--;
+  }
+  if (end === 0) {
+    return undefined;
+  }
+
+  let numStart = end;
+  let seenDigit = false;
+  let seenDot = false;
+  while (numStart > 0) {
+    const ch = effective.charAt(numStart - 1);
+    if (ch >= '0' && ch <= '9') {
+      seenDigit = true;
+      numStart--;
+      continue;
+    }
+    if (ch === '.' && !seenDot && seenDigit) {
+      seenDot = true;
+      numStart--;
+      continue;
+    }
+    break;
+  }
+  if (!seenDigit || numStart === 0) {
+    return undefined;
+  }
+  // Optional leading minus for negative score (`Make tea = -1`)
+  if (effective.charAt(numStart - 1) === '-') {
+    const beforeMinus = numStart >= 2 ? effective.charAt(numStart - 2) : '';
+    if (
+      beforeMinus === '' ||
+      isPieHorizontalWs(beforeMinus) ||
+      beforeMinus === '=' ||
+      beforeMinus === ','
+    ) {
+      numStart--;
+    }
+  }
+  const scoreStr = effective.slice(numStart, end);
+  if (!JOURNEY_NUMERIC_SCORE_RE.test(scoreStr)) {
+    return undefined;
+  }
+
+  let sepEnd = numStart;
+  while (sepEnd > 0 && isPieHorizontalWs(effective.charAt(sepEnd - 1))) {
+    sepEnd--;
+  }
+  if (sepEnd === 0) {
+    return undefined;
+  }
+
+  const sepIdx = sepEnd - 1;
+  const sepChar = effective.charAt(sepIdx);
+  if (sepChar !== '-' && sepChar !== '=' && sepChar !== ',') {
+    return undefined;
+  }
+  // For `-`, require whitespace on BOTH sides so hyphenated words like `Step-2` are never misclassified
+  if (
+    sepChar === '-' &&
+    (sepIdx === 0 || !isPieHorizontalWs(effective.charAt(sepIdx - 1)) || sepEnd === numStart)
+  ) {
+    return undefined;
+  }
+
+  const taskName = effective.slice(0, sepIdx).trim();
+  if (taskName.length === 0) {
+    return undefined;
+  }
+  return { sepIdx, sepChar, taskName, scoreStr };
+};
+
+const detectJourneySyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: JourneyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const primaryLine = Math.max(headerLine, Math.min(mappedLine, rawLines.length));
+
+  // P0: Unclosed `accDescr {` block (check for distant full-width `｝` closer first)
+  if (structure.unclosedAccDescrLine !== undefined) {
+    for (let idx = structure.unclosedAccDescrLine - 1; idx < rawLines.length; idx++) {
+      const hit = scanJourneyLineForFullwidth(
+        rawLines,
+        rawLines[idx],
+        idx + 1,
+        headerIdx,
+        structure
+      );
+      if (hit) {
+        return hit;
+      }
+    }
+    const openRaw = rawLines[structure.unclosedAccDescrLine - 1] ?? '';
+    const openCol = Math.max(1, openRaw.indexOf('{') + 1);
+    return {
+      code: 'JOURNEY_HEADER_SYNTAX',
+      line: structure.unclosedAccDescrLine,
+      column: openCol,
+      hint: `Unclosed 'accDescr {' block opened on line ${structure.unclosedAccDescrLine}. Add a closing '}' on its own line.`,
+    };
+  }
+
+  // P1: Header-line syntax mistakes (`journeyChart`, `userJourney`, `journey:`, `journey TD`, `journey journey`)
+  if (!structure.validStatementLines.has(headerLine)) {
+    const rawHeader = rawLines[headerIdx] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawHeader);
+    const trimmed = rest.trimEnd();
+
+    const gluedMatch =
+      /^(journey(?:chart|diagram|-chart|-diagram|-v\d+)|user[_-]?journey)\b(.*)$/i.exec(trimmed);
+    if (gluedMatch) {
+      const tail = gluedMatch[2].trim();
+      const tailIsComment =
+        (tail.startsWith('%%') && !tail.startsWith('%%{')) || tail.startsWith('#');
+      const candidate =
+        tail.length === 0 || tailIsComment
+          ? `${prefix}journey${tail.length > 0 ? ` ${tail}` : ''}`
+          : undefined;
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: headerLine,
+        column: prefix.length + 1,
+        hint: `Invalid User Journey header '${truncateHintExcerpt(gluedMatch[1])}'. Use 'journey' on its own line.`,
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+
+    const headerMarkMatch = /^(journey)([\t ]*)([:;])(.*)$/i.exec(trimmed);
+    if (headerMarkMatch) {
+      const badMark = headerMarkMatch[3];
+      const markCol = prefix.length + headerMarkMatch[1].length + headerMarkMatch[2].length + 1;
+      const tail = headerMarkMatch[4].trim();
+      const tailIsComment =
+        (tail.startsWith('%%') && !tail.startsWith('%%{')) || tail.startsWith('#');
+      const tailIsDir = /^(?:lr|rl|td|tb|bt)$/i.test(tail);
+      const candidate =
+        tail.length === 0 || tailIsDir
+          ? `${prefix}journey`
+          : tailIsComment
+            ? `${prefix}journey ${tail}`
+            : undefined;
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: headerLine,
+        column: markCol,
+        hint: `Do not put '${badMark}' after 'journey'. Write 'journey' on its own line.`,
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+
+    const headerDirMatch = /^(journey)([\t ]+)(lr|rl|td|tb|bt)(?:$|([\t ]+(?:%%(?!{)|#).*))$/i.exec(
+      trimmed
+    );
+    if (headerDirMatch) {
+      const dirCol = prefix.length + headerDirMatch[1].length + headerDirMatch[2].length + 1;
+      const commentTail = headerDirMatch[4] ? ` ${headerDirMatch[4].trim()}` : '';
+      const candidate = `${prefix}journey${commentTail}`;
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: headerLine,
+        column: dirCol,
+        hint: `User Journey diagrams do not accept a layout direction ('${headerDirMatch[3]}'). Write 'journey' on its own line.`,
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+
+    const dupHeaderMatch = /^(journey)([\t ]+)(journey)(?=$|[\s#:;]|%%)(.*)$/i.exec(trimmed);
+    if (dupHeaderMatch) {
+      const dupCol = prefix.length + dupHeaderMatch[1].length + dupHeaderMatch[2].length + 1;
+      const tail = dupHeaderMatch[4].trim();
+      const tailIsComment =
+        (tail.startsWith('%%') && !tail.startsWith('%%{')) || tail.startsWith('#');
+      const candidate =
+        tail.length === 0 || tailIsComment
+          ? `${prefix}journey${tail.length > 0 ? ` ${tail}` : ''}`
+          : undefined;
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: headerLine,
+        column: dupCol,
+        hint: "Duplicate 'journey' keyword on the header line. Write 'journey' once.",
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+  }
+
+  const candidateLines: number[] = [primaryLine];
+  if (primaryLine - 1 >= headerLine) {
+    candidateLines.push(primaryLine - 1);
+  }
+  for (const hit of [
+    structure.firstInvalidSemicolon,
+    structure.firstUnexpectedTaskData,
+    structure.firstMissingTaskData,
+  ]) {
+    if (hit && !candidateLines.includes(hit.line)) {
+      candidateLines.push(hit.line);
+    }
+  }
+
+  for (const lineNum of candidateLines) {
+    if (lineNum < headerLine || structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr) {
+      continue;
+    }
+
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawLine);
+    const trimmed = rest.trimEnd();
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    let bodyStart = 0;
+    if (lineNum === headerLine && JOURNEY_KEYWORD_BOUNDARY_RE.test(trimmed)) {
+      bodyStart = 7;
+      while (bodyStart < trimmed.length && isPieHorizontalWs(trimmed.charAt(bodyStart))) {
+        bodyStart++;
+      }
+    }
+    const body = trimmed.slice(bodyStart);
+    const bodyColBase = prefix.length + bodyStart;
+    if (body.length === 0) {
+      continue;
+    }
+
+    // Locate `#` comment boundary and first `;` / `:` before `#` in a single O(L) pass
+    let hashIdx = -1;
+    let firstSemiIdx = -1;
+    let firstColonIdx = -1;
+    let semiCount = 0;
+    let colonCount = 0;
+    for (let i = 0; i < body.length; i++) {
+      const ch = body.charAt(i);
+      if (ch === '#') {
+        hashIdx = i;
+        break;
+      }
+      if (ch === ';') {
+        if (firstSemiIdx === -1) {
+          firstSemiIdx = i;
+        }
+        semiCount++;
+      } else if (ch === ':') {
+        if (firstColonIdx === -1) {
+          firstColonIdx = i;
+        }
+        colonCount++;
+      }
+    }
+    const effectiveEnd = hashIdx === -1 ? body.length : hashIdx;
+    const effective = body.slice(0, effectiveEnd);
+    const hashTail = hashIdx === -1 ? '' : ` ${body.slice(hashIdx)}`;
+
+    // P2: `JOURNEY_SEMICOLON_NOT_ALLOWED` — `;` is forbidden everywhere outside `#` comments / `accDescr`
+    if (firstSemiIdx !== -1) {
+      const semiCol = bodyColBase + firstSemiIdx + 1;
+      const afterFirstSemi = effective.slice(firstSemiIdx + 1).trim();
+
+      // P2a: Trailing `;` or `;;` (`Make tea: 5: Me;`, `title My day;`, `section Phase 1;`)
+      if (afterFirstSemi.replaceAll(';', '').trim().length === 0) {
+        const beforeSemi = effective.slice(0, firstSemiIdx).trimEnd();
+        const candidate =
+          beforeSemi.length > 0
+            ? `${rawLine.slice(0, bodyColBase)}${beforeSemi}${hashTail}`
+            : undefined;
+        return {
+          code: 'JOURNEY_SEMICOLON_NOT_ALLOWED',
+          line: lineNum,
+          column: semiCol,
+          hint: "Semicolons (';') are not allowed in User Journey diagrams. Remove the trailing ';'.",
+          suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // P2b: `;` used as task field separator instead of `:` (`Make tea; 5: Me`, `Make tea: 5; Me`)
+      const isTitleOrSection = /^(?:title|section)[\t ]/i.test(effective);
+      if (!isTitleOrSection && firstSemiIdx > 0 && semiCount + colonCount <= 2) {
+        const replaced = effective.replaceAll(';', ':').trimEnd();
+        const c1 = replaced.indexOf(':');
+        const c2 = c1 !== -1 ? replaced.indexOf(':', c1 + 1) : -1;
+        const scoreSlice =
+          c1 !== -1 ? replaced.slice(c1 + 1, c2 === -1 ? replaced.length : c2) : '';
+        if (JOURNEY_NUMERIC_SCORE_RE.test(scoreSlice)) {
+          const candidate = `${rawLine.slice(0, bodyColBase)}${replaced}${hashTail}`;
+          return {
+            code: 'JOURNEY_SEMICOLON_NOT_ALLOWED',
+            line: lineNum,
+            column: semiCol,
+            hint: "Semicolons (';') are not allowed in User Journey diagrams. Use ':' to separate task name, score, and actors.",
+            suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      // P2c: Multi-statement or mid-text semicolon (`title My; day`, `Make tea: 5: Me; Drink: 4: Me`, `;bad`)
+      return {
+        code: 'JOURNEY_SEMICOLON_NOT_ALLOWED',
+        line: lineNum,
+        column: semiCol,
+        hint:
+          semiCount + colonCount > 2 && !isTitleOrSection
+            ? "Semicolons (';') are not allowed in User Journey diagrams. Put each task on its own line."
+            : "Semicolons (';') are not allowed in User Journey diagrams. Remove ';' or replace it with ',' or '-'.",
+      };
+    }
+
+    // P3: `JOURNEY_SECTION_COLON` — colon inside `section` header OR bare `section` cross-line trap
+    const sectionColonMatch = /^(section[\t ][^\n\r#:;]+):(.*)$/i.exec(effective);
+    if (sectionColonMatch) {
+      const colonCol = bodyColBase + sectionColonMatch[1].length + 1;
+      const before = sectionColonMatch[1].trimEnd();
+      const after = sectionColonMatch[2].trim();
+      const rebuilt = after.length > 0 ? `${before} - ${after}` : before;
+      const candidate = `${rawLine.slice(0, bodyColBase)}${rebuilt}${hashTail}`;
+      return {
+        code: 'JOURNEY_SECTION_COLON',
+        line: lineNum,
+        column: colonCol,
+        hint: "'section' headers cannot contain ':' in User Journey diagrams (it starts task data). Replace ':' with '-' or remove it.",
+        suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    if (firstColonIdx !== -1 && lineNum > headerLine + 1) {
+      let prevIdx = lineNum - 2;
+      while (prevIdx > headerIdx) {
+        const prevRaw = rawLines[prevIdx] ?? '';
+        let prevEnd = prevRaw.length;
+        while (prevEnd > 0 && prevRaw.charCodeAt(prevEnd - 1) === 0x0d) {
+          prevEnd--;
+        }
+        const prevTrimStart = prevRaw.slice(0, prevEnd).trimStart();
+        if (
+          prevTrimStart.startsWith('%%') &&
+          !prevTrimStart.startsWith('%%{') &&
+          prevTrimStart.length > 2
+        ) {
+          prevIdx--;
+          continue;
+        }
+        // Only bare `section` without trailing horizontal whitespace crosses `\n` via `"section"\s`
+        if (/^section$/i.test(prevTrimStart)) {
+          return {
+            code: 'JOURNEY_SECTION_COLON',
+            line: lineNum,
+            column: bodyColBase + firstColonIdx + 1,
+            hint: `The bare 'section' keyword on line ${prevIdx + 1} consumed the task name on line ${lineNum} as the section title, leaving ': ...' unexpected. Put the section name on line ${prevIdx + 1}.`,
+          };
+        }
+        break;
+      }
+    }
+
+    // P4: `JOURNEY_HEADER_SYNTAX` — bare `title`/`section`, reserved `journey` in body, or incomplete `accTitle`/`accDescr`
+    const bareDirMatch = /^(title|section)[\t ]*$/i.exec(effective);
+    if (bareDirMatch) {
+      const kw = bareDirMatch[1].toLowerCase();
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: lineNum,
+        column: bodyColBase + 1,
+        hint: `User Journey '${kw}' requires a label on the same line (for example, '${kw} ${kw === 'title' ? 'My working day' : 'Go to work'}').`,
+      };
+    }
+
+    if (lineNum > headerLine && JOURNEY_KEYWORD_BOUNDARY_RE.test(effective)) {
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: lineNum,
+        column: bodyColBase + 1,
+        hint: `A User Journey statement cannot start with the reserved keyword 'journey' ('${truncateHintExcerpt(effective, 32)}'). Rename or prefix the task (e.g. 'Start journey: 5: Me').`,
+      };
+    }
+
+    const incompleteAccMatch = /^(acctitle|accdescr)(?:[\t ]*:)?[\t ]*$/i.exec(effective);
+    if (incompleteAccMatch) {
+      const kw = incompleteAccMatch[1].toLowerCase() === 'acctitle' ? 'accTitle' : 'accDescr';
+      return {
+        code: 'JOURNEY_HEADER_SYNTAX',
+        line: lineNum,
+        column: bodyColBase + 1,
+        hint: `'${kw}' requires a value after ':' (for example, '${kw}: My description').`,
+      };
+    }
+
+    // P5: `JOURNEY_MISSING_SCORE` — orphan `: 5: Me`, trailing `Make tea:`, split `Make tea\n : 5: Me`, wrong sep, or missing `: <score>`
+    if (effective.startsWith(':')) {
+      return {
+        code: 'JOURNEY_MISSING_SCORE',
+        line: lineNum,
+        column: bodyColBase + 1,
+        hint: `Task data ('${truncateHintExcerpt(effective, 32)}') is missing a task name before ':'. Write '<Task name>: <score 1-5>: <actors>'.`,
+      };
+    }
+
+    if (firstColonIdx !== -1 && effective.slice(firstColonIdx + 1).trim().length === 0) {
+      const taskPart = effective.slice(0, firstColonIdx).trim();
+      return {
+        code: 'JOURNEY_MISSING_SCORE',
+        line: lineNum,
+        column: bodyColBase + firstColonIdx + 1,
+        hint: `Journey task '${truncateHintExcerpt(taskPart, 32)}' is missing a score after ':'. Write '${truncateHintExcerpt(taskPart, 24)}: 5: Actor' (score 1-5).`,
+      };
+    }
+
+    if (firstColonIdx === -1) {
+      // P5a: Split across two lines (`Make tea\n  : 5: Me`)
+      if (lineNum < rawLines.length) {
+        let nextIdx = lineNum;
+        while (nextIdx < rawLines.length) {
+          const nt = (rawLines[nextIdx] ?? '').trim();
+          if (nt.length === 0 || (nt.startsWith('%%') && !nt.startsWith('%%{') && nt.length > 2)) {
+            nextIdx++;
+            continue;
+          }
+          if (nt.startsWith(':') && nt.length > 1) {
+            return {
+              code: 'JOURNEY_MISSING_SCORE',
+              line: lineNum,
+              column: bodyColBase + 1,
+              hint: `Keep the task name and '${truncateHintExcerpt(nt, 24)}' on the same line (line ${nextIdx + 1} starts with ':').`,
+            };
+          }
+          break;
+        }
+      }
+
+      // P5b: Wrong separator (`Make tea - 5`, `Make tea = 5`, `Make tea, 5`)
+      const wrongSep = findTrailingJourneyWrongSepScore(effective);
+      if (wrongSep) {
+        const candidate = `${rawLine.slice(0, bodyColBase)}${wrongSep.taskName}: ${wrongSep.scoreStr}${hashTail}`;
+        return {
+          code: 'JOURNEY_MISSING_SCORE',
+          line: lineNum,
+          column: bodyColBase + wrongSep.sepIdx + 1,
+          hint: `Use ':' (not '${wrongSep.sepChar}') to separate a journey task name from its score (format: '<Task name>: <score 1-5>: <actors>').`,
+          suggestion: formatJourneySuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // P5c: Inline `%%` comment on task line without `: <score>` (`Make tea %% comment`)
+      const pctIdx = effective.indexOf('%%');
+      if (pctIdx > 0 && !effective.startsWith('%%{', pctIdx)) {
+        const taskPart = effective.slice(0, pctIdx).trim();
+        return {
+          code: 'JOURNEY_MISSING_SCORE',
+          line: lineNum,
+          column: bodyColBase + 1,
+          hint: `Journey task '${truncateHintExcerpt(taskPart, 32)}' is missing ': <score>' before '%%'. Write '<Task name>: <score 1-5>: <actors>' (use '#' for inline comments or put '%%' on its own line).`,
+        };
+      }
+
+      // P5d: Plain task name missing `: <score>` (`Make tea`)
+      const taskPart = effective.trim();
+      if (taskPart.length > 0) {
+        return {
+          code: 'JOURNEY_MISSING_SCORE',
+          line: lineNum,
+          column: bodyColBase + 1,
+          hint: `Journey task '${truncateHintExcerpt(taskPart, 32)}' is missing ': <score>' (format: '<Task name>: <score 1-5>: <actors>').`,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -21143,6 +21958,7 @@ export function buildErrorDiagnostic(
   const mindmapStructure = isMindmap ? scanMindmapStructure(rawLines, headerIdx) : undefined;
   const pieStructure = isPie ? scanPieStructure(rawLines, headerIdx) : undefined;
   const timelineStructure = isTimeline ? scanTimelineStructure(rawLines, headerIdx) : undefined;
+  const journeyStructure = isJourney ? scanJourneyStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -21163,6 +21979,7 @@ export function buildErrorDiagnostic(
     isMindmap,
     isPie,
     isTimeline,
+    isJourney,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -21177,6 +21994,8 @@ export function buildErrorDiagnostic(
     pieRawLines: rawLines,
     timelineStructure,
     timelineRawLines: rawLines,
+    journeyStructure,
+    journeyRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -21321,6 +22140,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectPieSyntaxMistakes(rawLines, baseLine, headerIdx, pieStructure);
   } else if (isTimeline && timelineStructure) {
     syntaxMistake = detectTimelineSyntaxMistakes(rawLines, baseLine, headerIdx, timelineStructure);
+  } else if (isJourney && journeyStructure) {
+    syntaxMistake = detectJourneySyntaxMistakes(rawLines, baseLine, headerIdx, journeyStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
