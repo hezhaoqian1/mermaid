@@ -1,4 +1,5 @@
 import * as commonDb from '../common/commonDb.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 let currentSection = '';
 let currentTaskId = 0;
 let direction = 'LR';
@@ -13,6 +14,7 @@ export const clear = function () {
   sections.length = 0;
   tasks.length = 0;
   currentSection = '';
+  currentTaskId = 0;
   rawTasks.length = 0;
   direction = 'LR';
   commonDb.clear();
@@ -62,9 +64,16 @@ export const addTask = function (period, length, event) {
   rawTasks.push(rawTask);
 };
 
-export const addEvent = function (event) {
+export const addEvent = function (event, loc) {
   // fetch current task with currentTaskId
   const currentTask = rawTasks.find((task) => task.id === currentTaskId - 1);
+  if (!currentTask) {
+    const err = new Error('Cannot add a timeline event before any time period is defined.');
+    if (loc) {
+      registerDiagnosticLocation(err, loc);
+    }
+    throw err;
+  }
   //add event to the events array
   currentTask.events.push(event);
 };

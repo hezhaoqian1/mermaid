@@ -81,7 +81,7 @@ period_statement
   : period {yy.addTask($1,0,'');$$=$1;}
 ;
 event_statement
-  : event {yy.addEvent($1.substr(2));$$=$1;}
+  : event {yy.addEvent($1.substr(2), @1);$$=$1;}
 ;
 
 %%

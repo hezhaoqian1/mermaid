@@ -367,6 +367,36 @@ export interface PieDiagramStructure {
   valid: boolean;
 }
 
+export interface TimelineLineContext {
+  /** Line is inside or completely consumed by a `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line is inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Line is a `%%` or `#` comment */
+  isComment: boolean;
+}
+
+export interface TimelineDiagramStructure {
+  /** 0-based index of the `timeline` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: TimelineLineContext[];
+  /** Direction specified on the header (`LR` default or `TD`) */
+  direction: 'LR' | 'TD';
+  /** Number of time periods parsed cleanly */
+  periodCount: number;
+  /** First `: event` appearing before any time period, if any */
+  firstOrphanEvent?: { line: number; col: number };
+  /** First `INVALID` colon (missing space after `:` or trailing empty `:`), if any */
+  firstInvalidColon?: { line: number; col: number };
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** 1-based raw lines whose timeline statement parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Whether the full timeline diagram lexed, parsed, and passed semantic checks cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -1187,6 +1217,36 @@ const normalizePieHeaderRest = (headerRest: string | undefined): string | undefi
   return undefined;
 };
 
+const normalizeTimelineHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  // Valid direction (`LR` / `TD`) + optional `%%` comment
+  const dirMatch = /^(lr|td)(?:[\t ]*(%%(?!{).*)|)$/i.exec(trimmed);
+  if (dirMatch) {
+    const dir = dirMatch[1].toUpperCase();
+    const comment = dirMatch[2]?.trim();
+    return comment ? ` ${dir} ${comment}` : ` ${dir}`;
+  }
+  // Common bad suffixes (`:`, `;`, `chart`, `diagram`, `tb`/`rl`/`bt`) + optional `%%` comment
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:chart|diagram|tb|bt|rl|-?v\d+)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1250,7 +1310,9 @@ const detectUnknownDiagramHeader = (
             ? normalizeMindmapHeaderRest(headerRest)
             : canonical === 'pie'
               ? normalizePieHeaderRest(headerRest)
-              : headerRest;
+              : canonical === 'timeline'
+                ? normalizeTimelineHeaderRest(headerRest)
+                : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1282,7 +1344,9 @@ const detectUnknownDiagramHeader = (
             ? normalizeMindmapHeaderRest(headerRest)
             : bestKeyword === 'pie'
               ? normalizePieHeaderRest(headerRest)
-              : headerRest;
+              : bestKeyword === 'timeline'
+                ? normalizeTimelineHeaderRest(headerRest)
+                : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1468,6 +1532,25 @@ export function isPieDiagram(diagramType?: string, headerLine?: string): boolean
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^pie(?:$|[\s:;：；-]|(?=%%)|chart\b|diagram\b|showdata\b)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Timeline diagram (`timeline`). Guards strictly against `diagramType === 'error'`
+ * and unrelated identifiers such as `timelines` or `timelineX`.
+ */
+export function isTimelineDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'timeline') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^timeline(?:$|[\s#:;：；-]|(?=%%)|chart\b|diagram\b)/i.test(cleaned);
   }
   return false;
 }
@@ -19398,6 +19481,479 @@ const detectPieSyntaxMistakes = (
   return undefined;
 };
 
+const TIMELINE_TITLE_RE = /^title[\t ][^\n\r]+/i;
+const TIMELINE_ACC_TITLE_RE = /^acctitle[\t ]*:[^\n\r]*/i;
+const TIMELINE_ACC_DESCR_SINGLE_RE = /^accdescr[\t ]*:[^\n\r]*/i;
+const TIMELINE_ACC_DESCR_BLOCK_START_RE = /^accdescr[\t ]*{/i;
+const TIMELINE_BARE_CROSS_LINE_RE = /^(title|section|acctitle|accdescr)[\t ]*$/i;
+const TIMELINE_SECTION_RE = /^section[\t ][^\n\r:]+/i;
+
+const scanTimelineCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): TimelineDiagramStructure => {
+  const lineContexts: TimelineLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    inAccDescr: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+
+  let valid = true;
+  let seenHeader = false;
+  let direction: 'LR' | 'TD' = 'LR';
+  let hasPeriod = false;
+  let periodCount = 0;
+  let firstOrphanEvent: { line: number; col: number } | undefined;
+  let firstInvalidColon: { line: number; col: number } | undefined;
+  let unclosedAccDescrLine: number | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let accDescrOpenLine = 0;
+  let pendingCrossLine:
+    | { kind: 'title' | 'section' | 'accTitle' | 'accDescr'; line: number }
+    | undefined;
+  let pendingEventColon: { line: number; col: number } | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  const parseTimelineSlice = (
+    slice: string,
+    lineNumber: number,
+    baseColOffset: number,
+    lineIndex: number
+  ): boolean => {
+    let pos = 0;
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= slice.length) {
+      return true;
+    }
+    if (
+      (slice.startsWith('%%', pos) && !slice.startsWith('%%{', pos)) ||
+      slice.charAt(pos) === '#'
+    ) {
+      lineContexts[lineIndex].isComment = true;
+      return true;
+    }
+
+    let lineOk = true;
+    while (pos < slice.length) {
+      while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+        pos++;
+      }
+      if (pos >= slice.length) {
+        break;
+      }
+      if (
+        (slice.startsWith('%%', pos) && !slice.startsWith('%%{', pos)) ||
+        slice.charAt(pos) === '#'
+      ) {
+        break;
+      }
+
+      const rem = slice.slice(pos);
+
+      if (
+        TIMELINE_TITLE_RE.test(rem) ||
+        TIMELINE_ACC_TITLE_RE.test(rem) ||
+        TIMELINE_ACC_DESCR_SINGLE_RE.test(rem)
+      ) {
+        break;
+      }
+
+      const accBlock = TIMELINE_ACC_DESCR_BLOCK_START_RE.exec(rem);
+      if (accBlock) {
+        const afterOpen = rem.slice(accBlock[0].length);
+        const closeBrace = afterOpen.indexOf('}');
+        if (closeBrace !== -1) {
+          pos += accBlock[0].length + closeBrace + 1;
+          continue;
+        }
+        inAccDescr = true;
+        accDescrOpenLine = lineNumber;
+        return true;
+      }
+
+      const bareCrossLine = TIMELINE_BARE_CROSS_LINE_RE.exec(rem);
+      if (bareCrossLine) {
+        const kw = bareCrossLine[1].toLowerCase();
+        const kind =
+          kw === 'title'
+            ? 'title'
+            : kw === 'section'
+              ? 'section'
+              : kw === 'acctitle'
+                ? 'accTitle'
+                : 'accDescr';
+        pendingCrossLine = { kind, line: lineNumber };
+        return true;
+      }
+
+      const sectionMatch = TIMELINE_SECTION_RE.exec(rem);
+      if (sectionMatch) {
+        pos += sectionMatch[0].length;
+        continue;
+      }
+
+      if (slice.charAt(pos) === ':') {
+        // `event` token: `":" \s (?:[^:\n] | ":"(?!\s))+`
+        if (pos + 1 < slice.length && isPieHorizontalWs(slice.charAt(pos + 1))) {
+          let j = pos + 2;
+          while (j < slice.length) {
+            if (
+              slice.charAt(j) === ':' &&
+              (j + 1 >= slice.length || isPieHorizontalWs(slice.charAt(j + 1)))
+            ) {
+              break;
+            }
+            j++;
+          }
+          if (j > pos + 2) {
+            if (!hasPeriod) {
+              firstOrphanEvent ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+              lineOk = false;
+            }
+            pos = j;
+            continue;
+          }
+        }
+        // Bare `:` at EOL may match `":"\s` across `\n` in Jison if the next surviving line has event text
+        if (pos + 1 === slice.length) {
+          pendingEventColon = { line: lineNumber, col: baseColOffset + pos + 1 };
+          return true;
+        }
+        firstInvalidColon ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+
+      // `period` token: `[^#:\n]+` (in `timeline.jison:35`, `period` stops only on `#` or `:`)
+      let j = pos;
+      while (j < slice.length) {
+        const c = slice.charAt(j);
+        if (c === '#' || c === ':') {
+          break;
+        }
+        j++;
+      }
+      if (j === pos) {
+        lineOk = false;
+        break;
+      }
+      hasPeriod = true;
+      periodCount++;
+      pos = j;
+    }
+
+    if (lineOk && !inAccDescr) {
+      validStatementLines.add(lineNumber);
+    }
+    return lineOk;
+  };
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    const rawLine = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let processed = rawLine;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        colOffset = closeDir + 3;
+      } else {
+        continue;
+      }
+    } else if (!inAccDescr && rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.trim().length === 0) {
+          lineContexts[i].inDirective = true;
+          continue;
+        }
+        colOffset = computeLeadingDirectiveColOffset(rawLine, processed);
+      }
+    }
+
+    if (processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    const trimmedStart = processed.trimStart();
+
+    if (inAccDescr) {
+      lineContexts[i].inAccDescr = true;
+      const closeBrace = processed.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = false;
+        validStatementLines.add(accDescrOpenLine);
+        const tail = processed.slice(closeBrace + 1);
+        if (tail.trim().length === 0) {
+          validStatementLines.add(lineNumber);
+        } else if (!parseTimelineSlice(tail, lineNumber, colOffset + closeBrace + 1, i)) {
+          valid = false;
+        }
+      }
+      continue;
+    }
+
+    // `cleanupComments` strips full-line `%%...` comments (len > 2) before Jison sees `\n`
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (pendingEventColon) {
+      const origin = pendingEventColon;
+      pendingEventColon = undefined;
+      if (
+        processed.length > 0 &&
+        !(
+          processed.startsWith(':') &&
+          (processed.length === 1 || isPieHorizontalWs(processed.charAt(1)))
+        )
+      ) {
+        // Matches `":"\s(?:[^:\n]|":"(?!\s))+` across the newline into `processed`
+        let j = 0;
+        while (j < processed.length) {
+          if (
+            processed.charAt(j) === ':' &&
+            (j + 1 >= processed.length || isPieHorizontalWs(processed.charAt(j + 1)))
+          ) {
+            break;
+          }
+          j++;
+        }
+        if (!hasPeriod) {
+          firstOrphanEvent ??= origin;
+          valid = false;
+        } else {
+          validStatementLines.add(origin.line);
+        }
+        if (j < processed.length) {
+          if (!parseTimelineSlice(processed.slice(j), lineNumber, colOffset + j, i)) {
+            valid = false;
+          }
+        } else if (hasPeriod) {
+          validStatementLines.add(lineNumber);
+        }
+        continue;
+      }
+      firstInvalidColon ??= origin;
+      valid = false;
+    }
+
+    if (pendingCrossLine) {
+      const pending = pendingCrossLine;
+      if (pending.kind === 'title') {
+        pendingCrossLine = undefined;
+        if (processed.length > 0) {
+          // `"title"\s[^\n]+` consumes the entire next line as diagram title without adding a period
+          validStatementLines.add(pending.line);
+          validStatementLines.add(lineNumber);
+          continue;
+        }
+        hasPeriod = true;
+        periodCount++;
+        validStatementLines.add(pending.line);
+      } else if (pending.kind === 'section') {
+        pendingCrossLine = undefined;
+        if (processed.length > 0 && !processed.startsWith(':')) {
+          // `"section"\s[^:\n]+` consumes up to `:` or EOL without adding a period
+          const colonIdx = processed.indexOf(':');
+          validStatementLines.add(pending.line);
+          if (colonIdx === -1) {
+            validStatementLines.add(lineNumber);
+          } else if (
+            !parseTimelineSlice(processed.slice(colonIdx), lineNumber, colOffset + colonIdx, i)
+          ) {
+            valid = false;
+          }
+          continue;
+        }
+        hasPeriod = true;
+        periodCount++;
+        validStatementLines.add(pending.line);
+      } else {
+        // `accTitle\s*":"` / `accDescr\s*":"` / `accDescr\s*"{"` skip blank/comment lines
+        if (trimmedStart.length === 0) {
+          if (pending.kind === 'accDescr') {
+            lineContexts[i].inAccDescr = true;
+          }
+          continue;
+        }
+        pendingCrossLine = undefined;
+        if (trimmedStart.startsWith(':')) {
+          validStatementLines.add(pending.line);
+          validStatementLines.add(lineNumber);
+          continue;
+        }
+        if (pending.kind === 'accDescr' && trimmedStart.startsWith('{')) {
+          lineContexts[i].inAccDescr = true;
+          accDescrOpenLine = pending.line;
+          const openIdx = processed.indexOf('{');
+          const afterOpen = processed.slice(openIdx + 1);
+          const closeBrace = afterOpen.indexOf('}');
+          if (closeBrace !== -1) {
+            validStatementLines.add(pending.line);
+            const tail = afterOpen.slice(closeBrace + 1);
+            if (tail.trim().length === 0) {
+              validStatementLines.add(lineNumber);
+            } else if (
+              !parseTimelineSlice(tail, lineNumber, colOffset + openIdx + 1 + closeBrace + 1, i)
+            ) {
+              valid = false;
+            }
+          } else {
+            inAccDescr = true;
+          }
+          continue;
+        }
+        // Bare `accTitle` / `accDescr` not followed by `:` / `{` lexed as a valid `period`
+        hasPeriod = true;
+        periodCount++;
+        validStatementLines.add(pending.line);
+      }
+    }
+
+    // Bare `%%` or `#` full-line comments
+    if (
+      (trimmedStart.startsWith('%%') && !trimmedStart.startsWith('%%{')) ||
+      trimmedStart.startsWith('#')
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (trimmedStart.length === 0) {
+      continue;
+    }
+
+    if (!seenHeader) {
+      seenHeader = true;
+      let pos = 0;
+      while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+        pos++;
+      }
+      const afterLead = processed.slice(pos);
+      if (!/^timeline(?!\w)/i.test(afterLead)) {
+        valid = false;
+        continue;
+      }
+      pos += 8;
+      const dirMatch = /^[\t ]+(lr|td)(?!\w)/i.exec(processed.slice(pos));
+      if (dirMatch) {
+        direction = dirMatch[1].toUpperCase() === 'TD' ? 'TD' : 'LR';
+        pos += dirMatch[0].length;
+      }
+      while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+        pos++;
+      }
+      if (
+        pos >= processed.length ||
+        (processed.startsWith('%%', pos) && !processed.startsWith('%%{', pos)) ||
+        processed.charAt(pos) === '#'
+      ) {
+        validStatementLines.add(lineNumber);
+        continue;
+      }
+      if (!parseTimelineSlice(processed.slice(pos), lineNumber, colOffset + pos, i)) {
+        valid = false;
+      }
+      continue;
+    }
+
+    if (!parseTimelineSlice(processed, lineNumber, colOffset, i)) {
+      valid = false;
+    }
+  }
+
+  if (!seenHeader) {
+    valid = false;
+  }
+  if (pendingEventColon) {
+    firstInvalidColon ??= pendingEventColon;
+    valid = false;
+  }
+  if (pendingCrossLine) {
+    hasPeriod = true;
+    periodCount++;
+    validStatementLines.add(pendingCrossLine.line);
+  }
+  if (inAccDescr) {
+    unclosedAccDescrLine = accDescrOpenLine;
+    valid = false;
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    direction,
+    periodCount,
+    firstOrphanEvent,
+    firstInvalidColon,
+    unclosedAccDescrLine,
+    validStatementLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) Timeline structure scanner mirroring `timeline.jison`,
+ * `timelineDb.js` (`addEvent` requiring a prior period), `normalizeHtmlTagQuotes`,
+ * and `cleanupComments`.
+ */
+export function scanTimelineStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): TimelineDiagramStructure {
+  return scanTimelineCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line Timeline `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * Timeline diagram lexes, parses, and passes `timelineDb` checks cleanly.
+ */
+export function simulatePatchedTimeline(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  return scanTimelineCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -19470,9 +20026,11 @@ export function buildErrorDiagnostic(
   const isGitGraph = isGitGraphDiagram(options?.diagramType, headerLine);
   const isMindmap = isMindmapDiagram(options?.diagramType, headerLine);
   const isPie = isPieDiagram(options?.diagramType, headerLine);
+  const isTimeline = isTimelineDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
+  const timelineJisonHash = isTimeline ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -19482,6 +20040,8 @@ export function buildErrorDiagnostic(
     Array.isArray(ganttJisonHash?.expected) && ganttJisonHash.expected.includes("'dateFormat'");
   const isMindmapStatementBoundary =
     Array.isArray(mindmapJisonHash?.expected) && mindmapJisonHash.expected.includes("'NODE_ID'");
+  const isTimelineStatementBoundary =
+    Array.isArray(timelineJisonHash?.expected) && timelineJisonHash.expected.includes("'section'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -19490,7 +20050,8 @@ export function buildErrorDiagnostic(
       !rawStateTextHasNewline &&
       rawStateToken !== 'STRUCT_STOP') ||
     (isGantt && isGanttStatementBoundary) ||
-    (isMindmap && isMindmapStatementBoundary);
+    (isMindmap && isMindmapStatementBoundary) ||
+    (isTimeline && isTimelineStatementBoundary);
   const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
