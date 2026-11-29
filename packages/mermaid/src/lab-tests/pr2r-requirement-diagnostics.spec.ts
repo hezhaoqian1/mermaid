@@ -598,3 +598,627 @@ describe('PR #2R-1: requirementDiagram diagnostics foundation', () => {
     });
   });
 });
+
+const applyRequirementSuggestionAndVerify = async (
+  code: string,
+  line: number,
+  suggestion: string | undefined
+): Promise<string> => {
+  expect(suggestion, `Expected verified Try suggestion for:\n${code}`).toBeDefined();
+  const lines = code.split('\n');
+  lines[line - 1] = suggestion!;
+  const patched = lines.join('\n');
+  await expect(
+    mermaidAPI.parse(patched),
+    `Patched requirementDiagram must pass live mermaidAPI.parse():\n${patched}`
+  ).resolves.toBeTruthy();
+  return patched;
+};
+
+describe('PR #2R-2: requirementDiagram common mistake detectors & zero-FP CJK full-width rules', () => {
+  beforeAll(() => {
+    mermaidAPI.initialize({ startOnLoad: false, securityLevel: 'strict' });
+  });
+
+  describe('headers, trailing whitespace, EOF unclosed blocks/strings/accDescr & direction/title', () => {
+    it('detects bare %% before header, invalid lowercase headers, and trailing whitespace swallowing NEWLINE', async () => {
+      const { diagnostic: dBare } = await parseAndCaptureError(
+        '%%\nrequirementDiagram\nrequirement r1 {\n}'
+      );
+      expect(dBare.code).toBe('REQ_HEADER_SYNTAX');
+      expect(dBare.line).toBe(1);
+
+      const trailHeader = 'requirementDiagram   \nrequirement r1 {\n}';
+      const { diagnostic: dTrailH } = await parseAndCaptureError(trailHeader);
+      expect(dTrailH.code).toBe('REQ_TRAILING_WHITESPACE_NEWLINE');
+      expect(dTrailH.line).toBe(1);
+      expect(dTrailH.column).toBe(19);
+      await applyRequirementSuggestionAndVerify(trailHeader, dTrailH.line, dTrailH.suggestion);
+
+      const dirSpaceHeader = 'requirementDiagram %%{init:{}}%%\nrequirement r1 {\n}';
+      const { diagnostic: dDirSpH } = await parseAndCaptureError(dirSpaceHeader);
+      expect(dDirSpH.code).toBe('REQ_TRAILING_WHITESPACE_NEWLINE');
+      expect(dDirSpH.line).toBe(1);
+      expect(dDirSpH.suggestion).toBe('requirementDiagram%%{init:{}}%%');
+      await applyRequirementSuggestionAndVerify(dirSpaceHeader, dDirSpH.line, dDirSpH.suggestion);
+
+      for (const badH of [
+        'requirementDiagram TB\nrequirement r1 {\n}',
+        'requirementDiagram:\nrequirement r1 {\n}',
+        'requirementChart\nrequirement r1 {\n}',
+        'requirement\nrequirement r1 {\n}',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(badH);
+        expect(diagnostic.code, `Expected REQ_HEADER_SYNTAX for:\n${badH}`).toBe(
+          'REQ_HEADER_SYNTAX'
+        );
+        expect(diagnostic.line).toBe(1);
+        await applyRequirementSuggestionAndVerify(badH, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Trailing whitespace on `{`, quoted field, `risk:`, and `verifymethod:`
+      const trailLines = [
+        'requirementDiagram\nrequirement r1 {   \n}',
+        'requirementDiagram\nrequirement r1 {\n  id: "1"   \n}',
+        'requirementDiagram\nrequirement r1 {\n  risk: high   \n}',
+        'requirementDiagram\nrequirement r1 {\n  verifymethod: test   \n}',
+      ];
+      for (const code of trailLines) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected REQ_TRAILING_WHITESPACE_NEWLINE for:\n${code}`).toBe(
+          'REQ_TRAILING_WHITESPACE_NEWLINE'
+        );
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('detects unclosed block, unclosed string, unclosed accDescr {, escaped quote, empty accTitle, title & direction hijack', async () => {
+      const { diagnostic: dUnclosedBlk } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  id: 1'
+      );
+      expect(dUnclosedBlk.code).toBe('REQ_UNCLOSED_BLOCK');
+      expect(dUnclosedBlk.line).toBe(2);
+
+      const { diagnostic: dUnclosedStr } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  text: "hello\n}'
+      );
+      expect(dUnclosedStr.code).toBe('REQ_UNCLOSED_STRING');
+      expect(dUnclosedStr.line).toBe(3);
+
+      const { diagnostic: dUnclosedAcc } = await parseAndCaptureError(
+        'requirementDiagram\naccDescr {\n  unclosed'
+      );
+      expect(dUnclosedAcc.code).toBe('REQ_UNCLOSED_ACCDESCR');
+      expect(dUnclosedAcc.line).toBe(2);
+
+      const { diagnostic: dEmptyAcc } = await parseAndCaptureError('requirementDiagram\naccTitle:');
+      expect(dEmptyAcc.code).toBe('REQ_EMPTY_ACC_DIRECTIVE');
+      expect(dEmptyAcc.line).toBe(2);
+
+      const { diagnostic: dEscQ } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  text: "say \\"hi\\""\n}'
+      );
+      expect(dEscQ.code).toBe('REQ_ESCAPED_QUOTE');
+      expect(dEscQ.line).toBe(3);
+
+      const dirTd = 'requirementDiagram\ndirection TD\nrequirement r1 {\n}';
+      const { diagnostic: dDirTd } = await parseAndCaptureError(dirTd);
+      expect(dDirTd.code).toBe('REQ_INVALID_DIRECTION');
+      expect(dDirTd.line).toBe(2);
+      expect(dDirTd.suggestion).toBe('direction TB');
+      await applyRequirementSuggestionAndVerify(dirTd, dDirTd.line, dDirTd.suggestion);
+
+      const { diagnostic: dHijack } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  text: "move direction lr now"\n}'
+      );
+      expect(dHijack.code).toBe('REQ_DIRECTION_HIJACK');
+      expect(dHijack.line).toBe(3);
+
+      const titleCode = 'requirementDiagram\ntitle System Requirements\nrequirement r1 {\n}';
+      const { diagnostic: dTitle } = await parseAndCaptureError(titleCode);
+      expect(dTitle.code).toBe('REQ_TITLE_UNSUPPORTED');
+      expect(dTitle.line).toBe(2);
+      expect(dTitle.suggestion).toBe('accTitle: System Requirements');
+      await applyRequirementSuggestionAndVerify(titleCode, dTitle.line, dTitle.suggestion);
+    });
+  });
+
+  describe('block, field, enum, relationship & unquoted identifier mistakes', () => {
+    it('detects block type aliases, missing/same-line braces, nested blocks, and stray closing braces', async () => {
+      const snakeType = 'requirementDiagram\nfunctional_requirement f1 {\n  id: 1\n}';
+      const { diagnostic: dSnake } = await parseAndCaptureError(snakeType);
+      expect(dSnake.code).toBe('REQ_INVALID_BLOCK_TYPE');
+      expect(dSnake.suggestion).toBe('functionalRequirement f1 {');
+      await applyRequirementSuggestionAndVerify(snakeType, dSnake.line, dSnake.suggestion);
+
+      const { diagnostic: dSingleEmpty } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {}'
+      );
+      expect(dSingleEmpty.code).toBe('REQ_BLOCK_SYNTAX');
+
+      const { diagnostic: dMissingName } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement {\n  id: 1\n}'
+      );
+      expect(dMissingName.code).toBe('REQ_BLOCK_SYNTAX');
+
+      const { diagnostic: dSameLineClose } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  id: 1 }'
+      );
+      expect(dSameLineClose.code).toBe('REQ_BLOCK_SYNTAX');
+      expect(dSameLineClose.line).toBe(3);
+
+      const { diagnostic: dStrayClose } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n}\n}'
+      );
+      expect(dStrayClose.code).toBe('REQ_BLOCK_SYNTAX');
+      expect(dStrayClose.line).toBe(4);
+    });
+
+    it('detects field typos, cross-block fields, missing colons, empty values, and quoted/invalid risk & verifymethod enums', async () => {
+      const fieldFixes = [
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  verify_method: test\n}',
+          wantCode: 'REQ_INVALID_FIELD',
+          wantTry: 'verifymethod: test',
+        },
+        {
+          code: 'requirementDiagram\nelement e1 {\n  doc_ref: spec.md\n}',
+          wantCode: 'REQ_INVALID_FIELD',
+          wantTry: 'docref: spec.md',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  id = 1\n}',
+          wantCode: 'REQ_FIELD_SYNTAX',
+          wantTry: 'id: 1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  risk: "high"\n}',
+          wantCode: 'REQ_INVALID_RISK',
+          wantTry: 'risk: high',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  risk: med\n}',
+          wantCode: 'REQ_INVALID_RISK',
+          wantTry: 'risk: medium',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  verifymethod: "test"\n}',
+          wantCode: 'REQ_INVALID_VERIFY_METHOD',
+          wantTry: 'verifymethod: test',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  verifymethod: demo\n}',
+          wantCode: 'REQ_INVALID_VERIFY_METHOD',
+          wantTry: 'verifymethod: demonstration',
+        },
+      ];
+      for (const { code, wantCode, wantTry } of fieldFixes) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected ${wantCode} for:\n${code}`).toBe(wantCode);
+        expect(diagnostic.line).toBe(3);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const { diagnostic: dCrossReq } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  type: sim\n}'
+      );
+      expect(dCrossReq.code).toBe('REQ_INVALID_FIELD');
+      expect(dCrossReq.hint).toContain("'element' blocks");
+
+      const { diagnostic: dCrossElem } = await parseAndCaptureError(
+        'requirementDiagram\nelement e1 {\n  risk: high\n}'
+      );
+      expect(dCrossElem.code).toBe('REQ_INVALID_FIELD');
+      expect(dCrossElem.hint).toContain("'requirement' blocks");
+
+      const { diagnostic: dEmptyQ } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n  id: ""\n}'
+      );
+      expect(dEmptyQ.code).toBe('REQ_FIELD_SYNTAX');
+    });
+
+    it('detects unquoted non-ASCII, special chars, and reserved keyword collisions (including r1:::test)', async () => {
+      const quoteFixes = [
+        {
+          code: 'requirementDiagram\nrequirement 需求1 {\n}',
+          wantCode: 'REQ_UNQUOTED_NON_ASCII',
+          wantTry: 'requirement "需求1" {',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  text: 用户必须登录\n}',
+          wantCode: 'REQ_UNQUOTED_NON_ASCII',
+          wantTry: 'text: "用户必须登录"',
+        },
+        {
+          code: 'requirementDiagram\nrequirement my-req {\n}',
+          wantCode: 'REQ_UNQUOTED_SPECIAL_CHAR',
+          wantTry: 'requirement "my-req" {',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  text: A ——> B\n}',
+          wantCode: 'REQ_UNQUOTED_SPECIAL_CHAR',
+          wantTry: 'text: "A ——> B"',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  text: #f9f;\n}',
+          wantCode: 'REQ_UNQUOTED_SPECIAL_CHAR',
+          wantTry: 'text: "#f9f;"',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  text: title foo\n}',
+          wantCode: 'REQ_UNQUOTED_KEYWORD_COLLISION',
+          wantTry: 'text: "title foo"',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nr1:::test',
+          wantCode: 'REQ_UNQUOTED_KEYWORD_COLLISION',
+          wantTry: 'r1:::"test"',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1:::test {\n}',
+          wantCode: 'REQ_UNQUOTED_KEYWORD_COLLISION',
+          wantTry: 'requirement r1:::"test" {',
+        },
+        {
+          code: 'requirementDiagram\nrequirement "my-req" {\n}\nelement e1 {\n}\nmy-req - satisfies -> e1',
+          wantCode: 'REQ_UNQUOTED_SPECIAL_CHAR',
+          wantTry: '"my-req" - satisfies -> e1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement "需求1" {\n}\nelement "元素1" {\n}\n需求1 - satisfies -> 元素1',
+          wantCode: 'REQ_UNQUOTED_NON_ASCII',
+          wantTry: '"需求1" - satisfies -> "元素1"',
+        },
+      ];
+      for (const { code, wantCode, wantTry } of quoteFixes) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected ${wantCode} for:\n${code}`).toBe(wantCode);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('detects relationship arrow and verb mistakes with verified Try suggestions', async () => {
+      const relFixes = [
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nelement e1 {\n}\ne1 - satisfy -> r1',
+          wantTry: 'e1 - satisfies -> r1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nelement e1 {\n}\ne1 -- satisfies --> r1',
+          wantTry: 'e1 - satisfies -> r1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nelement e1 {\n}\ne1 -->|satisfies| r1',
+          wantTry: 'e1 - satisfies -> r1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nelement e1 {\n}\nr1 <- satisfy - e1',
+          wantTry: 'r1 <- satisfies - e1',
+        },
+      ];
+      for (const { code, wantTry } of relFixes) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('REQ_INVALID_RELATIONSHIP');
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const { diagnostic: dBareArrow } = await parseAndCaptureError(
+        'requirementDiagram\nrequirement r1 {\n}\nelement e1 {\n}\ne1 --> r1'
+      );
+      expect(dBareArrow.code).toBe('REQ_INVALID_RELATIONSHIP');
+      expect(dBareArrow.suggestion).toBeUndefined();
+    });
+
+    it('detects <style> mistakes (%, #hex; space/multi-semicolon, quoted CSS values, ASCII-prefixed CJK, tabs, class lists, ::)', async () => {
+      const styleFixes = [
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nstyle r1 fill: #333;',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'style r1 fill:#333',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nstyle r1 fill:#333; stroke:#fff;',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'style r1 fill:#333,stroke:#fff',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nSTYLE r1 fill:#333;',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'style r1 fill:#333',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nstyle r1 font-family:"Arial"',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'style r1 font-family:Arial',
+        },
+        {
+          code: 'requirementDiagram\nrequirement req_登录 {\n}\nstyle req_登录 fill:#f9f',
+          wantCode: 'REQ_UNQUOTED_NON_ASCII',
+          wantTry: 'style "req_登录" fill:#f9f',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nstyle r1\tfill:#f9f',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'style r1 fill:#f9f',
+        },
+        {
+          code: 'requirementDiagram\nrequirement "my-req" {\n}\nclass my-req c1',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'class "my-req" c1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nclass r1 c1 c2',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'class r1 c1,c2',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nstyle r1 fill:#f9f,',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'style r1 fill:#f9f',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nr1::c1',
+          wantCode: 'REQ_STYLE_SYNTAX',
+          wantTry: 'r1:::c1',
+        },
+      ];
+      for (const { code, wantCode, wantTry } of styleFixes) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected ${wantCode} for:\n${code}`).toBe(wantCode);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      for (const unfixableStyle of [
+        'requirementDiagram\nrequirement r1 {\n}\nstyle r1 opacity:50%',
+        'requirementDiagram\nrequirement r1 {\n}\nstyle r1 stroke-width:2.5px',
+        'requirementDiagram\nrequirement r1 {\n}\nstyle r1 fill:rgb(1,2,3)',
+        'requirementDiagram\nclass r1\nid: 1',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(unfixableStyle);
+        expect(diagnostic.code, `Expected REQ_STYLE_SYNTAX for:\n${unfixableStyle}`).toBe(
+          'REQ_STYLE_SYNTAX'
+        );
+      }
+    });
+  });
+
+  describe('zero-FP CJK full-width diagnostics', () => {
+    it('detects genuinely invalid full-width punctuation across headers, braces, field colons, styles, and standalone arrows', async () => {
+      const fwCases = [
+        {
+          code: 'requirementDiagram：\nrequirement r1 {\n}',
+          wantLine: 1,
+          wantTry: 'requirementDiagram',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  id：1\n}',
+          wantLine: 3,
+          wantTry: 'id:1',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  text： “用户登录”\n}',
+          wantLine: 3,
+          wantTry: 'text: "用户登录"',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 ｛\n  id: 1\n}',
+          wantLine: 2,
+          wantTry: 'requirement r1 {',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n  id: 1\n｝',
+          wantLine: 4,
+          wantTry: '}',
+        },
+        {
+          code: 'requirementDiagram\nrequirement r1 {\n}\nstyle r1 fill：＃f9f，stroke：＃333',
+          wantLine: 4,
+          wantTry: 'style r1 fill:#f9f,stroke:#333',
+        },
+        {
+          code: 'requirementDiagram\nrequirement a {\n}\nelement b {\n}\nb － satisfies －＞ a',
+          wantLine: 6,
+          wantTry: 'b - satisfies -> a',
+        },
+      ];
+      for (const { code, wantLine, wantTry } of fwCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `Expected FULLWIDTH_PUNCTUATION for:\n${code}`).toBe(
+          'FULLWIDTH_PUNCTUATION'
+        );
+        expect(diagnostic.line).toBe(wantLine);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('preserves 0% false positives on valid CJK/full-width requirement r1：：：c1 {, ASCII-prefixed fields, quotes & accDescr {', async () => {
+      // Valid full-width punctuation inside `requirement r1：：：c1 {`, fields, and `accDescr {`
+      // MUST NOT be blamed when a later ASCII error occurs!
+      const validCjkContext = [
+        'requirementDiagram',
+        '%% 中文注释（2026年）：校验规则',
+        'accTitle: 需求图（第一期）',
+        'accDescr {',
+        '  包含“全角”和未闭合引号 "',
+        '}',
+        'requirement r1：：：c1 {',
+        '  id: 1：主',
+        '  text: Step 1：输入，提交（必选）；say “hi”',
+        '  risk: "high"',
+        '}',
+      ].join('\n');
+      const { diagnostic } = await parseAndCaptureError(validCjkContext);
+      expect(diagnostic.code).toBe('REQ_INVALID_RISK');
+      expect(diagnostic.line).toBe(10);
+      expect(diagnostic.suggestion).toBe('risk: high');
+    });
+
+    it('diagnoses mixed full-width/ASCII arrows while keeping 0% FP on req_a－1 - satisfy -> e1', async () => {
+      const mixedCases = [
+        {
+          code: 'requirementDiagram\nrequirement a {\n}\nelement b {\n}\nb － satisfies -> a',
+          wantTry: 'b - satisfies -> a',
+        },
+        {
+          code: 'requirementDiagram\nrequirement a {\n}\nelement b {\n}\na <- traces － b',
+          wantTry: 'a <- traces - b',
+        },
+      ];
+      for (const { code, wantTry } of mixedCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagnostic.line).toBe(6);
+        expect(diagnostic.suggestion).toBe(wantTry);
+        await applyRequirementSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // ASCII-prefixed identifier with full-width `－` + wrong verb must blame the verb, NOT full-width `－`
+      const verbErr =
+        'requirementDiagram\nrequirement req_a－1 {\n}\nelement e1 {\n}\nreq_a－1 - satisfy -> e1';
+      const { diagnostic: verbDiag } = await parseAndCaptureError(verbErr);
+      expect(verbDiag.code).toBe('REQ_INVALID_RELATIONSHIP');
+      expect(verbDiag.line).toBe(6);
+      expect(verbDiag.suggestion).toBe('req_a－1 - satisfies -> e1');
+      await applyRequirementSuggestionAndVerify(verbErr, verbDiag.line, verbDiag.suggestion);
+    });
+  });
+
+  describe('Pre-commit audit regression guards (P1 & P2 edge cases)', () => {
+    it('does not falsely blame closing } after unhandled syntax errors inside a block', async () => {
+      const unhandledCases = [
+        'requirementDiagram\nrequirement r1 {\n  foo bar\n}',
+        'requirementDiagram\nrequirement r1 {\n  123\n}',
+        'requirementDiagram\nrequirement r1 {\n  text: "hello" world\n}',
+        'requirementDiagram\nelement e1 {\n  foo bar\n}',
+        'requirementDiagram\nrequirement r1 {\n  id：用户1\n}',
+      ];
+      for (const code of unhandledCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.line, `Must blame line 3, not closing } on line 4:\n${code}`).toBe(3);
+        expect(diagnostic.code).not.toBe('REQ_BLOCK_SYNTAX');
+      }
+    });
+
+    it('handles <style> leading tab indent, quoted IDs with %/(/#entity;, class #333;, and multi-node class lists accurately', async () => {
+      // Leading tab indent before `style` is valid in INITIAL -> must blame `opacity:50%`, not leading tab
+      const leadTab = 'requirementDiagram\nrequirement r1 {\n}\n\tstyle r1 opacity:50%';
+      const { diagnostic: dTab } = await parseAndCaptureError(leadTab);
+      expect(dTab.code).toBe('REQ_STYLE_SYNTAX');
+      expect(dTab.line).toBe(4);
+      expect(dTab.hint).toContain("'%'");
+      expect(dTab.column).toBe(leadTab.split('\n')[3].indexOf('%') + 1);
+
+      // Quoted `%`, `(`, `#35;` inside node IDs must be skipped -> blame actual `2.5px` error
+      const quotedIdCases = [
+        'requirementDiagram\nrequirement "50% load" {\n}\nstyle "50% load" stroke-width:2.5px',
+        'requirementDiagram\nrequirement "req(1)" {\n}\nstyle "req(1)" fill:#f9f,stroke-width:2.5px',
+        'requirementDiagram\nrequirement "r#35;1" {\n}\nstyle "r#35;1" stroke-width:2.5px',
+      ];
+      for (const code of quotedIdCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code).toBe('REQ_STYLE_SYNTAX');
+        expect(diagnostic.line).toBe(4);
+        expect(diagnostic.hint).toContain("'.'");
+        expect(diagnostic.column).toBe(code.split('\n')[3].indexOf('.') + 1);
+      }
+
+      // `class r1 #333;` must NEVER rewrite `class` into `style`
+      const classHash = 'requirementDiagram\nrequirement r1 {\n}\nclass r1 #333;';
+      const { diagnostic: dClassHash } = await parseAndCaptureError(classHash);
+      expect(dClassHash.suggestion ?? '').not.toMatch(/^style\b/i);
+
+      // Comma-separated node list with space-separated classes preserves node list (`Try: class r1, r2 c1,c2`)
+      const multiNodeClass =
+        'requirementDiagram\nrequirement r1 {\n}\nrequirement r2 {\n}\nclass r1, r2 c1 c2';
+      const { diagnostic: dMulti } = await parseAndCaptureError(multiNodeClass);
+      expect(dMulti.code).toBe('REQ_STYLE_SYNTAX');
+      expect(dMulti.line).toBe(6);
+      expect(dMulti.suggestion).toBe('class r1, r2 c1,c2');
+      await applyRequirementSuggestionAndVerify(multiNodeClass, dMulti.line, dMulti.suggestion);
+    });
+
+    it('diagnoses empty quoted relationship endpoints cleanly without blaming valid sibling endpoints', async () => {
+      const emptyLeft = 'requirementDiagram\nrequirement r1 {\n}\n"" - satisfies -> r1';
+      const { diagnostic: dLeft } = await parseAndCaptureError(emptyLeft);
+      expect(dLeft.code).toBe('REQ_INVALID_RELATIONSHIP');
+      expect(dLeft.line).toBe(4);
+      expect(dLeft.column).toBe(1);
+      expect(dLeft.hint).toContain('""');
+
+      const emptyRight = 'requirementDiagram\nelement e1 {\n}\ne1 - satisfies -> ""';
+      const { diagnostic: dRight } = await parseAndCaptureError(emptyRight);
+      expect(dRight.code).toBe('REQ_INVALID_RELATIONSHIP');
+      expect(dRight.line).toBe(4);
+      expect(dRight.column).toBe(19);
+      expect(dRight.hint).toContain('""');
+    });
+
+    it('strips full-width ｛ from requirement 需求1 ｛ instead of embedding ｛ in the quoted ID', async () => {
+      const fwNonAsciiDecl = 'requirementDiagram\nrequirement 需求1 ｛\n  id: 1\n}';
+      const { diagnostic } = await parseAndCaptureError(fwNonAsciiDecl);
+      expect(diagnostic.code).toBe('REQ_BLOCK_SYNTAX');
+      expect(diagnostic.line).toBe(2);
+      expect(diagnostic.suggestion).toBe('requirement "需求1" {');
+      await applyRequirementSuggestionAndVerify(
+        fwNonAsciiDecl,
+        diagnostic.line,
+        diagnostic.suggestion
+      );
+    });
+
+    it('handles unclosed-block comment lines with }, single-line non-empty blocks, = with URL colons, and same-line multi-statement errors', async () => {
+      // Comment ending in `}` inside unclosed block must still report REQ_UNCLOSED_BLOCK on opener line
+      const commentBrace = 'requirementDiagram\nrequirement r1 {\n  %% note: foo}\n  id: 1';
+      const { diagnostic: dComment } = await parseAndCaptureError(commentBrace);
+      expect(dComment.code).toBe('REQ_UNCLOSED_BLOCK');
+      expect(dComment.line).toBe(2);
+
+      // Single-line non-empty block (`requirement r1 { id: 1 }`)
+      const oneLineBlock = 'requirementDiagram\nrequirement r1 { id: 1 }';
+      const { diagnostic: dOneLine } = await parseAndCaptureError(oneLineBlock);
+      expect(dOneLine.code).toBe('REQ_BLOCK_SYNTAX');
+      expect(dOneLine.line).toBe(2);
+
+      // `=` assignment whose RHS contains `:` (e.g., URL) produces valid quoted `Try:`
+      const eqUrl = 'requirementDiagram\nrequirement r1 {\n  text = https://a.com\n}';
+      const { diagnostic: dEqUrl } = await parseAndCaptureError(eqUrl);
+      expect(dEqUrl.code).toBe('REQ_FIELD_SYNTAX');
+      expect(dEqUrl.line).toBe(3);
+      expect(dEqUrl.suggestion).toBe('text: "https://a.com"');
+      await applyRequirementSuggestionAndVerify(eqUrl, dEqUrl.line, dEqUrl.suggestion);
+
+      // Same-line valid statement followed by invalid statement still diagnoses the failing verb
+      const sameLineMulti =
+        'requirementDiagram\nrequirement a {\n}\nrequirement b {\n}\n"a" - contains -> "b" "a" - satisfy -> "b"';
+      const { diagnostic: dSameLine } = await parseAndCaptureError(sameLineMulti);
+      expect(dSameLine.code).toBe('REQ_INVALID_RELATIONSHIP');
+      expect(dSameLine.line).toBe(6);
+    });
+  });
+
+  describe('O(N) ReDoS resilience on adversarial 50KB mistake inputs', () => {
+    it('diagnoses 50KB space-padded, arrow-free, curly-quote, and style-heavy invalid lines in under 250ms each', () => {
+      const adversarial = [
+        `requirementDiagram\na${' '.repeat(45_000)}b`,
+        `requirementDiagram\n${'a - '.repeat(10_000)}b`,
+        `requirementDiagram\nrequirement r1 {\n  text: ${'a'.repeat(45_000)}:\n}`,
+        `requirementDiagram\nrequirement r1 {\n  text: "${'”'.repeat(50_000)}"   \n}`,
+        `requirementDiagram\nclass r1,${' '.repeat(45_000)}r2 c1 c2`,
+        `requirementDiagram\nstyle r1 ${'：'.repeat(20_000)}`,
+      ];
+      for (const payload of adversarial) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 2'), payload, {
+          diagramType: 'requirement',
+        });
+        expect(diag.line).toBeGreaterThanOrEqual(1);
+        expect(performance.now() - t0).toBeLessThan(250);
+      }
+    });
+  });
+});

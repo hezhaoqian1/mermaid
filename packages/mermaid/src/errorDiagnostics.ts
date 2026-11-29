@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr designconstraint erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement quadrantchart requirementdiagram sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr designconstraint docrefs erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement quadrantchart requirementdiagram sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -2075,6 +2075,9 @@ interface FullwidthScanOptions {
   isSankey?: boolean;
   sankeyStructure?: SankeyDiagramStructure;
   sankeyRawLines?: readonly string[];
+  isRequirement?: boolean;
+  requirementStructure?: RequirementDiagramStructure;
+  requirementRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2857,6 +2860,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.sankeyStructure.headerIdx,
       options.sankeyStructure
+    );
+  }
+  if (options.isRequirement && options.requirementStructure) {
+    return scanRequirementLineForFullwidth(
+      options.requirementRawLines ?? [],
+      line,
+      lineNumber,
+      options.requirementStructure.headerIdx,
+      options.requirementStructure
     );
   }
   if (
@@ -29779,6 +29791,7 @@ const scanRequirementCore = (
   };
   const failAt = (tok: ReqToken): void => {
     valid = false;
+    validStatementLines.delete(tok.line);
     firstError ??= { line: tok.line, col: tok.col };
   };
 
@@ -30131,6 +30144,11 @@ const scanRequirementCore = (
         failAt(peek());
         break;
       }
+      // `<style>` only pops on `\n`; any remaining token on the same line (`LEX_ERROR`, `%`, `"..."`, etc.) is invalid
+      if (peek().kind !== 'EOF' && peek().kind !== 'NEWLINE' && peek().line === stylesEnd) {
+        failAt(peek());
+        break;
+      }
       markValidRange(kwTok.line, stylesEnd);
       continue;
     }
@@ -30146,6 +30164,10 @@ const scanRequirementCore = (
       const classes = parseIdList();
       if (!classes) {
         lineContexts[kwTok.line - 1].incompleteStyleKind = 'class';
+        failAt(peek());
+        break;
+      }
+      if (peek().kind !== 'EOF' && peek().kind !== 'NEWLINE' && peek().line === classes.endLine) {
         failAt(peek());
         break;
       }
@@ -30553,6 +30575,1907 @@ const detectRequirementDomainErrors = (
   return undefined;
 };
 
+const isReqSingleLineValid = (
+  blockKind: RequirementBlockKind | 'top',
+  candidate: string | undefined,
+  isBlockOpener = false
+): boolean => {
+  if (!candidate || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return false;
+  }
+  if (blockKind === 'requirement') {
+    return scanRequirementCore(['requirementDiagram', 'requirement r1 {', candidate, '}'], 0).valid;
+  }
+  if (blockKind === 'element') {
+    return scanRequirementCore(['requirementDiagram', 'element e1 {', candidate, '}'], 0).valid;
+  }
+  if (isBlockOpener) {
+    return scanRequirementCore(['requirementDiagram', candidate, '}'], 0).valid;
+  }
+  return scanRequirementCore(['requirementDiagram', candidate], 0).valid;
+};
+
+const REQ_STYLE_FULLWIDTH_MAP = new Map<string, string>([
+  ['：', ':'],
+  ['，', ','],
+  ['；', ';'],
+  ['＃', '#'],
+  ['－', '-'],
+  ['（', '('],
+  ['）', ')'],
+  ['％', '%'],
+  ['“', '"'],
+  ['”', '"'],
+  ['‘', '"'],
+  ['’', '"'],
+  ['「', '"'],
+  ['」', '"'],
+  ['　', ' '],
+]);
+
+const REQ_INITIAL_FULLWIDTH_MAP = new Map<string, string>([
+  ['｛', '{'],
+  ['｝', '}'],
+  ['：', ':'],
+  ['，', ','],
+  ['－', '-'],
+  ['＜', '<'],
+  ['＞', '>'],
+  ['“', '"'],
+  ['”', '"'],
+  ['「', '"'],
+  ['」', '"'],
+]);
+
+const mapReqStyleFullwidthChar = (ch: string): string | undefined => {
+  const direct = REQ_STYLE_FULLWIDTH_MAP.get(ch);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const code = ch.charCodeAt(0);
+  if (
+    (code >= 0xff10 && code <= 0xff19) ||
+    (code >= 0xff21 && code <= 0xff3a) ||
+    (code >= 0xff41 && code <= 0xff5a)
+  ) {
+    return String.fromCharCode(code - 0xfee0);
+  }
+  return undefined;
+};
+
+const scanRequirementLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: RequirementDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescrMultiline || ctx?.inQuote) {
+    return undefined;
+  }
+  const trimmed = line.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith('%%') ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('%')
+  ) {
+    return undefined;
+  }
+  const blockKind: RequirementBlockKind | 'top' = ctx?.blockKind ?? 'top';
+
+  // Skip valid top-level direction & ASCII accTitle/accDescr lines (0% FP allowlist)
+  if (
+    blockKind === 'top' &&
+    (/^\s*direction[\t \u3000]+(?:tb|bt|rl|lr)/i.test(line) ||
+      /^\s*acc(?:title|descr)[\t \u3000]*[:{]/i.test(line))
+  ) {
+    return undefined;
+  }
+
+  // Case 1: Failing header line with full-width punctuation or trailing full-width space (`requirementDiagram：`, `requirementDiagram\u3000`)
+  if (lineNumber === headerIdx + 1) {
+    const { prefix, rest: hRest } = splitLeadingInlineDirectives(line);
+    const headerFw = /^(requirementdiagram)([\t ]*)([\u3000，：；])[\t \u3000]*$/i.exec(hRest);
+    if (headerFw?.[1].startsWith('requirement')) {
+      const badChar = headerFw[3];
+      const badCol = prefix.length + headerFw[1].length + headerFw[2].length + 1;
+      const candidate = `${prefix}${headerFw[1]}`;
+      if (scanRequirementCore([candidate, 'requirement r1 {', '}'], 0).valid) {
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: badCol,
+          hint: `Full-width '${badChar}' is not allowed on the '${headerFw[1]}' header line. Remove '${badChar}'.`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNumber, candidate),
+        };
+      }
+    }
+  }
+
+  // Case 2: Standalone full-width closing brace `｝`
+  const fwCloseBrace = /^([\t \u3000]*)｝[\t \u3000]*$/.exec(line);
+  if (fwCloseBrace) {
+    const col = fwCloseBrace[1].length + 1;
+    const candidate = `${fwCloseBrace[1]}}`;
+    const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, candidate);
+    if (suggestion !== undefined || blockKind !== 'top' || structure.unclosedBlock !== undefined) {
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: col,
+        hint: `Full-width punctuation detected:\n  line ${lineNumber}, col ${col}: full-width '｝' -> use '}'`,
+        suggestion,
+      };
+    }
+  }
+
+  // Case 3: `<style>` lines (`style`, `classDef`, `class`) — full-width punctuation OUTSIDE quotes & inline directives
+  const isStyleStart = ctx?.isStyleLine || /^(?:style|classdef|class)[\t \u3000]+/i.test(trimmed);
+  if (blockKind === 'top' && isStyleStart) {
+    const issues: { column: number; token: string; ascii: string }[] = [];
+    let totalIssues = 0;
+    const replacements: { idx: number; replacement: string }[] = [];
+    let inQ = false;
+    for (let i = 0; i < line.length; i++) {
+      if (!inQ && line.startsWith('%%{', i)) {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+        break;
+      }
+      const ch = line.charAt(i);
+      if (ch === '"') {
+        inQ = !inQ;
+        continue;
+      }
+      if (inQ) {
+        continue;
+      }
+      const mapped = mapReqStyleFullwidthChar(ch);
+      if (mapped !== undefined) {
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: ch, ascii: mapped });
+        }
+        if (line.length <= MAX_SUGGESTION_LENGTH) {
+          replacements.push({ idx: i, replacement: mapped });
+        }
+      }
+    }
+    if (issues.length > 0 && line.length <= MAX_SUGGESTION_LENGTH) {
+      let rebuilt = '';
+      let copiedFrom = 0;
+      for (const r of replacements) {
+        rebuilt += line.slice(copiedFrom, r.idx) + r.replacement;
+        copiedFrom = r.idx + 1;
+      }
+      rebuilt += line.slice(copiedFrom);
+      const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, rebuilt);
+      if (suggestion !== undefined || isReqSingleLineValid('top', rebuilt)) {
+        const issueLines = issues.map(
+          (issue) =>
+            `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+        );
+        if (totalIssues > issues.length) {
+          issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+        }
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: issues[0].column,
+          hint: `Full-width punctuation detected:\n${issueLines.join('\n')}`,
+          suggestion,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  // Case 4: Field / directive full-width colon `：` or `accDescr ｛` (e.g., `id：1`, `risk：high`, `accTitle：标题`)
+  const { prefix: linePrefix, rest: lineRest } = splitLeadingInlineDirectives(line);
+  const fieldFwMatch =
+    blockKind === 'requirement'
+      ? /^(id|text|risk|verifymethod)([\t \u3000]*)(：)(.*)$/i.exec(lineRest)
+      : blockKind === 'element'
+        ? /^(type|docref)([\t \u3000]*)(：)(.*)$/i.exec(lineRest)
+        : /^(acctitle|accdescr)([\t \u3000]*)([：｛])(.*)$/i.exec(lineRest);
+  if (fieldFwMatch) {
+    const kw = fieldFwMatch[1];
+    const gap = fieldFwMatch[2];
+    const badChar = fieldFwMatch[3];
+    const asciiChar = badChar === '｛' ? '{' : ':';
+    const badCol = linePrefix.length + kw.length + gap.length + 1;
+    let tail = fieldFwMatch[4];
+    const issues: { column: number; token: string; ascii: string }[] = [
+      { column: badCol, token: badChar, ascii: asciiChar },
+    ];
+    // Also normalize curly quotes wrapping the value (`text： “hi”` -> `text: "hi"`)
+    const tailTrim = tail.trim();
+    if (
+      (tailTrim.startsWith('“') && tailTrim.endsWith('”')) ||
+      (tailTrim.startsWith('「') && tailTrim.endsWith('」'))
+    ) {
+      const openChar = tailTrim.charAt(0);
+      const closeChar = tailTrim.charAt(tailTrim.length - 1);
+      const openIdx = tail.indexOf(openChar);
+      const closeIdx = tail.lastIndexOf(closeChar);
+      issues.push({ column: badCol + 1 + openIdx, token: openChar, ascii: '"' });
+      issues.push({ column: badCol + 1 + closeIdx, token: closeChar, ascii: '"' });
+      tail = `${tail.slice(0, openIdx)}"${tail.slice(openIdx + 1, closeIdx)}"${tail.slice(closeIdx + 1)}`;
+    }
+    const candidate = `${linePrefix}${kw}${gap}${asciiChar}${tail}`;
+    const singleValid =
+      badChar === '｛'
+        ? scanRequirementCore(['requirementDiagram', candidate, '}'], 0).valid
+        : isReqSingleLineValid(blockKind, candidate);
+    const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, candidate);
+    if (singleValid || suggestion !== undefined) {
+      const issueLines = issues.map(
+        (issue) =>
+          `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+      );
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width punctuation detected:\n${issueLines.join('\n')}`,
+        suggestion,
+      };
+    }
+  }
+
+  // Case 5: Block opener with full-width brace `｛` (ONLY when NO ASCII `{` on the line — avoids FP on `requirement r1｛1｝ {`),
+  // curly quotes (`requirement “r1” {`, `text: “hi”`, `“a” - contains -> “b”`), or standalone full-width arrows/triple-colon at top level.
+  // Strictly gated by single-line live parity (`isReqSingleLineValid`) so valid CJK/FW in ASCII-prefixed `unqString`
+  // or non-ASCII failures (`requirement 需求1 ｛`, `text: A ——> B`) NEVER produce false positives or broken suggestions!
+  const isBlockOpenerLine =
+    blockKind === 'top' &&
+    /^(?:(?:functional|interface|performance|physical)?requirement|designconstraint|element)[\t \u3000]+/i.test(
+      lineRest
+    );
+  const hasAsciiBrace = line.includes('{');
+  const hasAsciiArrowOrClass = line.includes('->') || line.includes('<-') || line.includes(':::');
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const replacements: { idx: number; replacement: string }[] = [];
+  let inAsciiQuote = false;
+  const lastAsciiQuote = line.lastIndexOf('"');
+
+  for (let i = 0; i < line.length; i++) {
+    if (!inAsciiQuote && line.startsWith('%%{', i)) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 2;
+        continue;
+      }
+      break;
+    }
+    const ch = line.charAt(i);
+    if (ch === '"') {
+      inAsciiQuote = !inAsciiQuote;
+      continue;
+    }
+    // Never touch characters inside valid ASCII quotes UNLESS it's a closing mismatched curly quote (`"hello”`)
+    if (inAsciiQuote) {
+      if ((ch === '”' || ch === '」') && lastAsciiQuote <= i) {
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: ch, ascii: '"' });
+        }
+        if (line.length <= MAX_SUGGESTION_LENGTH) {
+          replacements.push({ idx: i, replacement: '"' });
+        }
+        inAsciiQuote = false;
+      }
+      continue;
+    }
+    // Never map `｛` if an ASCII `{` is already present; gate `：`/`，` on `hasAsciiArrowOrClass`,
+    // and allow mixed full-width/ASCII relationship arrow tokens (`－`/`＜`/`＞`) at top level when `!hasAsciiBrace`
+    // (single-line live parity still enforces 0% FP on `req_a－1 - satisfy -> e1`).
+    if (ch === '｛' && hasAsciiBrace) {
+      continue;
+    }
+    if ((ch === '－' || ch === '＜' || ch === '＞') && (blockKind !== 'top' || hasAsciiBrace)) {
+      continue;
+    }
+    if (
+      (ch === '：' || ch === '，') &&
+      (blockKind !== 'top' || hasAsciiBrace || hasAsciiArrowOrClass)
+    ) {
+      continue;
+    }
+    const mapped = REQ_INITIAL_FULLWIDTH_MAP.get(ch);
+    if (mapped !== undefined) {
+      totalIssues++;
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push({ column: i + 1, token: ch, ascii: mapped });
+      }
+      if (line.length <= MAX_SUGGESTION_LENGTH) {
+        replacements.push({ idx: i, replacement: mapped });
+      }
+    }
+  }
+
+  if (issues.length === 0 || line.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+
+  let rebuilt = '';
+  let copiedFrom = 0;
+  for (const r of replacements) {
+    rebuilt += line.slice(copiedFrom, r.idx) + r.replacement;
+    copiedFrom = r.idx + 1;
+  }
+  rebuilt += line.slice(copiedFrom);
+
+  const singleValid = isReqSingleLineValid(blockKind, rebuilt, isBlockOpenerLine);
+  const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, rebuilt);
+  if (!singleValid && suggestion === undefined) {
+    return undefined;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const REQ_VALID_RISK_LEVELS = ['low', 'medium', 'high'] as const;
+const REQ_VALID_VERIFY_METHODS = ['analysis', 'demonstration', 'inspection', 'test'] as const;
+const REQ_VALID_VERBS = [
+  'contains',
+  'copies',
+  'derives',
+  'satisfies',
+  'verifies',
+  'refines',
+  'traces',
+] as const;
+
+const REQ_BLOCK_TYPE_ALIASES = new Map<string, string>([
+  ['req', 'requirement'],
+  ['functional_requirement', 'functionalRequirement'],
+  ['functional-requirement', 'functionalRequirement'],
+  ['interface_requirement', 'interfaceRequirement'],
+  ['interface-requirement', 'interfaceRequirement'],
+  ['performance_requirement', 'performanceRequirement'],
+  ['performance-requirement', 'performanceRequirement'],
+  ['physical_requirement', 'physicalRequirement'],
+  ['physical-requirement', 'physicalRequirement'],
+  ['design_constraint', 'designConstraint'],
+  ['design-constraint', 'designConstraint'],
+  ['constraint', 'designConstraint'],
+  ['elem', 'element'],
+]);
+
+const REQ_FIELD_ALIASES = new Map<string, string>([
+  ['verify_method', 'verifymethod'],
+  ['verify-method', 'verifymethod'],
+  ['verifymethods', 'verifymethod'],
+  ['verification', 'verifymethod'],
+  ['verificationmethod', 'verifymethod'],
+  ['verification_method', 'verifymethod'],
+  ['doc_ref', 'docref'],
+  ['doc-ref', 'docref'],
+  ['docrefs', 'docref'],
+  ['document', 'docref'],
+]);
+
+const REQ_VERB_ALIASES = new Map<string, string>([
+  ['contain', 'contains'],
+  ['copy', 'copies'],
+  ['derive', 'derives'],
+  ['satisfy', 'satisfies'],
+  ['verify', 'verifies'],
+  ['refine', 'refines'],
+  ['trace', 'traces'],
+]);
+
+const findClosestFromList = (
+  value: string,
+  validList: readonly string[],
+  maxDist = 2
+): string | undefined => {
+  const lower = value.toLowerCase();
+  if (lower.length === 0 || lower.length > 32) {
+    return undefined;
+  }
+  let best: string | undefined;
+  let bestDist = maxDist + 1;
+  for (const item of validList) {
+    if (Math.abs(lower.length - item.length) > maxDist) {
+      continue;
+    }
+    const dist = levenshteinDistance(lower, item);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = item;
+    }
+  }
+  return best;
+};
+
+const hasReqUnqSpecialChar = (val: string): { idx: number; ch: string } | undefined => {
+  for (let i = 0; i < val.length; i++) {
+    const ch = val.charAt(i);
+    if (isReqUnqStopCode(val.charCodeAt(i))) {
+      return { idx: i, ch };
+    }
+  }
+  return undefined;
+};
+
+const isReqKeywordCollisionStart = (val: string): string | undefined => {
+  const firstWord = /^\w+/.exec(val);
+  if (!firstWord) {
+    return undefined;
+  }
+  const lower = firstWord[0].toLowerCase();
+  if (REQ_INITIAL_KEYWORDS.has(lower)) {
+    return firstWord[0];
+  }
+  if (lower === 'title' && val.length > 5 && isReqWhitespaceCode(val.charCodeAt(5))) {
+    return firstWord[0];
+  }
+  if ((lower === 'acctitle' || lower === 'accdescr') && /^acc(?:title|descr)\s*[:{]/i.test(val)) {
+    return firstWord[0];
+  }
+  return undefined;
+};
+
+const detectRequirementSyntaxMistakes = (
+  rawLines: readonly string[],
+  baseLine: number,
+  headerIdx: number,
+  isReqEofError: boolean,
+  structure: RequirementDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // P0a: Bare `%%` line before header (`detectType` strips it, `cleanupComments` keeps it -> fails on line 1!)
+  if (structure.hasBareCommentBeforeHeader && structure.bareCommentBeforeHeaderLine !== undefined) {
+    const ln = structure.bareCommentBeforeHeaderLine;
+    const raw = rawLines[ln - 1] ?? '';
+    return {
+      code: 'REQ_HEADER_SYNTAX',
+      line: ln,
+      column: Math.max(1, raw.indexOf('%%') + 1),
+      hint: "A bare '%%' line before 'requirementDiagram' is not stripped by Mermaid's comment preprocessor and triggers a syntax error. Remove it or add comment text after '%% '.",
+    };
+  }
+
+  // P0b: Unclosed multiline `accDescr {`
+  if (structure.unclosedAccDescr !== undefined) {
+    return {
+      code: 'REQ_UNCLOSED_ACCDESCR',
+      line: structure.unclosedAccDescr.line,
+      column: structure.unclosedAccDescr.col,
+      hint: "Unclosed multiline 'accDescr {' block. Add a matching '}' line to close the accessibility description.",
+    };
+  }
+
+  // P0c: Unclosed double-quoted string `"`
+  if (structure.unclosedQuote !== undefined) {
+    return {
+      code: 'REQ_UNCLOSED_STRING',
+      line: structure.unclosedQuote.line,
+      column: structure.unclosedQuote.col,
+      hint: "Unclosed double-quoted string in requirementDiagram. Add a matching closing '\"'.",
+    };
+  }
+
+  // P0d: Unclosed requirement / element block at EOF (check for same-line `}` absorbed into unquoted field first!)
+  if (isReqEofError && structure.unclosedBlock !== undefined) {
+    const blk = structure.unclosedBlock;
+    for (let ln = blk.line + 1; ln <= rawLines.length; ln++) {
+      if (structure.lineContexts[ln - 1]?.isComment) {
+        continue;
+      }
+      const lineStr = rawLines[ln - 1] ?? '';
+      const lineTrim = lineStr.trim();
+      if (lineTrim.startsWith('%%') || lineTrim.startsWith('#') || lineTrim.startsWith('%')) {
+        continue;
+      }
+      if (lineTrim.endsWith('}') && lineTrim.length > 1 && lineTrim.includes(':')) {
+        return {
+          code: 'REQ_BLOCK_SYNTAX',
+          line: ln,
+          column: lineStr.lastIndexOf('}') + 1,
+          hint: "Place the closing '}' on its own line — an unquoted field value absorbs trailing '}' on the same line.",
+        };
+      }
+    }
+    return {
+      code: 'REQ_UNCLOSED_BLOCK',
+      line: blk.line,
+      column: blk.col,
+      hint: `Unclosed ${blk.kind} block '${truncateHintExcerpt(restoreReqEntities(blk.name), 32)}' opened on line ${blk.line}. Add a closing '}' on its own line.`,
+    };
+  }
+
+  // P0e: Empty `accTitle:` / `accDescr:` at EOF (numeric EOF `token === 1`)
+  if (isReqEofError) {
+    for (let i = rawLines.length - 1; i >= headerIdx; i--) {
+      const t = rawLines[i].trim();
+      if (t.length === 0) {
+        continue;
+      }
+      const emptyAcc = /^(acctitle|accdescr)[\t ]*:[\t ]*$/i.exec(t);
+      if (emptyAcc) {
+        return {
+          code: 'REQ_EMPTY_ACC_DIRECTIVE',
+          line: i + 1,
+          column: rawLines[i].indexOf(emptyAcc[1]) + 1,
+          hint: `'${emptyAcc[1]}:' requires description text on the same line (an empty '${emptyAcc[1]}:' consumes the next line or fails at end of input).`,
+        };
+      }
+      break;
+    }
+  }
+
+  // P1: Failing header line (`requirementDiagram   `, `requirementDiagram %%{init}%%`, `requirement`, `requirementDiagram TB`, etc.)
+  if (!structure.validStatementLines.has(headerIdx + 1)) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const { prefix: hPrefix, rest: hRest } = splitLeadingInlineDirectives(headerRaw);
+    const exactHeader = /^(requirementdiagram)(.*)$/i.exec(hRest);
+    if (exactHeader?.[1].startsWith('requirement')) {
+      const kw = exactHeader[1];
+      const tail = exactHeader[2];
+      const tailCol = hPrefix.length + kw.length + 1;
+      // Trailing horizontal whitespace (`requirementDiagram   \n`)
+      if (tail.length > 0 && tail.trim().length === 0) {
+        const candidate = `${hPrefix}${kw}`;
+        return {
+          code: 'REQ_TRAILING_WHITESPACE_NEWLINE',
+          line: headerIdx + 1,
+          column: tailCol,
+          hint: `Remove trailing spaces after '${kw}' — requirementDiagram's lexer swallows the newline when spaces precede it.`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+        };
+      }
+      // Space before inline directive (`requirementDiagram %%{init:{}}%%`)
+      if (/^[\t ]+%%{/.test(tail) && stripInlineDirectivesLinear(tail).trim().length === 0) {
+        const candidate = `${hPrefix}${kw}${tail.trim()}`;
+        return {
+          code: 'REQ_TRAILING_WHITESPACE_NEWLINE',
+          line: headerIdx + 1,
+          column: tailCol,
+          hint: `Remove spaces between '${kw}' and inline '%%{...}%%' directive (leftover spaces swallow the newline after '${kw}').`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+        };
+      }
+      // Direction hijack on header (`requirementDiagram direction LR`)
+      if (findLastReqDirectionIdx(tail) !== -1) {
+        return {
+          code: 'REQ_HEADER_SYNTAX',
+          line: headerIdx + 1,
+          column: tailCol,
+          hint: `Place 'direction TB|BT|RL|LR' on its own line below '${kw}', not on the header line.`,
+          suggestion: formatRequirementSuggestion(
+            rawLines,
+            headerIdx,
+            headerIdx + 1,
+            `${hPrefix}${kw}`
+          ),
+        };
+      }
+      const normRest = normalizeRequirementHeaderRest(tail);
+      const candidate = normRest !== undefined ? `${hPrefix}${kw}${normRest}` : undefined;
+      return {
+        code: 'REQ_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: tailCol,
+        hint: `Unexpected text '${truncateHintExcerpt(tail.trim(), 32)}' on the '${kw}' header line. Use '${kw}' alone on its line (optional '%%' comment allowed).`,
+        suggestion: formatRequirementSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+
+    // Lowercase wrong alias that matched `requirementDetector.ts` (`requirement`, `requirementChart`, `requirement_diagram`, `requirements`)
+    const badAliasMatch = /^([^\s:;{]+)([\S\s]*)$/.exec(hRest);
+    if (badAliasMatch && /^requirement/i.test(badAliasMatch[1])) {
+      const badTok = badAliasMatch[1];
+      const normRest = normalizeRequirementHeaderRest(badAliasMatch[2]);
+      const candidate =
+        normRest !== undefined ? `${hPrefix}requirementDiagram${normRest}` : undefined;
+      return {
+        code: 'REQ_HEADER_SYNTAX',
+        line: headerIdx + 1,
+        column: hPrefix.length + 1,
+        hint: `Invalid Requirement Diagram header '${truncateHintExcerpt(badTok, 32)}'. Use 'requirementDiagram' on its own line.`,
+        suggestion: formatRequirementSuggestion(rawLines, headerIdx, headerIdx + 1, candidate),
+      };
+    }
+  }
+
+  // Ordered unique candidate lines prioritizing baseLine and scanner firstError
+  const candidateLines: number[] = [];
+  const pushCandidate = (ln: number | undefined): void => {
+    if (
+      ln !== undefined &&
+      ln >= headerIdx + 1 &&
+      ln <= rawLines.length &&
+      !candidateLines.includes(ln)
+    ) {
+      candidateLines.push(ln);
+    }
+  };
+  pushCandidate(baseLine);
+  pushCandidate(structure.firstError?.line);
+  pushCandidate(baseLine - 1);
+  pushCandidate(baseLine + 1);
+
+  for (const lineNum of candidateLines) {
+    // P2a: Check previous line for incomplete `class`/`style`/`classDef` (`class r1\nid: 1` lookahead overlap!)
+    if (lineNum > headerIdx + 1) {
+      const prevKind = structure.lineContexts[lineNum - 2]?.incompleteStyleKind;
+      if (prevKind) {
+        const prevRaw = rawLines[lineNum - 2] ?? '';
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum - 1,
+          column: Math.max(1, prevRaw.search(/\S/) + 1),
+          hint:
+            prevKind === 'class'
+              ? "Incomplete 'class' statement — provide both target node ID(s) and class name(s) (for example, 'class r1 myClass')."
+              : `Incomplete '${prevKind}' statement — provide at least one CSS property after the target ID (for example, '${prevKind} r1 fill:#f9f').`,
+        };
+      }
+    }
+
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescrMultiline || ctx?.inQuote) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const trimmedRaw = rawLine.trim();
+    if (trimmedRaw.length === 0) {
+      continue;
+    }
+    const blockKind: RequirementBlockKind | 'top' = ctx?.blockKind ?? 'top';
+    const { text: clean, rawIdxOf } = rawLine.includes('%%{')
+      ? stripReqInlineDirectivesWithMap(rawLine, 0)
+      : { text: rawLine, rawIdxOf: undefined };
+    const cleanTrim = clean.trim();
+    const rawColOf = (cleanIdx: number): number =>
+      (rawIdxOf ? (rawIdxOf[cleanIdx] ?? cleanIdx) : cleanIdx) + 1;
+    const indentLen = clean.length - clean.trimStart().length;
+    const indent = rawLine.slice(0, rawColOf(indentLen) - 1);
+
+    // P2b: Trailing horizontal whitespace swallowing `NEWLINE` (`{   `, `risk: high   `, `verifymethod: test   `, `id: "1"   `, or space before inline directive)
+    // Check last code unit in O(1) to avoid O(N^2) regex backtracking on space-padded lines
+    if (clean.length > 0 && isReqWhitespaceCode(clean.charCodeAt(clean.length - 1))) {
+      const trimmedCleanEnd = clean.trimEnd();
+      const firstTrailIdx = trimmedCleanEnd.length;
+      const isOpener =
+        blockKind === 'top' &&
+        trimmedCleanEnd.endsWith('{') &&
+        /^(?:(?:functional|interface|performance|physical)?requirement|designconstraint|element)[\t \u3000]+/i.test(
+          cleanTrim
+        );
+      // Reconstruct candidate without trailing spaces (or removing spaces before trailing `%%{...}%%`)
+      let candidate: string | undefined;
+      if (!rawLine.includes('%%{')) {
+        candidate = rawLine.trimEnd();
+      } else if (rawIdxOf && firstTrailIdx > 0) {
+        const keepEndRaw = (rawIdxOf[firstTrailIdx - 1] ?? 0) + 1;
+        const tailDir = rawLine.slice(keepEndRaw).trimStart();
+        if (tailDir.startsWith('%%{')) {
+          candidate = `${rawLine.slice(0, keepEndRaw)}${tailDir}`;
+        }
+      }
+      if (
+        candidate !== undefined &&
+        (isReqSingleLineValid(blockKind, candidate, isOpener) ||
+          formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate) !== undefined)
+      ) {
+        return {
+          code: 'REQ_TRAILING_WHITESPACE_NEWLINE',
+          line: lineNum,
+          column: rawColOf(firstTrailIdx),
+          hint: "Remove trailing whitespace at the end of this line — requirementDiagram's lexer swallows the following newline after '{', quoted values, 'risk:', and 'verifymethod:'.",
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+    }
+
+    // P2c: `direction` hijack & `direction TD` / invalid direction
+    if (blockKind === 'top' && /^direction[\t \u3000]+(\S+)/i.test(cleanTrim)) {
+      const dirMatch = /^direction[\t \u3000]+(\S+)/i.exec(cleanTrim);
+      if (dirMatch) {
+        const dirVal = dirMatch[1];
+        const lowerDir = dirVal.toLowerCase();
+        if (lowerDir !== 'tb' && lowerDir !== 'bt' && lowerDir !== 'rl' && lowerDir !== 'lr') {
+          const valIdx = clean.indexOf(dirVal, indentLen + 9);
+          const candidate = lowerDir === 'td' ? `${indent}direction TB` : undefined;
+          return {
+            code: 'REQ_INVALID_DIRECTION',
+            line: lineNum,
+            column: rawColOf(valIdx !== -1 ? valIdx : indentLen),
+            hint:
+              lowerDir === 'td'
+                ? "Requirement diagrams use 'direction TB' instead of 'TD'. Supported directions are: TB, BT, RL, LR."
+                : `Invalid direction '${truncateHintExcerpt(dirVal, 24)}'. Supported directions in requirementDiagram are: TB, BT, RL, LR.`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+    }
+    if (ctx?.hasDirectionHijack || (blockKind !== 'top' && findLastReqDirectionIdx(clean) !== -1)) {
+      const dirIdx = findLastReqDirectionIdx(clean);
+      return {
+        code: 'REQ_DIRECTION_HIJACK',
+        line: lineNum,
+        column: rawColOf(dirIdx !== -1 ? dirIdx : indentLen),
+        hint: "The phrase 'direction TB/BT/RL/LR' is matched greedily across the whole line by requirementDiagram's lexer (even inside quotes or '#' comments). Rephrase or break it across lines.",
+      };
+    }
+
+    // P2d: Top-level `title ...` (dead Jison token)
+    if (blockKind === 'top' && /^title[\t ]+[^#;]/i.test(cleanTrim)) {
+      const titleBody = cleanTrim.slice(5).trim();
+      const candidate = titleBody.length > 0 ? `${indent}accTitle: ${titleBody}` : undefined;
+      return {
+        code: 'REQ_TITLE_UNSUPPORTED',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "Requirement diagrams do not support 'title' statements inside the body. Use YAML frontmatter ('---\\ntitle: ...\\n---') or 'accTitle: ...' instead.",
+        suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2e: Backslash-escaped quote `\"` inside a double-quoted string
+    const escQuoteIdx = clean.indexOf('\\"');
+    if (escQuoteIdx !== -1 && clean.indexOf('"') < escQuoteIdx) {
+      return {
+        code: 'REQ_ESCAPED_QUOTE',
+        line: lineNum,
+        column: rawColOf(escQuoteIdx),
+        hint: "Double-quoted strings in requirementDiagram do not support '\\\"' backslash escaping. Use single quotes ('') or HTML entity '#quot;' inside double quotes.",
+      };
+    }
+
+    // P2f: `<style>` lines (`style`, `classDef`, `class`)
+    const styleKwMatch = /^(style|classdef|class)(?=[\t \u3000]|$)/i.exec(cleanTrim);
+    if (blockKind === 'top' && styleKwMatch) {
+      const styleKwRaw = styleKwMatch[1];
+      const styleKwLower = styleKwRaw.toLowerCase();
+      const styleArgsStart = indentLen + styleKwRaw.length;
+      const styleRest = cleanTrim.slice(styleKwRaw.length);
+
+      // Single O(L) pass over `<style>` arguments (starting AFTER leading indent + keyword, skipping quoted `"..."` IDs)
+      let unquotedTabIdx = -1;
+      let unquotedNonAsciiIdx = -1;
+      let unquotedPctIdx = -1;
+      let unquotedHashSemiIdx = -1;
+      let unquotedBadCharIdx = -1;
+      let unquotedBadChar = '';
+      let quotedCssValInfo: { qIdx: number; val: string; quoteEnd: number } | undefined;
+      {
+        let inQ = false;
+        for (let i = styleArgsStart; i < clean.length; i++) {
+          const ch = clean.charAt(i);
+          const code = clean.charCodeAt(i);
+          if (ch === '"') {
+            inQ = !inQ;
+            continue;
+          }
+          if (inQ) {
+            continue;
+          }
+          if (ch === '\t' && unquotedTabIdx === -1) {
+            unquotedTabIdx = i;
+          } else if (code !== 0x09 && (code < 0x20 || code > 0x7e) && unquotedNonAsciiIdx === -1) {
+            unquotedNonAsciiIdx = i;
+          }
+          if (ch === '%' && unquotedPctIdx === -1) {
+            unquotedPctIdx = i;
+          }
+          if (ch === ':' && quotedCssValInfo === undefined) {
+            let j = i + 1;
+            while (j < clean.length && (clean.charAt(j) === ' ' || clean.charAt(j) === '\t')) {
+              j++;
+            }
+            if (j < clean.length && clean.charAt(j) === '"') {
+              const closeQ = clean.indexOf('"', j + 1);
+              if (closeQ > j + 1) {
+                quotedCssValInfo = {
+                  qIdx: j,
+                  val: clean.slice(j + 1, closeQ),
+                  quoteEnd: closeQ,
+                };
+              }
+            }
+          }
+          if (
+            ch === '#' &&
+            unquotedHashSemiIdx === -1 &&
+            (styleKwLower === 'style' || styleKwLower === 'classdef')
+          ) {
+            let j = i + 1;
+            while (j < clean.length && isReqAsciiWordCode(clean.charCodeAt(j))) {
+              j++;
+            }
+            if (j > i + 1 && j < clean.length && clean.charAt(j) === ';') {
+              unquotedHashSemiIdx = i;
+            }
+          }
+          if (unquotedBadCharIdx === -1 && (ch === '!' || ch === '(' || ch === ')' || ch === '.')) {
+            unquotedBadCharIdx = i;
+            unquotedBadChar = ch;
+          }
+        }
+      }
+
+      // Tab inside `<style>` arguments (leading tab indent before keyword is valid in `INITIAL`!)
+      if (unquotedTabIdx !== -1) {
+        let candidate: string | undefined;
+        if (!rawLine.includes('%%{')) {
+          let rebuilt = clean.slice(0, styleArgsStart);
+          let inQ = false;
+          for (let i = styleArgsStart; i < clean.length; i++) {
+            const ch = clean.charAt(i);
+            if (ch === '"') {
+              inQ = !inQ;
+              rebuilt += ch;
+            } else if (!inQ && ch === '\t') {
+              rebuilt += ' ';
+            } else {
+              rebuilt += ch;
+            }
+          }
+          candidate = rebuilt;
+        }
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(unquotedTabIdx),
+          hint: `Tab characters are not allowed on '${styleKwRaw}' lines in requirementDiagram (only ASCII spaces are permitted). Replace tabs with spaces.`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // Missing arguments (`style r1`, `classDef c1`, `class r1`, or bare `style`)
+      if (ctx?.incompleteStyleKind) {
+        const restTrim = styleRest.trim();
+        if (restTrim.length === 0 || !/[ :]/.test(restTrim)) {
+          return {
+            code: 'REQ_STYLE_SYNTAX',
+            line: lineNum,
+            column: rawColOf(indentLen),
+            hint:
+              styleKwLower === 'class'
+                ? "Incomplete 'class' statement — provide both target node ID(s) and class name(s) (for example, 'class r1 myClass')."
+                : `Incomplete '${styleKwRaw}' statement — provide at least one CSS property after the target ID (for example, '${styleKwRaw} r1 fill:#f9f').`,
+          };
+        }
+      }
+
+      // Unquoted non-ASCII/CJK in `<style>` (even ASCII-prefixed `style req_登录 fill:#f9f`!)
+      if (unquotedNonAsciiIdx !== -1) {
+        let tokStart = unquotedNonAsciiIdx;
+        while (
+          tokStart > styleArgsStart &&
+          clean.charAt(tokStart - 1) !== ' ' &&
+          clean.charAt(tokStart - 1) !== ','
+        ) {
+          tokStart--;
+        }
+        let tokEnd = unquotedNonAsciiIdx;
+        while (
+          tokEnd < clean.length &&
+          clean.charAt(tokEnd) !== ' ' &&
+          clean.charAt(tokEnd) !== ','
+        ) {
+          tokEnd++;
+        }
+        const badId = clean.slice(tokStart, tokEnd);
+        const candidate =
+          !rawLine.includes('%%{') && !badId.includes(':')
+            ? `${clean.slice(0, tokStart)}"${badId}"${clean.slice(tokEnd)}`
+            : undefined;
+        return {
+          code: 'REQ_UNQUOTED_NON_ASCII',
+          line: lineNum,
+          column: rawColOf(unquotedNonAsciiIdx),
+          hint: `Unquoted non-ASCII identifier '${truncateHintExcerpt(badId, 24)}' is not allowed in '${styleKwRaw}' statements (even with an ASCII prefix). Wrap the ID in double quotes.`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // `%` bug (`PERCENT` vs `PCT` mismatch: `opacity:50%`) outside quoted IDs
+      if (unquotedPctIdx !== -1) {
+        if (clean.startsWith('%%', unquotedPctIdx) && !clean.startsWith('%%{', unquotedPctIdx)) {
+          const candidate = !rawLine.includes('%%{')
+            ? clean.slice(0, unquotedPctIdx).trimEnd()
+            : undefined;
+          return {
+            code: 'REQ_STYLE_SYNTAX',
+            line: lineNum,
+            column: rawColOf(unquotedPctIdx),
+            hint: `Inline '%%' comments are not supported on '${styleKwRaw}' lines. Move the comment onto its own line.`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(unquotedPctIdx),
+          hint: `The '%' character triggers a parser error in requirementDiagram '${styleKwRaw}' rules (lexer emits 'PERCENT' instead of 'PCT'). Avoid '%' values in style properties.`,
+        };
+      }
+
+      // Quoted CSS property value (`style r1 font-family:"Arial"`, `style r1 fill:"#f9f"`) outside quoted IDs
+      if (quotedCssValInfo) {
+        const candidate = !rawLine.includes('%%{')
+          ? `${clean.slice(0, quotedCssValInfo.qIdx)}${quotedCssValInfo.val}${clean.slice(quotedCssValInfo.quoteEnd + 1)}`
+          : undefined;
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(quotedCssValInfo.qIdx),
+          hint: `Quoted CSS property values like '"${truncateHintExcerpt(quotedCssValInfo.val, 24)}"' are not allowed in requirementDiagram '${styleKwRaw}' rules (quotes are only valid on node/class IDs). Remove the quotes around the value.`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // `encodeEntities` `#hex;` collision (`fill: #333;`, `fill:#333; stroke:#fff;`, `STYLE r1 fill:#333;`)
+      // Restricted to `style`/`classDef` AND unquoted `#\w+;` outside quoted node IDs!
+      if (unquotedHashSemiIdx !== -1) {
+        const encodedTest = encodeReqEntitiesLineWithMap(
+          clean.slice(unquotedHashSemiIdx),
+          undefined,
+          0
+        ).text;
+        if (encodedTest.includes('ﬂ°')) {
+          let candidate: string | undefined;
+          if (!rawLine.includes('%%{')) {
+            const canonicalKw = styleKwLower === 'classdef' ? 'classDef' : 'style';
+            // Rewrite only unquoted style properties so quoted IDs remain untouched
+            let fixedRest = '';
+            let inQ = false;
+            let segStart = 0;
+            const rewriteUnquotedSeg = (seg: string): string =>
+              seg.replaceAll(/:\s+#/g, ':#').replaceAll(/;\s*(?=\S)/g, ',');
+            for (let i = 0; i < styleRest.length; i++) {
+              if (styleRest.charAt(i) === '"') {
+                if (!inQ) {
+                  fixedRest += rewriteUnquotedSeg(styleRest.slice(segStart, i));
+                  segStart = i;
+                  inQ = true;
+                } else {
+                  fixedRest += styleRest.slice(segStart, i + 1);
+                  segStart = i + 1;
+                  inQ = false;
+                }
+              }
+            }
+            if (segStart < styleRest.length) {
+              fixedRest += inQ
+                ? styleRest.slice(segStart)
+                : rewriteUnquotedSeg(styleRest.slice(segStart));
+            }
+            fixedRest = fixedRest.trimEnd();
+            if (fixedRest.endsWith(';')) {
+              fixedRest = fixedRest.slice(0, -1).trimEnd();
+            }
+            candidate = `${indent}${canonicalKw}${fixedRest}`;
+          }
+          return {
+            code: 'REQ_STYLE_SYNTAX',
+            line: lineNum,
+            column: rawColOf(unquotedHashSemiIdx),
+            hint: `Hex color followed by ';' collides with Mermaid's '#entity;' encoder in '${styleKwRaw}' lines (caused by a space after ':', multiple ';' separators, or uppercase '${styleKwRaw}'). Use commas ',' between properties and omit trailing ';'.`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      // `class` hyphenated unquoted ID (`class my-req c1`) or space-separated classes (`class r1 c1 c2`, `class r1, r2 c1 c2`)
+      if (styleKwLower === 'class') {
+        const rawArgs = styleRest.trim();
+        // Split node-list vs class-list at the first space NOT adjacent to `,` outside quotes
+        let splitIdx = -1;
+        let inQ = false;
+        for (let i = 0; i < rawArgs.length; i++) {
+          const ch = rawArgs.charAt(i);
+          if (ch === '"') {
+            inQ = !inQ;
+            continue;
+          }
+          if (!inQ && ch === ' ') {
+            let prevIdx = i - 1;
+            while (prevIdx >= 0 && rawArgs.charAt(prevIdx) === ' ') {
+              prevIdx--;
+            }
+            let nextIdx = i + 1;
+            while (nextIdx < rawArgs.length && rawArgs.charAt(nextIdx) === ' ') {
+              nextIdx++;
+            }
+            if (
+              prevIdx >= 0 &&
+              nextIdx < rawArgs.length &&
+              rawArgs.charAt(prevIdx) !== ',' &&
+              rawArgs.charAt(nextIdx) !== ','
+            ) {
+              splitIdx = i;
+              break;
+            }
+            // Jump past the entire space run so repeated spaces around `,` remain strictly O(L)
+            i = nextIdx - 1;
+          }
+        }
+        if (splitIdx !== -1) {
+          const nodePart = rawArgs.slice(0, splitIdx).trim();
+          const clsPart = rawArgs.slice(splitIdx + 1).trim();
+          if (
+            !nodePart.includes(',') &&
+            !nodePart.includes('"') &&
+            nodePart.includes('-') &&
+            !clsPart.includes(' ')
+          ) {
+            const hyphenIdx = clean.indexOf('-', styleArgsStart);
+            const candidate = !rawLine.includes('%%{')
+              ? `${indent}class "${nodePart}" ${clsPart}`
+              : undefined;
+            return {
+              code: 'REQ_STYLE_SYNTAX',
+              line: lineNum,
+              column: rawColOf(hyphenIdx !== -1 ? hyphenIdx : indentLen),
+              hint: `Hyphenated ID '${truncateHintExcerpt(nodePart, 24)}' must be wrapped in double quotes in 'class' statements.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+          const clsTokens = clsPart.split(/ +/);
+          if (clsTokens.length >= 2 && !clsPart.includes('"')) {
+            const secondCls = clsTokens[1];
+            const clsBaseIdx = clean.indexOf(clsPart, styleArgsStart);
+            const secondIdx =
+              clsBaseIdx !== -1 ? clean.indexOf(secondCls, clsBaseIdx + clsTokens[0].length) : -1;
+            const joinedCls = clsPart.replaceAll(/,?\s+,?/g, ',');
+            const candidate = !rawLine.includes('%%{')
+              ? `${indent}class ${nodePart} ${joinedCls}`
+              : undefined;
+            return {
+              code: 'REQ_STYLE_SYNTAX',
+              line: lineNum,
+              column: rawColOf(secondIdx !== -1 ? secondIdx : indentLen),
+              hint: "Multiple class names in 'class' statements must be comma-separated (for example, 'class r1 c1,c2'), not space-separated.",
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+
+      // Trailing comma (`style r1 fill:#f9f,`)
+      if (cleanTrim.endsWith(',')) {
+        const commaIdx = clean.lastIndexOf(',');
+        const candidate = !rawLine.includes('%%{')
+          ? `${clean.slice(0, commaIdx)}${clean.slice(commaIdx + 1)}`
+          : undefined;
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(commaIdx),
+          hint: `Remove the trailing ',' at the end of this '${styleKwRaw}' statement.`,
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // Disallowed punctuation in `<style>` (`.`, `(`, `)`, `!`) outside quoted IDs
+      if (unquotedBadCharIdx !== -1) {
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(unquotedBadCharIdx),
+          hint: `Character '${unquotedBadChar}' is not supported in requirementDiagram '${styleKwRaw}' values (decimals like '2.5px', functions like 'rgb(...)', and '!important' are rejected by the style lexer). Use integer px/hex colors instead.`,
+        };
+      }
+    }
+
+    // P2g: Inside `requirement` or `element` block
+    if (blockKind === 'requirement' || blockKind === 'element') {
+      // Nested block opener inside an unclosed block
+      if (
+        /^(?:(?:functional|interface|performance|physical)?requirement|designconstraint|element)[\t \u3000]+/i.test(
+          cleanTrim
+        )
+      ) {
+        return {
+          code: 'REQ_BLOCK_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: `Requirement and element blocks cannot be nested. Close the previous ${blockKind} block with '}' before starting a new declaration.`,
+        };
+      }
+
+      // Same-line closing `}` on a field line (`id: 1 }`)
+      if (cleanTrim.endsWith('}') && cleanTrim.length > 1 && cleanTrim.includes(':')) {
+        const braceIdx = clean.lastIndexOf('}');
+        return {
+          code: 'REQ_BLOCK_SYNTAX',
+          line: lineNum,
+          column: rawColOf(braceIdx),
+          hint: "Place the closing '}' on its own line — an unquoted field value absorbs trailing '}' on the same line.",
+        };
+      }
+
+      // Missing `:` or `=` instead of `:` on a known field (`id = 1`, `risk = high`, `text = https://a.com`, `id 1`)
+      const knownFieldNames =
+        blockKind === 'requirement' ? ['id', 'text', 'risk', 'verifymethod'] : ['type', 'docref'];
+      const fieldEq = /^([_a-z][\w-]*)[\t \u3000]*=[\t \u3000]*(.*)$/i.exec(cleanTrim);
+      const fieldSpace =
+        !fieldEq && !cleanTrim.includes(':')
+          ? /^([_a-z][\w-]*)[\t \u3000]+([^\t :=\u3000].*)$/i.exec(cleanTrim)
+          : null;
+      const fieldMatch = fieldEq ?? fieldSpace;
+      if (fieldMatch) {
+        const isEq = fieldEq !== null;
+        const rawFieldName = fieldMatch[1];
+        const fNameLower = rawFieldName.toLowerCase();
+        const canonicalField = knownFieldNames.includes(fNameLower)
+          ? fNameLower
+          : REQ_FIELD_ALIASES.get(fNameLower);
+        if (canonicalField && knownFieldNames.includes(canonicalField)) {
+          const valStr = fieldMatch[2].trim();
+          const isFreeTextField =
+            canonicalField === 'id' ||
+            canonicalField === 'text' ||
+            canonicalField === 'type' ||
+            canonicalField === 'docref';
+          let formattedVal = valStr;
+          if (
+            isFreeTextField &&
+            valStr.length > 0 &&
+            !valStr.startsWith('"') &&
+            !valStr.includes('"') &&
+            (valStr.charCodeAt(0) > 0x7e ||
+              !isReqAsciiWordCode(valStr.charCodeAt(0)) ||
+              hasReqUnqSpecialChar(valStr) !== undefined ||
+              isReqKeywordCollisionStart(valStr) !== undefined)
+          ) {
+            formattedVal = `"${valStr}"`;
+          }
+          const candidate =
+            formattedVal.length > 0 ? `${indent}${canonicalField}: ${formattedVal}` : undefined;
+          const col = isEq
+            ? rawColOf(clean.indexOf('=', indentLen))
+            : rawColOf(indentLen + rawFieldName.length);
+          return {
+            code: 'REQ_FIELD_SYNTAX',
+            line: lineNum,
+            column: col,
+            hint: isEq
+              ? `Use ':' instead of '=' for '${canonicalField}' fields (for example, '${canonicalField}: ${truncateHintExcerpt(formattedVal || 'value', 24)}').`
+              : `Missing ':' after '${canonicalField}' (use '${canonicalField}: <value>').`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      // Field with `:` (`key: value`)
+      const fieldColonMatch = /^([_a-z][\w-]*)[\t \u3000]*:([\S\s]*)$/i.exec(cleanTrim);
+      if (fieldColonMatch) {
+        const fieldRaw = fieldColonMatch[1];
+        const fieldLower = fieldRaw.toLowerCase();
+        const valRaw = fieldColonMatch[2];
+        const valTrim = valRaw.trim();
+        const colonIdx = clean.indexOf(':', indentLen);
+        const valCol =
+          valTrim.length > 0
+            ? rawColOf(clean.indexOf(valTrim, colonIdx + 1))
+            : rawColOf(colonIdx + 1);
+
+        // Cross-block field (`type:`/`docref:` in requirement, or `id:`/`text:`/`risk:`/`verifymethod:` in element)
+        const isReqField =
+          fieldLower === 'id' ||
+          fieldLower === 'text' ||
+          fieldLower === 'risk' ||
+          fieldLower === 'verifymethod';
+        const isElemField = fieldLower === 'type' || fieldLower === 'docref';
+        if (blockKind === 'requirement' && isElemField) {
+          return {
+            code: 'REQ_INVALID_FIELD',
+            line: lineNum,
+            column: rawColOf(indentLen),
+            hint: `'${fieldRaw}:' is only valid inside 'element' blocks, not inside 'requirement' blocks (valid fields: id, text, risk, verifymethod).`,
+          };
+        }
+        if (blockKind === 'element' && isReqField) {
+          return {
+            code: 'REQ_INVALID_FIELD',
+            line: lineNum,
+            column: rawColOf(indentLen),
+            hint: `'${fieldRaw}:' is only valid inside 'requirement' blocks, not inside 'element' blocks (valid fields: type, docref).`,
+          };
+        }
+
+        // Field typo (`verify_method`, `doc_ref`, or Levenshtein <= 2)
+        if (!knownFieldNames.includes(fieldLower)) {
+          const aliasField =
+            REQ_FIELD_ALIASES.get(fieldLower) ??
+            findClosestFromList(fieldLower, knownFieldNames, 2);
+          if (aliasField && knownFieldNames.includes(aliasField)) {
+            const candidate = `${indent}${aliasField}:${valRaw}`;
+            return {
+              code: 'REQ_INVALID_FIELD',
+              line: lineNum,
+              column: rawColOf(indentLen),
+              hint: `Unknown ${blockKind} field '${truncateHintExcerpt(fieldRaw, 24)}'. Did you mean '${aliasField}'?`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+          return {
+            code: 'REQ_INVALID_FIELD',
+            line: lineNum,
+            column: rawColOf(indentLen),
+            hint: `Unknown ${blockKind} field '${truncateHintExcerpt(fieldRaw, 24)}'. Valid fields inside a '${blockKind}' block are: ${knownFieldNames.join(', ')}.`,
+          };
+        }
+
+        // Empty value (`id:`, `risk:`) or empty quoted `""` (`id: ""`)
+        if (valTrim.length === 0) {
+          return {
+            code: 'REQ_FIELD_SYNTAX',
+            line: lineNum,
+            column: rawColOf(colonIdx + 1),
+            hint: `Missing value after '${fieldRaw}:'. Provide a value on the same line.`,
+          };
+        }
+        if (valTrim === '""') {
+          return {
+            code: 'REQ_FIELD_SYNTAX',
+            line: lineNum,
+            column: valCol,
+            hint: `Empty quoted string '""' is not allowed for '${fieldRaw}:'. Provide a non-empty value inside quotes.`,
+          };
+        }
+
+        // `risk:` validation (unquoted enum only: `low | medium | high`)
+        if (fieldLower === 'risk') {
+          const unquotedVal =
+            valTrim.startsWith('"') && valTrim.endsWith('"') && valTrim.length >= 2
+              ? valTrim.slice(1, -1).trim()
+              : valTrim;
+          const isQuoted = valTrim.startsWith('"') && valTrim.endsWith('"');
+          const lowerVal = unquotedVal.toLowerCase();
+          const matchedEnum = REQ_VALID_RISK_LEVELS.includes(
+            lowerVal as (typeof REQ_VALID_RISK_LEVELS)[number]
+          )
+            ? lowerVal
+            : lowerVal === 'med'
+              ? 'medium'
+              : lowerVal === 'hi'
+                ? 'high'
+                : lowerVal === 'lo'
+                  ? 'low'
+                  : findClosestFromList(lowerVal, REQ_VALID_RISK_LEVELS, 2);
+          const candidate = matchedEnum ? `${indent}${fieldRaw}: ${matchedEnum}` : undefined;
+          return {
+            code: 'REQ_INVALID_RISK',
+            line: lineNum,
+            column: valCol,
+            hint:
+              isQuoted && matchedEnum
+                ? `'risk:' values must be unquoted keywords (${REQ_VALID_RISK_LEVELS.join(', ')}), not quoted strings. Remove the quotes around '${matchedEnum}'.`
+                : matchedEnum
+                  ? `Invalid risk level '${truncateHintExcerpt(unquotedVal, 24)}'. Did you mean '${matchedEnum}'? Valid values: low, medium, high.`
+                  : `Invalid risk level '${truncateHintExcerpt(unquotedVal, 24)}'. Supported values are: low, medium, high (unquoted).`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // `verifymethod:` validation (unquoted enum only: `analysis | demonstration | inspection | test`)
+        if (fieldLower === 'verifymethod') {
+          const unquotedVal =
+            valTrim.startsWith('"') && valTrim.endsWith('"') && valTrim.length >= 2
+              ? valTrim.slice(1, -1).trim()
+              : valTrim;
+          const isQuoted = valTrim.startsWith('"') && valTrim.endsWith('"');
+          const lowerVal = unquotedVal.toLowerCase();
+          const matchedEnum = REQ_VALID_VERIFY_METHODS.includes(
+            lowerVal as (typeof REQ_VALID_VERIFY_METHODS)[number]
+          )
+            ? lowerVal
+            : lowerVal === 'demo'
+              ? 'demonstration'
+              : lowerVal === 'inspect'
+                ? 'inspection'
+                : lowerVal === 'testing' || lowerVal === 'tests'
+                  ? 'test'
+                  : lowerVal === 'analyze'
+                    ? 'analysis'
+                    : findClosestFromList(lowerVal, REQ_VALID_VERIFY_METHODS, 2);
+          const candidate = matchedEnum ? `${indent}${fieldRaw}: ${matchedEnum}` : undefined;
+          return {
+            code: 'REQ_INVALID_VERIFY_METHOD',
+            line: lineNum,
+            column: valCol,
+            hint:
+              isQuoted && matchedEnum
+                ? `'verifymethod:' values must be unquoted keywords (${REQ_VALID_VERIFY_METHODS.join(', ')}), not quoted strings. Remove the quotes around '${matchedEnum}'.`
+                : matchedEnum
+                  ? `Invalid verification method '${truncateHintExcerpt(unquotedVal, 24)}'. Did you mean '${matchedEnum}'? Valid values: analysis, demonstration, inspection, test.`
+                  : `Invalid verification method '${truncateHintExcerpt(unquotedVal, 24)}'. Supported values are: analysis, demonstration, inspection, test (unquoted).`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+
+        // Free-text field (`id:`, `text:`, `type:`, `docref:`): check unquoted non-ASCII, keyword collision, or special chars
+        if (!valTrim.startsWith('"')) {
+          const firstCode = valTrim.charCodeAt(0);
+          const candidate = !valTrim.includes('"')
+            ? `${indent}${fieldRaw}: "${valTrim}"`
+            : undefined;
+          if (firstCode > 0x7e) {
+            return {
+              code: 'REQ_UNQUOTED_NON_ASCII',
+              line: lineNum,
+              column: valCol,
+              hint: `Unquoted '${fieldRaw}:' values in requirementDiagram must start with an ASCII letter or digit. Wrap '${truncateHintExcerpt(valTrim, 28)}' in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+          const kwCollision = isReqKeywordCollisionStart(valTrim);
+          if (kwCollision) {
+            return {
+              code: 'REQ_UNQUOTED_KEYWORD_COLLISION',
+              line: lineNum,
+              column: valCol,
+              hint: `'${kwCollision}' is a reserved requirementDiagram keyword and cannot start an unquoted '${fieldRaw}:' value. Wrap the value in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+          const spec = hasReqUnqSpecialChar(valTrim);
+          if (
+            spec ||
+            !isReqAsciiWordCode(firstCode) ||
+            (valTrim.startsWith('#') && /#\w+;/.test(valTrim))
+          ) {
+            const badCh = spec ? spec.ch : valTrim.charAt(0);
+            const badCol = spec ? valCol + spec.idx : valCol;
+            return {
+              code: 'REQ_UNQUOTED_SPECIAL_CHAR',
+              line: lineNum,
+              column: badCol,
+              hint: `Unquoted '${fieldRaw}:' values cannot start with or contain '${badCh}' (forbidden characters: : , { < > - = or leading symbols). Wrap the value in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+    }
+
+    // P2h: Top-level mistakes (`blockKind === 'top'`)
+    if (blockKind === 'top') {
+      // Stray `}` (only when scanner actually reached this line as the first error — prevents falsely blaming a valid closing `}` after an unhandled inside-block error!)
+      if (cleanTrim === '}' && structure.firstError?.line === lineNum) {
+        return {
+          code: 'REQ_BLOCK_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: "Unexpected '}' with no matching open requirement or element block.",
+        };
+      }
+
+      // Opening `{` placed on its own line below `requirement <name>`
+      if (cleanTrim === '{' && structure.firstError?.line === lineNum) {
+        return {
+          code: 'REQ_BLOCK_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: "Opening '{' must appear on the same line as the requirement or element declaration (for example, 'requirement myReq {').",
+        };
+      }
+
+      // Empty `accTitle:` / `accDescr:` swallowing next line
+      const emptyAccLine = /^(acctitle|accdescr)[\t ]*:[\t ]*$/i.exec(cleanTrim);
+      if (emptyAccLine) {
+        return {
+          code: 'REQ_EMPTY_ACC_DIRECTIVE',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: `'${emptyAccLine[1]}:' requires description text on the same line (leaving it empty consumes the next line).`,
+        };
+      }
+
+      // Block type typo / snake_case (`functional_requirement r1 {`, `design_constraint c1 {`, `req r1 {`)
+      // Guard `cleanTrim.endsWith('{')` first to avoid O(N²) backtracking on 50KB space lines without `{`
+      const blockTypeWord = cleanTrim.endsWith('{')
+        ? /^([_a-z][\w-]*)([\t \u3000]+[\S\s]*)$/i.exec(cleanTrim)
+        : null;
+      if (blockTypeWord) {
+        const kwLower = blockTypeWord[1].toLowerCase();
+        const canonicalType = REQ_BLOCK_TYPE_ALIASES.get(kwLower);
+        if (canonicalType) {
+          const candidate = `${indent}${canonicalType}${blockTypeWord[2]}`;
+          return {
+            code: 'REQ_INVALID_BLOCK_TYPE',
+            line: lineNum,
+            column: rawColOf(indentLen),
+            hint: `Invalid block type '${blockTypeWord[1]}'. Use '${canonicalType}' (camelCase, no underscores).`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      // Block declaration mistakes (`requirement {`, `requirement r1 {}`, `requirement my-req {`, `requirement 需求1 {`, `requirement r1:::test {`, `requirement r1::c1 {`, `requirement r1`)
+      const declStart =
+        /^((?:functional|interface|performance|physical)?requirement|designconstraint|element)(?=[\t {\u3000]|$)(.*)$/i.exec(
+          cleanTrim
+        );
+      if (declStart) {
+        const kw = declStart[1];
+        const rest = declStart[2].trim();
+        // Single-line `requirement r1 {}` or `requirement r1 { id: 1 }`
+        if (
+          rest.endsWith('{}') ||
+          (rest.includes('{') && rest.endsWith('}') && rest.indexOf('{') < rest.lastIndexOf('}'))
+        ) {
+          return {
+            code: 'REQ_BLOCK_SYNTAX',
+            line: lineNum,
+            column: rawColOf(clean.lastIndexOf('}')),
+            hint: "Requirement and element blocks cannot open and close '{ ... }' on the same line. Put fields and the closing '}' on separate lines below '{'.",
+          };
+        }
+        // Missing name (`requirement {`)
+        if (rest === '{' || rest.length === 0) {
+          return {
+            code: 'REQ_BLOCK_SYNTAX',
+            line: lineNum,
+            column: rawColOf(indentLen + kw.length),
+            hint:
+              rest === '{'
+                ? `Missing name before '{' in '${kw}' declaration (for example, '${kw} myReq {').`
+                : `Incomplete '${kw}' declaration — provide a name and opening '{' (for example, '${kw} myReq {').`,
+          };
+        }
+        // Missing ASCII `{` (`requirement myReq`, or full-width brace `requirement 需求1 ｛`)
+        if (!rest.includes('{')) {
+          const hasFwBrace = rest.endsWith('｛');
+          const rawNamePart = hasFwBrace ? rest.slice(0, -1).trim() : rest;
+          const formattedName = rawNamePart.startsWith('"')
+            ? rawNamePart
+            : formatReqIdentifierForSource(rawNamePart);
+          const candidate = formattedName ? `${indent}${kw} ${formattedName} {` : undefined;
+          return {
+            code: 'REQ_BLOCK_SYNTAX',
+            line: lineNum,
+            column: hasFwBrace
+              ? rawColOf(clean.lastIndexOf('｛'))
+              : rawColOf(clean.trimEnd().length),
+            hint: hasFwBrace
+              ? `Full-width '｛' is not a valid block opener for '${kw}'. Replace '｛' with ASCII '{' and wrap non-ASCII names in double quotes.`
+              : `Missing opening '{' at the end of '${kw}' declaration. Place '{' on the same line followed by fields and a closing '}' line.`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        // Double colon `::` instead of `:::` inside declaration (`requirement r1::c1 {`)
+        const dblColon = /([^:])::([^:])/.exec(rest);
+        if (dblColon && !rest.includes(':::')) {
+          const dcIdx = clean.indexOf('::', indentLen + kw.length);
+          const candidate = !rawLine.includes('%%{')
+            ? `${clean.slice(0, dcIdx)}:::${clean.slice(dcIdx + 2)}`
+            : undefined;
+          return {
+            code: 'REQ_STYLE_SYNTAX',
+            line: lineNum,
+            column: rawColOf(dcIdx),
+            hint: "Use triple colon ':::' (not '::') to attach a class to a requirement or element.",
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+        // Inside `kw <name> [::: <classes>] {`
+        const beforeBrace = rest.slice(0, rest.lastIndexOf('{')).trim();
+        const tripleIdx = beforeBrace.indexOf(':::');
+        const namePart = (tripleIdx !== -1 ? beforeBrace.slice(0, tripleIdx) : beforeBrace).trim();
+        const clsPart = tripleIdx !== -1 ? beforeBrace.slice(tripleIdx + 3).trim() : '';
+
+        // Check `namePart` unquoted non-ASCII / keyword / special char
+        if (namePart.length > 0 && !namePart.startsWith('"')) {
+          const nameCol = rawColOf(clean.indexOf(namePart, indentLen + kw.length));
+          const rebuildDecl = (quotedName: string): string =>
+            `${indent}${kw} ${quotedName}${tripleIdx !== -1 ? `:::${clsPart}` : ''} {`;
+          const candidate = !namePart.includes('"') ? rebuildDecl(`"${namePart}"`) : undefined;
+          if (namePart.charCodeAt(0) > 0x7e) {
+            return {
+              code: 'REQ_UNQUOTED_NON_ASCII',
+              line: lineNum,
+              column: nameCol,
+              hint: `Unquoted ${kw} name '${truncateHintExcerpt(namePart, 28)}' must start with an ASCII letter or digit. Wrap it in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+          const kwCol = isReqKeywordCollisionStart(namePart);
+          if (kwCol) {
+            return {
+              code: 'REQ_UNQUOTED_KEYWORD_COLLISION',
+              line: lineNum,
+              column: nameCol,
+              hint: `'${kwCol}' is a reserved requirementDiagram keyword and cannot start an unquoted ${kw} name. Wrap '${truncateHintExcerpt(namePart, 28)}' in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+          const spec = hasReqUnqSpecialChar(namePart);
+          if (spec || !isReqAsciiWordCode(namePart.charCodeAt(0))) {
+            const badCh = spec ? spec.ch : namePart.charAt(0);
+            return {
+              code: 'REQ_UNQUOTED_SPECIAL_CHAR',
+              line: lineNum,
+              column: spec ? nameCol + spec.idx : nameCol,
+              hint: `Unquoted ${kw} name '${truncateHintExcerpt(namePart, 28)}' cannot contain '${badCh}'. Wrap the name in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+
+        // Check `::: <clsPart>` keyword collision (`requirement r1:::test {`) or non-ASCII
+        if (clsPart.length > 0) {
+          const clsItems = clsPart.split(',').map((s) => s.trim());
+          for (const clsItem of clsItems) {
+            if (clsItem.length === 0 || clsItem.startsWith('"')) {
+              continue;
+            }
+            const clsIdx = clean.indexOf(clsItem, clean.indexOf(':::') + 3);
+            const kwCol = isReqKeywordCollisionStart(clsItem);
+            if (kwCol || clsItem.charCodeAt(0) > 0x7e || hasReqUnqSpecialChar(clsItem)) {
+              const patchedCls = clsItems
+                .map((c) => (c === clsItem && !c.includes('"') ? `"${c}"` : c))
+                .join(', ');
+              const candidate = `${indent}${kw} ${namePart}:::${patchedCls} {`;
+              return {
+                code: kwCol
+                  ? 'REQ_UNQUOTED_KEYWORD_COLLISION'
+                  : clsItem.charCodeAt(0) > 0x7e
+                    ? 'REQ_UNQUOTED_NON_ASCII'
+                    : 'REQ_UNQUOTED_SPECIAL_CHAR',
+                line: lineNum,
+                column: rawColOf(clsIdx !== -1 ? clsIdx : indentLen),
+                hint: kwCol
+                  ? `'${kwCol}' is a reserved keyword in requirementDiagram (outside 'classDef'/'class' lines). Wrap the class name in double quotes (':::"${kwCol}"').`
+                  : `Class name '${truncateHintExcerpt(clsItem, 24)}' after ':::' must be wrapped in double quotes.`,
+                suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+          }
+        }
+      }
+
+      // Top-level `::` instead of `:::` (`r1::c1`) or `:::` class errors (`r1:::test`, `r1:::样式1`)
+      const topTripleIdx = cleanTrim.indexOf(':::');
+      if (topTripleIdx !== -1) {
+        const leftPart = cleanTrim.slice(0, topTripleIdx).trim();
+        const rightPart = cleanTrim.slice(topTripleIdx + 3).trim();
+        if (rightPart.length === 0) {
+          return {
+            code: 'REQ_STYLE_SYNTAX',
+            line: lineNum,
+            column: rawColOf(clean.indexOf(':::') + 3),
+            hint: "Missing class name after ':::' (for example, 'r1:::myClass').",
+          };
+        }
+        const clsItems = rightPart.split(',').map((s) => s.trim());
+        for (const clsItem of clsItems) {
+          if (clsItem.length === 0 || clsItem.startsWith('"')) {
+            continue;
+          }
+          const kwCol = isReqKeywordCollisionStart(clsItem);
+          const isNonAscii = clsItem.charCodeAt(0) > 0x7e;
+          const spec = hasReqUnqSpecialChar(clsItem);
+          if (kwCol || isNonAscii || spec) {
+            const clsIdx = clean.indexOf(clsItem, clean.indexOf(':::') + 3);
+            const fixedLeft = leftPart.startsWith('"')
+              ? leftPart
+              : (formatReqIdentifierForSource(leftPart) ?? leftPart);
+            const fixedRight = clsItems
+              .map((c) => (c.startsWith('"') ? c : (formatReqIdentifierForSource(c) ?? c)))
+              .join(', ');
+            const candidate = `${indent}${fixedLeft}:::${fixedRight}`;
+            return {
+              code: kwCol
+                ? 'REQ_UNQUOTED_KEYWORD_COLLISION'
+                : isNonAscii
+                  ? 'REQ_UNQUOTED_NON_ASCII'
+                  : 'REQ_UNQUOTED_SPECIAL_CHAR',
+              line: lineNum,
+              column: rawColOf(clsIdx !== -1 ? clsIdx : indentLen),
+              hint: kwCol
+                ? `'${kwCol}' is a reserved requirementDiagram keyword and cannot be used unquoted after ':::'. Use '${leftPart}:::"${kwCol}"' or 'class ${leftPart} ${kwCol}'.`
+                : `Class name '${truncateHintExcerpt(clsItem, 24)}' after ':::' must be wrapped in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+        // Left side of `:::` is unquoted non-ASCII / keyword / special char (`需求1:::c1`)
+        if (leftPart.length > 0 && !leftPart.startsWith('"')) {
+          const isNonAscii = leftPart.charCodeAt(0) > 0x7e;
+          const kwCol = isReqKeywordCollisionStart(leftPart);
+          const spec = hasReqUnqSpecialChar(leftPart);
+          if (isNonAscii || kwCol || spec) {
+            const fixedLeft = formatReqIdentifierForSource(leftPart);
+            const candidate = fixedLeft ? `${indent}${fixedLeft}:::${rightPart}` : undefined;
+            return {
+              code: isNonAscii
+                ? 'REQ_UNQUOTED_NON_ASCII'
+                : kwCol
+                  ? 'REQ_UNQUOTED_KEYWORD_COLLISION'
+                  : 'REQ_UNQUOTED_SPECIAL_CHAR',
+              line: lineNum,
+              column: rawColOf(indentLen),
+              hint: `Wrap node name '${truncateHintExcerpt(leftPart, 24)}' in double quotes before ':::'.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      } else if (/^[^\s:]+::[^\s:]+$/.test(cleanTrim)) {
+        const dcIdx = clean.indexOf('::', indentLen);
+        const candidate = !rawLine.includes('%%{')
+          ? `${clean.slice(0, dcIdx)}:::${clean.slice(dcIdx + 2)}`
+          : undefined;
+        return {
+          code: 'REQ_STYLE_SYNTAX',
+          line: lineNum,
+          column: rawColOf(dcIdx),
+          hint: "Use triple colon ':::' (not '::') to attach a class to a node.",
+          suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // Relationship mistakes (strictly O(L), zero-backtracking scan outside double quotes):
+      // 1. Flowchart pipe arrow (`a -->|satisfies| b`)
+      const gtPipeIdx = cleanTrim.indexOf('>|');
+      if (gtPipeIdx > 0) {
+        const closePipeIdx = cleanTrim.indexOf('|', gtPipeIdx + 2);
+        let dashStart = gtPipeIdx;
+        while (dashStart > 0 && cleanTrim.charAt(dashStart - 1) === '-') {
+          dashStart--;
+        }
+        if (dashStart < gtPipeIdx && closePipeIdx > gtPipeIdx + 2) {
+          const src = cleanTrim.slice(0, dashStart).trim();
+          const rawVerb = cleanTrim.slice(gtPipeIdx + 2, closePipeIdx).trim();
+          const dst = cleanTrim.slice(closePipeIdx + 1).trim();
+          if (src.length > 0 && rawVerb.length > 0 && dst.length > 0) {
+            const lowerV = rawVerb.toLowerCase();
+            const validVerb = REQ_VALID_VERBS.includes(lowerV as (typeof REQ_VALID_VERBS)[number])
+              ? lowerV
+              : (REQ_VERB_ALIASES.get(lowerV) ?? findClosestFromList(lowerV, REQ_VALID_VERBS, 2));
+            const fSrc = src.startsWith('"') ? src : formatReqIdentifierForSource(src);
+            const fDst = dst.startsWith('"') ? dst : formatReqIdentifierForSource(dst);
+            const candidate =
+              validVerb && fSrc && fDst ? `${indent}${fSrc} - ${validVerb} -> ${fDst}` : undefined;
+            return {
+              code: 'REQ_INVALID_RELATIONSHIP',
+              line: lineNum,
+              column: rawColOf(indentLen + dashStart),
+              hint: `Requirement diagrams use 'source - <type> -> target' (for example, 'a - satisfies -> b'), not flowchart '-->|label|' arrows.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+        }
+      }
+
+      // 2. Scan arrow tokens outside double quotes in strictly O(L)
+      const arrowSpans: { tok: string; start: number; end: number }[] = [];
+      let inRelQ = false;
+      for (let i = 0; i < cleanTrim.length; i++) {
+        const ch = cleanTrim.charAt(i);
+        if (ch === '"') {
+          inRelQ = !inRelQ;
+          continue;
+        }
+        if (inRelQ) {
+          continue;
+        }
+        if (cleanTrim.startsWith('<-->', i)) {
+          arrowSpans.push({ tok: '<-->', start: i, end: i + 4 });
+          i += 3;
+        } else if (cleanTrim.startsWith('-->', i)) {
+          arrowSpans.push({ tok: '-->', start: i, end: i + 3 });
+          i += 2;
+        } else if (cleanTrim.startsWith('<--', i)) {
+          arrowSpans.push({ tok: '<--', start: i, end: i + 3 });
+          i += 2;
+        } else if (cleanTrim.startsWith('->', i)) {
+          arrowSpans.push({ tok: '->', start: i, end: i + 2 });
+          i += 1;
+        } else if (cleanTrim.startsWith('<-', i)) {
+          arrowSpans.push({ tok: '<-', start: i, end: i + 2 });
+          i += 1;
+        } else if (cleanTrim.startsWith('=>', i)) {
+          arrowSpans.push({ tok: '=>', start: i, end: i + 2 });
+          i += 1;
+        } else if (cleanTrim.startsWith('--', i)) {
+          arrowSpans.push({ tok: '--', start: i, end: i + 2 });
+          i += 1;
+        } else if (
+          ch === '-' &&
+          (i === 0 || cleanTrim.charAt(i - 1) === ' ' || cleanTrim.charAt(i - 1) === '\t') &&
+          (i + 1 >= cleanTrim.length ||
+            cleanTrim.charAt(i + 1) === ' ' ||
+            cleanTrim.charAt(i + 1) === '\t')
+        ) {
+          arrowSpans.push({ tok: '-', start: i, end: i + 1 });
+        }
+        // Bound arrow spans so pathological 50KB repeated-dash lines stay strictly O(L)
+        if (arrowSpans.length > 8) {
+          break;
+        }
+      }
+
+      if (arrowSpans.length >= 2 && arrowSpans.length <= 8) {
+        // Pick the pair (s1, s2) whose middle segment is a single word verb
+        for (let k = arrowSpans.length - 2; k >= 0; k--) {
+          const s1 = arrowSpans[k];
+          const s2 = arrowSpans[k + 1];
+          if (s1.start === 0 || s2.end >= cleanTrim.length) {
+            continue;
+          }
+          const verbRaw = cleanTrim.slice(s1.end, s2.start).trim();
+          if (!/^[_a-z][\w-]*$/i.test(verbRaw)) {
+            continue;
+          }
+          const leftRaw = cleanTrim.slice(0, s1.start).trim();
+          const rightRaw = cleanTrim.slice(s2.end).trim();
+          if (leftRaw.length === 0 || rightRaw.length === 0) {
+            continue;
+          }
+          const isCanonicalForward = s1.tok === '-' && s2.tok === '->';
+          const isCanonicalReverse = s1.tok === '<-' && s2.tok === '-';
+          const verbLower = verbRaw.toLowerCase();
+          const isVerbValid = REQ_VALID_VERBS.includes(
+            verbLower as (typeof REQ_VALID_VERBS)[number]
+          );
+          const matchedVerb = isVerbValid
+            ? verbLower
+            : (REQ_VERB_ALIASES.get(verbLower) ??
+              findClosestFromList(verbLower, REQ_VALID_VERBS, 2));
+
+          if (isCanonicalForward || isCanonicalReverse) {
+            if (!isVerbValid) {
+              const fixedLeft = leftRaw.startsWith('"')
+                ? leftRaw
+                : (formatReqIdentifierForSource(leftRaw) ?? leftRaw);
+              const fixedRight = rightRaw.startsWith('"')
+                ? rightRaw
+                : (formatReqIdentifierForSource(rightRaw) ?? rightRaw);
+              const candidate = matchedVerb
+                ? isCanonicalReverse
+                  ? `${indent}${fixedLeft} <- ${matchedVerb} - ${fixedRight}`
+                  : `${indent}${fixedLeft} - ${matchedVerb} -> ${fixedRight}`
+                : undefined;
+              const verbIdx = clean.indexOf(verbRaw, indentLen + s1.end);
+              return {
+                code: 'REQ_INVALID_RELATIONSHIP',
+                line: lineNum,
+                column: rawColOf(verbIdx !== -1 ? verbIdx : indentLen + s1.end),
+                hint: matchedVerb
+                  ? `Invalid relationship type '${truncateHintExcerpt(verbRaw, 24)}'. Did you mean '${matchedVerb}'? Valid types: ${REQ_VALID_VERBS.join(', ')}.`
+                  : `Invalid relationship type '${truncateHintExcerpt(verbRaw, 24)}'. Supported SysML relationships are: ${REQ_VALID_VERBS.join(', ')}.`,
+                suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+              };
+            }
+            // Empty quoted endpoint (`"" - satisfies -> r1`, `e1 - satisfies -> ""`)
+            if (leftRaw === '""' || rightRaw === '""') {
+              const emptyCol =
+                leftRaw === '""'
+                  ? rawColOf(indentLen)
+                  : rawColOf(indentLen + s2.end + cleanTrim.slice(s2.end).indexOf('""'));
+              return {
+                code: 'REQ_INVALID_RELATIONSHIP',
+                line: lineNum,
+                column: emptyCol,
+                hint: `Empty quoted string '""' is not allowed as a relationship endpoint. Provide a non-empty requirement or element name.`,
+              };
+            }
+            // Verb & arrow shape are valid -> endpoint quoting error (non-ASCII / keyword / special char)!
+            const fixedLeft = leftRaw.startsWith('"')
+              ? leftRaw
+              : formatReqIdentifierForSource(leftRaw);
+            const fixedRight = rightRaw.startsWith('"')
+              ? rightRaw
+              : formatReqIdentifierForSource(rightRaw);
+            const leftBad = !leftRaw.startsWith('"') && fixedLeft !== leftRaw;
+            const rightBad = !rightRaw.startsWith('"') && fixedRight !== rightRaw;
+            if (!leftBad && !rightBad) {
+              continue;
+            }
+            const candidate =
+              fixedLeft && fixedRight
+                ? isCanonicalReverse
+                  ? `${indent}${fixedLeft} <- ${verbRaw} - ${fixedRight}`
+                  : `${indent}${fixedLeft} - ${verbRaw} -> ${fixedRight}`
+                : undefined;
+            const badEndpoint = leftBad ? leftRaw : rightRaw;
+            const badEndIdx = leftBad
+              ? indentLen
+              : indentLen + s2.end + cleanTrim.slice(s2.end).indexOf(rightRaw);
+            const isNonAscii = badEndpoint.charCodeAt(0) > 0x7e;
+            const kwCol = isReqKeywordCollisionStart(badEndpoint);
+            return {
+              code: isNonAscii
+                ? 'REQ_UNQUOTED_NON_ASCII'
+                : kwCol
+                  ? 'REQ_UNQUOTED_KEYWORD_COLLISION'
+                  : 'REQ_UNQUOTED_SPECIAL_CHAR',
+              line: lineNum,
+              column: rawColOf(badEndIdx),
+              hint: kwCol
+                ? `'${kwCol}' is a reserved keyword in requirementDiagram. Wrap endpoint '${truncateHintExcerpt(badEndpoint, 24)}' in double quotes.`
+                : `Relationship endpoint '${truncateHintExcerpt(badEndpoint, 24)}' must be wrapped in double quotes.`,
+              suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+            };
+          }
+
+          // Non-canonical arrow pair (`-- verb -->`, `<- verb ->`, `- verb -`, `<- verb <-`)
+          const fLeft = leftRaw.startsWith('"') ? leftRaw : formatReqIdentifierForSource(leftRaw);
+          const fRight = rightRaw.startsWith('"')
+            ? rightRaw
+            : formatReqIdentifierForSource(rightRaw);
+          const isReverseIntent = s1.tok === '<-' && s2.tok !== '->' && s2.tok !== '-->';
+          const candidate =
+            matchedVerb && fLeft && fRight
+              ? isReverseIntent
+                ? `${indent}${fLeft} <- ${matchedVerb} - ${fRight}`
+                : `${indent}${fLeft} - ${matchedVerb} -> ${fRight}`
+              : undefined;
+          return {
+            code: 'REQ_INVALID_RELATIONSHIP',
+            line: lineNum,
+            column: rawColOf(indentLen + s1.start),
+            hint: `Invalid relationship arrow '${s1.tok} ${truncateHintExcerpt(verbRaw, 20)} ${s2.tok}'. Use 'source - <type> -> target' or 'target <- <type> - source' with one of: ${REQ_VALID_VERBS.join(', ')}.`,
+            suggestion: formatRequirementSuggestion(rawLines, headerIdx, lineNum, candidate),
+          };
+        }
+      }
+
+      if (arrowSpans.length >= 1) {
+        const bareSpan = arrowSpans.find(
+          (s) =>
+            s.tok === '<-->' ||
+            s.tok === '-->' ||
+            s.tok === '->' ||
+            s.tok === '<--' ||
+            s.tok === '=>'
+        );
+        if (
+          bareSpan &&
+          cleanTrim.slice(0, bareSpan.start).trim().length > 0 &&
+          cleanTrim.slice(bareSpan.end).trim().length > 0
+        ) {
+          return {
+            code: 'REQ_INVALID_RELATIONSHIP',
+            line: lineNum,
+            column: rawColOf(indentLen + bareSpan.start),
+            hint: `Requirement relationships require a SysML relationship type between arrows: 'source - <type> -> target' (not '${bareSpan.tok}'). Supported types: ${REQ_VALID_VERBS.join(', ')}.`,
+          };
+        }
+      }
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -30765,6 +32688,8 @@ export function buildErrorDiagnostic(
   const isStateEofError = isEofError || rawStateToken === 1 || message.includes("got '1'");
   const rawGanttToken = ganttJisonHash?.token;
   const isGanttEofError = isEofError || rawGanttToken === 1 || message.includes("got '1'");
+  const rawReqToken = reqJisonHash?.token;
+  const isReqEofError = isEofError || rawReqToken === 1 || message.includes("got '1'");
   const ganttExpected = Array.isArray(ganttJisonHash?.expected)
     ? ganttJisonHash.expected.filter((x): x is string => typeof x === 'string')
     : undefined;
@@ -30783,6 +32708,7 @@ export function buildErrorDiagnostic(
     isXyChart,
     isQuadrant,
     isSankey,
+    isRequirement,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -30805,6 +32731,8 @@ export function buildErrorDiagnostic(
     quadrantRawLines: rawLines,
     sankeyStructure,
     sankeyRawLines: rawLines,
+    requirementStructure,
+    requirementRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -30976,6 +32904,14 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectQuadrantSyntaxMistakes(rawLines, baseLine, headerIdx, quadrantStructure);
   } else if (isSankey && sankeyStructure) {
     syntaxMistake = detectSankeySyntaxMistakes(rawLines, baseLine, headerIdx, sankeyStructure);
+  } else if (isRequirement && requirementStructure) {
+    syntaxMistake = detectRequirementSyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      isReqEofError,
+      requirementStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
