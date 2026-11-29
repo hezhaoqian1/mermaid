@@ -7,6 +7,7 @@ import defaultConfig from '../../defaultConfig.js';
 import type { LayoutData, Node, Edge } from '../../rendering-util/types.js';
 import { getUserDefinedConfig } from '../../config.js';
 import { MAX_SECTIONS } from './svgDraw.js';
+import { registerDiagnosticLocation, type DiagnosticLocation } from '../../errorDiagnostics.js';
 
 // Extend Node type for mindmap-specific properties
 export type MindmapLayoutNode = Node & {
@@ -36,7 +37,7 @@ const nodeType = {
 export class MindmapDB {
   private nodes: MindmapNode[] = [];
   private count = 0;
-  private elements: Record<number, D3Element> = {};
+  private elements: Record<number, D3Element> = Object.create(null) as Record<number, D3Element>;
   private baseLevel?: number;
   public readonly nodeType: typeof nodeType;
 
@@ -54,7 +55,7 @@ export class MindmapDB {
   public clear() {
     this.nodes = [];
     this.count = 0;
-    this.elements = {};
+    this.elements = Object.create(null) as Record<number, D3Element>;
     this.baseLevel = undefined;
   }
 
@@ -71,7 +72,13 @@ export class MindmapDB {
     return this.nodes.length > 0 ? this.nodes[0] : null;
   }
 
-  public addNode(level: number, id: string, descr: string, type: number): void {
+  public addNode(
+    level: number,
+    id: string,
+    descr: string,
+    type: number,
+    loc?: DiagnosticLocation
+  ): void {
     log.info('addNode', level, id, descr, type);
 
     let isRoot = false;
@@ -116,9 +123,13 @@ export class MindmapDB {
       if (isRoot) {
         this.nodes.push(node);
       } else {
-        throw new Error(
+        const err = new Error(
           `There can be only one root. No parent could be found for ("${node.descr}")`
         );
+        if (loc) {
+          registerDiagnosticLocation(err, loc);
+        }
+        throw err;
       }
     }
   }
@@ -150,13 +161,36 @@ export class MindmapDB {
     return this.elements[id];
   }
 
-  public decorateNode(decoration?: { class?: string; icon?: string }): void {
-    if (!decoration) {
+  public decorateNode(
+    decoration?: { class?: string; icon?: string },
+    loc?: DiagnosticLocation
+  ): void {
+    if (!decoration || (!decoration.icon && !decoration.class)) {
       return;
     }
 
     const config = getConfig();
     const node = this.nodes[this.nodes.length - 1];
+    if (!node) {
+      const syntax = decoration.icon ? '::icon(...)' : ':::...';
+      const err = new Error(`Cannot attach '${syntax}' before any node is defined in mindmap.`);
+      if (loc) {
+        const prefixLen = decoration.icon ? 7 : 3;
+        const adjustedLoc: DiagnosticLocation = {
+          ...loc,
+          first_column:
+            typeof loc.first_column === 'number'
+              ? Math.max(0, loc.first_column - prefixLen)
+              : loc.first_column,
+          last_column:
+            decoration.icon && typeof loc.last_column === 'number'
+              ? loc.last_column + 1
+              : loc.last_column,
+        };
+        registerDiagnosticLocation(err, adjustedLoc);
+      }
+      throw err;
+    }
     if (decoration.icon) {
       node.icon = sanitizeText(decoration.icon, config);
     }

@@ -1,5 +1,5 @@
 // cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth gitgraph guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
-import { directiveRegex, matchFrontMatter } from './diagram-api/regexes.js';
+import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
   code?: string;
@@ -229,6 +229,93 @@ export interface GitGraphDiagramStructure {
   allDeclaredBranches: Map<string, number>;
   /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
   unclosedAccDescrLine?: number;
+}
+
+export interface MindmapLineContext {
+  /** Whether the line starts inside a multi-line `%%{ ... }%%` directive */
+  inDirective: boolean;
+  /** Whether the line is a full-line `%%` comment stripped by `cleanupComments` (length exceeding 2) */
+  isComment: boolean;
+  /** Whether the line starts inside an open `<NODE>`, `<NSTR>`, `<NSTR2>`, or `<ICON>` construct */
+  startedInsideOpenConstruct: boolean;
+  /** Lexer state active at the start of the line */
+  startState: 'INITIAL' | 'NODE' | 'NSTR' | 'NSTR2' | 'ICON';
+}
+
+export interface MindmapNodeEntry {
+  /** 1-based raw line number where the node starts */
+  line: number;
+  /** 1-based raw column of the node's first non-whitespace character */
+  col: number;
+  /** Leading whitespace length (`SPACELIST.length`, 0 when unindented) */
+  indent: number;
+  /** Whether the node started on the same line as the `mindmap` header (e.g. `mindmap LR`) */
+  onHeaderLine: boolean;
+  /** Raw node ID text (or descr if `nodeWithoutId`) */
+  id: string;
+  /** Shape opening delimiter if shaped, otherwise undefined */
+  openDelim?: string;
+}
+
+export interface MindmapOpenConstruct {
+  kind: 'node' | 'quote' | 'markdown_quote' | 'icon';
+  /** 1-based raw line of the opening delimiter (`[`, `(`, `"`, markdown quote, or `::icon(`) */
+  openLine: number;
+  /** 1-based raw column of the opening delimiter */
+  openCol: number;
+  /** Exact opening delimiter (`[`, `(`, `((`, `{{`, `)`, `))`, `(-`, `-)`, `"`, markdown quote, or `::icon(`) */
+  openDelim: string;
+  /** Outer shape delimiter when `kind` is `'quote'` or `'markdown_quote'` */
+  shapeDelim?: string;
+  /** 1-based raw column of outer shape delimiter when `kind` is `'quote'` or `'markdown_quote'` */
+  shapeCol?: number;
+  /** Whether this construct reached EOF without closing */
+  unclosedAtEof: boolean;
+  /** 1-based raw line where the construct closed on a different line than `openLine` */
+  closedOnLine?: number;
+  /** Whether a subsequent token on `closedOnLine` triggered a parse error */
+  causedErrorOnCloseLine?: boolean;
+}
+
+export interface MindmapDiagramStructure {
+  /** 0-based index of the `mindmap` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: MindmapLineContext[];
+  /** Parsed nodes in source order */
+  nodes: MindmapNodeEntry[];
+  /** First root node (if any) */
+  rootNode?: MindmapNodeEntry;
+  /** True when the root node came from trailing text on `headerIdx` (e.g. `mindmap LR`) */
+  headerTrailingRoot: boolean;
+  /** 1-based raw column of trailing whitespace on `headerIdx` when Rule 6 fails */
+  headerTrailingWhitespaceCol?: number;
+  /** 1-based raw line of the first blank line immediately after `headerIdx` when Rule 6 fails */
+  headerBlankLineAfter?: number;
+  /** True when `headerIdx` has a valid `mindmap` keyword followed by no statements at EOF */
+  isEmptyMindmap: boolean;
+  /** First node with `indent <= rootNode.indent` */
+  firstMultipleRoot?: MindmapNodeEntry;
+  /** First `::icon(...)` or `:::...` encountered before any node was defined */
+  firstDecorationBeforeRoot?: {
+    kind: 'icon' | 'class';
+    line: number;
+    col: number;
+  };
+  /** Unclosed constructs at EOF or cross-line constructs that closed with an error on `closedOnLine` */
+  openConstructs: MindmapOpenConstruct[];
+  /** Map from 1-based raw line number to the first failed construct opened on that line */
+  failedConstructByOpenLine: Map<number, MindmapOpenConstruct>;
+  /** 1-based raw lines with an empty `:::` followed by newline */
+  emptyClassLines: number[];
+  /** 1-based raw lines where a closed shape was immediately followed by `:::` or `::icon(` */
+  inlineDecorationLines: Map<number, { kind: 'icon' | 'class'; col: number }>;
+  /** 1-based raw lines with bare `{` or `}` lexical errors or `}` inside `<NODE>` */
+  bareBraceLines: Map<number, { col: number; inNode: boolean }>;
+  /** 1-based raw lines in body where `mindmap` matched the `MINDMAP` keyword */
+  keywordAsNodeLines: Map<number, number>;
+  /** Whether the full diagram lexed and parsed cleanly with zero syntax/semantic errors */
+  valid: boolean;
 }
 
 export interface DiagnosticLocation {
@@ -591,6 +678,13 @@ const linesMatchPreprocessed = (rawLine: string, cleanedLine: string): boolean =
     }
   }
   // Account for `normalizeHtmlTagQuotes` replacing double-quoted HTML attributes with single quotes
+  if (
+    rawTrim.includes('<') &&
+    rawTrim.includes('="') &&
+    normalizeHtmlTagQuotes(rawTrim) === cleanTrim
+  ) {
+    return true;
+  }
   if (
     rawTrim.includes('"') &&
     cleanTrim.includes("'") &&
@@ -980,6 +1074,28 @@ const normalizeGitGraphHeaderRest = (headerRest: string | undefined): string | u
   return undefined;
 };
 
+const normalizeMindmapHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    // Strip trailing whitespace: `mindmap   \n  root` fails Rule 6 (`[\s]+[\n]` -> SPACELINE).
+    return '';
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  const suffixMatch =
+    /^(?:[:：]\s*)?(?:lr|tb|bt|td|rl|-?beta|-?v\d+)(?:\s*[:：])?(\s*%%(?!{).*)?$/i.exec(trimmed) ??
+    /^[:：](\s*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1037,7 +1153,11 @@ const detectUnknownDiagramHeader = (
   for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
     if (canonical.toLowerCase() === lowerToken && canonical !== token) {
       const normalizedRest =
-        canonical === 'gitGraph' ? normalizeGitGraphHeaderRest(headerRest) : headerRest;
+        canonical === 'gitGraph'
+          ? normalizeGitGraphHeaderRest(headerRest)
+          : canonical === 'mindmap'
+            ? normalizeMindmapHeaderRest(headerRest)
+            : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1063,7 +1183,11 @@ const detectUnknownDiagramHeader = (
     }
     if (bestKeyword && bestDist <= 2) {
       const normalizedRest =
-        bestKeyword === 'gitGraph' ? normalizeGitGraphHeaderRest(headerRest) : headerRest;
+        bestKeyword === 'gitGraph'
+          ? normalizeGitGraphHeaderRest(headerRest)
+          : bestKeyword === 'mindmap'
+            ? normalizeMindmapHeaderRest(headerRest)
+            : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1209,6 +1333,27 @@ export function isGitGraphDiagram(diagramType?: string, headerLine?: string): bo
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^gitgraph(?:$|[\s:;：；-]|(?:lr|tb|bt|rl|td)\b|diagram\b|chart\b)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid Mindmap diagram (`mindmap`). Guards strictly against `diagramType === 'error'` and
+ * unrelated diagram types.
+ */
+export function isMindmapDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'mindmap') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^mindmap(?:$|[\s:;：；-]|s\b|diagram\b|chart\b|_v\d+\b|beta\b|(?:td|tb|bt|rl|lr)\b)/i.test(
+      cleaned
+    );
   }
   return false;
 }
@@ -15113,6 +15258,1058 @@ const detectGitGraphSyntaxMistakes = (
   return undefined;
 };
 
+type MindmapLexerState = 'INITIAL' | 'NODE' | 'NSTR' | 'NSTR2' | 'ICON' | 'CLASS';
+
+type MindmapTokenKind =
+  | 'MINDMAP'
+  | 'SPACELINE'
+  | 'NL'
+  | 'SPACELIST'
+  | 'NODE_ID'
+  | 'NODE_DSTART'
+  | 'NODE_DESCR'
+  | 'NODE_DEND'
+  | 'ICON'
+  | 'CLASS'
+  | 'EOF'
+  | 'END_UNEXPECTED'
+  | 'LEX_ERROR';
+
+interface MindmapToken {
+  kind: MindmapTokenKind;
+  text: string;
+  startPos: number;
+  endPos: number;
+  line: number;
+  col: number;
+  endLine: number;
+  /** Opening column of `:::` or `::icon(` for `CLASS`/`ICON` tokens */
+  decoratorCol?: number;
+}
+
+interface MindmapStreamSegment {
+  start: number;
+  end: number;
+  rawLine: number;
+  colOffset: number;
+}
+
+const MINDMAP_WS_RE = /\s/;
+const MINDMAP_OPEN_DELIMS = ['-)', '(-', '))', ')', '((', '{{', '(', '['] as const;
+const MINDMAP_CLOSE_DELIMS = ['))', ')', ']', '}}', '(-', '-)', '((', '('] as const;
+
+const isMindmapNodeIdStopChar = (ch: string): boolean =>
+  ch === '(' || ch === '[' || ch === '\n' || ch === ')' || ch === '{' || ch === '}';
+
+const isMindmapNodeDescrStopChar = (ch: string): boolean =>
+  ch === ')' || ch === ']' || ch === '(' || ch === '}';
+
+const scanMindmapCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): MindmapDiagramStructure => {
+  const lineContexts: MindmapLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    isComment: false,
+    startedInsideOpenConstruct: false,
+    startState: 'INITIAL',
+  }));
+  const nodes: MindmapNodeEntry[] = [];
+  const openConstructs: MindmapOpenConstruct[] = [];
+  const failedConstructByOpenLine = new Map<number, MindmapOpenConstruct>();
+  const emptyClassLines: number[] = [];
+  const inlineDecorationLines = new Map<number, { kind: 'icon' | 'class'; col: number }>();
+  const bareBraceLines = new Map<number, { col: number; inNode: boolean }>();
+  const keywordAsNodeLines = new Map<number, number>();
+
+  interface PendingLine {
+    text: string;
+    rawLine: number;
+    colOffset: number;
+    hasNewline: boolean;
+  }
+
+  const surviving: PendingLine[] = [];
+  const pendingBlank: PendingLine[] = [];
+  let inDirective = false;
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const rawLine =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    const hasNewline = i < rawLines.length - 1;
+    let processed = rawLine;
+    let lineColOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        lineColOffset = closeDir + 3;
+      } else {
+        processed = '';
+      }
+    } else if (rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.trim().length === 0) {
+          lineContexts[i].inDirective = true;
+        } else if (openDir === 0) {
+          lineColOffset = closeDir + 3;
+        }
+      }
+    }
+
+    if (processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    const trimmedStart = processed.trimStart();
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      // Mirrors `cleanupComments`: preceding whitespace-only lines are discarded with the comment.
+      pendingBlank.length = 0;
+      continue;
+    }
+
+    if (trimmedStart.length === 0) {
+      pendingBlank.push({
+        text: processed,
+        rawLine: i + 1,
+        colOffset: lineColOffset,
+        hasNewline,
+      });
+    } else {
+      for (const blank of pendingBlank) {
+        surviving.push(blank);
+      }
+      pendingBlank.length = 0;
+      surviving.push({
+        text: processed,
+        rawLine: i + 1,
+        colOffset: lineColOffset,
+        hasNewline,
+      });
+    }
+  }
+  for (const blank of pendingBlank) {
+    surviving.push(blank);
+  }
+
+  // Mirror `cleanupComments`'s trailing `.trimStart()`
+  let firstNonBlank = 0;
+  while (firstNonBlank < surviving.length && surviving[firstNonBlank].text.trim().length === 0) {
+    firstNonBlank++;
+  }
+  const activeLines = surviving.slice(firstNonBlank);
+  if (activeLines.length > 0) {
+    const first = activeLines[0];
+    const leadTrimmed = first.text.trimStart();
+    const leadRemoved = first.text.length - leadTrimmed.length;
+    if (leadRemoved > 0) {
+      activeLines[0] = {
+        ...first,
+        text: leadTrimmed,
+        colOffset: first.colOffset + leadRemoved,
+      };
+    }
+  }
+
+  const streamParts: string[] = [];
+  const segments: MindmapStreamSegment[] = [];
+  let streamLen = 0;
+  for (const item of activeLines) {
+    const start = streamLen;
+    const end = start + item.text.length;
+    segments.push({
+      start,
+      end,
+      rawLine: item.rawLine,
+      colOffset: item.colOffset,
+    });
+    streamParts.push(item.text);
+    streamLen = end;
+    if (item.hasNewline) {
+      streamParts.push('\n');
+      streamLen += 1;
+    }
+  }
+  // Mirror `Diagram.ts`: `encodeEntities(source) + '\n'`
+  streamParts.push('\n');
+  const stream = streamParts.join('');
+  const len = stream.length;
+
+  let segCursor = 0;
+  const locatePos = (charPos: number): { line: number; col: number } => {
+    if (segments.length === 0) {
+      return { line: Math.min(headerIdx + 1, Math.max(1, rawLines.length)), col: 1 };
+    }
+    while (segCursor + 1 < segments.length && charPos >= segments[segCursor + 1].start) {
+      segCursor++;
+    }
+    const seg = segments[segCursor];
+    return {
+      line: seg.rawLine,
+      col: Math.max(1, seg.colOffset + Math.max(0, charPos - seg.start) + 1),
+    };
+  };
+
+  let ctxSegCursor = 0;
+  const markOpenStateSegments = (
+    spanStart: number,
+    spanEnd: number,
+    state: 'NODE' | 'NSTR' | 'NSTR2' | 'ICON'
+  ): void => {
+    while (ctxSegCursor < segments.length && segments[ctxSegCursor].start <= spanStart) {
+      ctxSegCursor++;
+    }
+    while (ctxSegCursor < segments.length && segments[ctxSegCursor].start <= spanEnd) {
+      const rawLineIdx = segments[ctxSegCursor].rawLine - 1;
+      if (rawLineIdx >= 0 && rawLineIdx < lineContexts.length) {
+        lineContexts[rawLineIdx].startedInsideOpenConstruct = true;
+        lineContexts[rawLineIdx].startState = state;
+      }
+      ctxSegCursor++;
+    }
+  };
+
+  const stateStack: MindmapLexerState[] = ['INITIAL'];
+  let pos = 0;
+  let activeNodeConstruct: MindmapOpenConstruct | undefined;
+  let activeQuoteConstruct: MindmapOpenConstruct | undefined;
+  let activeIconConstruct: MindmapOpenConstruct | undefined;
+  let lastCrossLineConstruct: MindmapOpenConstruct | undefined;
+  let pendingDecoratorCol: number | undefined;
+
+  const registerFailedConstruct = (construct: MindmapOpenConstruct): void => {
+    openConstructs.push(construct);
+    if (!failedConstructByOpenLine.has(construct.openLine)) {
+      failedConstructByOpenLine.set(construct.openLine, construct);
+    }
+  };
+
+  const nextToken = (): MindmapToken => {
+    while (true) {
+      const state = stateStack[stateStack.length - 1] ?? 'INITIAL';
+      if (pos >= len) {
+        const endLoc = locatePos(Math.max(0, len - 1));
+        if (state === 'INITIAL') {
+          return {
+            kind: 'EOF',
+            text: '',
+            startPos: len,
+            endPos: len,
+            line: endLoc.line,
+            col: endLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+        return {
+          kind: 'END_UNEXPECTED',
+          text: '',
+          startPos: len,
+          endPos: len,
+          line: endLoc.line,
+          col: endLoc.col,
+          endLine: endLoc.line,
+        };
+      }
+
+      if (state === 'INITIAL') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+
+        // Scan contiguous whitespace run to check Rules 1 (`\s*%%.*`), 6 (`[\s]+[\n]`), 7 (`[\n]+`), 18 (`[\s]+`)
+        let wsEnd = pos;
+        let lastNlIdx = -1;
+        while (wsEnd < len && MINDMAP_WS_RE.test(stream.charAt(wsEnd))) {
+          if (stream.charCodeAt(wsEnd) === 0x0a) {
+            lastNlIdx = wsEnd;
+          }
+          wsEnd++;
+        }
+
+        // Rule 1: `\s*%%.*` -> SPACELINE
+        if (
+          wsEnd + 1 < len &&
+          stream.charCodeAt(wsEnd) === 0x25 &&
+          stream.charCodeAt(wsEnd + 1) === 0x25
+        ) {
+          let commentEnd = wsEnd + 2;
+          while (commentEnd < len && stream.charCodeAt(commentEnd) !== 0x0a) {
+            commentEnd++;
+          }
+          pos = commentEnd;
+          const endLoc = locatePos(Math.max(startPos, pos - 1));
+          return {
+            kind: 'SPACELINE',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+
+        if (wsEnd > pos) {
+          // Rule 6: `[\s]+[\n]` -> SPACELINE (only when a `\n` occurs strictly after `pos`)
+          if (lastNlIdx > pos) {
+            pos = lastNlIdx + 1;
+            const endLoc = locatePos(lastNlIdx);
+            return {
+              kind: 'SPACELINE',
+              text: stream.slice(startPos, pos),
+              startPos,
+              endPos: pos,
+              line: startLoc.line,
+              col: startLoc.col,
+              endLine: endLoc.line,
+            };
+          }
+          // Rule 7: `[\n]+` -> NL
+          if (stream.charCodeAt(pos) === 0x0a) {
+            pos = startPos + 1;
+            return {
+              kind: 'NL',
+              text: '\n',
+              startPos,
+              endPos: pos,
+              line: startLoc.line,
+              col: startLoc.col,
+              endLine: startLoc.line,
+            };
+          }
+          // Rule 18: `[\s]+` -> SPACELIST
+          pos = wsEnd;
+          const endLoc = locatePos(pos - 1);
+          return {
+            kind: 'SPACELIST',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+
+        // Rule 2: `"mindmap"` (case-insensitive, pure first-match, no `\b`)
+        if (pos + 7 <= len && stream.slice(pos, pos + 7).toLowerCase() === 'mindmap') {
+          pos += 7;
+          if (startLoc.line > headerIdx + 1 && !keywordAsNodeLines.has(startLoc.line)) {
+            keywordAsNodeLines.set(startLoc.line, startLoc.col);
+          }
+          return {
+            kind: 'MINDMAP',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Rule 3: `":::"` -> push CLASS
+        if (stream.startsWith(':::', pos)) {
+          pendingDecoratorCol = startLoc.col;
+          stateStack.push('CLASS');
+          pos += 3;
+          continue;
+        }
+
+        // Rule 5: `"::icon("` (case-insensitive) -> push ICON
+        if (pos + 7 <= len && stream.slice(pos, pos + 7).toLowerCase() === '::icon(') {
+          pendingDecoratorCol = startLoc.col;
+          activeIconConstruct = {
+            kind: 'icon',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '::icon(',
+            unclosedAtEof: false,
+          };
+          stateStack.push('ICON');
+          pos += 7;
+          continue;
+        }
+
+        // Rules 10-17: shape openers in exact first-match order
+        let matchedOpen: string | undefined;
+        for (const delim of MINDMAP_OPEN_DELIMS) {
+          if (stream.startsWith(delim, pos)) {
+            matchedOpen = delim;
+            break;
+          }
+        }
+        if (matchedOpen !== undefined) {
+          pos += matchedOpen.length;
+          activeNodeConstruct = {
+            kind: 'node',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: matchedOpen,
+            unclosedAtEof: false,
+          };
+          stateStack.push('NODE');
+          return {
+            kind: 'NODE_DSTART',
+            text: matchedOpen,
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Rule 19: `[^\(\[\n\)\{\}]+` -> NODE_ID
+        let idEnd = pos;
+        while (idEnd < len && !isMindmapNodeIdStopChar(stream.charAt(idEnd))) {
+          idEnd++;
+        }
+        if (idEnd > pos) {
+          pos = idEnd;
+          return {
+            kind: 'NODE_ID',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Bare `{` or `}` in INITIAL -> lexical error
+        const ch = stream.charAt(pos);
+        if ((ch === '{' || ch === '}') && !bareBraceLines.has(startLoc.line)) {
+          bareBraceLines.set(startLoc.line, { col: startLoc.col, inNode: false });
+        }
+        pos += 1;
+        return {
+          kind: 'LEX_ERROR',
+          text: ch,
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'CLASS') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        const decCol = pendingDecoratorCol ?? startLoc.col;
+        pendingDecoratorCol = undefined;
+        if (stream.charCodeAt(pos) === 0x0a) {
+          emptyClassLines.push(startLoc.line);
+          stateStack.pop();
+          pos += 1;
+          continue;
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x0a) {
+          end++;
+        }
+        stateStack.pop();
+        pos = end;
+        return {
+          kind: 'CLASS',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+          decoratorCol: decCol,
+        };
+      }
+
+      if (state === 'ICON') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        if (stream.charCodeAt(pos) === 0x29) {
+          // `)` pops ICON without emitting token
+          stateStack.pop();
+          pos += 1;
+          if (activeIconConstruct) {
+            if (startLoc.line !== activeIconConstruct.openLine) {
+              activeIconConstruct.closedOnLine = startLoc.line;
+              lastCrossLineConstruct = activeIconConstruct;
+            }
+            activeIconConstruct = undefined;
+          }
+          pendingDecoratorCol = undefined;
+          continue;
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x29) {
+          end++;
+        }
+        markOpenStateSegments(startPos, end, 'ICON');
+        pos = end;
+        const endLoc = locatePos(Math.max(startPos, pos - 1));
+        const decCol = pendingDecoratorCol ?? startLoc.col;
+        return {
+          kind: 'ICON',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+          decoratorCol: decCol,
+        };
+      }
+
+      if (state === 'NODE') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+
+        // Rule 21: `["][`]` -> push NSTR2
+        if (
+          stream.charCodeAt(pos) === 0x22 &&
+          pos + 1 < len &&
+          stream.charCodeAt(pos + 1) === 0x60
+        ) {
+          activeQuoteConstruct = {
+            kind: 'markdown_quote',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '"`',
+            shapeDelim: activeNodeConstruct?.openDelim,
+            shapeCol: activeNodeConstruct?.openCol,
+            unclosedAtEof: false,
+          };
+          stateStack.push('NSTR2');
+          pos += 2;
+          continue;
+        }
+
+        // Rule 24: `["]` -> push NSTR
+        if (stream.charCodeAt(pos) === 0x22) {
+          activeQuoteConstruct = {
+            kind: 'quote',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '"',
+            shapeDelim: activeNodeConstruct?.openDelim,
+            shapeCol: activeNodeConstruct?.openCol,
+            unclosedAtEof: false,
+          };
+          stateStack.push('NSTR');
+          pos += 1;
+          continue;
+        }
+
+        // Rules 27-34: `NODE_DEND` in exact first-match order
+        let matchedClose: string | undefined;
+        for (const delim of MINDMAP_CLOSE_DELIMS) {
+          if (stream.startsWith(delim, pos)) {
+            matchedClose = delim;
+            break;
+          }
+        }
+        if (matchedClose !== undefined) {
+          stateStack.pop();
+          pos += matchedClose.length;
+          if (activeNodeConstruct) {
+            if (startLoc.line !== activeNodeConstruct.openLine) {
+              activeNodeConstruct.closedOnLine = startLoc.line;
+              lastCrossLineConstruct = activeNodeConstruct;
+            }
+            activeNodeConstruct = undefined;
+          }
+          return {
+            kind: 'NODE_DEND',
+            text: matchedClose,
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Rule 35: `[^\)\]\(\}]+` -> NODE_DESCR
+        let descrEnd = pos;
+        while (descrEnd < len && !isMindmapNodeDescrStopChar(stream.charAt(descrEnd))) {
+          descrEnd++;
+        }
+        if (descrEnd > pos) {
+          markOpenStateSegments(startPos, descrEnd, 'NODE');
+          pos = descrEnd;
+          const endLoc = locatePos(pos - 1);
+          return {
+            kind: 'NODE_DESCR',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+
+        // Rule 36: `.+(?!\(\()` -> single `}` inside `<NODE>` falls through to EOL as `NODE_DESCR`
+        if (stream.charAt(pos) === '}' && !bareBraceLines.has(startLoc.line)) {
+          bareBraceLines.set(startLoc.line, { col: startLoc.col, inNode: true });
+        }
+        let lineEnd = pos;
+        while (lineEnd < len && stream.charCodeAt(lineEnd) !== 0x0a) {
+          lineEnd++;
+        }
+        pos = Math.max(pos + 1, lineEnd);
+        const endLoc = locatePos(pos - 1);
+        return {
+          kind: 'NODE_DESCR',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+        };
+      }
+
+      if (state === 'NSTR') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        if (stream.charCodeAt(pos) === 0x22) {
+          stateStack.pop();
+          pos += 1;
+          activeQuoteConstruct = undefined;
+          continue;
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x22) {
+          end++;
+        }
+        markOpenStateSegments(startPos, end, 'NSTR');
+        pos = end;
+        const endLoc = locatePos(Math.max(startPos, pos - 1));
+        return {
+          kind: 'NODE_DESCR',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+        };
+      }
+
+      // state === 'NSTR2'
+      const startPos = pos;
+      const startLoc = locatePos(startPos);
+      if (stream.charCodeAt(pos) === 0x60 && pos + 1 < len && stream.charCodeAt(pos + 1) === 0x22) {
+        stateStack.pop();
+        pos += 2;
+        activeQuoteConstruct = undefined;
+        continue;
+      }
+      if (stream.charCodeAt(pos) === 0x60 || stream.charCodeAt(pos) === 0x22) {
+        // Lone backtick or double quote inside NSTR2 -> lexical error
+        const ch = stream.charAt(pos);
+        pos += 1;
+        return {
+          kind: 'LEX_ERROR',
+          text: ch,
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+      let end = pos;
+      while (end < len && stream.charCodeAt(end) !== 0x60 && stream.charCodeAt(end) !== 0x22) {
+        end++;
+      }
+      markOpenStateSegments(startPos, end, 'NSTR2');
+      pos = end;
+      const endLoc = locatePos(Math.max(startPos, pos - 1));
+      return {
+        kind: 'NODE_DESCR',
+        text: stream.slice(startPos, pos),
+        startPos,
+        endPos: pos,
+        line: startLoc.line,
+        col: startLoc.col,
+        endLine: endLoc.line,
+      };
+    }
+  };
+
+  // Token lookahead buffer (1-token peek)
+  let peeked: MindmapToken | undefined;
+  const peek = (): MindmapToken => {
+    peeked ??= nextToken();
+    return peeked;
+  };
+  const consume = (): MindmapToken => {
+    const tok = peek();
+    peeked = undefined;
+    return tok;
+  };
+
+  let valid = true;
+  let rootNode: MindmapNodeEntry | undefined;
+  let headerTrailingRoot = false;
+  let headerTrailingWhitespaceCol: number | undefined;
+  let headerBlankLineAfter: number | undefined;
+  let isEmptyMindmap = false;
+  let firstMultipleRoot: MindmapNodeEntry | undefined;
+  let firstDecorationBeforeRoot: { kind: 'icon' | 'class'; line: number; col: number } | undefined;
+
+  const recordAddNode = (
+    indent: number,
+    id: string,
+    line: number,
+    col: number,
+    openDelim?: string
+  ): void => {
+    const onHeaderLine = line === headerIdx + 1;
+    const entry: MindmapNodeEntry = {
+      line,
+      col,
+      indent,
+      onHeaderLine,
+      id,
+      openDelim,
+    };
+    nodes.push(entry);
+    if (!rootNode) {
+      rootNode = entry;
+      headerTrailingRoot = onHeaderLine;
+    } else if (indent <= rootNode.indent) {
+      firstMultipleRoot ??= entry;
+      valid = false;
+    }
+  };
+
+  const recordDecorateNode = (kind: 'icon' | 'class', line: number, col: number): void => {
+    if (!rootNode) {
+      firstDecorationBeforeRoot ??= { kind, line, col };
+      valid = false;
+    }
+  };
+
+  const noteErrorOnLine = (errLine: number): void => {
+    valid = false;
+    if (
+      lastCrossLineConstruct &&
+      lastCrossLineConstruct.closedOnLine === errLine &&
+      !lastCrossLineConstruct.causedErrorOnCloseLine
+    ) {
+      lastCrossLineConstruct.causedErrorOnCloseLine = true;
+      registerFailedConstruct(lastCrossLineConstruct);
+    }
+  };
+
+  // Exact grammar match of `mindmap.jison`:
+  // start: spaceLines? MINDMAP NL? (statement stop)+
+  // spaceLines: SPACELINE (SPACELINE | NL)*
+  if (peek().kind === 'SPACELINE') {
+    consume();
+    while (peek().kind === 'SPACELINE' || peek().kind === 'NL') {
+      consume();
+    }
+  }
+
+  if (peek().kind !== 'MINDMAP') {
+    valid = false;
+  } else {
+    const headerTok = consume();
+    if (peek().kind === 'NL') {
+      consume();
+    }
+
+    let statementCount = 0;
+    while (valid) {
+      const tok = peek();
+      if (tok.kind === 'EOF') {
+        if (statementCount === 0) {
+          isEmptyMindmap = true;
+          valid = false;
+        }
+        break;
+      }
+      if (tok.kind === 'LEX_ERROR' || tok.kind === 'END_UNEXPECTED') {
+        noteErrorOnLine(tok.line);
+        break;
+      }
+
+      // Parse `statement`
+      let stmtLine = tok.line;
+      let isHeaderSpaceLineStmt = false;
+      let headerSpaceLineTok: MindmapToken | undefined;
+      let closedShapeLine: number | undefined;
+
+      if (tok.kind === 'SPACELINE') {
+        headerSpaceLineTok = consume();
+        if (statementCount === 0 && headerSpaceLineTok.line === headerTok.line) {
+          isHeaderSpaceLineStmt = true;
+        }
+        statementCount++;
+      } else if (tok.kind === 'SPACELIST') {
+        const spaceTok = consume();
+        const indent = spaceTok.text.length;
+        const afterSpace = peek();
+        if (afterSpace.kind === 'NODE_ID') {
+          const idTok = consume();
+          stmtLine = idTok.line;
+          if (peek().kind === 'NODE_DSTART') {
+            const openTok = consume();
+            if (peek().kind !== 'NODE_DESCR') {
+              noteErrorOnLine(peek().line);
+              break;
+            }
+            consume();
+            if (peek().kind !== 'NODE_DEND') {
+              noteErrorOnLine(peek().line);
+              break;
+            }
+            const closeTok = consume();
+            closedShapeLine = closeTok.line;
+            recordAddNode(indent, idTok.text, idTok.line, idTok.col, openTok.text);
+          } else {
+            recordAddNode(indent, idTok.text, idTok.line, idTok.col);
+          }
+          statementCount++;
+        } else if (afterSpace.kind === 'NODE_DSTART') {
+          const openTok = consume();
+          stmtLine = openTok.line;
+          if (peek().kind !== 'NODE_DESCR') {
+            noteErrorOnLine(peek().line);
+            break;
+          }
+          const descrTok = consume();
+          if (peek().kind !== 'NODE_DEND') {
+            noteErrorOnLine(peek().line);
+            break;
+          }
+          const closeTok = consume();
+          closedShapeLine = closeTok.line;
+          recordAddNode(indent, descrTok.text, openTok.line, openTok.col, openTok.text);
+          statementCount++;
+        } else if (afterSpace.kind === 'ICON') {
+          const iconTok = consume();
+          stmtLine = iconTok.line;
+          recordDecorateNode('icon', iconTok.line, iconTok.decoratorCol ?? iconTok.col);
+          statementCount++;
+        } else if (afterSpace.kind === 'CLASS') {
+          const classTok = consume();
+          stmtLine = classTok.line;
+          recordDecorateNode('class', classTok.line, classTok.decoratorCol ?? classTok.col);
+          statementCount++;
+        } else {
+          // Bare `SPACELIST` statement (must immediately be followed by `stop`)
+          statementCount++;
+        }
+      } else if (tok.kind === 'NODE_ID') {
+        const idTok = consume();
+        stmtLine = idTok.line;
+        if (peek().kind === 'NODE_DSTART') {
+          const openTok = consume();
+          if (peek().kind !== 'NODE_DESCR') {
+            noteErrorOnLine(peek().line);
+            break;
+          }
+          consume();
+          if (peek().kind !== 'NODE_DEND') {
+            noteErrorOnLine(peek().line);
+            break;
+          }
+          const closeTok = consume();
+          closedShapeLine = closeTok.line;
+          recordAddNode(0, idTok.text, idTok.line, idTok.col, openTok.text);
+        } else {
+          recordAddNode(0, idTok.text, idTok.line, idTok.col);
+        }
+        statementCount++;
+      } else if (tok.kind === 'NODE_DSTART') {
+        const openTok = consume();
+        stmtLine = openTok.line;
+        if (peek().kind !== 'NODE_DESCR') {
+          noteErrorOnLine(peek().line);
+          break;
+        }
+        const descrTok = consume();
+        if (peek().kind !== 'NODE_DEND') {
+          noteErrorOnLine(peek().line);
+          break;
+        }
+        const closeTok = consume();
+        closedShapeLine = closeTok.line;
+        recordAddNode(0, descrTok.text, openTok.line, openTok.col, openTok.text);
+        statementCount++;
+      } else if (tok.kind === 'ICON') {
+        const iconTok = consume();
+        stmtLine = iconTok.line;
+        recordDecorateNode('icon', iconTok.line, iconTok.decoratorCol ?? iconTok.col);
+        statementCount++;
+      } else if (tok.kind === 'CLASS') {
+        const classTok = consume();
+        stmtLine = classTok.line;
+        recordDecorateNode('class', classTok.line, classTok.decoratorCol ?? classTok.col);
+        statementCount++;
+      } else {
+        noteErrorOnLine(tok.line);
+        break;
+      }
+
+      if (!valid) {
+        break;
+      }
+
+      // Parse `stop`: (NL | EOF | SPACELINE) (NL | EOF)*
+      const stopTok = peek();
+      if (stopTok.kind === 'NL' || stopTok.kind === 'EOF' || stopTok.kind === 'SPACELINE') {
+        consume();
+        if (stopTok.kind === 'EOF') {
+          break;
+        }
+        while (peek().kind === 'NL' || peek().kind === 'EOF') {
+          const extra = consume();
+          if (extra.kind === 'EOF') {
+            break;
+          }
+        }
+        if (peek().kind === 'EOF') {
+          break;
+        }
+      } else {
+        // Check Rule 6 header trailing-space / blank-line-after-header failure
+        if (isHeaderSpaceLineStmt && headerSpaceLineTok) {
+          const firstChar = headerSpaceLineTok.text.charAt(0);
+          if (firstChar !== '\n' && firstChar !== '%') {
+            headerTrailingWhitespaceCol = headerSpaceLineTok.col;
+          } else {
+            for (let r = headerIdx + 1; r < rawLines.length; r++) {
+              const candidateLine =
+                overrideLineIdx === r && overrideLineText !== undefined
+                  ? overrideLineText
+                  : rawLines[r];
+              if (candidateLine.trim().length === 0) {
+                headerBlankLineAfter = r + 1;
+                break;
+              }
+            }
+          }
+        }
+
+        // Detect inline decoration directly after a closed shape (`id[A]:::hot` / `id[A] ::icon(...)`)
+        if (closedShapeLine !== undefined && stopTok.line === closedShapeLine) {
+          if (stopTok.kind === 'CLASS' || stopTok.kind === 'ICON') {
+            inlineDecorationLines.set(closedShapeLine, {
+              kind: stopTok.kind === 'ICON' ? 'icon' : 'class',
+              col: stopTok.decoratorCol ?? stopTok.col,
+            });
+          } else if (stopTok.kind === 'SPACELIST') {
+            consume();
+            const afterInlineSpace = peek();
+            if (
+              afterInlineSpace.line === closedShapeLine &&
+              (afterInlineSpace.kind === 'CLASS' || afterInlineSpace.kind === 'ICON')
+            ) {
+              inlineDecorationLines.set(closedShapeLine, {
+                kind: afterInlineSpace.kind === 'ICON' ? 'icon' : 'class',
+                col: afterInlineSpace.decoratorCol ?? afterInlineSpace.col,
+              });
+            }
+          }
+        }
+
+        noteErrorOnLine(stopTok.line || stmtLine);
+        break;
+      }
+    }
+  }
+
+  // Record any unclosed constructs remaining open when parsing halted at EOF
+  if (activeIconConstruct) {
+    activeIconConstruct.unclosedAtEof = true;
+    registerFailedConstruct(activeIconConstruct);
+  }
+  if (activeQuoteConstruct) {
+    activeQuoteConstruct.unclosedAtEof = true;
+    registerFailedConstruct(activeQuoteConstruct);
+  }
+  if (activeNodeConstruct) {
+    activeNodeConstruct.unclosedAtEof = true;
+    registerFailedConstruct(activeNodeConstruct);
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    nodes,
+    rootNode,
+    headerTrailingRoot,
+    headerTrailingWhitespaceCol,
+    headerBlankLineAfter,
+    isEmptyMindmap,
+    firstMultipleRoot,
+    firstDecorationBeforeRoot,
+    openConstructs,
+    failedConstructByOpenLine,
+    emptyClassLines,
+    inlineDecorationLines,
+    bareBraceLines,
+    keywordAsNodeLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) Mindmap structure scanner mirroring `mindmap.jison` (pure first-match
+ * lexer + grammar + `MindmapDB` root/decoration semantics), `normalizeHtmlTagQuotes`,
+ * `cleanupComments`, and `Diagram.fromText`'s trailing newline.
+ */
+export function scanMindmapStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): MindmapDiagramStructure {
+  return scanMindmapCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line Mindmap `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * Mindmap lexes and parses cleanly with zero syntax or domain errors.
+ */
+export function simulatePatchedMindmap(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  return scanMindmapCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -15183,8 +16380,10 @@ export function buildErrorDiagnostic(
   const isState = isStateDiagram(options?.diagramType, headerLine);
   const isGantt = isGanttDiagram(options?.diagramType, headerLine);
   const isGitGraph = isGitGraphDiagram(options?.diagramType, headerLine);
+  const isMindmap = isMindmapDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
+  const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -15192,6 +16391,8 @@ export function buildErrorDiagnostic(
     Array.isArray(stateJisonHash?.expected) && stateJisonHash.expected.includes("'HIDE_EMPTY'");
   const isGanttStatementBoundary =
     Array.isArray(ganttJisonHash?.expected) && ganttJisonHash.expected.includes("'dateFormat'");
+  const isMindmapStatementBoundary =
+    Array.isArray(mindmapJisonHash?.expected) && mindmapJisonHash.expected.includes("'NODE_ID'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -15199,7 +16400,8 @@ export function buildErrorDiagnostic(
       isStateStatementBoundary &&
       !rawStateTextHasNewline &&
       rawStateToken !== 'STRUCT_STOP') ||
-    (isGantt && isGanttStatementBoundary);
+    (isGantt && isGanttStatementBoundary) ||
+    (isMindmap && isMindmapStatementBoundary);
   const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
@@ -15320,6 +16522,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
+      preserveSuggestionIndent: isMindmap,
       diagramType: options?.diagramType,
     });
   }
@@ -15340,6 +16543,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
+      preserveSuggestionIndent: isMindmap,
       diagramType: options?.diagramType,
     });
   }
@@ -15399,6 +16603,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
+      preserveSuggestionIndent: isMindmap,
       diagramType: options?.diagramType,
     });
   }
@@ -15419,6 +16624,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
+      preserveSuggestionIndent: isMindmap,
       diagramType: options?.diagramType,
     });
   }
