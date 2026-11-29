@@ -1612,6 +1612,9 @@ interface FullwidthScanOptions {
   isPie?: boolean;
   pieStructure?: PieDiagramStructure;
   pieRawLines?: readonly string[];
+  isTimeline?: boolean;
+  timelineStructure?: TimelineDiagramStructure;
+  timelineRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -2349,6 +2352,15 @@ const scanLineForFullwidth = (
       lineNumber,
       options.pieStructure.headerIdx,
       options.pieStructure
+    );
+  }
+  if (options.isTimeline && options.timelineStructure) {
+    return scanTimelineLineForFullwidth(
+      options.timelineRawLines ?? [],
+      line,
+      lineNumber,
+      options.timelineStructure.headerIdx,
+      options.timelineStructure
     );
   }
   if (
@@ -19954,6 +19966,462 @@ export function simulatePatchedTimeline(
   return scanTimelineCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
 }
 
+const formatTimelineSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined
+): string | undefined => {
+  if (!candidate || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  return simulatePatchedTimeline(rawLines, headerIdx, lineNumber, candidate)
+    ? candidate.trim()
+    : undefined;
+};
+
+const scanTimelineLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: TimelineDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber < headerIdx + 1) {
+    return undefined;
+  }
+
+  // If an `accDescr {` block is unclosed, detect a full-width closing brace `｝` cleanly
+  // (standalone `  ｝`, end-of-line `    核心里程碑｝`, or single-line `accDescr { 核心里程碑 ｝`)
+  if (
+    structure.unclosedAccDescrLine !== undefined &&
+    lineNumber >= structure.unclosedAccDescrLine
+  ) {
+    const trimmedEnd = line.trimEnd();
+    let badCloseIdx = -1;
+    const firstFullClose = line.indexOf('｝');
+    if (firstFullClose !== -1 && line.slice(0, firstFullClose).trim().length === 0) {
+      badCloseIdx = firstFullClose;
+    } else if (
+      trimmedEnd.endsWith('｝') &&
+      countCharOccurrences(trimmedEnd, '｝') > countCharOccurrences(trimmedEnd, '｛')
+    ) {
+      badCloseIdx = trimmedEnd.length - 1;
+    }
+    if (badCloseIdx !== -1) {
+      const candidate = `${line.slice(0, badCloseIdx)}}${line.slice(badCloseIdx + 1)}`;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCloseIdx + 1,
+        hint: "Full-width '｝' cannot close an 'accDescr {' block. Use ASCII '}' instead.",
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+    return undefined;
+  }
+
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr) {
+    return undefined;
+  }
+
+  // Only flag full-width punctuation on a failing header line (never inside free-text title/section/period/event)
+  if (lineNumber === headerIdx + 1) {
+    const { prefix, rest } = splitLeadingInlineDirectives(line);
+    const trimmed = rest.trimEnd();
+    const headerFullMark = /^(timeline)(?:([\t ]+(?:lr|td)))?([\t ]*)([，：；])(.*)$/i.exec(
+      trimmed
+    );
+    if (headerFullMark) {
+      const dirPart = headerFullMark[2] ? ` ${headerFullMark[2].trim().toUpperCase()}` : '';
+      const badChar = headerFullMark[4];
+      const badCol =
+        prefix.length +
+        headerFullMark[1].length +
+        (headerFullMark[2]?.length ?? 0) +
+        headerFullMark[3].length +
+        1;
+      const tail = headerFullMark[5].trim();
+      const candidate =
+        tail.length === 0 || (tail.startsWith('%%') && !tail.startsWith('%%{'))
+          ? `${prefix}timeline${dirPart}${tail.length > 0 ? ` ${tail}` : ''}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width '${badChar}' is not allowed on the 'timeline' header line. Remove '${badChar}'.`,
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const detectTimelineDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  structure: TimelineDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!/cannot add a timeline event before any time period is defined/i.test(message)) {
+    return undefined;
+  }
+
+  const headerLineNumber = headerIdx + 1;
+  let line = baseLine;
+  let col = baseColumn;
+  if (line < headerLineNumber && structure.firstOrphanEvent) {
+    line = structure.firstOrphanEvent.line;
+    col = structure.firstOrphanEvent.col;
+  }
+
+  const rawLine = rawLines[line - 1] ?? '';
+  const { prefix, rest } = splitLeadingInlineDirectives(rawLine);
+  const trimmed = rest.trimEnd();
+
+  // Sub-case 1: Header stray colon (`timeline:\n  2024 : Launch`, `timeline: LR`, or `timeline : My Event`)
+  if (line === headerLineNumber) {
+    const headerColonDir = /^(timeline)(?:([\t ]+(?:lr|td)))?([\t ]*):(?:[\t ]*(lr|td))?$/i.exec(
+      trimmed
+    );
+    if (headerColonDir) {
+      const dirRaw = headerColonDir[2]?.trim() ?? headerColonDir[4]?.trim();
+      const dirPart = dirRaw ? ` ${dirRaw.toUpperCase()}` : '';
+      const colonCol =
+        prefix.length +
+        headerColonDir[1].length +
+        (headerColonDir[2]?.length ?? 0) +
+        headerColonDir[3].length +
+        1;
+      const candidate = `${prefix}timeline${dirPart}`;
+      return {
+        code: 'TIMELINE_HEADER_SYNTAX',
+        line,
+        column: colonCol,
+        hint: "Do not put a colon (':') after 'timeline'. Write 'timeline' (or 'timeline LR' / 'timeline TD').",
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, line, candidate),
+      };
+    }
+    const colonIdx = trimmed.indexOf(':');
+    return {
+      code: 'TIMELINE_EVENT_BEFORE_PERIOD',
+      line,
+      column: colonIdx !== -1 ? prefix.length + colonIdx + 1 : col,
+      hint: "Cannot start a timeline event (': ...') before defining a time period. Add a time period first (e.g. '2024 : Event').",
+    };
+  }
+
+  // Sub-case 2: `section Q1 : Phase 1` (colon inside section header parsed as event before any period)
+  const sectionInlineColon = /^(section[\t ][^\n\r:]+):([\t ].*)$/i.exec(trimmed);
+  if (sectionInlineColon) {
+    const beforeColon = sectionInlineColon[1].trimEnd();
+    const afterColon = sectionInlineColon[2].trimStart();
+    const colonCol = prefix.length + sectionInlineColon[1].length + 1;
+    const candidate = `${prefix}${beforeColon} - ${afterColon}`;
+    return {
+      code: 'TIMELINE_EVENT_BEFORE_PERIOD',
+      line,
+      column: colonCol,
+      hint: "'section' headers cannot contain ': ' (it starts an event before any time period). Use a separator such as '-' instead of ':'.",
+      suggestion: formatTimelineSuggestion(rawLines, headerIdx, line, candidate),
+    };
+  }
+
+  // Sub-case 3: Bare `section` on previous line consumed this line's period as section title
+  if (line > headerLineNumber + 1) {
+    let prevIdx = line - 2;
+    while (prevIdx > headerIdx) {
+      const prevTrim = (rawLines[prevIdx] ?? '').trim();
+      if (
+        prevTrim.length === 0 ||
+        (prevTrim.startsWith('%%') && !prevTrim.startsWith('%%{') && prevTrim.length > 2)
+      ) {
+        prevIdx--;
+        continue;
+      }
+      if (/^section$/i.test(prevTrim)) {
+        return {
+          code: 'TIMELINE_EVENT_BEFORE_PERIOD',
+          line,
+          column: col,
+          hint: `The bare 'section' keyword on line ${prevIdx + 1} consumed the time period on line ${line} as the section title, leaving ': ...' with no time period. Put the section name on line ${prevIdx + 1}.`,
+        };
+      }
+      break;
+    }
+  }
+
+  // Sub-case 4: Standard orphan `: Event` before any time period
+  return {
+    code: 'TIMELINE_EVENT_BEFORE_PERIOD',
+    line,
+    column: col,
+    hint: "Timeline events (': ...') must follow a time period (for example, '2024 : Event'). Define a time period before this event.",
+  };
+};
+
+const detectTimelineSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: TimelineDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const primaryLine = Math.max(headerLine, Math.min(mappedLine, rawLines.length));
+
+  // P0: Unclosed `accDescr {` block (first check for a full-width `｝` closer on or after open line)
+  if (structure.unclosedAccDescrLine !== undefined) {
+    for (let idx = structure.unclosedAccDescrLine - 1; idx < rawLines.length; idx++) {
+      const hit = scanTimelineLineForFullwidth(
+        rawLines,
+        rawLines[idx],
+        idx + 1,
+        headerIdx,
+        structure
+      );
+      if (hit) {
+        return hit;
+      }
+    }
+    const openRaw = rawLines[structure.unclosedAccDescrLine - 1] ?? '';
+    const openCol = Math.max(1, openRaw.indexOf('{') + 1);
+    return {
+      code: 'TIMELINE_HEADER_SYNTAX',
+      line: structure.unclosedAccDescrLine,
+      column: openCol,
+      hint: `Unclosed 'accDescr {' block opened on line ${structure.unclosedAccDescrLine}. Add a closing '}' on its own line.`,
+    };
+  }
+
+  // P1: Header-line syntax mistakes (`timelineChart`, `timeline:`, `timeline: LR`)
+  if (!structure.validStatementLines.has(headerLine)) {
+    const rawHeader = rawLines[headerIdx] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawHeader);
+    const trimmed = rest.trimEnd();
+
+    const gluedMatch = /^(timeline(?:chart|diagram|-chart|-diagram|-v\d+))\b(.*)$/i.exec(trimmed);
+    if (gluedMatch) {
+      const tail = gluedMatch[2].trim();
+      const candidate = tail.length === 0 ? `${prefix}timeline` : undefined;
+      return {
+        code: 'TIMELINE_HEADER_SYNTAX',
+        line: headerLine,
+        column: prefix.length + 1,
+        hint: `Invalid timeline header '${truncateHintExcerpt(gluedMatch[1])}'. Use 'timeline' (optionally followed by 'LR' or 'TD').`,
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+
+    const headerColonMatch = /^(timeline)(?:([\t ]+(?:lr|td)))?([\t ]*):(.*)$/i.exec(trimmed);
+    if (headerColonMatch) {
+      const dirPart = headerColonMatch[2] ? ` ${headerColonMatch[2].trim().toUpperCase()}` : '';
+      const colonCol =
+        prefix.length +
+        headerColonMatch[1].length +
+        (headerColonMatch[2]?.length ?? 0) +
+        headerColonMatch[3].length +
+        1;
+      const tail = headerColonMatch[4].trim();
+      const tailDir = /^(lr|td)$/i.exec(tail);
+      let candidate: string | undefined;
+      if (tail.length === 0) {
+        candidate = `${prefix}timeline${dirPart}`;
+      } else if (!dirPart && tailDir) {
+        candidate = `${prefix}timeline ${tailDir[1].toUpperCase()}`;
+      }
+      return {
+        code: 'TIMELINE_HEADER_SYNTAX',
+        line: headerLine,
+        column: colonCol,
+        hint: "Do not put a colon (':') after 'timeline'. Write 'timeline' (or 'timeline LR' / 'timeline TD').",
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, headerLine, candidate),
+      };
+    }
+  }
+
+  const candidateLines = [primaryLine];
+  if (primaryLine - 1 >= headerLine) {
+    candidateLines.push(primaryLine - 1);
+  }
+  if (structure.firstInvalidColon && !candidateLines.includes(structure.firstInvalidColon.line)) {
+    candidateLines.push(structure.firstInvalidColon.line);
+  }
+
+  // P2: Invalid colon / directive mistakes (`title:History`, `section Q1:Phase`, `10:30 : Launch`, `2024 :Launch`, `2024 :`)
+  for (const lineNum of candidateLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (ctx?.inDirective || ctx?.isComment || ctx?.inAccDescr) {
+      continue;
+    }
+
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const { prefix, rest } = splitLeadingInlineDirectives(rawLine);
+    const trimmed = rest.trimEnd();
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    // P2a: Glued `title:History` or `section:Phase 1`
+    const gluedDir = /^(title|section):([^\t ].*)$/i.exec(trimmed);
+    if (gluedDir) {
+      const kw = gluedDir[1].toLowerCase();
+      const body = gluedDir[2];
+      const candidate = `${prefix}${kw} ${body}`;
+      return {
+        code: 'TIMELINE_HEADER_SYNTAX',
+        line: lineNum,
+        column: prefix.length + gluedDir[1].length + 1,
+        hint: `Timeline '${kw}' takes a space, not a colon. Write '${kw} ${truncateHintExcerpt(body, 32)}' instead of '${kw}:...'.`,
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2b: `section Q1:Phase 1` (colon without space inside section header)
+    const sectionTightColon = /^(section[\t ][^\n\r:]+):([^\t ].*)$/i.exec(trimmed);
+    if (sectionTightColon) {
+      const before = sectionTightColon[1].trimEnd();
+      const after = sectionTightColon[2];
+      const candidate = `${prefix}${before} - ${after}`;
+      return {
+        code: 'TIMELINE_COLON_SPACING',
+        line: lineNum,
+        column: prefix.length + sectionTightColon[1].length + 1,
+        hint: "'section' headers cannot contain ':' without a following space. Replace ':' with '-' or a space.",
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+
+    // P2c: Locate the first syntax-breaking `:` on the line in O(L) time
+    let badColonIdx = -1;
+    let isTrailingColon = false;
+    let isEmptyEventColon = false;
+    let inValidEvent = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed.charAt(i);
+      if (!inValidEvent && ch === '#') {
+        break;
+      }
+      if (ch === ':') {
+        if (i + 1 >= trimmed.length) {
+          badColonIdx = i;
+          isTrailingColon = true;
+          break;
+        }
+        const nextCh = trimmed.charAt(i + 1);
+        if (isPieHorizontalWs(nextCh)) {
+          // Valid `: ` event opener only if followed by a non-empty event (not another `: ` / trailing `:`)
+          if (i + 2 < trimmed.length) {
+            const afterWs = trimmed.charAt(i + 2);
+            const emptyBeforeNextColon =
+              afterWs === ':' &&
+              (i + 3 >= trimmed.length || isPieHorizontalWs(trimmed.charAt(i + 3)));
+            if (emptyBeforeNextColon) {
+              badColonIdx = i;
+              isEmptyEventColon = true;
+              break;
+            }
+            inValidEvent = true;
+            i++;
+            continue;
+          }
+          badColonIdx = i;
+          isTrailingColon = true;
+          break;
+        }
+        // Inside an already-started event, `:` not followed by space (e.g. `10:30` or `http://`) is valid
+        if (inValidEvent) {
+          continue;
+        }
+        badColonIdx = i;
+        break;
+      }
+    }
+
+    if (badColonIdx !== -1) {
+      const colonCol = prefix.length + badColonIdx + 1;
+
+      if (isEmptyEventColon) {
+        const afterFirst = trimmed.slice(badColonIdx + 2);
+        const dropRedundant =
+          afterFirst.length > 2 && isPieHorizontalWs(afterFirst.charAt(1))
+            ? `${prefix}${trimmed.slice(0, badColonIdx)}${afterFirst}`
+            : `${prefix}${trimmed.slice(0, badColonIdx).trimEnd()}`;
+        const candidate = dropRedundant.trim().length > 0 ? dropRedundant : undefined;
+        return {
+          code: 'TIMELINE_COLON_SPACING',
+          line: lineNum,
+          column: colonCol,
+          hint: "Empty event between consecutive ':' separators. Provide an event description after ': ' or remove the extra ':'.",
+          suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      if (isTrailingColon) {
+        const withoutTrailing = trimmed.slice(0, badColonIdx).trimEnd();
+        const candidate = withoutTrailing.length > 0 ? `${prefix}${withoutTrailing}` : undefined;
+        return {
+          code: 'TIMELINE_COLON_SPACING',
+          line: lineNum,
+          column: colonCol,
+          hint: "Missing event description after trailing ':'. Add event text after ': ' or remove the trailing ':'.",
+          suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNum, candidate),
+        };
+      }
+
+      // Check for clock timestamp (`HH:MM` or `HH:MM:SS`) inside a time period (`10:30 : Launch`, `09:00`, `10:30-11:00 : Standup`)
+      const prevCode = badColonIdx > 0 ? trimmed.charCodeAt(badColonIdx - 1) : 0;
+      const nextCode = trimmed.charCodeAt(badColonIdx + 1);
+      if (prevCode >= 0x30 && prevCode <= 0x39 && nextCode >= 0x30 && nextCode <= 0x39) {
+        let tsStart = badColonIdx - 1;
+        while (
+          tsStart > 0 &&
+          trimmed.charCodeAt(tsStart - 1) >= 0x30 &&
+          trimmed.charCodeAt(tsStart - 1) <= 0x39
+        ) {
+          tsStart--;
+        }
+        const leftDigits = badColonIdx - tsStart;
+        const beforeTsOk = tsStart === 0 || isPieHorizontalWs(trimmed.charAt(tsStart - 1));
+        const tsSlice = trimmed.slice(tsStart);
+        const clockMatch = /^(\d{1,2}(?::\d{2}){1,2})(?:$|[\t :–-]|(?:am|pm)\b)/i.exec(tsSlice);
+        if (beforeTsOk && leftDigits >= 1 && leftDigits <= 2 && clockMatch) {
+          const tsRaw = clockMatch[1];
+          const tsDot = tsRaw.replaceAll(':', '.');
+          return {
+            code: 'TIMELINE_COLON_SPACING',
+            line: lineNum,
+            column: colonCol,
+            hint: `Colons (':') separate a time period from its events in timeline diagrams and cannot appear inside a period label ('${tsRaw}'). Use '${tsDot}' or HTML entity '#58;' instead.`,
+          };
+        }
+      }
+
+      // Missing space after `:` (`2024 :Launch`, `2024:Launch`, `:Launch`)
+      const candidate = `${prefix}${trimmed.slice(0, badColonIdx + 1)} ${trimmed.slice(badColonIdx + 1)}`;
+      return {
+        code: 'TIMELINE_COLON_SPACING',
+        line: lineNum,
+        column: colonCol,
+        hint: "Timeline events require a space immediately after ':' (write ': Event', not ':Event').",
+        suggestion: formatTimelineSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -20109,6 +20577,7 @@ export function buildErrorDiagnostic(
   const gitGraphStructure = isGitGraph ? scanGitGraphStructure(rawLines, headerIdx) : undefined;
   const mindmapStructure = isMindmap ? scanMindmapStructure(rawLines, headerIdx) : undefined;
   const pieStructure = isPie ? scanPieStructure(rawLines, headerIdx) : undefined;
+  const timelineStructure = isTimeline ? scanTimelineStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -20128,6 +20597,7 @@ export function buildErrorDiagnostic(
     isGitGraph,
     isMindmap,
     isPie,
+    isTimeline,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -20140,9 +20610,11 @@ export function buildErrorDiagnostic(
     mindmapRawLines: rawLines,
     pieStructure,
     pieRawLines: rawLines,
+    timelineStructure,
+    timelineRawLines: rawLines,
   };
 
-  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie)
+  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
@@ -20181,6 +20653,16 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isPie && pieStructure
       ? detectPieDomainErrors(message, rawLines, baseLine, baseColumn, headerIdx, pieStructure)
+      : undefined) ??
+    (isTimeline && timelineStructure
+      ? detectTimelineDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          timelineStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -20272,6 +20754,8 @@ export function buildErrorDiagnostic(
     );
   } else if (isPie && pieStructure) {
     syntaxMistake = detectPieSyntaxMistakes(rawLines, baseLine, headerIdx, pieStructure);
+  } else if (isTimeline && timelineStructure) {
+    syntaxMistake = detectTimelineSyntaxMistakes(rawLines, baseLine, headerIdx, timelineStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

@@ -250,4 +250,238 @@ describe('PR #2M-1: timeline diagnostics foundation', () => {
       expect(structure.periodCount).toBe(1);
     });
   });
+
+  describe('PR #2M-2: timeline top mistake detectors & zero-FP CJK full-width rules', () => {
+    const applyLinePatch = (code: string, line: number, replacement: string): string => {
+      const lines = code.split('\n');
+      lines[line - 1] = replacement;
+      return lines.join('\n');
+    };
+
+    it('diagnoses TIMELINE_EVENT_BEFORE_PERIOD across orphan events, inline section colons & bare section traps (flagship #37)', async () => {
+      // Flagship #37: orphan `: Event` past YAML frontmatter & comment
+      const orphanWithFm = [
+        '---',
+        'title: Product Launch',
+        '---',
+        'timeline',
+        '  title Roadmap',
+        '  %% Event placed before any time period',
+        '  section Q1',
+        '  : Kickoff Meeting',
+        '  2026 : GA Release',
+      ].join('\n');
+      const { error: e1, diagnostic: d1 } = await parseAndCaptureError(orphanWithFm);
+      expect(e1).not.toBeInstanceOf(TypeError);
+      expect(d1.code).toBe('TIMELINE_EVENT_BEFORE_PERIOD');
+      expect(d1.line).toBe(8);
+      expect(d1.column).toBe(3);
+      expect(d1.hint).toContain('time period');
+
+      // `section Q1 : Phase 1` -> replaces `: ` with ` - ` and round-trips cleanly
+      const sectionColon = 'timeline\n  section Q1 : Phase 1\n  2026 : Launch';
+      const { diagnostic: d2 } = await parseAndCaptureError(sectionColon);
+      expect(d2.code).toBe('TIMELINE_EVENT_BEFORE_PERIOD');
+      expect(d2.line).toBe(2);
+      expect(d2.column).toBe(14);
+      expect(d2.suggestion).toBe('section Q1 - Phase 1');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(sectionColon, d2.line, `  ${d2.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      // Bare `section` on line 2 consumed `2026` on line 3
+      const bareSectionTrap = 'timeline\n  section\n  2026 : Launch';
+      const { diagnostic: d3 } = await parseAndCaptureError(bareSectionTrap);
+      expect(d3.code).toBe('TIMELINE_EVENT_BEFORE_PERIOD');
+      expect(d3.hint).toContain("bare 'section' keyword on line 2");
+
+      // Header stray colon (`timeline:\n  2024 : Launch`) -> TIMELINE_HEADER_SYNTAX with `Try: timeline`
+      const headerColon = 'timeline:\n  2024 : Launch';
+      const { diagnostic: d4 } = await parseAndCaptureError(headerColon);
+      expect(d4.code).toBe('TIMELINE_HEADER_SYNTAX');
+      expect(d4.line).toBe(1);
+      expect(d4.column).toBe(9);
+      expect(d4.suggestion).toBe('timeline');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(headerColon, d4.line, d4.suggestion!))
+      ).resolves.toBeTruthy();
+    });
+
+    it('diagnoses TIMELINE_COLON_SPACING for missing space after :, trailing :, section:Event & period timestamps (flagship #38 & #39)', async () => {
+      const spacingCases = [
+        {
+          code: 'timeline\n  title Release History\n  2024 :Launch\n  2025 : Scale',
+          line: 3,
+          col: 8,
+          expected: '2024 : Launch',
+        },
+        { code: 'timeline\n  2024:Launch', line: 2, col: 7, expected: '2024: Launch' },
+        {
+          code: 'timeline\n  2024 :Launch at 10:30',
+          line: 2,
+          col: 8,
+          expected: '2024 : Launch at 10:30',
+        },
+        {
+          code: 'timeline\n  2024:1st Release',
+          line: 2,
+          col: 7,
+          expected: '2024: 1st Release',
+        },
+        { code: 'timeline\n  2024\n  :Launch', line: 3, col: 3, expected: ': Launch' },
+        { code: 'timeline\n  2024 :', line: 2, col: 8, expected: '2024' },
+        { code: 'timeline\n  2024 : Event :', line: 2, col: 16, expected: '2024 : Event' },
+        { code: 'timeline\n  2024 : : Launch', line: 2, col: 8, expected: '2024 : Launch' },
+        {
+          code: 'timeline\n  2024 : Event : : Ev2',
+          line: 2,
+          col: 16,
+          expected: '2024 : Event : Ev2',
+        },
+        { code: 'timeline\n  2024 : :', line: 2, col: 8, expected: '2024' },
+        {
+          code: 'timeline\n  section Q1:Phase 1\n  2024 : Launch',
+          line: 2,
+          col: 13,
+          expected: 'section Q1 - Phase 1',
+        },
+      ];
+
+      for (const tc of spacingCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected TIMELINE_COLON_SPACING for:\n${tc.code}`).toBe(
+          'TIMELINE_COLON_SPACING'
+        );
+        expect(diagnostic.line).toBe(tc.line);
+        expect(diagnostic.column).toBe(tc.col);
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, `  ${diagnostic.suggestion}`))
+        ).resolves.toBeTruthy();
+      }
+
+      // Timestamp & time range inside time period (`10:30 : Launch`, `09:00 : Standup`, `10:30-11:00 : Standup`)
+      for (const tsCode of [
+        'timeline\n  10:30 : Launch',
+        'timeline\n  09:00 : Standup',
+        'timeline\n  10:30-11:00 : Standup',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(tsCode);
+        expect(diagnostic.code).toBe('TIMELINE_COLON_SPACING');
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.hint).toContain('#58;');
+        expect(diagnostic.suggestion).toBeUndefined();
+      }
+    });
+
+    it('diagnoses TIMELINE_HEADER_SYNTAX for glued headers, directive colons & unclosed accDescr blocks', async () => {
+      const headerCases = [
+        { code: 'timelineChart\n  2024 : Launch', line: 1, expected: 'timeline' },
+        { code: 'timeline:\n', line: 1, expected: 'timeline' },
+        { code: 'timeline: LR\n  2024 : Launch', line: 1, expected: 'timeline LR' },
+        { code: 'timeline\n  title:History\n  2024 : Launch', line: 2, expected: 'title History' },
+        {
+          code: 'timeline\n  section:Phase 1\n  2024 : Launch',
+          line: 2,
+          expected: 'section Phase 1',
+        },
+      ];
+      for (const tc of headerCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, `expected TIMELINE_HEADER_SYNTAX for:\n${tc.code}`).toBe(
+          'TIMELINE_HEADER_SYNTAX'
+        );
+        expect(diagnostic.line).toBe(tc.line);
+        expect(diagnostic.suggestion).toBe(tc.expected);
+        await expect(
+          mermaidAPI.parse(applyLinePatch(tc.code, diagnostic.line, diagnostic.suggestion!))
+        ).resolves.toBeTruthy();
+      }
+
+      const unclosedAcc = await parseAndCaptureError(
+        'timeline\n  accDescr {\n    Product history\n  2024 : Launch'
+      );
+      expect(unclosedAcc.diagnostic.code).toBe('TIMELINE_HEADER_SYNTAX');
+      expect(unclosedAcc.diagnostic.line).toBe(2);
+      expect(unclosedAcc.diagnostic.hint).toContain('accDescr {');
+    });
+
+    it('protects valid Chinese timeline titles/periods/events with zero FP and fixes full-width accDescr closer (flagship #40)', async () => {
+      // Valid Chinese parens in title & event must NEVER hijack the real error on line 4!
+      const cjkNoHijack = [
+        'timeline',
+        '  title 产品演进（2026年）',
+        '  2024 : 正式发布（第一版）',
+        '  2025 :国际化扩展（海外）',
+      ].join('\n');
+      const { diagnostic: d1 } = await parseAndCaptureError(cjkNoHijack);
+      expect(d1.code).toBe('TIMELINE_COLON_SPACING');
+      expect(d1.line).toBe(4);
+      expect(d1.column).toBe(8);
+      expect(d1.suggestion).toBe('2025 : 国际化扩展（海外）');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(cjkNoHijack, d1.line, `  ${d1.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      // Flagship #40: full-width `｝` closing `accDescr {` while preserving Chinese title & body parens!
+      const cjkAccClose = [
+        'timeline',
+        '  title 产品演进（2026年）',
+        '  accDescr {',
+        '    核心里程碑（第一期）',
+        '  ｝',
+        '  2024 : 正式发布',
+      ].join('\n');
+      const { diagnostic: d2 } = await parseAndCaptureError(cjkAccClose);
+      expect(d2.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d2.line).toBe(5);
+      expect(d2.column).toBe(3);
+      expect(d2.suggestion).toBe('}');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(cjkAccClose, d2.line, `  ${d2.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      // Single-line `accDescr { 核心里程碑 ｝` & end-of-line `    核心里程碑｝`
+      const singleLineFullClose = 'timeline\n  accDescr { 核心里程碑 ｝\n  2024 : 正式发布';
+      const { diagnostic: d3 } = await parseAndCaptureError(singleLineFullClose);
+      expect(d3.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d3.line).toBe(2);
+      expect(d3.suggestion).toBe('accDescr { 核心里程碑 }');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(singleLineFullClose, d3.line, `  ${d3.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      const eolFullClose = 'timeline\n  accDescr {\n    核心里程碑｝\n  2024 : 正式发布';
+      const { diagnostic: d4 } = await parseAndCaptureError(eolFullClose);
+      expect(d4.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d4.line).toBe(3);
+      expect(d4.suggestion).toBe('核心里程碑}');
+      await expect(
+        mermaidAPI.parse(applyLinePatch(eolFullClose, d4.line, `    ${d4.suggestion}`))
+      ).resolves.toBeTruthy();
+
+      // Balanced Chinese prose `｛注｝` inside unclosed accDescr must NOT falsely blame `｝`
+      const balancedProse = 'timeline\n  accDescr {\n    里程碑｛注｝\n  2024 : 正式发布';
+      const { diagnostic: d5 } = await parseAndCaptureError(balancedProse);
+      expect(d5.code).toBe('TIMELINE_HEADER_SYNTAX');
+      expect(d5.line).toBe(2);
+    });
+
+    it('keeps full PR #2M-2 buildErrorDiagnostic strictly O(N) on 50KB adversarial inputs (< 250ms)', () => {
+      const payloads = [
+        `timeline\n  ${'a'.repeat(50_000)}:Event`,
+        `timeline\n  ${'9'.repeat(45_000)}:30 : Launch`,
+        `timeline\n  accDescr {\n${'    line\n'.repeat(2000)}`,
+        `timeline\n  section ${' '.repeat(45_000)}:Phase`,
+      ];
+      for (const payload of payloads) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 2'), payload, {
+          diagramType: 'timeline',
+        });
+        expect(diag.line).toBeGreaterThanOrEqual(1);
+        expect(performance.now() - t0).toBeLessThan(250);
+      }
+    });
+  });
 });
