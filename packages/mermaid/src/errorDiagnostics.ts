@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth gitgraph guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
 import { directiveRegex, matchFrontMatter } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -127,6 +127,10 @@ export interface StateDiagramStructure {
   unclosedBlocks: StateDiagramBlockEntry[];
   /** Context at the start of each raw line, indexed by 0-based raw line index */
   lineContexts: StateDiagramLineContext[];
+  /** Whether at least one composite `state ... {` block remains unclosed at EOF (O(1) lookup) */
+  hasUnclosedComposite?: boolean;
+  /** 1-based raw line of an unclosed multi-line `note ...` block reaching EOF, if any (O(1) lookup) */
+  unclosedNoteLine?: number;
   /** 1-based raw line of an unclosed `state "..."` multi-line string reaching EOF, if any */
   unclosedStateQuoteLine?: number;
 }
@@ -1257,6 +1261,9 @@ interface FullwidthScanOptions {
   stateStructure?: StateDiagramStructure;
   isGantt?: boolean;
   ganttStructure?: GanttDiagramStructure;
+  isGitGraph?: boolean;
+  gitGraphStructure?: GitGraphDiagramStructure;
+  gitGraphHeaderLine?: number;
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -1970,6 +1977,14 @@ const scanLineForFullwidth = (
   if (options.isGantt && options.ganttStructure) {
     return scanGanttLineForFullwidth(line, lineNumber, options.ganttStructure);
   }
+  if (options.isGitGraph && options.gitGraphStructure) {
+    return scanGitGraphLineForFullwidth(
+      line,
+      lineNumber,
+      options.gitGraphHeaderLine ?? 1,
+      options.gitGraphStructure
+    );
+  }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
   ) {
@@ -2016,13 +2031,9 @@ const scanLineForFullwidth = (
     (STATE_FULLWIDTH_QUOTED_ALIAS_RE.test(line) ||
       (!stateLineContext?.inCompositeState &&
         (STATE_FULLWIDTH_CLICK_HREF_RE.test(line) || STATE_FULLWIDTH_CLICK_PAIR_RE.test(line))));
-  const stateAllowColon =
-    isState &&
-    Boolean(
-      options.stateStructure?.unclosedBlocks.some((b) => b.kind === 'note' && b.line === lineNumber)
-    );
+  const stateAllowColon = isState && options.stateStructure?.unclosedNoteLine === lineNumber;
   const stateHasUnclosedComposite =
-    isState && Boolean(options.stateStructure?.unclosedBlocks.some((b) => b.kind === 'composite'));
+    isState && Boolean(options.stateStructure?.hasUnclosedComposite);
 
   const inErEntityAtStart = isEr && Boolean(erLineContext?.inEntityBlock);
   const erInlineSpan =
@@ -8817,6 +8828,8 @@ export function scanStateDiagramStructure(
   return {
     unclosedBlocks,
     lineContexts,
+    hasUnclosedComposite: compositeStack.length > 0,
+    ...(activeNote ? { unclosedNoteLine: activeNote.line } : {}),
     ...(unclosedStateQuoteLine !== undefined ? { unclosedStateQuoteLine } : {}),
   };
 }
@@ -10664,18 +10677,18 @@ const GANTT_DIRECTIVE_TYPOS: Readonly<Record<string, string>> = {
   ['acc' + 'description']: 'accDescr:',
 };
 
-const GANTT_WEEKDAY_ABBREVS: Readonly<Record<string, string>> = {
-  mon: 'monday',
-  tue: 'tuesday',
-  tues: 'tuesday',
-  wed: 'wednesday',
-  thu: 'thursday',
-  thur: 'thursday',
-  thurs: 'thursday',
-  fri: 'friday',
-  sat: 'saturday',
-  sun: 'sunday',
-};
+const GANTT_WEEKDAY_ABBREVS = new Map<string, string>([
+  ['mon', 'monday'],
+  ['tue', 'tuesday'],
+  ['tues', 'tuesday'],
+  ['wed', 'wednesday'],
+  ['thu', 'thursday'],
+  ['thur', 'thursday'],
+  ['thurs', 'thursday'],
+  ['fri', 'friday'],
+  ['sat', 'saturday'],
+  ['sun', 'sunday'],
+]);
 
 const GANTT_DURATION_RE = /^\d+(?:\.\d+)?(?:ms|[Mdhmswy])$/;
 const GANTT_AFTER_VALID_RE = /^after(?:[\t\r ]+[\w-]+)+$/;
@@ -11569,34 +11582,43 @@ const findGanttClickMistake = (
     };
   }
 
-  // Closed duplicate `href` or duplicate `call` on the same `click` line (linear scan, zero backtracking)
+  // Closed duplicate `href` or duplicate `call` on the same `click` line (strictly O(L), zero backtracking)
   if (rawToken === 'href') {
-    const firstHref = /href[\t\r ]+"[^\n"]*"/i.exec(rest);
-    if (firstHref?.index !== undefined) {
-      const afterFirst = firstHref.index + firstHref[0].length;
-      const secondHref = /href[\t\r ]+"/i.exec(rest.slice(afterFirst));
-      if (secondHref?.index !== undefined) {
-        return {
-          code: 'GANTT_CLICK_SYNTAX',
-          line: lineNumber,
-          column: clickMatch[1].length + rawIds.length + afterFirst + secondHref.index + 1,
-          hint: `A Gantt 'click' statement can specify at most one 'href "<url>"' clause.`,
-        };
+    const firstHrefStart = /href[\t\r ]+"/i.exec(rest);
+    if (firstHrefStart?.index !== undefined) {
+      const openQuoteIdx = firstHrefStart.index + firstHrefStart[0].length - 1;
+      const closeQuoteIdx = rest.indexOf('"', openQuoteIdx + 1);
+      if (closeQuoteIdx !== -1) {
+        const afterFirst = closeQuoteIdx + 1;
+        const secondHref = /href[\t\r ]+"/i.exec(rest.slice(afterFirst));
+        if (secondHref?.index !== undefined) {
+          return {
+            code: 'GANTT_CLICK_SYNTAX',
+            line: lineNumber,
+            column: clickMatch[1].length + rawIds.length + afterFirst + secondHref.index + 1,
+            hint: `A Gantt 'click' statement can specify at most one 'href "<url>"' clause.`,
+          };
+        }
       }
     }
   }
   if (rawToken === 'callbackname') {
-    const firstCall = /call[\t\r ]+[^\n(]+\([^\n)]*\)/i.exec(rest);
-    if (firstCall?.index !== undefined) {
-      const afterFirst = firstCall.index + firstCall[0].length;
-      const secondCall = /call[\t\r ]+/i.exec(rest.slice(afterFirst));
-      if (secondCall?.index !== undefined) {
-        return {
-          code: 'GANTT_CLICK_SYNTAX',
-          line: lineNumber,
-          column: clickMatch[1].length + rawIds.length + afterFirst + secondCall.index + 1,
-          hint: `A Gantt 'click' statement can specify at most one 'call <fn>()' clause.`,
-        };
+    const firstCallStart = /call[\t\r ]+/i.exec(rest);
+    if (firstCallStart?.index !== undefined) {
+      const afterCallKw = firstCallStart.index + firstCallStart[0].length;
+      const openParenIdx = rest.indexOf('(', afterCallKw);
+      const closeParenIdx = openParenIdx > afterCallKw ? rest.indexOf(')', openParenIdx + 1) : -1;
+      if (closeParenIdx !== -1) {
+        const afterFirst = closeParenIdx + 1;
+        const secondCall = /call[\t\r ]+/i.exec(rest.slice(afterFirst));
+        if (secondCall?.index !== undefined) {
+          return {
+            code: 'GANTT_CLICK_SYNTAX',
+            line: lineNumber,
+            column: clickMatch[1].length + rawIds.length + afterFirst + secondCall.index + 1,
+            hint: `A Gantt 'click' statement can specify at most one 'call <fn>()' clause.`,
+          };
+        }
       }
     }
   }
@@ -11919,7 +11941,7 @@ const findGanttDirectiveMistake = (
   if (weekdayMatch) {
     const val = weekdayMatch[2];
     const lower = val.toLowerCase();
-    const fullDay = GANTT_WEEKDAY_ABBREVS[lower];
+    const fullDay = GANTT_WEEKDAY_ABBREVS.get(lower);
     if (
       lower !== 'monday' &&
       lower !== 'tuesday' &&
@@ -12932,6 +12954,2165 @@ export function simulatePatchedGitGraph(
   return true;
 }
 
+const GITGRAPH_MAX_FUZZY_LEN = 64;
+const GITGRAPH_MAX_FUZZY_CANDIDATES = 200;
+const GITGRAPH_COMMANDS = ['commit', 'branch', 'checkout', 'switch', 'merge', 'cherry-pick'];
+const GITGRAPH_COMMAND_SET = new Set(GITGRAPH_COMMANDS);
+const GITGRAPH_ATTR_KEYS = new Set(['id', 'msg', 'tag', 'type', 'order', 'parent']);
+const GITGRAPH_UNSUPPORTED_GIT_CLI = new Set([
+  'tag',
+  'revert',
+  'reset',
+  'rebase',
+  'stash',
+  'push',
+  'pull',
+  'fetch',
+  'clone',
+  'init',
+  'add',
+  'status',
+  'diff',
+  'log',
+]);
+
+const GITGRAPH_STANDALONE_VALID_HEADER_RE =
+  /^\s*gitGraph(?:\s*:|\s+(?:LR|TB|BT)\s*:)?\s*(?:%%.*)?$/;
+const GITGRAPH_INLINE_BODY_START_RE =
+  /^\s*(?:commit|branch|checkout|switch|merge|cherry-pick|title|accTitle|accDescr)(?=\s|$|["':{‘’“”：｛])/;
+const GITGRAPH_VALID_COLON_HEADER_RE = /^\s*gitGraph(?:\s+(LR|TB|BT))?\s*:/;
+const GITGRAPH_MISPLACED_DIR_AFTER_COLON_RE =
+  /^\s*(?:lr|tb|bt|td|rl)(?:\s*[:：])?(?:\s*[;；])?\s*$/i;
+const GITGRAPH_VALID_SKIP_META_RE = /^\s*(?:title(?:\s|$)|accTitle\s*:|accDescr\s*[:{])/;
+const GITGRAPH_FW_CMD_START_RE =
+  /^\s*(?:commit|branch|checkout|switch|merge|cherry-pick)(?=\s|$|["'‘’“”])/;
+const GITGRAPH_FW_HEADER_COLON_RE = /^(\s*gitGraph(?:\s+(?:LR|TB|BT))?\s*)(：)/;
+const GITGRAPH_FW_ACC_COLON_RE = /^(\s*(?:accTitle|accDescr)\s*)(：)/;
+const GITGRAPH_FW_ACC_OPEN_RE = /^(\s*accDescr\s*)(｛)/;
+const GITGRAPH_FW_TITLE_COLON_RE = /^\s*title：/;
+const GITGRAPH_FW_STANDALONE_CLOSE_RE = /^(\s*)(｝)\s*$/;
+
+const quoteGitGraphStringValue = (value: string): string | undefined => {
+  if (!value.includes('"') && !value.includes('\\')) {
+    return `"${value}"`;
+  }
+  if (!value.includes("'") && !value.includes('\\')) {
+    return `'${value}'`;
+  }
+  return undefined;
+};
+
+const matchValidGitGraphInlineHeader = (
+  line: string
+): { headerLength: number; rest: string } | undefined => {
+  const colonHdr = GITGRAPH_VALID_COLON_HEADER_RE.exec(line);
+  if (colonHdr) {
+    const rest = line.slice(colonHdr[0].length);
+    const trimmedRest = rest.trim();
+    if (trimmedRest.length === 0 || trimmedRest.startsWith('%%') || /^[;；]+$/.test(trimmedRest)) {
+      return undefined;
+    }
+    // `gitGraph: LR:` / `gitGraph: TB:` is a misplaced colon-before-direction header error, not an inline statement
+    if (!colonHdr[1] && GITGRAPH_MISPLACED_DIR_AFTER_COLON_RE.test(trimmedRest)) {
+      return undefined;
+    }
+    // Preserve trailing whitespace after `:` in headerPrefix so reconstructed Try has clean spacing
+    let headerLen = colonHdr[0].length;
+    while (
+      headerLen < line.length &&
+      (line.charAt(headerLen) === ' ' || line.charAt(headerLen) === '\t')
+    ) {
+      headerLen++;
+    }
+    return { headerLength: headerLen, rest: line.slice(headerLen) };
+  }
+
+  const hdrMatch = GITGRAPH_HEADER_INLINE_RE.exec(line);
+  if (hdrMatch) {
+    const rest = line.slice(hdrMatch[0].length);
+    if (rest.trim().length > 0 && GITGRAPH_INLINE_BODY_START_RE.test(rest)) {
+      return { headerLength: hdrMatch[0].length, rest };
+    }
+  }
+  return undefined;
+};
+
+const stripLeadingGitGraphDirectives = (line: string): { slice: string; offset: number } => {
+  let pos = 0;
+  while (pos < line.length) {
+    while (pos < line.length && (line.charAt(pos) === ' ' || line.charAt(pos) === '\t')) {
+      pos++;
+    }
+    if (line.startsWith('%%{', pos)) {
+      const closeDir = line.indexOf('}%%', pos + 3);
+      if (closeDir === -1) {
+        break;
+      }
+      pos = closeDir + 3;
+      continue;
+    }
+    break;
+  }
+  return { slice: line.slice(pos), offset: pos };
+};
+
+const extractGitGraphStatementSlice = (
+  line: string,
+  lineNumber: number,
+  headerLine: number
+): { text: string; offset: number; headerPrefix: string } => {
+  if (lineNumber === headerLine) {
+    const { slice: afterDir, offset: dirOffset } = stripLeadingGitGraphDirectives(line);
+    const matched = matchValidGitGraphInlineHeader(afterDir);
+    if (matched) {
+      return {
+        text: matched.rest,
+        offset: dirOffset + matched.headerLength,
+        headerPrefix: afterDir.slice(0, matched.headerLength).trimStart(),
+      };
+    }
+  }
+  return { text: line, offset: 0, headerPrefix: '' };
+};
+
+const passesGitGraphStatementGate = (
+  candidateLine: string,
+  structure: GitGraphDiagramStructure,
+  lineNumber: number,
+  headerLine: number
+): boolean => {
+  const trimmed = candidateLine.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return false;
+  }
+
+  let stmtSlice = trimmed;
+  if (lineNumber === headerLine) {
+    if (GITGRAPH_STANDALONE_VALID_HEADER_RE.test(trimmed)) {
+      return true;
+    }
+    const hdrMatch = GITGRAPH_HEADER_INLINE_RE.exec(trimmed);
+    if (!hdrMatch) {
+      return false;
+    }
+    const rest = trimmed.slice(hdrMatch[0].length);
+    if (!GITGRAPH_INLINE_BODY_START_RE.test(rest)) {
+      return false;
+    }
+    stmtSlice = rest.trim();
+    if (stmtSlice.length === 0 || stmtSlice.startsWith('%%')) {
+      return true;
+    }
+  }
+
+  if (/^(?:title(?:\s|$)|accTitle\s*:|accDescr\s*:)/.test(stmtSlice)) {
+    return true;
+  }
+  if (/^accDescr\s*{/.test(stmtSlice)) {
+    return /^accDescr\s*{[^}]*}\s*(?:%%.*)?$/.test(stmtSlice);
+  }
+
+  const { tokens, unclosedQuoteIdx } = tokenizeGitGraphLine(stmtSlice);
+  if (unclosedQuoteIdx !== -1 || tokens.length === 0) {
+    return false;
+  }
+  const event = parseGitGraphTokensToEvent(tokens, lineNumber);
+  if (!event) {
+    return false;
+  }
+  return simulatePatchedGitGraph(structure, lineNumber, event);
+};
+
+const formatGitGraphSuggestion = (
+  candidateLine: string,
+  structure: GitGraphDiagramStructure,
+  lineNumber: number,
+  headerLine: number
+): string | undefined => {
+  const trimmed = candidateLine.trim();
+  return passesGitGraphStatementGate(trimmed, structure, lineNumber, headerLine)
+    ? trimmed
+    : undefined;
+};
+
+const findClosestGitGraphName = (
+  target: string,
+  candidates: Iterable<string>
+): string | undefined => {
+  if (target.length === 0 || target.length > GITGRAPH_MAX_FUZZY_LEN) {
+    return undefined;
+  }
+  const targetLower = target.toLowerCase();
+  const validCandidates: string[] = [];
+  let checked = 0;
+
+  for (const candidate of candidates) {
+    if (checked >= GITGRAPH_MAX_FUZZY_CANDIDATES) {
+      break;
+    }
+    checked++;
+    if (
+      candidate.length === 0 ||
+      candidate.length > GITGRAPH_MAX_FUZZY_LEN ||
+      candidate === target
+    ) {
+      continue;
+    }
+    if (candidate.toLowerCase() === targetLower) {
+      return candidate;
+    }
+    validCandidates.push(candidate);
+  }
+
+  if (target.length < 3) {
+    return undefined;
+  }
+
+  let best: string | undefined;
+  let bestDist = 3;
+  let bestCount = 0;
+  for (const candidate of validCandidates) {
+    const minLen = Math.min(target.length, candidate.length);
+    const maxDist = minLen <= 4 ? 1 : 2;
+    if (Math.abs(target.length - candidate.length) > maxDist) {
+      continue;
+    }
+    const dist = levenshteinDistance(targetLower, candidate.toLowerCase());
+    if (dist <= maxDist) {
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = candidate;
+        bestCount = 1;
+      } else if (dist === bestDist) {
+        bestCount++;
+      }
+    }
+  }
+  return bestCount === 1 ? best : undefined;
+};
+
+const collectExplicitCommitIdsBefore = (
+  structure: GitGraphDiagramStructure,
+  targetLine: number
+): Set<string> => {
+  const ids = new Set<string>();
+  for (const event of structure.events) {
+    if (event.line >= targetLine) {
+      break;
+    }
+    if (event.kind === 'commit' && event.hasExplicitId && event.id) {
+      ids.add(event.id);
+    } else if (event.kind === 'merge' && event.id) {
+      ids.add(event.id);
+    }
+  }
+  return ids;
+};
+
+const isGitGraphAttrKeyBeforeFullwidthColon = (
+  line: string,
+  colonIdx: number,
+  stmtStart: number
+): boolean => {
+  for (const key of GITGRAPH_ATTR_KEYS) {
+    const start = colonIdx - key.length;
+    if (start < stmtStart) {
+      continue;
+    }
+    if (!line.startsWith(key, start)) {
+      continue;
+    }
+    if (start === stmtStart) {
+      return true;
+    }
+    const before = line.charAt(start - 1);
+    if (
+      before === ' ' ||
+      before === '\t' ||
+      before === '"' ||
+      before === "'" ||
+      before === '”' ||
+      before === '’'
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const scanGitGraphLineForFullwidth = (
+  line: string,
+  lineNumber: number,
+  headerLine: number,
+  structure: GitGraphDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (isCommentRawLine(line)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.inDirective) {
+    return undefined;
+  }
+
+  // Inside an open `accDescr { ... }` block: only flag standalone `｝` if block is unclosed
+  if (ctx?.inAccDescr) {
+    if (structure.unclosedAccDescrLine !== undefined) {
+      const closeMatch = GITGRAPH_FW_STANDALONE_CLOSE_RE.exec(line);
+      if (closeMatch) {
+        const col = closeMatch[1].length + 1;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: col,
+          hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${col}: full-width '｝' -> use '}'`,
+          suggestion: '}',
+        };
+      }
+    }
+    return undefined;
+  }
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  let corrected = '';
+  let copiedFrom = 0;
+  const buildCorrected = line.length <= MAX_SUGGESTION_LENGTH;
+  const recordIssue = (idx: number, token: string, ascii: string): void => {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += line.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + token.length;
+    }
+  };
+  const finalize = (gated: boolean): DiagnosticMistakeMatch | undefined => {
+    if (issues.length === 0) {
+      return undefined;
+    }
+    const issueLines = issues.map(
+      (issue) =>
+        `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+    );
+    if (totalIssues > issues.length) {
+      issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+    }
+    let suggestion: string | undefined;
+    if (buildCorrected) {
+      const rawCandidate = (corrected + line.slice(copiedFrom)).trim();
+      suggestion = gated
+        ? formatGitGraphSuggestion(rawCandidate, structure, lineNumber, headerLine)
+        : rawCandidate;
+    }
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: issues[0].column,
+      hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+      suggestion,
+    };
+  };
+
+  // Skip leading inline `%%{...}%%` directives when determining statement start
+  let scanStart = 0;
+  while (scanStart < line.length) {
+    while (
+      scanStart < line.length &&
+      (line.charAt(scanStart) === ' ' || line.charAt(scanStart) === '\t')
+    ) {
+      scanStart++;
+    }
+    if (line.startsWith('%%{', scanStart)) {
+      const closeDir = line.indexOf('}%%', scanStart + 3);
+      if (closeDir === -1) {
+        return undefined;
+      }
+      scanStart = closeDir + 3;
+      continue;
+    }
+    break;
+  }
+
+  let stmtStart = scanStart;
+  if (lineNumber === headerLine) {
+    const restLine = line.slice(scanStart);
+    const fwHeaderMatch = GITGRAPH_FW_HEADER_COLON_RE.exec(restLine);
+    if (fwHeaderMatch) {
+      const colonIdx = scanStart + fwHeaderMatch[1].length;
+      recordIssue(colonIdx, '：', ':');
+      stmtStart = colonIdx + 1;
+      const afterColon = line.slice(stmtStart).trim();
+      if (afterColon.length === 0 || afterColon.startsWith('%%')) {
+        return finalize(true);
+      }
+    } else {
+      const matched = matchValidGitGraphInlineHeader(restLine);
+      if (!matched) {
+        return undefined;
+      }
+      stmtStart = scanStart + matched.headerLength;
+    }
+  }
+
+  const stmtSlice = line.slice(stmtStart);
+  if (GITGRAPH_VALID_SKIP_META_RE.test(stmtSlice)) {
+    return issues.length > 0 ? finalize(true) : undefined;
+  }
+  if (GITGRAPH_FW_TITLE_COLON_RE.test(stmtSlice)) {
+    return issues.length > 0 ? finalize(true) : undefined;
+  }
+
+  // `accTitle：` / `accDescr：` -> replace delimiter `：` -> `:` and preserve CJK text after it
+  const accColonMatch = GITGRAPH_FW_ACC_COLON_RE.exec(stmtSlice);
+  if (accColonMatch) {
+    recordIssue(stmtStart + accColonMatch[1].length, '：', ':');
+    return finalize(true);
+  }
+
+  // `accDescr ｛ ... ｝` -> replace `｛` -> `{` (and same-line closing `｝` -> `}` before trailing `%%` if present)
+  const accOpenMatch = GITGRAPH_FW_ACC_OPEN_RE.exec(stmtSlice);
+  if (accOpenMatch) {
+    const openIdx = stmtStart + accOpenMatch[1].length;
+    recordIssue(openIdx, '｛', '{');
+    const commentPos = line.indexOf('%%', openIdx + 1);
+    const searchLimit = commentPos === -1 ? line.length : commentPos;
+    const closeAsciiIdx = line.indexOf('}', openIdx + 1);
+    if (closeAsciiIdx === -1 || closeAsciiIdx >= searchLimit) {
+      const closeFwIdx = line.lastIndexOf('｝', searchLimit - 1);
+      if (closeFwIdx > openIdx) {
+        recordIssue(closeFwIdx, '｝', '}');
+      }
+    }
+    return finalize(true);
+  }
+
+  if (!GITGRAPH_FW_CMD_START_RE.test(stmtSlice)) {
+    return issues.length > 0 ? finalize(true) : undefined;
+  }
+
+  const lastFwDoubleClose = line.lastIndexOf('”');
+  const lastFwSingleClose = line.lastIndexOf('’');
+  const lastAsciiDouble = line.lastIndexOf('"');
+  const lastAsciiSingle = line.lastIndexOf("'");
+  let inAsciiDouble = false;
+  let inAsciiSingle = false;
+  let inFwDouble = false;
+  let inFwSingle = false;
+
+  for (let i = stmtStart; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inAsciiDouble) {
+      if (ch === '\\' && i + 1 < line.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inAsciiDouble = false;
+      }
+      continue;
+    }
+    if (inAsciiSingle) {
+      if (ch === '\\' && i + 1 < line.length) {
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        inAsciiSingle = false;
+      }
+      continue;
+    }
+    if (inFwDouble) {
+      if (ch === '”') {
+        recordIssue(i, '”', '"');
+        inFwDouble = false;
+      } else if (ch === '"') {
+        inFwDouble = false;
+      }
+      continue;
+    }
+    if (inFwSingle) {
+      if (ch === '’') {
+        recordIssue(i, '’', "'");
+        inFwSingle = false;
+      } else if (ch === "'") {
+        inFwSingle = false;
+      }
+      continue;
+    }
+
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (ch === '"') {
+      inAsciiDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inAsciiSingle = true;
+      continue;
+    }
+    if (ch === '“') {
+      recordIssue(i, '“', '"');
+      if (lastFwDoubleClose > i || lastAsciiDouble > i) {
+        inFwDouble = true;
+      }
+      continue;
+    }
+    if (ch === '”') {
+      recordIssue(i, '”', '"');
+      continue;
+    }
+    if (ch === '‘') {
+      recordIssue(i, '‘', "'");
+      if (lastFwSingleClose > i || lastAsciiSingle > i) {
+        inFwSingle = true;
+      }
+      continue;
+    }
+    if (ch === '’') {
+      recordIssue(i, '’', "'");
+      continue;
+    }
+    if (ch === '：' && isGitGraphAttrKeyBeforeFullwidthColon(line, i, stmtStart)) {
+      recordIssue(i, '：', ':');
+    }
+  }
+
+  return finalize(true);
+};
+
+const detectGitGraphDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: GitGraphDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const lineIdx = Math.max(headerIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+  const lineNumber = lineIdx + 1;
+  const rawLine = rawLines[lineIdx] ?? '';
+  const {
+    text: stmtSlice,
+    offset,
+    headerPrefix,
+  } = extractGitGraphStatementSlice(rawLine, lineNumber, headerLine);
+  const { tokens, commentIdx } = tokenizeGitGraphLine(stmtSlice);
+  const trailingComment = commentIdx !== -1 ? ` ${stmtSlice.slice(commentIdx)}` : '';
+  const cmdTok = tokens[0];
+  const argTok = tokens[1];
+  const cmdCol = cmdTok ? offset + cmdTok.start + 1 : 1;
+  const argCol = argTok ? offset + argTok.start + 1 : cmdCol;
+
+  const findAttrValTok = (attrKey: string): GitGraphToken | undefined => {
+    for (let i = 1; i < tokens.length - 1; i++) {
+      if (!tokens[i].quoted && tokens[i].raw === attrKey) {
+        return tokens[i + 1];
+      }
+    }
+    return undefined;
+  };
+
+  // 1. Checkout / switch unknown branch (gitGraphAst.ts:372)
+  if (message.includes('Trying to checkout branch which is not yet created')) {
+    const cmd =
+      cmdTok && !cmdTok.quoted && (cmdTok.raw === 'checkout' || cmdTok.raw === 'switch')
+        ? cmdTok.raw
+        : 'checkout';
+    const targetName = argTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    const laterDeclLine = targetName ? structure.allDeclaredBranches.get(targetName) : undefined;
+    if (laterDeclLine !== undefined && laterDeclLine > lineNumber) {
+      return {
+        code: 'GIT_BRANCH_STATE_ERROR',
+        line: lineNumber,
+        column: argCol,
+        hint: `Branch '${targetName}' has not been created yet at line ${lineNumber} (it is declared later on line ${laterDeclLine}). Declare 'branch ${formatGitGraphBranchRef(targetName)}' before running '${cmd}'.`,
+      };
+    }
+    const closest = targetName
+      ? findClosestGitGraphName(targetName, sim.branches.keys())
+      : undefined;
+    if (closest) {
+      const candidate = `${headerPrefix}${cmd} ${formatGitGraphBranchRef(closest)}${trailingComment}`;
+      return {
+        code: 'GIT_BRANCH_STATE_ERROR',
+        line: lineNumber,
+        column: argCol,
+        hint: `Branch '${targetName}' has not been created yet. Did you mean '${closest}'?`,
+        suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+      };
+    }
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: argCol,
+      hint: targetName
+        ? `Branch '${targetName}' has not been created yet. Declare it first with 'branch ${formatGitGraphBranchRef(targetName)}' before running '${cmd}'.`
+        : "Cannot switch to a branch that has not been created yet. Declare it first with 'branch <name>'.",
+    };
+  }
+
+  // 2. Duplicate branch (gitGraphAst.ts:141)
+  if (message.includes('Trying to create an existing branch')) {
+    const targetName = argTok?.value ?? '';
+    const prevLine = targetName ? structure.allDeclaredBranches.get(targetName) : undefined;
+    const where =
+      prevLine !== undefined && prevLine < lineNumber
+        ? `was already declared on line ${prevLine}`
+        : 'already exists (default main branch)';
+    const hasOrder = tokens.some((t) => !t.quoted && t.raw === 'order:');
+    const suggestion =
+      targetName && !hasOrder
+        ? formatGitGraphSuggestion(
+            `${headerPrefix}checkout ${formatGitGraphBranchRef(targetName)}${trailingComment}`,
+            structure,
+            lineNumber,
+            headerLine
+          )
+        : undefined;
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: argCol,
+      hint: targetName
+        ? `Branch '${targetName}' ${where}. Use a unique branch name or switch to it with 'checkout ${formatGitGraphBranchRef(targetName)}'.`
+        : "Branch already exists. Use a unique branch name or switch to it with 'checkout <name>'.",
+      suggestion,
+    };
+  }
+
+  // 3. Merge unknown branch (gitGraphAst.ts:194)
+  if (message.includes('Branch to be merged') && message.includes('does not exist')) {
+    const targetName = argTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    const laterDeclLine = targetName ? structure.allDeclaredBranches.get(targetName) : undefined;
+    if (laterDeclLine !== undefined && laterDeclLine > lineNumber) {
+      return {
+        code: 'GIT_BRANCH_STATE_ERROR',
+        line: lineNumber,
+        column: argCol,
+        hint: `Cannot merge branch '${targetName}' at line ${lineNumber} because it is not created until line ${laterDeclLine}. Declare 'branch ${formatGitGraphBranchRef(targetName)}' and add a commit before merging it.`,
+      };
+    }
+    const otherBranches = [...sim.branches.keys()].filter((b) => b !== sim.currBranch);
+    const closest = targetName ? findClosestGitGraphName(targetName, otherBranches) : undefined;
+    if (closest && argTok) {
+      const restAfterBranch = stmtSlice.slice(argTok.end);
+      const candidate = `${headerPrefix}merge ${formatGitGraphBranchRef(closest)}${restAfterBranch}`;
+      return {
+        code: 'GIT_BRANCH_STATE_ERROR',
+        line: lineNumber,
+        column: argCol,
+        hint: `Cannot merge branch '${targetName}' because it does not exist. Did you mean '${closest}'?`,
+        suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+      };
+    }
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: argCol,
+      hint: targetName
+        ? `Cannot merge branch '${targetName}' because it does not exist. Declare it with 'branch ${formatGitGraphBranchRef(targetName)}' and add a commit first.`
+        : "Cannot merge a branch that does not exist. Declare the branch with 'branch <name>' and add a commit first.",
+    };
+  }
+
+  // 4. Merge self (gitGraphAst.ts:171, 174)
+  if (
+    /Cannot merge branch '.*' into itself\./.test(message) ||
+    message.includes('Cannot merge a branch to itself')
+  ) {
+    const targetName = argTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    const isInheritedParent = targetName.length > 0 && sim.currBranch !== targetName;
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: argCol,
+      hint: isInheritedParent
+        ? `Branch '${sim.currBranch}' has no new commits diverging from '${targetName}' yet. Add a 'commit' on '${sim.currBranch}' before merging '${targetName}'.`
+        : `Cannot merge branch '${targetName || sim.currBranch}' into itself. Switch to another branch with 'checkout <other>' before merging.`,
+    };
+  }
+
+  // 5. Merge current branch has no commits (gitGraphAst.ts:183)
+  if (
+    message.includes('Incorrect usage of "merge"') &&
+    /Current branch \(.*?\)\s*has no commits/.test(message)
+  ) {
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: cmdCol,
+      hint: `Current branch '${sim.currBranch}' has no commits yet. Add at least one 'commit' before running 'merge'.`,
+    };
+  }
+
+  // 6. Merge target branch has no commits (gitGraphAst.ts:205)
+  if (message.includes('Branch to be merged') && message.includes('has no commits')) {
+    const targetName = argTok?.value ?? '';
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: argCol,
+      hint: targetName
+        ? `Branch '${targetName}' has no commits yet. Switch to '${targetName}' and add a 'commit' before merging it.`
+        : "The target branch has no commits yet. Add at least one 'commit' on it before merging.",
+    };
+  }
+
+  // 7. Merge both branches have same head (gitGraphAst.ts:216)
+  if (message.includes('Both branches have same head')) {
+    const targetName = argTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: argCol,
+      hint: targetName
+        ? `Branch '${targetName}' and current branch '${sim.currBranch}' point to the same commit. Add a new 'commit' on '${targetName}' or '${sim.currBranch}' before merging.`
+        : "Both branches point to the same commit. Add a new 'commit' on one of the branches before merging.",
+    };
+  }
+
+  // 8. Merge duplicate custom id (gitGraphAst.ts:225)
+  if (
+    message.includes('Incorrect usage of "merge"') &&
+    message.includes('already exists, use different custom id')
+  ) {
+    const idValTok = findAttrValTok('id:');
+    const idCol = idValTok ? offset + idValTok.start + 1 : cmdCol;
+    const idVal = idValTok?.value ?? '';
+    return {
+      code: 'GIT_BRANCH_STATE_ERROR',
+      line: lineNumber,
+      column: idCol,
+      hint: idVal
+        ? `A commit with id '${idVal}' already exists. Choose a unique 'id: "..."' for this merge commit.`
+        : "A commit with this custom 'id:' already exists. Choose a unique 'id: \"...\"' for this merge commit.",
+    };
+  }
+
+  // 9. Cherry-pick bare or unknown source commit id (gitGraphAst.ts:276, 289)
+  if (message.includes('Source commit id should exist and provided')) {
+    const idValTok = findAttrValTok('id:');
+    if (!idValTok) {
+      return {
+        code: 'GIT_CHERRYPICK_ERROR',
+        line: lineNumber,
+        column: cmdCol,
+        hint: "'cherry-pick' requires an existing commit ID via 'id: \"<commitId>\"'.",
+      };
+    }
+    const idCol = offset + idValTok.start + 1;
+    const targetId = idValTok.value;
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    const explicitIds = collectExplicitCommitIdsBefore(structure, lineNumber);
+    const otherBranchIds: string[] = [];
+    for (const id of explicitIds) {
+      const commit = sim.commits.get(id);
+      if (commit && commit.branch !== sim.currBranch) {
+        otherBranchIds.push(id);
+      }
+    }
+    const closest = findClosestGitGraphName(targetId, otherBranchIds);
+    if (closest) {
+      const quotedClosest = quoteGitGraphStringValue(closest);
+      const suggestion = quotedClosest
+        ? formatGitGraphSuggestion(
+            `${headerPrefix}${stmtSlice.slice(0, idValTok.start)}${quotedClosest}${stmtSlice.slice(idValTok.end)}`,
+            structure,
+            lineNumber,
+            headerLine
+          )
+        : undefined;
+      return {
+        code: 'GIT_CHERRYPICK_ERROR',
+        line: lineNumber,
+        column: idCol,
+        hint: `Commit id '${targetId}' does not exist. Did you mean '${closest}'?`,
+        suggestion,
+      };
+    }
+    return {
+      code: 'GIT_CHERRYPICK_ERROR',
+      line: lineNumber,
+      column: idCol,
+      hint: `Commit id '${targetId}' was not found before line ${lineNumber}. Declare a commit with 'commit id: "${targetId}"' on another branch first.`,
+    };
+  }
+
+  // 10. Cherry-pick merge commit missing `parent:` (gitGraphAst.ts:302)
+  if (message.includes('an immediate parent commit must be specified')) {
+    const idValTok = findAttrValTok('id:');
+    const idCol = idValTok ? offset + idValTok.start + 1 : cmdCol;
+    const sourceId = idValTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    const explicitIds = collectExplicitCommitIdsBefore(structure, lineNumber);
+    const sourceCommit = sourceId ? sim.commits.get(sourceId) : undefined;
+    const explicitParents = sourceCommit
+      ? sourceCommit.parents.filter((p) => explicitIds.has(p))
+      : [];
+    let suggestion: string | undefined;
+    if (explicitParents.length > 0) {
+      const quotedParent = quoteGitGraphStringValue(explicitParents[0]);
+      if (quotedParent) {
+        const codePart = (commentIdx === -1 ? stmtSlice : stmtSlice.slice(0, commentIdx)).trimEnd();
+        const candidate = `${headerPrefix}${codePart} parent: ${quotedParent}${trailingComment}`;
+        suggestion = formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine);
+      }
+    }
+    const parentList =
+      explicitParents.length > 0
+        ? ` (valid parents: ${explicitParents.map((p) => `'${p}'`).join(', ')})`
+        : '';
+    return {
+      code: 'GIT_CHERRYPICK_ERROR',
+      line: lineNumber,
+      column: idCol,
+      hint: `Cherry-picking merge commit '${sourceId}' requires specifying an immediate parent via 'parent: "<parentId>"'${parentList}.`,
+      suggestion,
+    };
+  }
+
+  // 11. Cherry-pick invalid `parent:` (gitGraphAst.ts:295)
+  if (message.includes('not an immediate parent of the cherry-picked commit')) {
+    const idValTok = findAttrValTok('id:');
+    const parentValTok = findAttrValTok('parent:');
+    const parentCol = parentValTok ? offset + parentValTok.start + 1 : cmdCol;
+    const sourceId = idValTok?.value ?? '';
+    const badParent = parentValTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    const explicitIds = collectExplicitCommitIdsBefore(structure, lineNumber);
+    const sourceCommit = sourceId ? sim.commits.get(sourceId) : undefined;
+    const explicitParents = sourceCommit
+      ? sourceCommit.parents.filter((p) => explicitIds.has(p))
+      : [];
+    let chosenParent: string | undefined;
+    if (explicitParents.length === 1) {
+      chosenParent = explicitParents[0];
+    } else if (explicitParents.length > 1 && badParent) {
+      chosenParent = findClosestGitGraphName(badParent, explicitParents);
+    }
+    let suggestion: string | undefined;
+    if (chosenParent && parentValTok) {
+      const quotedParent = quoteGitGraphStringValue(chosenParent);
+      if (quotedParent) {
+        const candidate = `${headerPrefix}${stmtSlice.slice(0, parentValTok.start)}${quotedParent}${stmtSlice.slice(parentValTok.end)}`;
+        suggestion = formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine);
+      }
+    }
+    const parentList =
+      explicitParents.length > 0
+        ? ` Valid immediate parents: ${explicitParents.map((p) => `'${p}'`).join(', ')}.`
+        : '';
+    return {
+      code: 'GIT_CHERRYPICK_ERROR',
+      line: lineNumber,
+      column: parentCol,
+      hint: `Specified parent '${badParent}' is not an immediate parent of commit '${sourceId}'.${parentList}`,
+      suggestion,
+    };
+  }
+
+  // 12. Cherry-pick source commit already on current branch (gitGraphAst.ts:311)
+  if (message.includes('Source commit is already on current branch')) {
+    const idValTok = findAttrValTok('id:');
+    const idCol = idValTok ? offset + idValTok.start + 1 : cmdCol;
+    const sourceId = idValTok?.value ?? '';
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    return {
+      code: 'GIT_CHERRYPICK_ERROR',
+      line: lineNumber,
+      column: idCol,
+      hint: sourceId
+        ? `Commit '${sourceId}' is already on the current branch '${sim.currBranch}'. Switch to a different branch with 'checkout <branch>' before cherry-picking it.`
+        : `The source commit is already on the current branch '${sim.currBranch}'. Switch to another branch first.`,
+    };
+  }
+
+  // 13. Cherry-pick current branch has no commits (gitGraphAst.ts:323, 336)
+  if (
+    message.includes('Incorrect usage of "cherry-pick"') &&
+    /Current branch \(.*?\)\s*has no commits/.test(message)
+  ) {
+    const sim = simulateGitGraphStateBefore(structure, lineNumber);
+    return {
+      code: 'GIT_CHERRYPICK_ERROR',
+      line: lineNumber,
+      column: cmdCol,
+      hint: `Current branch '${sim.currBranch}' has no commits yet. Add a 'commit' on '${sim.currBranch}' before running 'cherry-pick'.`,
+    };
+  }
+
+  return undefined;
+};
+
+const findGitGraphHeaderMistake = (
+  rawLines: readonly string[],
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const rawLine = rawLines[headerIdx] ?? '';
+  const lineNumber = headerIdx + 1;
+  const { slice: afterDir, offset } = stripLeadingGitGraphDirectives(rawLine);
+  const { commentIdx } = tokenizeGitGraphLine(afterDir);
+  const codePart = (commentIdx === -1 ? afterDir : afterDir.slice(0, commentIdx)).trimEnd();
+  const commentPart = commentIdx === -1 ? '' : ` ${afterDir.slice(commentIdx)}`;
+
+  // Valid headers (including inline statements/titles/directions with colon) -> no header error!
+  if (GITGRAPH_STANDALONE_VALID_HEADER_RE.test(codePart)) {
+    return undefined;
+  }
+  if (matchValidGitGraphInlineHeader(codePart)) {
+    return undefined;
+  }
+
+  // 1. Missing trailing colon on valid uppercase direction: `gitGraph LR` / `TB` / `BT`
+  const missingColon = /^(\s*gitGraph\s+)(LR|TB|BT)$/.exec(codePart);
+  if (missingColon) {
+    const dir = missingColon[2];
+    return {
+      code: 'GIT_HEADER_SYNTAX',
+      line: lineNumber,
+      column: offset + missingColon[1].length + 1,
+      hint: `Direction '${dir}' in 'gitGraph' requires a trailing colon ':'. Did you mean 'gitGraph ${dir}:'?`,
+      suggestion: `gitGraph ${dir}:${commentPart}`,
+    };
+  }
+
+  // 2. Colon before direction: `gitGraph: LR:` / `gitGraph: LR` / `gitGraph: LR:;`
+  const codeNoTrailingSemi =
+    codePart.endsWith(';') || codePart.endsWith('；') ? codePart.slice(0, -1).trimEnd() : codePart;
+  const colonBeforeDir = /^(\s*gitgraph\s*)([:：]\s*)(lr|tb|bt|td|rl)(?:\s*[:：])?$/i.exec(
+    codeNoTrailingSemi
+  );
+  if (colonBeforeDir) {
+    const rawDir = colonBeforeDir[3].toUpperCase();
+    const col = offset + colonBeforeDir[1].length + 1;
+    if (rawDir === 'RL') {
+      return {
+        code: 'GIT_HEADER_SYNTAX',
+        line: lineNumber,
+        column: col,
+        hint: "'gitGraph' does not support right-to-left ('RL') direction, and the colon goes after the direction (e.g. 'gitGraph LR:', 'gitGraph TB:', or 'gitGraph BT:').",
+      };
+    }
+    const dir = rawDir === 'TD' ? 'TB' : rawDir;
+    return {
+      code: 'GIT_HEADER_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `Place the colon after the direction in 'gitGraph' headers. Did you mean 'gitGraph ${dir}:'?`,
+      suggestion: `gitGraph ${dir}:${commentPart}`,
+    };
+  }
+
+  // 3. Unsupported direction `RL` or `TD` (`gitGraph RL:`, `gitGraph TD:`)
+  const badDir = /^(\s*gitgraph\s+)(rl|td)(?:\s*[:：])?$/i.exec(codePart);
+  if (badDir) {
+    const rawDir = badDir[2].toUpperCase();
+    const col = offset + badDir[1].length + 1;
+    if (rawDir === 'RL') {
+      return {
+        code: 'GIT_HEADER_SYNTAX',
+        line: lineNumber,
+        column: col,
+        hint: "'gitGraph' does not support right-to-left ('RL') direction. Supported directions are 'LR:', 'TB:', and 'BT:'.",
+      };
+    }
+    return {
+      code: 'GIT_HEADER_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: "'gitGraph' uses 'TB:' (top-to-bottom) instead of 'TD'. Did you mean 'gitGraph TB:'?",
+      suggestion: `gitGraph TB:${commentPart}`,
+    };
+  }
+
+  // 4. Lowercase / mixed-case direction (`gitGraph lr:`, `gitGraph lr`, `gitGraph lr：`)
+  const lowerDir = /^(\s*gitgraph\s+)(lr|tb|bt)(?:\s*[:：])?$/i.exec(codePart);
+  if (lowerDir) {
+    const dir = lowerDir[2].toUpperCase();
+    return {
+      code: 'GIT_HEADER_SYNTAX',
+      line: lineNumber,
+      column: offset + lowerDir[1].length + 1,
+      hint: `Direction in 'gitGraph' must be uppercase and followed by ':' (LR:, TB:, or BT:). Did you mean 'gitGraph ${dir}:'?`,
+      suggestion: `gitGraph ${dir}:${commentPart}`,
+    };
+  }
+
+  // 5. Missing space between `gitGraph` and direction (`gitGraphLR:`, `gitGraphLR`, `gitGraphTD:`)
+  const gluedDir = /^(\s*gitgraph)(lr|tb|bt|td|rl)(?:\s*[:：])?$/i.exec(codePart);
+  if (gluedDir) {
+    const rawDir = gluedDir[2].toUpperCase();
+    const col = offset + gluedDir[1].length + 1;
+    if (rawDir === 'RL') {
+      return {
+        code: 'GIT_HEADER_SYNTAX',
+        line: lineNumber,
+        column: col,
+        hint: "Add a space after 'gitGraph' and use a supported direction ('LR:', 'TB:', or 'BT:'; 'RL' is not supported).",
+      };
+    }
+    const dir = rawDir === 'TD' ? 'TB' : rawDir;
+    return {
+      code: 'GIT_HEADER_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `Missing space between 'gitGraph' and direction '${gluedDir[2]}'. Did you mean 'gitGraph ${dir}:'?`,
+      suggestion: `gitGraph ${dir}:${commentPart}`,
+    };
+  }
+
+  // 6. Trailing semicolon(s) (`gitGraph;`, `gitGraph；`, `gitGraph LR;`, `gitGraph LR: ;;`) — strictly O(L)
+  let semiStart = codePart.length;
+  while (
+    semiStart > 0 &&
+    (codePart.charAt(semiStart - 1) === ';' || codePart.charAt(semiStart - 1) === '；')
+  ) {
+    semiStart--;
+  }
+  if (semiStart < codePart.length) {
+    const beforeSemi = codePart.slice(0, semiStart).trimEnd();
+    const semiHeaderMatch = /^\s*gitgraph(?:\s+(lr|tb|bt|td|rl))?(?:\s*[:：])?$/i.exec(beforeSemi);
+    if (semiHeaderMatch) {
+      const col = offset + semiStart + 1;
+      const rawDir = semiHeaderMatch[1]?.toUpperCase();
+      if (rawDir === 'RL') {
+        return {
+          code: 'GIT_HEADER_SYNTAX',
+          line: lineNumber,
+          column: col,
+          hint: "'gitGraph' headers do not take a trailing semicolon, and 'RL' direction is unsupported (use 'LR:', 'TB:', or 'BT:').",
+        };
+      }
+      const dir = rawDir === 'TD' ? 'TB' : rawDir;
+      const fixed = dir ? `gitGraph ${dir}:${commentPart}` : `gitGraph${commentPart}`;
+      const trailingSemi = codePart.slice(semiStart);
+      return {
+        code: 'GIT_HEADER_SYNTAX',
+        line: lineNumber,
+        column: col,
+        hint: `'gitGraph' headers do not take a trailing '${trailingSemi}'. Remove it.`,
+        suggestion: fixed,
+      };
+    }
+  }
+
+  // 7. Wrong header suffix (`gitGraphDiagram`, `gitGraphChart`, `gitGraph-v2`)
+  const suffixMatch =
+    /^(\s*)(gitgraph(?:diagram|chart|-v2))(?:\s+(lr|tb|bt|td|rl))?(?:\s*[:：])?$/i.exec(codePart);
+  if (suffixMatch) {
+    const col = offset + suffixMatch[1].length + 1;
+    const rawDir = suffixMatch[3]?.toUpperCase();
+    const dir = rawDir === 'TD' ? 'TB' : rawDir;
+    const suggestion =
+      rawDir === 'RL'
+        ? undefined
+        : dir
+          ? `gitGraph ${dir}:${commentPart}`
+          : `gitGraph${commentPart}`;
+    return {
+      code: 'GIT_HEADER_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `Use 'gitGraph' (not '${suffixMatch[2]}') as the diagram header.`,
+      suggestion,
+    };
+  }
+
+  // 8. Any other invalid token on the `gitGraph` header line — strictly O(L) linear scan (zero backtracking)
+  let scanPos = 0;
+  while (
+    scanPos < codePart.length &&
+    (codePart.charAt(scanPos) === ' ' || codePart.charAt(scanPos) === '\t')
+  ) {
+    scanPos++;
+  }
+  if (codePart.startsWith('gitGraph', scanPos)) {
+    scanPos += 8;
+    while (
+      scanPos < codePart.length &&
+      (codePart.charAt(scanPos) === ' ' || codePart.charAt(scanPos) === '\t')
+    ) {
+      scanPos++;
+    }
+    if (
+      scanPos < codePart.length &&
+      (codePart.charAt(scanPos) === ':' || codePart.charAt(scanPos) === '：')
+    ) {
+      scanPos++;
+      while (
+        scanPos < codePart.length &&
+        (codePart.charAt(scanPos) === ' ' || codePart.charAt(scanPos) === '\t')
+      ) {
+        scanPos++;
+      }
+    }
+    if (scanPos < codePart.length) {
+      let tokEnd = scanPos;
+      while (
+        tokEnd < codePart.length &&
+        codePart.charAt(tokEnd) !== ' ' &&
+        codePart.charAt(tokEnd) !== '\t'
+      ) {
+        tokEnd++;
+      }
+      const badToken = codePart.slice(scanPos, tokEnd);
+      return {
+        code: 'GIT_HEADER_SYNTAX',
+        line: lineNumber,
+        column: offset + scanPos + 1,
+        hint: `Invalid 'gitGraph' header token '${badToken}'. Use 'gitGraph', 'gitGraph LR:', 'gitGraph TB:', or 'gitGraph BT:'.`,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+interface ParsedGitGraphAttrKey {
+  canonical: string;
+  rawKey: string;
+  changed: boolean;
+  unsupported: boolean;
+  inlineValue?: string;
+  consumedTokens: number;
+  errorColOffset: number;
+}
+
+const GITGRAPH_SYNONYM_KEYS = new Map<string, string>([
+  ['message', 'msg'],
+  ['tags', 'tag'],
+  ['label', 'id'],
+  ['name', 'id'],
+]);
+
+const GITGRAPH_ALLOWED_ATTRS_BY_CMD = new Map<string, ReadonlySet<string>>([
+  ['commit', new Set(['id', 'msg', 'tag', 'type'])],
+  ['merge', new Set(['id', 'tag', 'type'])],
+  ['cherry-pick', new Set(['id', 'tag', 'parent'])],
+  ['branch', new Set(['order'])],
+]);
+
+const stripTrailingGitGraphSep = (
+  raw: string
+): { cleaned: string; stripped: boolean; sepOffset: number } => {
+  let end = raw.length;
+  while (end > 0) {
+    const c = raw.charAt(end - 1);
+    if (c === ',' || c === '，' || c === ';' || c === '；') {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return {
+    cleaned: end === raw.length ? raw : raw.slice(0, end),
+    stripped: end !== raw.length,
+    sepOffset: end,
+  };
+};
+
+const isStandaloneGitGraphSep = (tok: GitGraphToken): boolean =>
+  !tok.quoted && /^[,;，；]+$/.test(tok.raw);
+
+const matchGitGraphAttrKey = (
+  tokens: readonly GitGraphToken[],
+  idx: number,
+  cmd: string,
+  hasSeenIdAttr: boolean
+): ParsedGitGraphAttrKey | undefined => {
+  const tok = tokens[idx];
+  if (!tok || tok.quoted) {
+    return undefined;
+  }
+  const raw = tok.raw;
+  const allowed = GITGRAPH_ALLOWED_ATTRS_BY_CMD.get(cmd);
+  if (!allowed) {
+    return undefined;
+  }
+
+  const resolveKey = (
+    rawWord: string,
+    sepChanged: boolean,
+    inlineVal: string | undefined,
+    consumedTokens: number,
+    errorColOffset: number
+  ): ParsedGitGraphAttrKey | undefined => {
+    const lower = rawWord.toLowerCase();
+    if (GITGRAPH_ATTR_KEYS.has(lower)) {
+      const caseChanged = rawWord !== lower;
+      const unsupported = !allowed.has(lower);
+      return {
+        canonical: lower,
+        rawKey: rawWord,
+        changed: sepChanged || caseChanged,
+        unsupported,
+        inlineValue: inlineVal,
+        consumedTokens,
+        errorColOffset,
+      };
+    }
+    const mapped = GITGRAPH_SYNONYM_KEYS.get(lower);
+    if (mapped) {
+      if ((lower === 'label' || lower === 'name') && (cmd !== 'commit' || hasSeenIdAttr)) {
+        return {
+          canonical: mapped,
+          rawKey: rawWord,
+          changed: true,
+          unsupported: true,
+          inlineValue: inlineVal,
+          consumedTokens,
+          errorColOffset,
+        };
+      }
+      const unsupported = !allowed.has(mapped);
+      return {
+        canonical: mapped,
+        rawKey: rawWord,
+        changed: true,
+        unsupported,
+        inlineValue: inlineVal,
+        consumedTokens,
+        errorColOffset,
+      };
+    }
+    return undefined;
+  };
+
+  // Form 1: ends with `:` (`id:`, `ID:`, `tags:`)
+  if (raw.endsWith(':') && raw.length > 1) {
+    return resolveKey(raw.slice(0, -1), false, undefined, 1, tok.start);
+  }
+
+  // Form 2: contains `=` (`id="c1"` -> `id=`, or `id=c1`)
+  const eqIdx = raw.indexOf('=');
+  if (eqIdx > 0) {
+    const inlineVal = eqIdx + 1 < raw.length ? raw.slice(eqIdx + 1) : undefined;
+    return resolveKey(raw.slice(0, eqIdx), true, inlineVal, 1, tok.start + eqIdx);
+  }
+
+  // Form 3: contains full-width `：` (`id：c1` or `id：`)
+  const fwColonIdx = raw.indexOf('：');
+  if (fwColonIdx > 0) {
+    const inlineVal = fwColonIdx + 1 < raw.length ? raw.slice(fwColonIdx + 1) : undefined;
+    return resolveKey(raw.slice(0, fwColonIdx), true, inlineVal, 1, tok.start + fwColonIdx);
+  }
+
+  // Form 4: spaced separator (`id : "c1"`, `id = "c1"`, `id ： "c1"`)
+  const nextTok = tokens[idx + 1];
+  if (nextTok && !nextTok.quoted) {
+    if (nextTok.raw === ':' || nextTok.raw === '=' || nextTok.raw === '：') {
+      return resolveKey(raw, true, undefined, 2, nextTok.start);
+    }
+    if (nextTok.raw.startsWith('=') || nextTok.raw.startsWith('：')) {
+      const inlineVal = nextTok.raw.slice(1);
+      return resolveKey(raw, true, inlineVal.length > 0 ? inlineVal : undefined, 2, nextTok.start);
+    }
+  }
+
+  return undefined;
+};
+
+const findGitGraphCommitOrAttrMistake = (
+  stmtSlice: string,
+  offset: number,
+  headerPrefix: string,
+  lineNumber: number,
+  headerLine: number,
+  structure: GitGraphDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const { tokens, commentIdx, unclosedQuoteIdx } = tokenizeGitGraphLine(stmtSlice);
+  if (unclosedQuoteIdx !== -1) {
+    const quoteChar = stmtSlice.charAt(unclosedQuoteIdx);
+    return {
+      code: 'GIT_COMMIT_SYNTAX',
+      line: lineNumber,
+      column: offset + unclosedQuoteIdx + 1,
+      hint: `Unclosed string literal starting with ${quoteChar}. Add a matching closing ${quoteChar} on line ${lineNumber}.`,
+    };
+  }
+  if (tokens.length === 0 || tokens[0].quoted) {
+    return undefined;
+  }
+
+  const cmd = tokens[0].raw;
+  if (!GITGRAPH_COMMAND_SET.has(cmd)) {
+    return undefined;
+  }
+  const trailingComment = commentIdx !== -1 ? ` ${stmtSlice.slice(commentIdx)}` : '';
+
+  // For `checkout` and `switch`, handle trailing `;`/`；` cleanly (leaving invalid branch names to P3)
+  if (cmd === 'checkout' || cmd === 'switch') {
+    if (tokens.length === 2 && !tokens[1].quoted) {
+      const stripped = stripTrailingGitGraphSep(tokens[1].raw);
+      if (stripped.stripped && stripped.cleaned.length > 0) {
+        const ref = isValidUnquotedGitGraphRef(stripped.cleaned)
+          ? stripped.cleaned
+          : formatGitGraphBranchRef(stripped.cleaned);
+        const candidate = `${headerPrefix}${cmd} ${ref}${trailingComment}`;
+        return {
+          code: 'GIT_COMMIT_SYNTAX',
+          line: lineNumber,
+          column: offset + tokens[1].start + stripped.sepOffset + 1,
+          hint: `'gitGraph' statements do not use trailing semicolons or commas. Remove '${tokens[1].raw.slice(stripped.sepOffset)}'.`,
+          suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+        };
+      }
+    }
+    if (tokens.length === 3 && isStandaloneGitGraphSep(tokens[2])) {
+      const ref = tokens[1].quoted
+        ? tokens[1].raw
+        : isValidUnquotedGitGraphRef(tokens[1].raw)
+          ? tokens[1].raw
+          : undefined;
+      if (ref) {
+        const candidate = `${headerPrefix}${cmd} ${ref}${trailingComment}`;
+        return {
+          code: 'GIT_COMMIT_SYNTAX',
+          line: lineNumber,
+          column: offset + tokens[2].start + 1,
+          hint: `'gitGraph' statements do not use trailing semicolons or commas. Remove '${tokens[2].raw}'.`,
+          suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+        };
+      }
+    }
+    if (tokens.length >= 3 && !tokens[2].quoted && GITGRAPH_COMMAND_SET.has(tokens[2].raw)) {
+      return {
+        code: 'GIT_COMMIT_SYNTAX',
+        line: lineNumber,
+        column: offset + tokens[2].start + 1,
+        hint: "Put each 'gitGraph' statement on its own line.",
+      };
+    }
+    return undefined;
+  }
+
+  let attrStartIdx = 1;
+  const outParts: string[] = [cmd];
+  let changed = false;
+  let firstErrorCol: number | undefined;
+  let primaryReason: string | undefined;
+  let suppressSuggestion = false;
+  let hasSeenIdAttr = false;
+  const setReason = (col: number, reason: string, suppress = false): void => {
+    if (firstErrorCol === undefined) {
+      firstErrorCol = col;
+      primaryReason = reason;
+    }
+    if (suppress) {
+      suppressSuggestion = true;
+    }
+  };
+
+  if (cmd === 'branch' || cmd === 'merge') {
+    const nameTok = tokens[1];
+    if (!nameTok) {
+      return undefined;
+    }
+    if (nameTok.quoted) {
+      outParts.push(nameTok.raw);
+      attrStartIdx = 2;
+    } else {
+      const stripped = stripTrailingGitGraphSep(nameTok.raw);
+      if (
+        stripped.stripped &&
+        stripped.cleaned.length > 0 &&
+        isValidUnquotedGitGraphRef(stripped.cleaned)
+      ) {
+        outParts.push(stripped.cleaned);
+        changed = true;
+        setReason(
+          offset + nameTok.start + stripped.sepOffset + 1,
+          `'gitGraph' statements do not use commas or semicolons between tokens. Remove '${nameTok.raw.slice(stripped.sepOffset)}'.`
+        );
+        attrStartIdx = 2;
+      } else if (isValidUnquotedGitGraphRef(nameTok.raw)) {
+        outParts.push(nameTok.raw);
+        attrStartIdx = 2;
+      } else {
+        // Invalid unquoted branch name -> yield to Priority 3 (`GIT_BRANCH_NAME_SYNTAX`)
+        return undefined;
+      }
+    }
+    // If tokens[2] exists and is NOT a separator, NOT another command, and NOT a recognizable attr key,
+    // yield to Priority 3 (`GIT_BRANCH_NAME_SYNTAX` for multi-word unquoted branch names like `branch my feature`)!
+    if (
+      tokens.length > attrStartIdx &&
+      !isStandaloneGitGraphSep(tokens[attrStartIdx]) &&
+      !(!tokens[attrStartIdx].quoted && GITGRAPH_COMMAND_SET.has(tokens[attrStartIdx].raw)) &&
+      !matchGitGraphAttrKey(tokens, attrStartIdx, cmd, false)
+    ) {
+      return undefined;
+    }
+  } else if (cmd === 'cherry-pick') {
+    // Check `cherry-pick "feat-1"` or `cherry-pick feat-1` (missing `id:`)
+    const firstArg = tokens[1];
+    if (
+      firstArg &&
+      !isStandaloneGitGraphSep(firstArg) &&
+      !matchGitGraphAttrKey(tokens, 1, cmd, false) &&
+      !(!firstArg.quoted && GITGRAPH_COMMAND_SET.has(firstArg.raw))
+    ) {
+      if (firstArg.quoted) {
+        outParts.push('id:', firstArg.raw);
+        hasSeenIdAttr = true;
+        changed = true;
+        setReason(
+          offset + firstArg.start + 1,
+          `'cherry-pick' requires the 'id:' attribute before the commit ID (e.g. 'cherry-pick id: ${firstArg.raw}').`
+        );
+        attrStartIdx = 2;
+      } else {
+        const stripped = stripTrailingGitGraphSep(firstArg.raw);
+        const quoted = quoteGitGraphStringValue(stripped.cleaned);
+        if (stripped.cleaned.length > 0 && quoted) {
+          outParts.push('id:', quoted);
+          hasSeenIdAttr = true;
+          changed = true;
+          setReason(
+            offset + firstArg.start + 1,
+            `'cherry-pick' requires 'id:' with a quoted commit ID (e.g. 'cherry-pick id: ${quoted}').`
+          );
+          attrStartIdx = 2;
+        } else {
+          return {
+            code: 'GIT_COMMIT_SYNTAX',
+            line: lineNumber,
+            column: offset + firstArg.start + 1,
+            hint: "'cherry-pick' requires 'id: \"<commitId>\"'.",
+          };
+        }
+      }
+    }
+  }
+
+  let idx = attrStartIdx;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (isStandaloneGitGraphSep(tok)) {
+      changed = true;
+      setReason(
+        offset + tok.start + 1,
+        `'gitGraph' attributes are space-separated without '${tok.raw}'. Remove '${tok.raw}'.`
+      );
+      idx++;
+      continue;
+    }
+
+    // Multi-statement line check (e.g. `commit id: "c1" branch dev`, `branch dev commit`)
+    if (!tok.quoted && GITGRAPH_COMMAND_SET.has(tok.raw)) {
+      const isBareCommitSingleWord = cmd === 'commit' && idx === 1 && tokens.length === 2;
+      if (!isBareCommitSingleWord) {
+        return {
+          code: 'GIT_COMMIT_SYNTAX',
+          line: lineNumber,
+          column: offset + tok.start + 1,
+          hint: "Put each 'gitGraph' statement on its own line.",
+        };
+      }
+    }
+
+    // Valid shorthand `commit "msg"` / `commit 'msg'`
+    if (cmd === 'commit' && tok.quoted) {
+      outParts.push(tok.raw);
+      idx++;
+      continue;
+    }
+
+    const attr = matchGitGraphAttrKey(tokens, idx, cmd, hasSeenIdAttr);
+    if (attr) {
+      if (attr.unsupported) {
+        const allowedList = [...(GITGRAPH_ALLOWED_ATTRS_BY_CMD.get(cmd) ?? [])]
+          .map((k) => `'${k}:'`)
+          .join(', ');
+        return {
+          code: 'GIT_COMMIT_SYNTAX',
+          line: lineNumber,
+          column: offset + tok.start + 1,
+          hint: `'${cmd}' does not support attribute '${attr.rawKey}:'. Supported attributes for '${cmd}' are: ${allowedList}.`,
+        };
+      }
+
+      if (attr.changed) {
+        changed = true;
+        setReason(
+          offset + attr.errorColOffset + 1,
+          attr.rawKey !== attr.canonical
+            ? `Use lowercase attribute '${attr.canonical}:' instead of '${attr.rawKey}:'.`
+            : `Attach ':' directly to '${attr.canonical}:' with no space before ':' and no '=' (e.g. '${attr.canonical}: ...').`
+        );
+      }
+
+      if (attr.canonical === 'id') {
+        hasSeenIdAttr = true;
+      }
+
+      const keyStartCol = offset + tok.start + 1;
+      idx += attr.consumedTokens;
+
+      // Read attribute value (either inline from `id=c1` / `id：c1` or next token(s))
+      if (attr.canonical === 'type') {
+        let rawTypeVal: string | undefined;
+        let valStartCol = keyStartCol;
+        let wasQuoted = false;
+        if (attr.inlineValue !== undefined) {
+          const stripped = stripTrailingGitGraphSep(attr.inlineValue);
+          rawTypeVal = stripped.cleaned;
+          if (stripped.stripped) {
+            changed = true;
+          }
+          valStartCol = offset + attr.errorColOffset + 2;
+        } else {
+          const valTok = tokens[idx];
+          if (
+            !valTok ||
+            isStandaloneGitGraphSep(valTok) ||
+            matchGitGraphAttrKey(tokens, idx, cmd, hasSeenIdAttr)
+          ) {
+            return {
+              code: 'GIT_COMMIT_SYNTAX',
+              line: lineNumber,
+              column: keyStartCol,
+              hint: "Attribute 'type:' requires one of: NORMAL, REVERSE, or HIGHLIGHT.",
+            };
+          }
+          wasQuoted = valTok.quoted;
+          valStartCol = offset + valTok.start + 1;
+          if (valTok.quoted) {
+            rawTypeVal = valTok.value;
+          } else {
+            const stripped = stripTrailingGitGraphSep(valTok.raw);
+            rawTypeVal = stripped.cleaned;
+            if (stripped.stripped) {
+              changed = true;
+              setReason(
+                offset + valTok.start + stripped.sepOffset + 1,
+                `'gitGraph' attributes do not use trailing '${valTok.raw.slice(stripped.sepOffset)}'.`
+              );
+            }
+          }
+          idx++;
+        }
+
+        const upperType = rawTypeVal.toUpperCase();
+        if (upperType !== 'NORMAL' && upperType !== 'REVERSE' && upperType !== 'HIGHLIGHT') {
+          return {
+            code: 'GIT_COMMIT_SYNTAX',
+            line: lineNumber,
+            column: valStartCol,
+            hint: `Invalid commit type '${rawTypeVal}'. Use unquoted 'NORMAL', 'REVERSE', or 'HIGHLIGHT'.`,
+          };
+        }
+        if (wasQuoted || rawTypeVal !== upperType) {
+          changed = true;
+          setReason(
+            valStartCol,
+            `Commit 'type:' must be an unquoted uppercase keyword: NORMAL, REVERSE, or HIGHLIGHT (use 'type: ${upperType}').`
+          );
+        }
+        outParts.push('type:', upperType);
+        continue;
+      }
+
+      if (attr.canonical === 'order') {
+        let rawOrdVal: string | undefined;
+        let valStartCol = keyStartCol;
+        let wasQuoted = false;
+        if (attr.inlineValue !== undefined) {
+          const stripped = stripTrailingGitGraphSep(attr.inlineValue);
+          rawOrdVal = stripped.cleaned;
+          if (stripped.stripped) {
+            changed = true;
+          }
+          valStartCol = offset + attr.errorColOffset + 2;
+        } else {
+          const valTok = tokens[idx];
+          if (
+            !valTok ||
+            isStandaloneGitGraphSep(valTok) ||
+            matchGitGraphAttrKey(tokens, idx, cmd, hasSeenIdAttr)
+          ) {
+            return {
+              code: 'GIT_COMMIT_SYNTAX',
+              line: lineNumber,
+              column: keyStartCol,
+              hint: "Attribute 'order:' requires a non-negative integer (e.g. 'order: 1').",
+            };
+          }
+          wasQuoted = valTok.quoted;
+          valStartCol = offset + valTok.start + 1;
+          if (valTok.quoted) {
+            rawOrdVal = valTok.value;
+          } else {
+            const stripped = stripTrailingGitGraphSep(valTok.raw);
+            rawOrdVal = stripped.cleaned;
+            if (stripped.stripped) {
+              changed = true;
+              setReason(
+                offset + valTok.start + stripped.sepOffset + 1,
+                `'gitGraph' statements do not use trailing '${valTok.raw.slice(stripped.sepOffset)}'.`
+              );
+            }
+          }
+          idx++;
+        }
+
+        if (/^\d+$/.test(rawOrdVal)) {
+          const normalizedInt = rawOrdVal.replace(/^0+(?=\d)/, '');
+          if (wasQuoted || rawOrdVal !== normalizedInt) {
+            changed = true;
+            setReason(
+              valStartCol,
+              `'order:' requires an unquoted non-negative integer without leading zeros (use 'order: ${normalizedInt}').`
+            );
+          }
+          outParts.push('order:', normalizedInt);
+          continue;
+        }
+        return {
+          code: 'GIT_COMMIT_SYNTAX',
+          line: lineNumber,
+          column: valStartCol,
+          hint: `Invalid 'order:' value '${rawOrdVal}'. Use a non-negative integer (e.g. 'order: 1').`,
+        };
+      }
+
+      // String attributes: `id:`, `msg:`, `tag:`, `parent:`
+      if (attr.inlineValue !== undefined) {
+        const stripped = stripTrailingGitGraphSep(attr.inlineValue);
+        const quoted = quoteGitGraphStringValue(stripped.cleaned);
+        if (stripped.cleaned.length === 0 || !quoted) {
+          setReason(
+            offset + attr.errorColOffset + 2,
+            `Wrap the value of '${attr.canonical}:' in quotes (e.g. '${attr.canonical}: "..."').`,
+            true
+          );
+        } else {
+          changed = true;
+          outParts.push(`${attr.canonical}:`, quoted);
+        }
+        continue;
+      }
+
+      const valTok = tokens[idx];
+      if (
+        !valTok ||
+        isStandaloneGitGraphSep(valTok) ||
+        matchGitGraphAttrKey(tokens, idx, cmd, hasSeenIdAttr)
+      ) {
+        return {
+          code: 'GIT_COMMIT_SYNTAX',
+          line: lineNumber,
+          column: keyStartCol,
+          hint: `Attribute '${attr.canonical}:' is missing a quoted value (e.g. '${attr.canonical}: "..."').`,
+        };
+      }
+      if (valTok.quoted) {
+        outParts.push(`${attr.canonical}:`, valTok.raw);
+        idx++;
+        continue;
+      }
+
+      // Unquoted value(s) for string attribute (`commit id: c1 tag: v1`, `commit msg: initial setup`)
+      const valStartCol = offset + valTok.start + 1;
+      const wordParts: string[] = [];
+      while (idx < tokens.length) {
+        const cur = tokens[idx];
+        if (cur.quoted || isStandaloneGitGraphSep(cur)) {
+          break;
+        }
+        if (
+          wordParts.length > 0 &&
+          (matchGitGraphAttrKey(tokens, idx, cmd, hasSeenIdAttr) ||
+            GITGRAPH_COMMAND_SET.has(cur.raw))
+        ) {
+          break;
+        }
+        const stripped = stripTrailingGitGraphSep(cur.raw);
+        if (stripped.cleaned.length > 0) {
+          wordParts.push(stripped.cleaned);
+        }
+        idx++;
+        if (stripped.stripped) {
+          break;
+        }
+      }
+      const joined = wordParts.join(' ');
+      const quoted = quoteGitGraphStringValue(joined);
+      changed = true;
+      if (quoted) {
+        setReason(
+          valStartCol,
+          `Attribute '${attr.canonical}:' requires a quoted string (use '${attr.canonical}: ${quoted}').`
+        );
+        outParts.push(`${attr.canonical}:`, quoted);
+      } else {
+        setReason(
+          valStartCol,
+          `Attribute '${attr.canonical}:' requires a quoted string (e.g. '${attr.canonical}: "..."').`,
+          true
+        );
+      }
+      continue;
+    }
+
+    // Bare unquoted text directly after `commit` (`commit init`, `commit initial setup`)
+    if (cmd === 'commit' && idx === 1) {
+      const startCol = offset + tok.start + 1;
+      const words: string[] = [];
+      while (idx < tokens.length) {
+        const cur = tokens[idx];
+        if (cur.quoted || isStandaloneGitGraphSep(cur)) {
+          break;
+        }
+        if (
+          words.length > 0 &&
+          (matchGitGraphAttrKey(tokens, idx, cmd, hasSeenIdAttr) ||
+            GITGRAPH_COMMAND_SET.has(cur.raw))
+        ) {
+          break;
+        }
+        const stripped = stripTrailingGitGraphSep(cur.raw);
+        if (stripped.cleaned.length > 0) {
+          words.push(stripped.cleaned);
+        }
+        idx++;
+        if (stripped.stripped) {
+          break;
+        }
+      }
+      const label = words.join(' ');
+      const quoted = quoteGitGraphStringValue(label);
+      changed = true;
+      if (quoted) {
+        hasSeenIdAttr = true;
+        outParts.push('id:', quoted);
+        setReason(
+          startCol,
+          `Commit labels must use quoted attributes (use 'commit id: ${quoted}' for a visible label, or 'commit msg: ${quoted}' for metadata).`
+        );
+      } else {
+        setReason(
+          startCol,
+          'Commit labels must use quoted attributes (e.g. \'commit id: "..."\').',
+          true
+        );
+      }
+      continue;
+    }
+
+    // Unexpected stray token on `commit` / `merge` / `cherry-pick` / `branch`
+    return {
+      code: 'GIT_COMMIT_SYNTAX',
+      line: lineNumber,
+      column: offset + tok.start + 1,
+      hint: `Unexpected token '${tok.raw}' in '${cmd}' statement.`,
+    };
+  }
+
+  if (!changed || firstErrorCol === undefined) {
+    return undefined;
+  }
+
+  const candidate = `${headerPrefix}${outParts.join(' ')}${trailingComment}`;
+  return {
+    code: 'GIT_COMMIT_SYNTAX',
+    line: lineNumber,
+    column: firstErrorCol,
+    hint: primaryReason ?? `Invalid '${cmd}' attribute syntax.`,
+    suggestion: suppressSuggestion
+      ? undefined
+      : formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+  };
+};
+
+const findGitGraphBranchNameMistake = (
+  stmtSlice: string,
+  offset: number,
+  headerPrefix: string,
+  lineNumber: number,
+  headerLine: number,
+  structure: GitGraphDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const { tokens, commentIdx, unclosedQuoteIdx } = tokenizeGitGraphLine(stmtSlice);
+  if (unclosedQuoteIdx !== -1 || tokens.length === 0 || tokens[0].quoted) {
+    return undefined;
+  }
+  const cmd = tokens[0].raw;
+  if (cmd !== 'branch' && cmd !== 'checkout' && cmd !== 'switch' && cmd !== 'merge') {
+    return undefined;
+  }
+  const trailingComment = commentIdx !== -1 ? ` ${stmtSlice.slice(commentIdx)}` : '';
+
+  // 1. Bare command missing branch name (`branch`, `checkout`, `switch`, `merge`)
+  if (tokens.length === 1) {
+    return {
+      code: 'GIT_BRANCH_NAME_SYNTAX',
+      line: lineNumber,
+      column: offset + tokens[0].end + 1,
+      hint: `'${cmd}' requires a branch name (e.g. '${cmd} develop').`,
+    };
+  }
+
+  const arg1 = tokens[1];
+
+  // 2. Git CLI flags `checkout -b <name>` / `switch -c|-C <name>`
+  if (
+    !arg1.quoted &&
+    ((cmd === 'checkout' && (arg1.raw === '-b' || arg1.raw === '-B')) ||
+      (cmd === 'switch' && (arg1.raw === '-c' || arg1.raw === '-C')))
+  ) {
+    const flagCol = offset + arg1.start + 1;
+    if (tokens.length === 2) {
+      return {
+        code: 'GIT_BRANCH_NAME_SYNTAX',
+        line: lineNumber,
+        column: flagCol,
+        hint: `Mermaid 'gitGraph' does not support '${cmd} ${arg1.raw}'. Use 'branch <name>' to create and switch to a new branch.`,
+      };
+    }
+    const nameTokens = tokens.slice(2);
+    const branchName =
+      nameTokens.length === 1
+        ? nameTokens[0].value
+        : stmtSlice.slice(nameTokens[0].start, nameTokens[nameTokens.length - 1].end).trim();
+    const formattedRef = formatGitGraphBranchRef(branchName);
+    const candidate = `${headerPrefix}branch ${formattedRef}${trailingComment}`;
+    return {
+      code: 'GIT_BRANCH_NAME_SYNTAX',
+      line: lineNumber,
+      column: flagCol,
+      hint: `Mermaid 'gitGraph' does not support '${cmd} ${arg1.raw}'. Use 'branch ${formattedRef}' to create and switch to a new branch.`,
+      suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+    };
+  }
+
+  if (arg1.quoted) {
+    return undefined;
+  }
+
+  // Determine where branch name tokens stop (before valid attributes on `branch` / `merge`)
+  let nameEndIdx = tokens.length;
+  if (cmd === 'branch' || cmd === 'merge') {
+    for (let i = 2; i < tokens.length; i++) {
+      if (matchGitGraphAttrKey(tokens, i, cmd, false) || isStandaloneGitGraphSep(tokens[i])) {
+        nameEndIdx = i;
+        break;
+      }
+    }
+  }
+  const nameTokenCount = nameEndIdx - 1;
+  const firstValid = isValidUnquotedGitGraphRef(arg1.raw);
+  if (firstValid && nameTokenCount === 1) {
+    return undefined;
+  }
+
+  const lastNameTok = tokens[nameEndIdx - 1];
+  const rawNameSlice = stmtSlice.slice(arg1.start, lastNameTok.end);
+  const restAfterName = stmtSlice.slice(lastNameTok.end);
+  const quotedName = quoteGitGraphStringValue(rawNameSlice);
+  const candidate = quotedName ? `${headerPrefix}${cmd} ${quotedName}${restAfterName}` : undefined;
+  const suggestion = candidate
+    ? formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine)
+    : undefined;
+
+  let hint: string;
+  if (nameTokenCount > 1 && rawNameSlice.includes(' ')) {
+    hint = `Branch names containing spaces must be quoted (use '${cmd} "${rawNameSlice}"').`;
+  } else if (
+    GITGRAPH_EXACT_RESERVED_KEYWORDS.has(rawNameSlice) ||
+    rawNameSlice.startsWith('title')
+  ) {
+    hint = `'${rawNameSlice}' is a reserved keyword in 'gitGraph' and must be quoted (use '${cmd} "${rawNameSlice}"').`;
+  } else if (/^\d/.test(rawNameSlice)) {
+    hint = `Numeric branch name '${rawNameSlice}' must be quoted in 'gitGraph' (use '${cmd} "${rawNameSlice}"').`;
+  } else {
+    hint = `Branch name '${rawNameSlice}' contains characters that must be quoted in 'gitGraph' (use '${cmd} "${rawNameSlice}"').`;
+  }
+
+  return {
+    code: 'GIT_BRANCH_NAME_SYNTAX',
+    line: lineNumber,
+    column: offset + arg1.start + 1,
+    hint,
+    suggestion,
+  };
+};
+
+const findGitGraphUnknownCommandMistake = (
+  rawLines: readonly string[],
+  stmtSlice: string,
+  offset: number,
+  headerPrefix: string,
+  lineNumber: number,
+  headerLine: number,
+  structure: GitGraphDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. Unclosed `accDescr {` (strictly gated on `mappedLine === unclosedAccDescrLine`)
+  if (structure.unclosedAccDescrLine === lineNumber) {
+    for (let i = lineNumber; i < rawLines.length; i++) {
+      if (GITGRAPH_FW_STANDALONE_CLOSE_RE.test(rawLines[i])) {
+        // Yield cleanly to Step 8 so full-width `｝` gets reported directly
+        return undefined;
+      }
+    }
+    const braceIdx = stmtSlice.indexOf('{');
+    return {
+      code: 'GIT_UNKNOWN_COMMAND',
+      line: lineNumber,
+      column: offset + (braceIdx !== -1 ? braceIdx : 0) + 1,
+      hint: `Unclosed 'accDescr {' block opened on line ${lineNumber}. Add a closing '}' line.`,
+      suggestion: '}',
+    };
+  }
+
+  // 2. Glued `title:` / `title：` (space before colon like `title : Foo` is valid in Langium!)
+  const titleColon = /^(\s*title)([:：])(.*)$/.exec(stmtSlice);
+  if (titleColon) {
+    const rest = titleColon[3].trim();
+    const candidate = rest.length > 0 ? `${headerPrefix}title ${rest}` : undefined;
+    return {
+      code: 'GIT_UNKNOWN_COMMAND',
+      line: lineNumber,
+      column: offset + titleColon[1].length + 1,
+      hint: `'title' in 'gitGraph' does not take a colon. Use 'title ${rest || 'My Title'}' instead.`,
+      suggestion:
+        candidate && candidate.length <= MAX_SUGGESTION_LENGTH ? candidate.trim() : undefined,
+    };
+  }
+
+  const { tokens } = tokenizeGitGraphLine(stmtSlice);
+  if (tokens.length === 0 || tokens[0].quoted) {
+    return undefined;
+  }
+  const firstTok = tokens[0];
+  const rawFirst = firstTok.raw;
+  const lowerFirst = rawFirst.toLowerCase();
+  const col = offset + firstTok.start + 1;
+
+  // 3. Leading `git ` prefix (`git commit ...`, `git branch ...`, etc.)
+  if (lowerFirst === 'git' && tokens.length >= 2 && !tokens[1].quoted) {
+    const secondLower = tokens[1].raw.toLowerCase();
+    const restRaw = stmtSlice.slice(tokens[1].start);
+    const canonicalSecond =
+      secondLower === 'cherrypick' || secondLower === 'cherry_pick'
+        ? 'cherry-pick'
+        : GITGRAPH_COMMAND_SET.has(secondLower)
+          ? secondLower
+          : undefined;
+    if (canonicalSecond) {
+      const normalizedRest = `${canonicalSecond}${stmtSlice.slice(tokens[1].end)}`;
+      const candidate = `${headerPrefix}${normalizedRest}`;
+      return {
+        code: 'GIT_UNKNOWN_COMMAND',
+        line: lineNumber,
+        column: col,
+        hint: `Omit the leading 'git' prefix in 'gitGraph' diagrams. Use '${canonicalSecond} ...' directly.`,
+        suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+      };
+    }
+    if (GITGRAPH_UNSUPPORTED_GIT_CLI.has(secondLower)) {
+      return {
+        code: 'GIT_UNKNOWN_COMMAND',
+        line: lineNumber,
+        column: col,
+        hint: `Omit 'git', and note that Mermaid 'gitGraph' does not support '${tokens[1].raw}'. Supported commands are: commit, branch, checkout, switch, merge, and cherry-pick.`,
+      };
+    }
+    return {
+      code: 'GIT_UNKNOWN_COMMAND',
+      line: lineNumber,
+      column: col,
+      hint: `Omit the leading 'git' prefix in 'gitGraph' diagrams (found 'git ${restRaw.split(/\s/, 1)[0]}').`,
+    };
+  }
+
+  // 4. Unsupported Git CLI commands (`tag`, `revert`, `reset`, `rebase`, `stash`, `push`, `pull`, `fetch`, ...)
+  if (GITGRAPH_UNSUPPORTED_GIT_CLI.has(lowerFirst)) {
+    let hint: string;
+    if (lowerFirst === 'tag') {
+      hint =
+        "Mermaid 'gitGraph' does not have a standalone 'tag' command. Attach tags directly to a commit or merge with 'commit tag: \"v1.0\"'.";
+    } else if (lowerFirst === 'revert') {
+      hint =
+        "Mermaid 'gitGraph' does not have a 'revert' command. Use 'commit type: REVERSE' to render a reversed/reverted commit.";
+    } else {
+      hint = `Mermaid 'gitGraph' does not support the Git CLI command '${rawFirst}'. Supported commands are: commit, branch, checkout, switch, merge, and cherry-pick.`;
+    }
+    return {
+      code: 'GIT_UNKNOWN_COMMAND',
+      line: lineNumber,
+      column: col,
+      hint,
+    };
+  }
+
+  // 5. Wrong-case / misspelled `gitGraph` keywords (`COMMIT`, `cherrypick`, `cherry_pick`, `brach`, ...)
+  if (!GITGRAPH_COMMAND_SET.has(rawFirst)) {
+    let canonical: string | undefined;
+    let isCaseMismatch = false;
+    if (GITGRAPH_COMMAND_SET.has(lowerFirst)) {
+      canonical = lowerFirst;
+      isCaseMismatch = true;
+    } else if (lowerFirst === 'cherrypick' || lowerFirst === 'cherry_pick') {
+      canonical = 'cherry-pick';
+    } else {
+      canonical = findClosestGitGraphName(rawFirst, GITGRAPH_COMMANDS);
+    }
+    if (canonical) {
+      const candidate = `${headerPrefix}${canonical}${stmtSlice.slice(firstTok.end)}`;
+      return {
+        code: 'GIT_UNKNOWN_COMMAND',
+        line: lineNumber,
+        column: col,
+        hint: isCaseMismatch
+          ? `'gitGraph' commands are case-sensitive. Did you mean '${canonical}'?`
+          : `Unknown 'gitGraph' command '${rawFirst}'. Did you mean '${canonical}'?`,
+        suggestion: formatGitGraphSuggestion(candidate, structure, lineNumber, headerLine),
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const detectGitGraphSyntaxMistakes = (
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: GitGraphDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = headerIdx + 1;
+  const primaryIdx = Math.max(headerIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+
+  // Priority 1: Header syntax on header line
+  if (primaryIdx === headerIdx) {
+    const headerHit = findGitGraphHeaderMistake(rawLines, headerIdx);
+    if (headerHit) {
+      return headerHit;
+    }
+  }
+
+  const candidateIndices = [primaryIdx];
+  if (primaryIdx - 1 >= headerIdx) {
+    candidateIndices.push(primaryIdx - 1);
+  }
+
+  for (const idx of candidateIndices) {
+    const lineNumber = idx + 1;
+    const rawLine = rawLines[idx] ?? '';
+    const ctx = structure.lineContexts[idx];
+    if (ctx?.inDirective || ctx?.inAccDescr || isCommentRawLine(rawLine)) {
+      continue;
+    }
+    const {
+      text: stmtSlice,
+      offset,
+      headerPrefix,
+    } = extractGitGraphStatementSlice(rawLine, lineNumber, headerLine);
+    if (stmtSlice.trim().length === 0 || stmtSlice.trim().startsWith('%%')) {
+      continue;
+    }
+    // Skip checking plain valid header line with no inline statement
+    if (
+      idx === headerIdx &&
+      headerPrefix === '' &&
+      GITGRAPH_STANDALONE_VALID_HEADER_RE.test(rawLine)
+    ) {
+      continue;
+    }
+
+    // Priority 2: `GIT_COMMIT_SYNTAX` (`commit`, `merge`, `cherry-pick`, `branch ... order:`, trailing `;`/`,`)
+    const commitHit = findGitGraphCommitOrAttrMistake(
+      stmtSlice,
+      offset,
+      headerPrefix,
+      lineNumber,
+      headerLine,
+      structure
+    );
+    if (commitHit) {
+      return commitHit;
+    }
+
+    // Priority 3: `GIT_BRANCH_NAME_SYNTAX` (`checkout -b`, invalid/numeric/reserved/multiword unquoted names, bare cmd)
+    const branchHit = findGitGraphBranchNameMistake(
+      stmtSlice,
+      offset,
+      headerPrefix,
+      lineNumber,
+      headerLine,
+      structure
+    );
+    if (branchHit) {
+      return branchHit;
+    }
+
+    // Priority 4: `GIT_UNKNOWN_COMMAND` (unclosed `accDescr {`, `title:`, `git ...`, wrong-case/typo, unsupported CLI)
+    const unknownHit = findGitGraphUnknownCommandMistake(
+      rawLines,
+      stmtSlice,
+      offset,
+      headerPrefix,
+      lineNumber,
+      headerLine,
+      structure
+    );
+    if (unknownHit) {
+      return unknownHit;
+    }
+
+    // Fallback for unrecognized inline token after a valid colon header (`gitGraph: foo`, `gitGraph LR: LR:`)
+    if (
+      idx === primaryIdx &&
+      idx === headerIdx &&
+      headerPrefix !== '' &&
+      !GITGRAPH_INLINE_BODY_START_RE.test(stmtSlice)
+    ) {
+      let tokStart = 0;
+      while (
+        tokStart < stmtSlice.length &&
+        (stmtSlice.charAt(tokStart) === ' ' || stmtSlice.charAt(tokStart) === '\t')
+      ) {
+        tokStart++;
+      }
+      let tokEnd = tokStart;
+      while (
+        tokEnd < stmtSlice.length &&
+        stmtSlice.charAt(tokEnd) !== ' ' &&
+        stmtSlice.charAt(tokEnd) !== '\t'
+      ) {
+        tokEnd++;
+      }
+      if (tokEnd > tokStart) {
+        const badToken = stmtSlice.slice(tokStart, tokEnd);
+        return {
+          code: 'GIT_HEADER_SYNTAX',
+          line: lineNumber,
+          column: offset + tokStart + 1,
+          hint: `Invalid token '${badToken}' after '${headerPrefix.trim()}'. Place a valid 'gitGraph' statement (commit, branch, checkout, switch, merge, cherry-pick) or start statements on the next line.`,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -13001,6 +15182,7 @@ export function buildErrorDiagnostic(
   const isEr = isErDiagram(options?.diagramType, headerLine);
   const isState = isStateDiagram(options?.diagramType, headerLine);
   const isGantt = isGanttDiagram(options?.diagramType, headerLine);
+  const isGitGraph = isGitGraphDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
@@ -13072,6 +15254,7 @@ export function buildErrorDiagnostic(
   const erStructure = isEr ? scanErDiagramStructure(rawLines, headerIdx) : undefined;
   const stateStructure = isState ? scanStateDiagramStructure(rawLines, headerIdx) : undefined;
   const ganttStructure = isGantt ? scanGanttDiagramStructure(rawLines, headerIdx) : undefined;
+  const gitGraphStructure = isGitGraph ? scanGitGraphStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -13088,15 +15271,18 @@ export function buildErrorDiagnostic(
     isEr,
     isState,
     isGantt,
+    isGitGraph,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
     erLineContexts: erStructure?.lineContexts,
     stateStructure,
     ganttStructure,
+    gitGraphStructure,
+    gitGraphHeaderLine: headerIdx + 1,
   };
 
-  // 5. Domain errors (Flowchart `linkStyle`/bare `subgraph`; Sequence `deactivate`/`create`/`destroy`; State multiword/group; Gantt db)
+  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
@@ -13119,6 +15305,9 @@ export function buildErrorDiagnostic(
           parsedPos.hasExplicitPosition,
           ganttStructure
         )
+      : undefined) ??
+    (isGitGraph && gitGraphStructure
+      ? detectGitGraphDomainErrors(message, rawLines, baseLine, headerIdx, gitGraphStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -13196,6 +15385,8 @@ export function buildErrorDiagnostic(
       ganttExpected,
       ganttStructure
     );
+  } else if (isGitGraph && gitGraphStructure) {
+    syntaxMistake = detectGitGraphSyntaxMistakes(rawLines, baseLine, headerIdx, gitGraphStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
