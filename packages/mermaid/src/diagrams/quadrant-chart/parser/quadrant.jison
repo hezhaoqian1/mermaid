@@ -104,7 +104,7 @@ stylesOpt: style
   ;
 
 classDefStatement
-  : CLASSDEF SPACE idString SPACE stylesOpt {$$ = $CLASSDEF;yy.addClass($idString,$stylesOpt);}
+  : CLASSDEF SPACE idString SPACE stylesOpt {$$ = $CLASSDEF;if (yy.setStyleLoc) { yy.setStyleLoc(@5); } yy.addClass($idString,$stylesOpt);}
   ;
 
 start
@@ -138,8 +138,8 @@ statement
 points
   : text point_start point_x point_y {yy.addPoint($1, "", $3, $4, []);}
   | text class_name point_start point_x point_y {yy.addPoint($1, $2, $4, $5, []);}
-  | text point_start point_x point_y stylesOpt {yy.addPoint($1, "", $3, $4, $stylesOpt);}
-  | text class_name point_start point_x point_y stylesOpt {yy.addPoint($1, $2, $4, $5, $stylesOpt);}
+  | text point_start point_x point_y stylesOpt {if (yy.setStyleLoc) { yy.setStyleLoc(@5); } yy.addPoint($1, "", $3, $4, $stylesOpt);}
+  | text class_name point_start point_x point_y stylesOpt {if (yy.setStyleLoc) { yy.setStyleLoc(@6); } yy.addPoint($1, $2, $4, $5, $stylesOpt);}
   ;
 
 axisDetails

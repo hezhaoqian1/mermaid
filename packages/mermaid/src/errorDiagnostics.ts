@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth gitgraph guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr erdiagram float32 float64 fullwidth gitgraph guid int32 int64 jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar quadrantchart sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar xychart zenuml
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -456,6 +456,36 @@ export interface XyChartDiagramStructure {
   /** 1-based raw lines whose xychart statements parsed cleanly without error */
   validStatementLines: Set<number>;
   /** Whether the full xychart diagram lexes and parses cleanly */
+  valid: boolean;
+}
+
+export interface QuadrantLineContext {
+  /** Line is inside or completely consumed by a `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line is inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Line starts inside an unclosed `"..."` double-quoted multi-line string */
+  inQuote: boolean;
+  /** Line is a `%%` comment */
+  isComment: boolean;
+}
+
+export interface QuadrantDiagramStructure {
+  /** 0-based index of the `quadrantChart` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: QuadrantLineContext[];
+  /** Number of data points parsed cleanly */
+  pointCount: number;
+  /** 1-based raw line of an unclosed double-quoted string reaching EOF, if any */
+  unclosedQuoteLine?: number;
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** First statement-level syntax or style failure line/col observed by the scanner, if any */
+  firstError?: { line: number; col: number };
+  /** 1-based raw lines whose quadrantChart statements parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Whether the full quadrantChart diagram lexes, parses, and passes style validation cleanly */
   valid: boolean;
 }
 
@@ -1364,6 +1394,28 @@ const normalizeXyChartHeaderRest = (headerRest: string | undefined): string | un
   return undefined;
 };
 
+const normalizeQuadrantHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:lr|tb|bt|td|rl|-?beta|-?v\d+|diagram)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1433,7 +1485,9 @@ const detectUnknownDiagramHeader = (
                   ? normalizeJourneyHeaderRest(headerRest)
                   : canonical === 'xychart' || canonical === 'xychart-beta'
                     ? normalizeXyChartHeaderRest(headerRest)
-                    : headerRest;
+                    : canonical === 'quadrantChart'
+                      ? normalizeQuadrantHeaderRest(headerRest)
+                      : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1471,7 +1525,9 @@ const detectUnknownDiagramHeader = (
                   ? normalizeJourneyHeaderRest(headerRest)
                   : bestKeyword === 'xychart' || bestKeyword === 'xychart-beta'
                     ? normalizeXyChartHeaderRest(headerRest)
-                    : headerRest;
+                    : bestKeyword === 'quadrantChart'
+                      ? normalizeQuadrantHeaderRest(headerRest)
+                      : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1729,6 +1785,25 @@ export function isXyChartDiagram(diagramType?: string, headerLine?: string): boo
     return /^(?:xychart(?:-beta)?(?:$|[\s:;：；-]|(?=%%)|chart\b|diagram\b)|xy[_-]?chart(?:-beta)?\b)/i.test(
       cleaned
     );
+  }
+  return false;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Quadrant Chart diagram (`quadrantChart`). Guards strictly against
+ * `diagramType === 'error'` and unrelated identifiers.
+ */
+export function isQuadrantDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'quadrantchart' || dt === 'quadrant-chart' || dt === 'quadrant') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^quadrant[_-]?chart(?:$|[\s:;：；-]|(?=%%)|diagram\b)/i.test(cleaned);
   }
   return false;
 }
@@ -23952,6 +24027,1215 @@ const detectXyChartSyntaxMistakes = (
   return undefined;
 };
 
+const QUADRANT_HEX_COLOR_RE = /^#?(?:[\dA-Fa-f]{6}|[\dA-Fa-f]{3})$/;
+const QUADRANT_INT_RE = /^\d+$/;
+const QUADRANT_PX_RE = /^\d+px$/;
+
+const isQuadrantAlphaNumStart = (ch: string, code: number): boolean => {
+  if (code >= 0x80 || isXyAlphaChar(code) || isXyDigitChar(code)) {
+    return true;
+  }
+  switch (ch) {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case "'":
+    case '*':
+    case '+':
+    case ',':
+    case '.':
+    case '=':
+    case '?':
+    case '\\':
+    case '_':
+    case '/':
+    case '`':
+      return true;
+    default:
+      return false;
+  }
+};
+
+const isQuadrantIdChar = (ch: string, code: number): boolean =>
+  code >= 0x80 ||
+  isXyAlphaChar(code) ||
+  isXyDigitChar(code) ||
+  ch === '-' ||
+  ch === ',' ||
+  ch === ':' ||
+  ch === '&' ||
+  ch === '#' ||
+  ch === '*';
+
+const isQuadrantStyleChar = (ch: string, code: number): boolean =>
+  isXyAlphaChar(code) ||
+  isXyDigitChar(code) ||
+  ch === ':' ||
+  ch === '#' ||
+  ch === '-' ||
+  ch === ' ' ||
+  ch === '\t';
+
+const matchQuadrantPointCoordEnd = (slice: string, pos: number): number => {
+  if (pos >= slice.length) {
+    return -1;
+  }
+  const ch = slice.charAt(pos);
+  if (ch === '1') {
+    return pos + 1;
+  }
+  if (ch === '0') {
+    // Mirrors `quadrant.jison:52,55` `(1)|(0(.\d+)?)` (`0`, `0.5`, etc.)
+    if (
+      pos + 2 < slice.length &&
+      slice.charAt(pos + 1) !== '\n' &&
+      isXyDigitChar(slice.charCodeAt(pos + 2))
+    ) {
+      let end = pos + 3;
+      while (end < slice.length && isXyDigitChar(slice.charCodeAt(end))) {
+        end++;
+      }
+      return end;
+    }
+    return pos + 1;
+  }
+  return -1;
+};
+
+const isQuadrantAxisDelimAt = (slice: string, pos: number): number => {
+  let scan = pos;
+  while (scan < slice.length && slice.charAt(scan) === ' ') {
+    scan++;
+  }
+  if (!slice.startsWith('--', scan)) {
+    return -1;
+  }
+  let dashes = scan + 2;
+  while (dashes < slice.length && slice.charAt(dashes) === '-') {
+    dashes++;
+  }
+  if (slice.charAt(dashes) !== '>') {
+    return -1;
+  }
+  let end = dashes + 1;
+  while (end < slice.length && slice.charAt(end) === ' ') {
+    end++;
+  }
+  return end;
+};
+
+const isQuadrantPointStartAt = (slice: string, pos: number): number => {
+  let scan = pos;
+  while (scan < slice.length && isPieHorizontalWs(slice.charAt(scan))) {
+    scan++;
+  }
+  if (slice.charAt(scan) !== ':') {
+    return -1;
+  }
+  scan++;
+  while (scan < slice.length && isPieHorizontalWs(slice.charAt(scan))) {
+    scan++;
+  }
+  if (slice.charAt(scan) !== '[') {
+    return -1;
+  }
+  scan++;
+  while (scan < slice.length && isPieHorizontalWs(slice.charAt(scan))) {
+    scan++;
+  }
+  return scan;
+};
+
+const skipQuadrantSpacesOnly = (slice: string, startPos: number): number => {
+  let pos = startPos;
+  while (pos < slice.length && slice.charAt(pos) === ' ') {
+    pos++;
+  }
+  return pos;
+};
+
+const skipQuadrantEmptyQuotesOnly = (slice: string, startPos: number): number => {
+  let pos = startPos;
+  while (pos < slice.length) {
+    if (slice.charAt(pos) === '"' && slice.charAt(pos + 1) === '"') {
+      pos += 2;
+      continue;
+    }
+    if (slice.startsWith('"``"', pos)) {
+      pos += 4;
+      continue;
+    }
+    break;
+  }
+  return pos;
+};
+
+const skipQuadrantWsAndEmptyQuotes = (slice: string, startPos: number): number => {
+  let pos = startPos;
+  while (pos < slice.length) {
+    if (isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+      continue;
+    }
+    if (slice.charAt(pos) === '"' && slice.charAt(pos + 1) === '"') {
+      pos += 2;
+      continue;
+    }
+    if (slice.startsWith('"``"', pos)) {
+      pos += 4;
+      continue;
+    }
+    break;
+  }
+  return pos;
+};
+
+const isQuadrantReservedKwAt = (slice: string, pos: number): boolean => {
+  if (
+    matchXyWordAt(slice, pos, 'title') ||
+    matchXyWordAt(slice, pos, 'classdef') ||
+    matchAsciiCaseInsensitiveAt(slice, pos, 'quadrantchart') ||
+    matchAsciiCaseInsensitiveAt(slice, pos, 'x-axis') ||
+    matchAsciiCaseInsensitiveAt(slice, pos, 'y-axis') ||
+    (matchAsciiCaseInsensitiveAt(slice, pos, 'quadrant-') &&
+      slice.charAt(pos + 9) >= '1' &&
+      slice.charAt(pos + 9) <= '4')
+  ) {
+    return true;
+  }
+  const accHit = matchXyAccAt(slice, pos);
+  return accHit !== undefined && accHit.mode !== 'bare';
+};
+
+const hasNonWsInRange = (str: string, start: number, end: number): boolean => {
+  for (let idx = start; idx < end; idx++) {
+    if (!isPieHorizontalWs(str.charAt(idx))) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const checkQuadrantAccDescrAfterClose = (
+  str: string,
+  closeIdx: number
+): { ok: true; resumePos: number } | { ok: false; errorPos: number } => {
+  const nextPos = closeIdx + 1;
+  if (nextPos >= str.length) {
+    return { ok: true, resumePos: str.length };
+  }
+  if (str.charAt(nextPos) === ';') {
+    return { ok: true, resumePos: nextPos + 1 };
+  }
+  // Rule 16: `%%(?!{)[^\n]*`
+  if (isXyCommentAt(str, nextPos)) {
+    return { ok: true, resumePos: str.length };
+  }
+  // Rule 17: `[^}]%%[^\n]*` (e.g. `accDescr { hi } %% ok`)
+  if (nextPos + 2 < str.length && str.charAt(nextPos) !== '}' && isXyCommentAt(str, nextPos + 1)) {
+    return { ok: true, resumePos: str.length };
+  }
+  return { ok: false, errorPos: nextPos };
+};
+
+const validateQuadrantStylesSlice = (slice: string, startPos: number): number | undefined => {
+  let pos = startPos;
+  let styleCount = 0;
+  while (pos < slice.length) {
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= slice.length || slice.charAt(pos) === ';' || isXyCommentAt(slice, pos)) {
+      return styleCount > 0 ? pos : undefined;
+    }
+    const segStart = pos;
+    while (pos < slice.length) {
+      const ch = slice.charAt(pos);
+      if (ch === ',' || ch === ';' || isXyCommentAt(slice, pos)) {
+        break;
+      }
+      const code = slice.charCodeAt(pos);
+      if (isXyAlphaChar(code)) {
+        if (isQuadrantReservedKwAt(slice, pos)) {
+          return undefined;
+        }
+        while (pos < slice.length && isXyAlphaChar(slice.charCodeAt(pos))) {
+          pos++;
+        }
+        continue;
+      }
+      if (!isQuadrantStyleChar(ch, code)) {
+        return undefined;
+      }
+      pos++;
+    }
+    const entry = slice.slice(segStart, pos).trim();
+    if (entry.length === 0) {
+      return undefined;
+    }
+    const colonIdx = entry.indexOf(':');
+    if (colonIdx === -1) {
+      return undefined;
+    }
+    // Mirrors `quadrantDb.ts:69`: `const [key, value] = style.trim().split(/\s*:\s*/)`
+    const secondColonIdx = entry.indexOf(':', colonIdx + 1);
+    const key = entry.slice(0, colonIdx).trim();
+    const val = (
+      secondColonIdx === -1 ? entry.slice(colonIdx + 1) : entry.slice(colonIdx + 1, secondColonIdx)
+    ).trim();
+    if (key === 'radius') {
+      if (!QUADRANT_INT_RE.test(val)) {
+        return undefined;
+      }
+    } else if (key === 'color' || key === 'stroke-color') {
+      if (!QUADRANT_HEX_COLOR_RE.test(val)) {
+        return undefined;
+      }
+    } else if (key === 'stroke-width') {
+      if (!QUADRANT_PX_RE.test(val)) {
+        return undefined;
+      }
+    } else {
+      return undefined;
+    }
+    styleCount++;
+    if (slice.charAt(pos) === ',') {
+      pos++;
+      // Trailing comma without another style entry fails `stylesOpt: stylesOpt COMMA style`
+      let peek = pos;
+      while (peek < slice.length && isPieHorizontalWs(slice.charAt(peek))) {
+        peek++;
+      }
+      if (peek >= slice.length || slice.charAt(peek) === ';' || isXyCommentAt(slice, peek)) {
+        return undefined;
+      }
+      continue;
+    }
+    return pos;
+  }
+  return styleCount > 0 ? pos : undefined;
+};
+
+type QuadrantPointCoordStage = 'x' | 'comma' | 'y' | 'close';
+type QuadrantPointTailResult =
+  | { status: 'done'; nextPos: number }
+  | { status: 'multiline'; stage: QuadrantPointCoordStage };
+
+const scanQuadrantCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): QuadrantDiagramStructure => {
+  const lineContexts: QuadrantLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    inAccDescr: false,
+    inQuote: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+
+  let valid = true;
+  let seenHeader = false;
+  let pointCount = 0;
+  let unclosedQuoteLine: number | undefined;
+  let unclosedAccDescrLine: number | undefined;
+  let firstError: { line: number; col: number } | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let accDescrOpenLine = 0;
+  let accDescrHasContent = false;
+  let inQuote = false;
+  let quoteOpenLine = 0;
+  const quoteState: {
+    kind: 'str' | 'md';
+    afterMode: 'none' | 'axis-left' | 'point';
+  } = { kind: 'str', afterMode: 'none' };
+  const pointCoordState: {
+    stage: QuadrantPointCoordStage | 'none';
+    openLine: number;
+  } = { stage: 'none', openLine: 0 };
+  let pendingAccColon: { kind: 'accTitle' | 'accDescr'; line: number } | undefined;
+  let pendingAccValueOrigin: { line: number; colonLine?: number } | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  // Consumes `textNoTagsToken*` (`alphaNumToken | SPACE | MINUS`, plus zero-token `""` / `"``"`).
+  const consumeQuadrantTextTail = (
+    slice: string,
+    startPos: number,
+    stopAtAxisDelim: boolean,
+    stopAtPointSyntax: boolean
+  ): number => {
+    let cur = startPos;
+    while (cur < slice.length) {
+      if (slice.charAt(cur) === ';' || isXyCommentAt(slice, cur)) {
+        break;
+      }
+      if (slice.charAt(cur) === '"' && slice.charAt(cur + 1) === '"') {
+        cur += 2;
+        continue;
+      }
+      if (slice.startsWith('"``"', cur)) {
+        cur += 4;
+        continue;
+      }
+      // Consume whitespace runs in one step so delim/point-start checks stay strictly O(L)
+      if (isPieHorizontalWs(slice.charAt(cur))) {
+        let wsEnd = cur + 1;
+        while (wsEnd < slice.length && isPieHorizontalWs(slice.charAt(wsEnd))) {
+          wsEnd++;
+        }
+        if (wsEnd >= slice.length || slice.charAt(wsEnd) === ';' || isXyCommentAt(slice, wsEnd)) {
+          cur = wsEnd;
+          break;
+        }
+        if (stopAtAxisDelim && isQuadrantAxisDelimAt(slice, wsEnd) !== -1) {
+          cur = wsEnd;
+          break;
+        }
+        if (
+          stopAtPointSyntax &&
+          (slice.startsWith(':::', wsEnd) || isQuadrantPointStartAt(slice, wsEnd) !== -1)
+        ) {
+          cur = wsEnd;
+          break;
+        }
+        cur = wsEnd;
+        continue;
+      }
+      if (stopAtAxisDelim && isQuadrantAxisDelimAt(slice, cur) !== -1) {
+        break;
+      }
+      if (
+        stopAtPointSyntax &&
+        (slice.startsWith(':::', cur) || isQuadrantPointStartAt(slice, cur) !== -1)
+      ) {
+        break;
+      }
+      const ch = slice.charAt(cur);
+      // Non-empty `STR` / `MD_STR` is NOT in `textNoTagsToken` (`"A" "B"` fails live)
+      if (ch === '"') {
+        break;
+      }
+      const code = slice.charCodeAt(cur);
+      if (isXyAlphaChar(code)) {
+        if (isQuadrantReservedKwAt(slice, cur)) {
+          break;
+        }
+        while (cur < slice.length && isXyAlphaChar(slice.charCodeAt(cur))) {
+          cur++;
+        }
+        continue;
+      }
+      if (isQuadrantAlphaNumStart(ch, code) || ch === '-') {
+        cur++;
+        continue;
+      }
+      break;
+    }
+    return cur;
+  };
+
+  const consumeQuadrantText = (
+    slice: string,
+    startPos: number,
+    stopAtAxisDelim: boolean,
+    stopAtPointSyntax: boolean,
+    allowLeadingSpaces: boolean
+  ): { nextPos: number; openedMultilineQuote: false | 'str' | 'md' } | undefined => {
+    const pos = allowLeadingSpaces
+      ? skipQuadrantWsAndEmptyQuotes(slice, startPos)
+      : skipQuadrantEmptyQuotesOnly(slice, skipQuadrantSpacesOnly(slice, startPos));
+    if (pos >= slice.length || slice.charAt(pos) === ';' || isXyCommentAt(slice, pos)) {
+      return undefined;
+    }
+
+    // Markdown string `` "`...`" `` (`<md_string>[^`"]+`, may span lines; bare `"` or `` ` `` fails)
+    if (slice.charAt(pos) === '"' && slice.charAt(pos + 1) === '`') {
+      let scan = pos + 2;
+      while (scan < slice.length && slice.charAt(scan) !== '"' && slice.charAt(scan) !== '`') {
+        scan++;
+      }
+      if (scan >= slice.length) {
+        return { nextPos: slice.length, openedMultilineQuote: 'md' };
+      }
+      if (slice.charAt(scan) === '`' && slice.charAt(scan + 1) === '"') {
+        const tailEnd = consumeQuadrantTextTail(
+          slice,
+          scan + 2,
+          stopAtAxisDelim,
+          stopAtPointSyntax
+        );
+        return { nextPos: tailEnd, openedMultilineQuote: false };
+      }
+      return undefined;
+    }
+
+    // Double-quoted string `"..."` (may span lines via `[^"]*`)
+    if (slice.charAt(pos) === '"') {
+      const closeIdx = slice.indexOf('"', pos + 1);
+      if (closeIdx === -1) {
+        return { nextPos: slice.length, openedMultilineQuote: 'str' };
+      }
+      const tailEnd = consumeQuadrantTextTail(
+        slice,
+        closeIdx + 1,
+        stopAtAxisDelim,
+        stopAtPointSyntax
+      );
+      return { nextPos: tailEnd, openedMultilineQuote: false };
+    }
+
+    // First token must be `alphaNumToken` (not `-`, not `:`, not `(`, not reserved keyword)
+    const firstCh = slice.charAt(pos);
+    const firstCode = slice.charCodeAt(pos);
+    if (!isQuadrantAlphaNumStart(firstCh, firstCode)) {
+      return undefined;
+    }
+    if (isXyAlphaChar(firstCode) && isQuadrantReservedKwAt(slice, pos)) {
+      return undefined;
+    }
+
+    const tailEnd = consumeQuadrantTextTail(slice, pos, stopAtAxisDelim, stopAtPointSyntax);
+    return tailEnd > pos ? { nextPos: tailEnd, openedMultilineQuote: false } : undefined;
+  };
+
+  const consumeQuadrantPointCoords = (
+    slice: string,
+    startPos: number,
+    initialStage: QuadrantPointCoordStage
+  ): QuadrantPointTailResult | undefined => {
+    let pos = startPos;
+    let stage: QuadrantPointCoordStage = initialStage;
+
+    if (stage === 'x') {
+      while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+        pos++;
+      }
+      if (pos >= slice.length) {
+        return { status: 'multiline', stage: 'x' };
+      }
+      const xEnd = matchQuadrantPointCoordEnd(slice, pos);
+      if (xEnd === -1) {
+        return undefined;
+      }
+      pos = xEnd;
+      stage = 'comma';
+    }
+
+    if (stage === 'comma') {
+      while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+        pos++;
+      }
+      if (pos >= slice.length) {
+        return { status: 'multiline', stage: 'comma' };
+      }
+      if (slice.charAt(pos) !== ',') {
+        return undefined;
+      }
+      pos++;
+      stage = 'y';
+    }
+
+    if (stage === 'y') {
+      while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+        pos++;
+      }
+      if (pos >= slice.length) {
+        return { status: 'multiline', stage: 'y' };
+      }
+      const yEnd = matchQuadrantPointCoordEnd(slice, pos);
+      if (yEnd === -1) {
+        return undefined;
+      }
+      pos = yEnd;
+      stage = 'close';
+    }
+
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= slice.length) {
+      return { status: 'multiline', stage: 'close' };
+    }
+    if (slice.charAt(pos) !== ']') {
+      return undefined;
+    }
+    // `<point_start>\s*\]" "*` consumes ASCII `' '` ONLY (trailing `\t` enters `stylesOpt` and fails)
+    pos = skipQuadrantSpacesOnly(slice, pos + 1);
+    if (pos >= slice.length || slice.charAt(pos) === ';' || isXyCommentAt(slice, pos)) {
+      return { status: 'done', nextPos: pos };
+    }
+    const stylesEnd = validateQuadrantStylesSlice(slice, pos);
+    return stylesEnd === undefined ? undefined : { status: 'done', nextPos: stylesEnd };
+  };
+
+  const consumeQuadrantPointTail = (
+    slice: string,
+    startPos: number
+  ): QuadrantPointTailResult | undefined => {
+    let pos = startPos;
+    // Optional `:::<class_name>` where `<class_name>` is `^\w+` (`[A-Za-z0-9_]+`)
+    if (slice.startsWith(':::', pos)) {
+      pos += 3;
+      const clsStart = pos;
+      while (pos < slice.length && isXyWordChar(slice.charCodeAt(pos))) {
+        pos++;
+      }
+      if (pos === clsStart) {
+        return undefined;
+      }
+    }
+    const coordStart = isQuadrantPointStartAt(slice, pos);
+    if (coordStart === -1) {
+      return undefined;
+    }
+    return consumeQuadrantPointCoords(slice, coordStart, 'x');
+  };
+
+  const parseQuadrantSlice = (
+    slice: string,
+    lineNumber: number,
+    baseColOffset: number,
+    lineIndex: number
+  ): boolean => {
+    let pos = 0;
+    while (
+      pos < slice.length &&
+      (isPieHorizontalWs(slice.charAt(pos)) || slice.charAt(pos) === ';')
+    ) {
+      pos++;
+    }
+    if (pos >= slice.length) {
+      return true;
+    }
+    if (isXyCommentAt(slice, pos)) {
+      lineContexts[lineIndex].isComment = true;
+      return true;
+    }
+
+    let lineOk = true;
+    while (pos < slice.length) {
+      while (
+        pos < slice.length &&
+        (isPieHorizontalWs(slice.charAt(pos)) || slice.charAt(pos) === ';')
+      ) {
+        pos++;
+      }
+      if (pos >= slice.length || isXyCommentAt(slice, pos)) {
+        break;
+      }
+
+      if (!seenHeader) {
+        // `quadrantDetector.ts:10` is case-sensitive (`/^\s*quadrantChart/`)
+        if (!slice.startsWith('quadrantChart', pos)) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        seenHeader = true;
+        pos += 13;
+        continue;
+      }
+
+      // Second `quadrantChart` inside document is invalid (`QUADRANT` is case-insensitive & has no `\b`)
+      if (matchAsciiCaseInsensitiveAt(slice, pos, 'quadrantchart')) {
+        firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+
+      // `title` consumes everything to EOL verbatim via `<title>`
+      if (matchXyWordAt(slice, pos, 'title')) {
+        break;
+      }
+
+      // `accTitle` / `accDescr`
+      const accHit = matchXyAccAt(slice, pos);
+      if (accHit) {
+        if (accHit.mode === 'colon') {
+          let afterPos = accHit.delimIdx + 1;
+          while (afterPos < slice.length && isPieHorizontalWs(slice.charAt(afterPos))) {
+            afterPos++;
+          }
+          if (afterPos >= slice.length) {
+            pendingAccValueOrigin = { line: lineNumber };
+            return true;
+          }
+          break;
+        }
+        if (accHit.mode === 'brace') {
+          const closeBrace = slice.indexOf('}', accHit.delimIdx + 1);
+          if (closeBrace !== -1) {
+            if (!hasNonWsInRange(slice, accHit.delimIdx + 1, closeBrace)) {
+              // Empty/whitespace-only `accDescr { }` emits 0 tokens in compiled Jison
+              pos = closeBrace + 1;
+              continue;
+            }
+            const afterCheck = checkQuadrantAccDescrAfterClose(slice, closeBrace);
+            if (!afterCheck.ok) {
+              firstError ??= { line: lineNumber, col: baseColOffset + afterCheck.errorPos + 1 };
+              lineOk = false;
+              break;
+            }
+            pos = afterCheck.resumePos;
+            continue;
+          }
+          inAccDescr = true;
+          accDescrOpenLine = lineNumber;
+          accDescrHasContent = hasNonWsInRange(slice, accHit.delimIdx + 1, slice.length);
+          return true;
+        }
+        pendingAccColon = { kind: accHit.kind, line: lineNumber };
+        return true;
+      }
+
+      // `classDef <idString> <stylesOpt>` — grammar requires a single `SPACE` before `idString`
+      if (matchXyWordAt(slice, pos, 'classdef')) {
+        if (!isPieHorizontalWs(slice.charAt(pos + 8))) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        let cur = pos + 9;
+        const idStart = cur;
+        while (cur < slice.length) {
+          if (
+            slice.charAt(cur) === ';' ||
+            isXyCommentAt(slice, cur) ||
+            slice.startsWith(':::', cur) ||
+            isQuadrantPointStartAt(slice, cur) !== -1 ||
+            isQuadrantAxisDelimAt(slice, cur) !== -1
+          ) {
+            break;
+          }
+          const ch = slice.charAt(cur);
+          const code = slice.charCodeAt(cur);
+          if (isXyAlphaChar(code)) {
+            if (isQuadrantReservedKwAt(slice, cur)) {
+              break;
+            }
+            while (cur < slice.length && isXyAlphaChar(slice.charCodeAt(cur))) {
+              cur++;
+            }
+            continue;
+          }
+          if (isQuadrantIdChar(ch, code)) {
+            cur++;
+            continue;
+          }
+          break;
+        }
+        if (cur === idStart || !isPieHorizontalWs(slice.charAt(cur))) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        const stylesEnd = validateQuadrantStylesSlice(slice, cur + 1);
+        if (stylesEnd === undefined) {
+          firstError ??= { line: lineNumber, col: baseColOffset + cur + 1 };
+          lineOk = false;
+          break;
+        }
+        pos = stylesEnd;
+        continue;
+      }
+
+      // `x-axis` / `y-axis` (`" "*"x-axis"" "*` eats ASCII `' '` ONLY, never `\t`)
+      if (
+        matchAsciiCaseInsensitiveAt(slice, pos, 'x-axis') ||
+        matchAsciiCaseInsensitiveAt(slice, pos, 'y-axis')
+      ) {
+        const leftRes = consumeQuadrantText(slice, pos + 6, true, false, false);
+        if (!leftRes) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        if (leftRes.openedMultilineQuote) {
+          inQuote = true;
+          quoteOpenLine = lineNumber;
+          quoteState.kind = leftRes.openedMultilineQuote;
+          quoteState.afterMode = 'axis-left';
+          return true;
+        }
+        let cur = leftRes.nextPos;
+        const delimEnd = isQuadrantAxisDelimAt(slice, cur);
+        if (delimEnd !== -1) {
+          cur = skipQuadrantEmptyQuotesOnly(slice, delimEnd);
+          if (cur < slice.length && slice.charAt(cur) !== ';' && !isXyCommentAt(slice, cur)) {
+            const rightRes = consumeQuadrantText(slice, cur, false, false, false);
+            if (!rightRes) {
+              firstError ??= { line: lineNumber, col: baseColOffset + cur + 1 };
+              lineOk = false;
+              break;
+            }
+            if (rightRes.openedMultilineQuote) {
+              inQuote = true;
+              quoteOpenLine = lineNumber;
+              quoteState.kind = rightRes.openedMultilineQuote;
+              quoteState.afterMode = 'none';
+              return true;
+            }
+            cur = rightRes.nextPos;
+          }
+        }
+        if (cur < slice.length && slice.charAt(cur) !== ';' && !isXyCommentAt(slice, cur)) {
+          firstError ??= { line: lineNumber, col: baseColOffset + cur + 1 };
+          lineOk = false;
+          break;
+        }
+        pos = cur;
+        continue;
+      }
+
+      // `quadrant-1` .. `quadrant-4` (`" "*"quadrant-N"" "*` eats ASCII `' '` ONLY, never `\t`)
+      if (
+        matchAsciiCaseInsensitiveAt(slice, pos, 'quadrant-') &&
+        slice.charAt(pos + 9) >= '1' &&
+        slice.charAt(pos + 9) <= '4'
+      ) {
+        const qRes = consumeQuadrantText(slice, pos + 10, false, false, false);
+        if (!qRes) {
+          firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+          lineOk = false;
+          break;
+        }
+        if (qRes.openedMultilineQuote) {
+          inQuote = true;
+          quoteOpenLine = lineNumber;
+          quoteState.kind = qRes.openedMultilineQuote;
+          quoteState.afterMode = 'none';
+          return true;
+        }
+        const cur = qRes.nextPos;
+        if (cur < slice.length && slice.charAt(cur) !== ';' && !isXyCommentAt(slice, cur)) {
+          firstError ??= { line: lineNumber, col: baseColOffset + cur + 1 };
+          lineOk = false;
+          break;
+        }
+        pos = cur;
+        continue;
+      }
+
+      // Point: `<text> [:::<className>] : [x, y] [stylesOpt]`
+      const ptText = consumeQuadrantText(slice, pos, false, true, true);
+      if (!ptText) {
+        firstError ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+      if (ptText.openedMultilineQuote) {
+        inQuote = true;
+        quoteOpenLine = lineNumber;
+        quoteState.kind = ptText.openedMultilineQuote;
+        quoteState.afterMode = 'point';
+        return true;
+      }
+      const ptRes = consumeQuadrantPointTail(slice, ptText.nextPos);
+      if (!ptRes) {
+        firstError ??= { line: lineNumber, col: baseColOffset + ptText.nextPos + 1 };
+        lineOk = false;
+        break;
+      }
+      if (ptRes.status === 'multiline') {
+        pointCoordState.stage = ptRes.stage;
+        pointCoordState.openLine = lineNumber;
+        return true;
+      }
+      pointCount++;
+      pos = ptRes.nextPos;
+    }
+
+    if (lineOk && !inAccDescr && !inQuote && pointCoordState.stage === 'none') {
+      validStatementLines.add(lineNumber);
+    }
+    return lineOk;
+  };
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    const rawLine = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let processed = rawLine;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        colOffset = closeDir + 3;
+      } else {
+        continue;
+      }
+    } else if (!inAccDescr && !inQuote && rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.trim().length === 0) {
+          lineContexts[i].inDirective = true;
+          continue;
+        }
+        colOffset = computeLeadingDirectiveColOffset(rawLine, processed);
+      }
+    }
+
+    if (!inQuote && processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    const trimmedStart = processed.trimStart();
+
+    if (pointCoordState.stage !== 'none') {
+      const coordRes = consumeQuadrantPointCoords(processed, 0, pointCoordState.stage);
+      if (!coordRes) {
+        firstError ??= { line: lineNumber, col: colOffset + 1 };
+        pointCoordState.stage = 'none';
+        valid = false;
+        continue;
+      }
+      if (coordRes.status === 'multiline') {
+        pointCoordState.stage = coordRes.stage;
+        continue;
+      }
+      pointCount++;
+      validStatementLines.add(pointCoordState.openLine);
+      pointCoordState.stage = 'none';
+      const tailPos = coordRes.nextPos;
+      if (tailPos >= processed.length || isXyCommentAt(processed, tailPos)) {
+        validStatementLines.add(lineNumber);
+      } else if (processed.charAt(tailPos) === ';') {
+        if (
+          !parseQuadrantSlice(processed.slice(tailPos + 1), lineNumber, colOffset + tailPos + 1, i)
+        ) {
+          valid = false;
+        }
+      } else {
+        firstError ??= { line: lineNumber, col: colOffset + tailPos + 1 };
+        valid = false;
+      }
+      continue;
+    }
+
+    if (inQuote) {
+      lineContexts[i].inQuote = true;
+      let afterClose = -1;
+      if (quoteState.kind === 'str') {
+        const closeQuote = processed.indexOf('"');
+        if (closeQuote !== -1) {
+          afterClose = closeQuote + 1;
+        }
+      } else {
+        let scan = 0;
+        while (
+          scan < processed.length &&
+          processed.charAt(scan) !== '"' &&
+          processed.charAt(scan) !== '`'
+        ) {
+          scan++;
+        }
+        if (scan < processed.length) {
+          if (processed.charAt(scan) === '`' && processed.charAt(scan + 1) === '"') {
+            afterClose = scan + 2;
+          } else {
+            inQuote = false;
+            quoteState.afterMode = 'none';
+            firstError ??= { line: lineNumber, col: colOffset + scan + 1 };
+            valid = false;
+            continue;
+          }
+        }
+      }
+      if (afterClose !== -1) {
+        inQuote = false;
+        const quoteMode = quoteState.afterMode;
+        quoteState.afterMode = 'none';
+        let tailPos = consumeQuadrantTextTail(
+          processed,
+          afterClose,
+          quoteMode === 'axis-left',
+          quoteMode === 'point'
+        );
+        let continuationOk = true;
+        let reopenedQuote = false;
+        let openedMultilinePoint = false;
+        if (quoteMode === 'point') {
+          const ptRes = consumeQuadrantPointTail(processed, tailPos);
+          if (!ptRes) {
+            firstError ??= { line: lineNumber, col: colOffset + tailPos + 1 };
+            continuationOk = false;
+            valid = false;
+          } else if (ptRes.status === 'multiline') {
+            pointCoordState.stage = ptRes.stage;
+            pointCoordState.openLine = quoteOpenLine;
+            openedMultilinePoint = true;
+          } else {
+            pointCount++;
+            tailPos = ptRes.nextPos;
+          }
+        } else if (quoteMode === 'axis-left') {
+          const delimEnd = isQuadrantAxisDelimAt(processed, tailPos);
+          if (delimEnd !== -1) {
+            tailPos = skipQuadrantEmptyQuotesOnly(processed, delimEnd);
+            if (
+              tailPos < processed.length &&
+              processed.charAt(tailPos) !== ';' &&
+              !isXyCommentAt(processed, tailPos)
+            ) {
+              const rightRes = consumeQuadrantText(processed, tailPos, false, false, false);
+              if (!rightRes) {
+                firstError ??= { line: lineNumber, col: colOffset + tailPos + 1 };
+                continuationOk = false;
+                valid = false;
+              } else if (rightRes.openedMultilineQuote) {
+                inQuote = true;
+                quoteState.kind = rightRes.openedMultilineQuote;
+                quoteState.afterMode = 'none';
+                reopenedQuote = true;
+              } else {
+                tailPos = rightRes.nextPos;
+              }
+            }
+          }
+        }
+        if (continuationOk && !reopenedQuote && !openedMultilinePoint) {
+          if (tailPos >= processed.length || isXyCommentAt(processed, tailPos)) {
+            validStatementLines.add(quoteOpenLine);
+            validStatementLines.add(lineNumber);
+          } else if (processed.charAt(tailPos) === ';') {
+            validStatementLines.add(quoteOpenLine);
+            if (
+              !parseQuadrantSlice(
+                processed.slice(tailPos + 1),
+                lineNumber,
+                colOffset + tailPos + 1,
+                i
+              )
+            ) {
+              valid = false;
+            }
+          } else {
+            firstError ??= { line: lineNumber, col: colOffset + tailPos + 1 };
+            valid = false;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (inAccDescr) {
+      lineContexts[i].inAccDescr = true;
+      const closeBrace = processed.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = false;
+        const hadContent = accDescrHasContent || hasNonWsInRange(processed, 0, closeBrace);
+        accDescrHasContent = false;
+        if (!hadContent) {
+          validStatementLines.add(accDescrOpenLine);
+          const tail = processed.slice(closeBrace + 1);
+          if (tail.trim().length === 0) {
+            validStatementLines.add(lineNumber);
+          } else if (!parseQuadrantSlice(tail, lineNumber, colOffset + closeBrace + 1, i)) {
+            valid = false;
+          }
+        } else {
+          const afterCheck = checkQuadrantAccDescrAfterClose(processed, closeBrace);
+          if (!afterCheck.ok) {
+            firstError ??= { line: lineNumber, col: colOffset + afterCheck.errorPos + 1 };
+            valid = false;
+          } else {
+            validStatementLines.add(accDescrOpenLine);
+            if (afterCheck.resumePos >= processed.length) {
+              validStatementLines.add(lineNumber);
+            } else if (
+              !parseQuadrantSlice(
+                processed.slice(afterCheck.resumePos),
+                lineNumber,
+                colOffset + afterCheck.resumePos,
+                i
+              )
+            ) {
+              valid = false;
+            }
+          }
+        }
+      } else if (!accDescrHasContent && hasNonWsInRange(processed, 0, processed.length)) {
+        accDescrHasContent = true;
+      }
+      continue;
+    }
+
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (pendingAccValueOrigin) {
+      if (trimmedStart.length === 0) {
+        continue;
+      }
+      validStatementLines.add(pendingAccValueOrigin.line);
+      if (pendingAccValueOrigin.colonLine !== undefined) {
+        validStatementLines.add(pendingAccValueOrigin.colonLine);
+      }
+      validStatementLines.add(lineNumber);
+      pendingAccValueOrigin = undefined;
+      continue;
+    }
+
+    if (pendingAccColon) {
+      if (trimmedStart.length === 0) {
+        continue;
+      }
+      const pending = pendingAccColon;
+      pendingAccColon = undefined;
+      if (trimmedStart.startsWith(':')) {
+        if (trimmedStart.slice(1).trim().length === 0) {
+          pendingAccValueOrigin = { line: pending.line, colonLine: lineNumber };
+          continue;
+        }
+        validStatementLines.add(pending.line);
+        validStatementLines.add(lineNumber);
+        continue;
+      }
+      if (pending.kind === 'accDescr' && trimmedStart.startsWith('{')) {
+        lineContexts[i].inAccDescr = true;
+        accDescrOpenLine = pending.line;
+        const openIdx = processed.indexOf('{');
+        const closeBrace = processed.indexOf('}', openIdx + 1);
+        if (closeBrace !== -1) {
+          const hadContent = hasNonWsInRange(processed, openIdx + 1, closeBrace);
+          if (!hadContent) {
+            validStatementLines.add(pending.line);
+            const tail = processed.slice(closeBrace + 1);
+            if (tail.trim().length === 0) {
+              validStatementLines.add(lineNumber);
+            } else if (!parseQuadrantSlice(tail, lineNumber, colOffset + closeBrace + 1, i)) {
+              valid = false;
+            }
+          } else {
+            const afterCheck = checkQuadrantAccDescrAfterClose(processed, closeBrace);
+            if (!afterCheck.ok) {
+              firstError ??= { line: lineNumber, col: colOffset + afterCheck.errorPos + 1 };
+              valid = false;
+            } else {
+              validStatementLines.add(pending.line);
+              if (afterCheck.resumePos >= processed.length) {
+                validStatementLines.add(lineNumber);
+              } else if (
+                !parseQuadrantSlice(
+                  processed.slice(afterCheck.resumePos),
+                  lineNumber,
+                  colOffset + afterCheck.resumePos,
+                  i
+                )
+              ) {
+                valid = false;
+              }
+            }
+          }
+        } else {
+          inAccDescr = true;
+          accDescrHasContent = hasNonWsInRange(processed, openIdx + 1, processed.length);
+        }
+        continue;
+      }
+      firstError ??= { line: pending.line, col: 1 };
+      valid = false;
+    }
+
+    if (trimmedStart.startsWith('%%') && !trimmedStart.startsWith('%%{')) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (trimmedStart.length === 0) {
+      continue;
+    }
+
+    if (!parseQuadrantSlice(processed, lineNumber, colOffset, i)) {
+      valid = false;
+    }
+  }
+
+  if (!seenHeader) {
+    valid = false;
+  }
+  if (pendingAccColon || pendingAccValueOrigin || pointCoordState.stage !== 'none') {
+    valid = false;
+  }
+  if (inQuote) {
+    unclosedQuoteLine = quoteOpenLine;
+    valid = false;
+  }
+  if (inAccDescr) {
+    unclosedAccDescrLine = accDescrOpenLine;
+    valid = false;
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    pointCount,
+    unclosedQuoteLine,
+    unclosedAccDescrLine,
+    firstError,
+    validStatementLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) Quadrant Chart structure scanner mirroring `quadrant.jison`,
+ * `quadrantDb.parseStyles`, `normalizeHtmlTagQuotes`, and `cleanupComments`.
+ */
+export function scanQuadrantStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): QuadrantDiagramStructure {
+  return scanQuadrantCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line Quadrant Chart `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * Quadrant Chart lexes, parses, and passes `quadrantDb.parseStyles` cleanly.
+ */
+export function simulatePatchedQuadrant(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  return scanQuadrantCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -24027,12 +25311,14 @@ export function buildErrorDiagnostic(
   const isTimeline = isTimelineDiagram(options?.diagramType, headerLine);
   const isJourney = isJourneyDiagram(options?.diagramType, headerLine);
   const isXyChart = isXyChartDiagram(options?.diagramType, headerLine);
+  const isQuadrant = isQuadrantDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
   const timelineJisonHash = isTimeline ? extractJisonHash(error) : undefined;
   const journeyJisonHash = isJourney ? extractJisonHash(error) : undefined;
   const xyChartJisonHash = isXyChart ? extractJisonHash(error) : undefined;
+  const quadrantJisonHash = isQuadrant ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -24050,6 +25336,10 @@ export function buildErrorDiagnostic(
     Array.isArray(xyChartJisonHash?.expected) &&
     xyChartJisonHash.expected.includes("'X_AXIS'") &&
     xyChartJisonHash.expected.includes("'Y_AXIS'");
+  const isQuadrantStatementBoundary =
+    Array.isArray(quadrantJisonHash?.expected) &&
+    quadrantJisonHash.expected.includes("'QUADRANT_1'") &&
+    quadrantJisonHash.expected.includes("'X-AXIS'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -24061,7 +25351,8 @@ export function buildErrorDiagnostic(
     (isMindmap && isMindmapStatementBoundary) ||
     (isTimeline && isTimelineStatementBoundary) ||
     (isJourney && isJourneyStatementBoundary) ||
-    (isXyChart && isXyChartStatementBoundary);
+    (isXyChart && isXyChartStatementBoundary) ||
+    (isQuadrant && isQuadrantStatementBoundary);
   const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(

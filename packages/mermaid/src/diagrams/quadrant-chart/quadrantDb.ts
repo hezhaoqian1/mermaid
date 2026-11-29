@@ -1,4 +1,6 @@
 import { getConfig } from '../../diagram-api/diagramAPI.js';
+import type { DiagnosticLocation } from '../../errorDiagnostics.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 import { sanitizeText } from '../common/common.js';
 import {
   setAccTitle,
@@ -92,8 +94,27 @@ function parseStyles(styles: string[]): StylesObject {
   return stylesObject;
 }
 
+let pendingStyleLoc: DiagnosticLocation | undefined;
+
+function setStyleLoc(loc?: DiagnosticLocation) {
+  pendingStyleLoc = loc;
+}
+
+function parseStylesWithLoc(styles: string[]): StylesObject {
+  const loc = pendingStyleLoc;
+  pendingStyleLoc = undefined;
+  try {
+    return parseStyles(styles);
+  } catch (err) {
+    if (loc && err !== null && typeof err === 'object') {
+      registerDiagnosticLocation(err, loc);
+    }
+    throw err;
+  }
+}
+
 function addPoint(textObj: LexTextObj, className: string, x: number, y: number, styles: string[]) {
-  const stylesObject = parseStyles(styles);
+  const stylesObject = parseStylesWithLoc(styles);
   quadrantBuilder.addPoints([
     {
       x,
@@ -106,7 +127,7 @@ function addPoint(textObj: LexTextObj, className: string, x: number, y: number, 
 }
 
 function addClass(className: string, styles: string[]) {
-  quadrantBuilder.addClass(className, parseStyles(styles));
+  quadrantBuilder.addClass(className, parseStylesWithLoc(styles));
 }
 
 function setWidth(width: number) {
@@ -145,6 +166,7 @@ function getQuadrantData() {
 }
 
 const clear = function () {
+  pendingStyleLoc = undefined;
   quadrantBuilder.clear();
   commonClear();
 };
@@ -160,6 +182,7 @@ export default {
   setXAxisRightText,
   setYAxisTopText,
   setYAxisBottomText,
+  setStyleLoc,
   parseStyles,
   addPoint,
   addClass,
