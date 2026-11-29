@@ -397,6 +397,36 @@ export interface TimelineDiagramStructure {
   valid: boolean;
 }
 
+export interface JourneyLineContext {
+  /** Line is inside or completely consumed by a `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line is inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Line is a `%%` or `#` comment */
+  isComment: boolean;
+}
+
+export interface JourneyDiagramStructure {
+  /** 0-based index of the `journey` header line in `rawLines` */
+  headerIdx: number;
+  /** Context at the start of each raw line, indexed by 0-based raw line index */
+  lineContexts: JourneyLineContext[];
+  /** Number of tasks (`taskName taskData`) parsed cleanly */
+  taskCount: number;
+  /** First `INVALID` semicolon (`;`) encountered outside comments/accDescr, if any */
+  firstInvalidSemicolon?: { line: number; col: number };
+  /** First line where a task missed `: <score>` or had bare trailing `:`, if any */
+  firstMissingTaskData?: { line: number; col: number };
+  /** First unexpected `taskData` (e.g. `section Phase 1: Morning` or orphan `: 5: Me`), if any */
+  firstUnexpectedTaskData?: { line: number; col: number };
+  /** 1-based raw line of an unclosed `accDescr {` reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** 1-based raw lines whose journey statement parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Whether the full journey diagram lexed and parsed cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -1247,6 +1277,29 @@ const normalizeTimelineHeaderRest = (headerRest: string | undefined): string | u
   return undefined;
 };
 
+const normalizeJourneyHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if ((trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) || trimmed.startsWith('#')) {
+    return ` ${trimmed}`;
+  }
+  // Common bad suffixes (`:`, `;`, `chart`, `diagram`, direction) + optional `%%` or `#` comment
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:chart|diagram|lr|tb|bt|td|rl|-?v\d+)(?:[\t ]*[:;：；])?([\t ]*(?:%%(?!{)|#).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*(?:%%(?!{)|#).*)?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const detectUnknownDiagramHeader = (
   error: unknown,
   message: string,
@@ -1312,7 +1365,9 @@ const detectUnknownDiagramHeader = (
               ? normalizePieHeaderRest(headerRest)
               : canonical === 'timeline'
                 ? normalizeTimelineHeaderRest(headerRest)
-                : headerRest;
+                : canonical === 'journey'
+                  ? normalizeJourneyHeaderRest(headerRest)
+                  : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -1346,7 +1401,9 @@ const detectUnknownDiagramHeader = (
               ? normalizePieHeaderRest(headerRest)
               : bestKeyword === 'timeline'
                 ? normalizeTimelineHeaderRest(headerRest)
-                : headerRest;
+                : bestKeyword === 'journey'
+                  ? normalizeJourneyHeaderRest(headerRest)
+                  : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -1551,6 +1608,27 @@ export function isTimelineDiagram(diagramType?: string, headerLine?: string): bo
       ? stripInlineDirectivesLinear(headerLine).trimStart()
       : headerLine.trimStart();
     return /^timeline(?:$|[\s#:;：；-]|(?=%%)|chart\b|diagram\b)/i.test(cleaned);
+  }
+  return false;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid User Journey diagram (`journey`). Guards strictly against `diagramType === 'error'`
+ * and unrelated identifiers such as `journeys`.
+ */
+export function isJourneyDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'journey') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    return /^(?:journey(?:$|[\s#:;：；-]|(?=%%)|chart\b|diagram\b)|user[_-]?journey\b)/i.test(
+      cleaned
+    );
   }
   return false;
 }
@@ -20422,6 +20500,488 @@ const detectTimelineSyntaxMistakes = (
   return undefined;
 };
 
+const JOURNEY_TITLE_RE = /^title[\t ][^\n\r#;]+/i;
+const JOURNEY_ACC_TITLE_RE = /^acctitle[\t ]*:[^\n\r]*/i;
+const JOURNEY_ACC_DESCR_SINGLE_RE = /^accdescr[\t ]*:[^\n\r]*/i;
+const JOURNEY_ACC_DESCR_BLOCK_START_RE = /^accdescr[\t ]*{/i;
+// `"title"\s` and `"section"\s` match only ONE `\s` char, so trailing horizontal space prevents crossing `\n`
+const JOURNEY_BARE_SINGLE_WS_CROSS_RE = /^(title|section)$/i;
+// `accTitle\s*` and `accDescr\s*` allow `\s*` across trailing horizontal spaces and blank lines
+const JOURNEY_BARE_MULTI_WS_CROSS_RE = /^(acctitle|accdescr)[\t ]*$/i;
+const JOURNEY_SECTION_RE = /^section[\t ][^\n\r#:;]+/i;
+const JOURNEY_KEYWORD_BOUNDARY_RE = /^journey(?!\w)/i;
+
+const scanJourneyCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  overrideLineIdx?: number,
+  overrideLineText?: string
+): JourneyDiagramStructure => {
+  const lineContexts: JourneyLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    inDirective: false,
+    inAccDescr: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+
+  let valid = true;
+  let seenHeader = false;
+  let taskCount = 0;
+  let firstInvalidSemicolon: { line: number; col: number } | undefined;
+  let firstMissingTaskData: { line: number; col: number } | undefined;
+  let firstUnexpectedTaskData: { line: number; col: number } | undefined;
+  let unclosedAccDescrLine: number | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let accDescrOpenLine = 0;
+  let pendingCrossLine:
+    | { kind: 'title' | 'section' | 'accTitle' | 'accDescr'; line: number; col: number }
+    | undefined;
+  let pendingAccValueOrigin: { line: number; colonLine?: number } | undefined;
+
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  const parseJourneySlice = (
+    slice: string,
+    lineNumber: number,
+    baseColOffset: number,
+    lineIndex: number
+  ): boolean => {
+    let pos = 0;
+    while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= slice.length) {
+      return true;
+    }
+    if (
+      (slice.startsWith('%%', pos) && !slice.startsWith('%%{', pos)) ||
+      (slice.charAt(pos) !== '}' && slice.startsWith('%%', pos + 1)) ||
+      slice.charAt(pos) === '#'
+    ) {
+      lineContexts[lineIndex].isComment = true;
+      return true;
+    }
+
+    let lineOk = true;
+    while (pos < slice.length) {
+      while (pos < slice.length && isPieHorizontalWs(slice.charAt(pos))) {
+        pos++;
+      }
+      if (pos >= slice.length) {
+        break;
+      }
+      if (
+        (slice.startsWith('%%', pos) && !slice.startsWith('%%{', pos)) ||
+        (slice.charAt(pos) !== '}' && slice.startsWith('%%', pos + 1)) ||
+        slice.charAt(pos) === '#'
+      ) {
+        break;
+      }
+
+      const rem = slice.slice(pos);
+
+      if (rem.startsWith(';')) {
+        firstInvalidSemicolon ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+
+      // Word-bounded `journey` inside body lexes as `'journey'` token (illegal in `statement`)
+      if (JOURNEY_KEYWORD_BOUNDARY_RE.test(rem)) {
+        lineOk = false;
+        break;
+      }
+
+      if (JOURNEY_ACC_TITLE_RE.test(rem) || JOURNEY_ACC_DESCR_SINGLE_RE.test(rem)) {
+        const colonIdx = rem.indexOf(':');
+        if (rem.slice(colonIdx + 1).trim().length === 0) {
+          // Trailing `\s*` on `accTitle\s*":"\s*` / `accDescr\s*":"\s*` crosses `\n` into `%x`
+          pendingAccValueOrigin = { line: lineNumber };
+          return true;
+        }
+        break;
+      }
+
+      const accBlock = JOURNEY_ACC_DESCR_BLOCK_START_RE.exec(rem);
+      if (accBlock) {
+        const afterOpen = rem.slice(accBlock[0].length);
+        const closeBrace = afterOpen.indexOf('}');
+        if (closeBrace !== -1) {
+          pos += accBlock[0].length + closeBrace + 1;
+          continue;
+        }
+        inAccDescr = true;
+        accDescrOpenLine = lineNumber;
+        return true;
+      }
+
+      const bareCrossLine =
+        JOURNEY_BARE_SINGLE_WS_CROSS_RE.exec(rem) ?? JOURNEY_BARE_MULTI_WS_CROSS_RE.exec(rem);
+      if (bareCrossLine) {
+        const kw = bareCrossLine[1].toLowerCase();
+        const kind =
+          kw === 'title'
+            ? 'title'
+            : kw === 'section'
+              ? 'section'
+              : kw === 'acctitle'
+                ? 'accTitle'
+                : 'accDescr';
+        pendingCrossLine = { kind, line: lineNumber, col: baseColOffset + pos + 1 };
+        return true;
+      }
+
+      const titleMatch = JOURNEY_TITLE_RE.exec(rem);
+      if (titleMatch) {
+        pos += titleMatch[0].length;
+        continue;
+      }
+
+      const sectionMatch = JOURNEY_SECTION_RE.exec(rem);
+      if (sectionMatch) {
+        pos += sectionMatch[0].length;
+        continue;
+      }
+
+      if (slice.charAt(pos) === ':') {
+        firstUnexpectedTaskData ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+
+      // `taskName` (`[^#:\n;]+`) MUST be followed by `taskData` (`":"[^#\n;]+`)
+      let nameEnd = pos;
+      while (nameEnd < slice.length) {
+        const c = slice.charAt(nameEnd);
+        if (c === '#' || c === ':' || c === ';') {
+          break;
+        }
+        nameEnd++;
+      }
+      if (nameEnd === pos) {
+        lineOk = false;
+        break;
+      }
+      if (nameEnd >= slice.length || slice.charAt(nameEnd) === '#') {
+        firstMissingTaskData ??= { line: lineNumber, col: baseColOffset + pos + 1 };
+        lineOk = false;
+        break;
+      }
+      if (slice.charAt(nameEnd) === ';') {
+        firstInvalidSemicolon ??= { line: lineNumber, col: baseColOffset + nameEnd + 1 };
+        lineOk = false;
+        break;
+      }
+      // `slice.charAt(nameEnd) === ':'`: require >= 1 char matching `[^#\n;]` for `taskData`
+      let dataEnd = nameEnd + 1;
+      while (dataEnd < slice.length) {
+        const c = slice.charAt(dataEnd);
+        if (c === '#' || c === ';') {
+          break;
+        }
+        dataEnd++;
+      }
+      if (dataEnd === nameEnd + 1) {
+        firstMissingTaskData ??= { line: lineNumber, col: baseColOffset + nameEnd + 1 };
+        lineOk = false;
+        break;
+      }
+      taskCount++;
+      pos = dataEnd;
+    }
+
+    if (lineOk && !inAccDescr) {
+      validStatementLines.add(lineNumber);
+    }
+    return lineOk;
+  };
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    const rawLineInput =
+      overrideLineIdx === i && overrideLineText !== undefined ? overrideLineText : rawLines[i];
+    let rEnd = rawLineInput.length;
+    while (rEnd > 0 && rawLineInput.charCodeAt(rEnd - 1) === 0x0d) {
+      rEnd--;
+    }
+    const rawLine = rEnd === rawLineInput.length ? rawLineInput : rawLineInput.slice(0, rEnd);
+    let processed = rawLine;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir !== -1) {
+        inDirective = false;
+        const afterClose = rawLine.slice(closeDir + 3);
+        processed = afterClose.includes('%%{')
+          ? stripInlineDirectivesLinear(afterClose)
+          : afterClose;
+        colOffset = closeDir + 3;
+      } else {
+        continue;
+      }
+    } else if (!inAccDescr && rawLine.includes('%%{')) {
+      const openDir = rawLine.indexOf('%%{');
+      const closeDir = rawLine.indexOf('}%%', openDir + 3);
+      if (closeDir === -1) {
+        inDirective = true;
+        lineContexts[i].inDirective = true;
+        processed = rawLine.slice(0, openDir);
+      } else {
+        processed = stripInlineDirectivesLinear(rawLine);
+        if (processed.trim().length === 0) {
+          lineContexts[i].inDirective = true;
+          continue;
+        }
+        colOffset = computeLeadingDirectiveColOffset(rawLine, processed);
+      }
+    }
+
+    if (processed.includes('<') && processed.includes('="')) {
+      processed = normalizeHtmlTagQuotes(processed);
+    }
+
+    const trimmedStart = processed.trimStart();
+
+    if (inAccDescr) {
+      lineContexts[i].inAccDescr = true;
+      const closeBrace = processed.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = false;
+        validStatementLines.add(accDescrOpenLine);
+        const tail = processed.slice(closeBrace + 1);
+        if (tail.trim().length === 0) {
+          validStatementLines.add(lineNumber);
+        } else if (!parseJourneySlice(tail, lineNumber, colOffset + closeBrace + 1, i)) {
+          valid = false;
+        }
+      }
+      continue;
+    }
+
+    // `cleanupComments` strips full-line `%%...` comments (len > 2) before Jison sees `\n`
+    if (
+      trimmedStart.startsWith('%%') &&
+      !trimmedStart.startsWith('%%{') &&
+      trimmedStart.length > 2
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (pendingAccValueOrigin) {
+      if (trimmedStart.length === 0) {
+        continue;
+      }
+      // Exclusive `%x acc_title` / `%x acc_descr` consumes the next non-blank line verbatim
+      validStatementLines.add(pendingAccValueOrigin.line);
+      if (pendingAccValueOrigin.colonLine !== undefined) {
+        validStatementLines.add(pendingAccValueOrigin.colonLine);
+      }
+      validStatementLines.add(lineNumber);
+      pendingAccValueOrigin = undefined;
+      continue;
+    }
+
+    if (pendingCrossLine) {
+      const pending = pendingCrossLine;
+      if (pending.kind === 'title') {
+        pendingCrossLine = undefined;
+        let stopIdx = 0;
+        while (
+          stopIdx < processed.length &&
+          processed.charAt(stopIdx) !== '#' &&
+          processed.charAt(stopIdx) !== ';'
+        ) {
+          stopIdx++;
+        }
+        if (stopIdx > 0) {
+          validStatementLines.add(pending.line);
+          if (stopIdx >= processed.length || processed.charAt(stopIdx) === '#') {
+            validStatementLines.add(lineNumber);
+          } else if (
+            !parseJourneySlice(processed.slice(stopIdx), lineNumber, colOffset + stopIdx, i)
+          ) {
+            valid = false;
+          }
+          continue;
+        }
+        firstMissingTaskData ??= { line: pending.line, col: pending.col };
+        valid = false;
+      } else if (pending.kind === 'section') {
+        pendingCrossLine = undefined;
+        let stopIdx = 0;
+        while (
+          stopIdx < processed.length &&
+          processed.charAt(stopIdx) !== '#' &&
+          processed.charAt(stopIdx) !== ':' &&
+          processed.charAt(stopIdx) !== ';'
+        ) {
+          stopIdx++;
+        }
+        if (stopIdx > 0) {
+          validStatementLines.add(pending.line);
+          if (stopIdx >= processed.length || processed.charAt(stopIdx) === '#') {
+            validStatementLines.add(lineNumber);
+          } else if (
+            !parseJourneySlice(processed.slice(stopIdx), lineNumber, colOffset + stopIdx, i)
+          ) {
+            valid = false;
+          }
+          continue;
+        }
+        firstMissingTaskData ??= { line: pending.line, col: pending.col };
+        valid = false;
+      } else {
+        if (trimmedStart.length === 0) {
+          if (pending.kind === 'accDescr') {
+            lineContexts[i].inAccDescr = true;
+          }
+          continue;
+        }
+        pendingCrossLine = undefined;
+        if (trimmedStart.startsWith(':')) {
+          if (trimmedStart.slice(1).trim().length === 0) {
+            pendingAccValueOrigin = { line: pending.line, colonLine: lineNumber };
+            continue;
+          }
+          validStatementLines.add(pending.line);
+          validStatementLines.add(lineNumber);
+          continue;
+        }
+        if (pending.kind === 'accDescr' && trimmedStart.startsWith('{')) {
+          lineContexts[i].inAccDescr = true;
+          accDescrOpenLine = pending.line;
+          const openIdx = processed.indexOf('{');
+          const afterOpen = processed.slice(openIdx + 1);
+          const closeBrace = afterOpen.indexOf('}');
+          if (closeBrace !== -1) {
+            validStatementLines.add(pending.line);
+            const tail = afterOpen.slice(closeBrace + 1);
+            if (tail.trim().length === 0) {
+              validStatementLines.add(lineNumber);
+            } else if (
+              !parseJourneySlice(tail, lineNumber, colOffset + openIdx + 1 + closeBrace + 1, i)
+            ) {
+              valid = false;
+            }
+          } else {
+            inAccDescr = true;
+          }
+          continue;
+        }
+        // Bare `accTitle` / `accDescr` not followed by `:` / `{` became `taskName` without `taskData`
+        firstMissingTaskData ??= { line: pending.line, col: pending.col };
+        valid = false;
+      }
+    }
+
+    // Bare `%%` or `#` full-line comments
+    if (
+      (trimmedStart.startsWith('%%') && !trimmedStart.startsWith('%%{')) ||
+      trimmedStart.startsWith('#')
+    ) {
+      lineContexts[i].isComment = true;
+      continue;
+    }
+
+    if (trimmedStart.length === 0) {
+      continue;
+    }
+
+    if (!seenHeader) {
+      seenHeader = true;
+      let pos = 0;
+      while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+        pos++;
+      }
+      const afterLead = processed.slice(pos);
+      if (!/^journey(?!\w)/i.test(afterLead)) {
+        valid = false;
+        continue;
+      }
+      pos += 7;
+      while (pos < processed.length && isPieHorizontalWs(processed.charAt(pos))) {
+        pos++;
+      }
+      if (
+        pos >= processed.length ||
+        (processed.startsWith('%%', pos) && !processed.startsWith('%%{', pos)) ||
+        processed.charAt(pos) === '#'
+      ) {
+        validStatementLines.add(lineNumber);
+        continue;
+      }
+      if (!parseJourneySlice(processed.slice(pos), lineNumber, colOffset + pos, i)) {
+        valid = false;
+      }
+      continue;
+    }
+
+    if (!parseJourneySlice(processed, lineNumber, colOffset, i)) {
+      valid = false;
+    }
+  }
+
+  if (!seenHeader) {
+    valid = false;
+  }
+  if (pendingCrossLine) {
+    firstMissingTaskData ??= { line: pendingCrossLine.line, col: pendingCrossLine.col };
+    valid = false;
+  }
+  if (pendingAccValueOrigin) {
+    valid = false;
+  }
+  if (inAccDescr) {
+    unclosedAccDescrLine = accDescrOpenLine;
+    valid = false;
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    taskCount,
+    firstInvalidSemicolon,
+    firstMissingTaskData,
+    firstUnexpectedTaskData,
+    unclosedAccDescrLine,
+    validStatementLines,
+    valid,
+  };
+};
+
+/**
+ * Single-pass O(N) User Journey structure scanner mirroring `journey.jison`,
+ * `normalizeHtmlTagQuotes`, and `cleanupComments`.
+ */
+export function scanJourneyStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): JourneyDiagramStructure {
+  return scanJourneyCore(rawLines, headerIdx);
+}
+
+/**
+ * O(N) round-trip gate for single-line User Journey `Try:` suggestions. Replaces
+ * `rawLines[lineNumber - 1]` with `candidateLine` and returns `true` iff the entire
+ * User Journey diagram lexes and parses cleanly.
+ */
+export function simulatePatchedJourney(
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string
+): boolean {
+  if (lineNumber < 1 || lineNumber > rawLines.length) {
+    return false;
+  }
+  return scanJourneyCore(rawLines, headerIdx, lineNumber - 1, candidateLine).valid;
+}
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -20495,10 +21055,12 @@ export function buildErrorDiagnostic(
   const isMindmap = isMindmapDiagram(options?.diagramType, headerLine);
   const isPie = isPieDiagram(options?.diagramType, headerLine);
   const isTimeline = isTimelineDiagram(options?.diagramType, headerLine);
+  const isJourney = isJourneyDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
   const timelineJisonHash = isTimeline ? extractJisonHash(error) : undefined;
+  const journeyJisonHash = isJourney ? extractJisonHash(error) : undefined;
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -20510,6 +21072,8 @@ export function buildErrorDiagnostic(
     Array.isArray(mindmapJisonHash?.expected) && mindmapJisonHash.expected.includes("'NODE_ID'");
   const isTimelineStatementBoundary =
     Array.isArray(timelineJisonHash?.expected) && timelineJisonHash.expected.includes("'section'");
+  const isJourneyStatementBoundary =
+    Array.isArray(journeyJisonHash?.expected) && journeyJisonHash.expected.includes("'taskName'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -20519,7 +21083,8 @@ export function buildErrorDiagnostic(
       rawStateToken !== 'STRUCT_STOP') ||
     (isGantt && isGanttStatementBoundary) ||
     (isMindmap && isMindmapStatementBoundary) ||
-    (isTimeline && isTimelineStatementBoundary);
+    (isTimeline && isTimelineStatementBoundary) ||
+    (isJourney && isJourneyStatementBoundary);
   const parsedPos = extractParserPosition(error, message, options?.cleanedText, advanceLookahead);
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
