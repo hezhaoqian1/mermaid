@@ -1,4 +1,5 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr designconstraint docrefs erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement quadrantchart requirementdiagram sankey sequencediagram smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr designconstraint docrefs erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement quadrantchart requirementdiagram sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
 export interface MermaidErrorDiagnostic {
@@ -2049,6 +2050,33 @@ const extractTrailingArchInClause = (
   };
 };
 
+const normalizeSequenceHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|diagram|chart)(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；](?:[\t ]*(%%(?!{).*))?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
+const SEQ_HEADER_ALIAS_TOKEN_RE = /^(?:sequence(?:[_-]?(?:diagram|chart)s?)?|seq[_-]?diagram)s?$/i;
+
 const resolveC4HeaderAlias = (lowerToken: string): C4CanonicalHeader | undefined => {
   if (C4_CANONICAL_BY_LOWER.has(lowerToken)) {
     return undefined;
@@ -2264,6 +2292,22 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced `sequence diagram` / `sequence chart` checked BEFORE generic handling
+  if (lowerToken === 'sequence' && headerRest !== undefined) {
+    const spacedSeq = /^[\t ]+(?:diagram|chart)s?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedSeq) {
+      const afterSeq = headerRest.slice(spacedSeq[0].length);
+      const normalizedRest = normalizeSequenceHeaderRest(afterSeq);
+      return {
+        code: 'SEQ_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: "Invalid Sequence diagram header. Start the diagram with 'sequenceDiagram' on its own line.",
+        suggestion: normalizedRest !== undefined ? `sequenceDiagram${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -2302,7 +2346,9 @@ const detectUnknownDiagramHeader = (
                               ? normalizeC4HeaderRest(headerRest)
                               : canonical === 'architecture-beta'
                                 ? normalizeArchitectureHeaderRest(headerRest)
-                                : headerRest;
+                                : canonical === 'sequenceDiagram'
+                                  ? normalizeSequenceHeaderRest(headerRest)
+                                  : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2391,6 +2437,18 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Sequence diagram aliases checked BEFORE fuzzy Levenshtein (`sequence`, `sequence-diagram`, `seqDiagram`, etc.)
+  if (lowerToken !== 'sequencediagram' && SEQ_HEADER_ALIAS_TOKEN_RE.test(lowerToken)) {
+    const normalizedRest = normalizeSequenceHeaderRest(headerRest);
+    return {
+      code: 'SEQ_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Sequence diagram header '${displayToken}'. Start the diagram with 'sequenceDiagram' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `sequenceDiagram${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -2440,7 +2498,9 @@ const detectUnknownDiagramHeader = (
                               ? normalizeC4HeaderRest(headerRest)
                               : bestKeyword === 'architecture-beta'
                                 ? normalizeArchitectureHeaderRest(headerRest)
-                                : headerRest;
+                                : bestKeyword === 'sequenceDiagram'
+                                  ? normalizeSequenceHeaderRest(headerRest)
+                                  : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -2968,6 +3028,7 @@ interface FullwidthScanOptions {
   isArchitecture?: boolean;
   architectureStructure?: ArchitectureDiagramStructure;
   architectureRawLines?: readonly string[];
+  sequenceStructure?: SequenceDiagramStructure;
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -3792,6 +3853,17 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isArchitecture) {
+    return undefined;
+  }
+  if (options.isSequence && options.sequenceStructure) {
+    return scanSequenceLineForFullwidth(
+      line,
+      lineNumber,
+      options.sequenceStructure.headerIdx,
+      options.sequenceStructure
+    );
+  }
+  if (options.isSequence) {
     return undefined;
   }
   if (
@@ -4820,13 +4892,814 @@ const detectFlowchartSyntaxMistakes = (
   return findUnclosedSubgraph(rawLines, bodyStartIdx);
 };
 
+export type SequenceBlockKind =
+  | 'loop'
+  | 'alt'
+  | 'opt'
+  | 'par'
+  | 'par_over'
+  | 'critical'
+  | 'break'
+  | 'rect'
+  | 'box';
+
+export interface SequenceLineContext {
+  isHeaderLine: boolean;
+  isComment: boolean;
+  inDirective: boolean;
+  inAccDescr: boolean;
+  inConfigBlock: boolean;
+  enclosingBlock?: SequenceBlockKind;
+}
+
+export interface SequenceOpenBlock {
+  keyword: SequenceBlockKind;
+  line: number;
+  col: number;
+  looksLikeMessage: boolean;
+}
+
+export interface SequenceUnmatchedBranch {
+  keyword: 'else' | 'and' | 'option';
+  expectedParent: 'alt' | 'par' | 'critical';
+  actualParent?: SequenceBlockKind;
+  line: number;
+  col: number;
+}
+
+export interface SequenceBoxContentError {
+  line: number;
+  col: number;
+  kind: 'nested-box' | 'create' | 'statement';
+  token: string;
+  enclosingBox?: SequenceOpenBlock;
+}
+
+export interface SequenceDiagramStructure {
+  headerIdx: number;
+  lineContexts: SequenceLineContext[];
+  openStack: SequenceOpenBlock[];
+  firstUnmatchedBranch?: SequenceUnmatchedBranch;
+  firstUnmatchedEnd?: { line: number; col: number };
+  firstBoxContentError?: SequenceBoxContentError;
+}
+
+const SEQ_ASCII_ARROWS: readonly string[] = [
+  '<<-->>',
+  '<<->>',
+  '--|\\',
+  '--|/',
+  '--\\\\',
+  '--//',
+  '/|--',
+  '\\|--',
+  '//--',
+  '\\\\--',
+  '-->>',
+  '-->',
+  '--x',
+  '--)',
+  '-|\\',
+  '-|/',
+  '-\\\\',
+  '-//',
+  '/|-',
+  '\\|-',
+  '//-',
+  '\\\\-',
+  '->>',
+  '->',
+  '-x',
+  '-)',
+];
+
+const SEQ_FW_ARROWS: readonly { token: string; ascii: string }[] = [
+  { token: '——>>', ascii: '-->>' },
+  { token: '－－>>', ascii: '-->>' },
+  { token: '——＞＞', ascii: '-->>' },
+  { token: '－－＞＞', ascii: '-->>' },
+  { token: '——》', ascii: '-->>' },
+  { token: '－－》', ascii: '-->>' },
+  { token: '--＞＞', ascii: '-->>' },
+  { token: '--》', ascii: '-->>' },
+  { token: '—>>', ascii: '->>' },
+  { token: '－>>', ascii: '->>' },
+  { token: '—＞＞', ascii: '->>' },
+  { token: '－＞＞', ascii: '->>' },
+  { token: '—》', ascii: '->>' },
+  { token: '－》', ascii: '->>' },
+  { token: '-＞＞', ascii: '->>' },
+  { token: '-》', ascii: '->>' },
+  { token: '——>', ascii: '-->' },
+  { token: '－－>', ascii: '-->' },
+  { token: '——＞', ascii: '-->' },
+  { token: '－－＞', ascii: '-->' },
+  { token: '--＞', ascii: '-->' },
+  { token: '—>', ascii: '->' },
+  { token: '－>', ascii: '->' },
+  { token: '—＞', ascii: '->' },
+  { token: '－＞', ascii: '->' },
+  { token: '-＞', ascii: '->' },
+  { token: '——x', ascii: '--x' },
+  { token: '－－x', ascii: '--x' },
+  { token: '—x', ascii: '-x' },
+  { token: '－x', ascii: '-x' },
+  { token: '——)', ascii: '--)' },
+  { token: '－－)', ascii: '--)' },
+  { token: '—)', ascii: '-)' },
+  { token: '－)', ascii: '-)' },
+];
+
+/**
+ * Finds the end of the non-comment code portion of a sequence line (stopping at `#` at
+ * token-start/after whitespace or `;`, or `%%` outside inline `%%{...}%%` directives)
+ * in strictly O(L). Mid-identifier `#` (e.g. `User#1`) is valid in `sequenceDiagram.jison`.
+ */
+const findSequenceCodeEnd = (line: string): number => {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '#') {
+      if (
+        i === 0 ||
+        line.charCodeAt(i - 1) === 0x20 ||
+        line.charCodeAt(i - 1) === 0x09 ||
+        line.charAt(i - 1) === ';'
+      ) {
+        return i;
+      }
+      continue;
+    }
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      return i;
+    }
+  }
+  return line.length;
+};
+
+/**
+ * Finds the first valid Mermaid sequence ASCII arrow before `limit` in strictly O(L).
+ */
+const findSequenceAsciiArrow = (
+  line: string,
+  startIdx: number,
+  limit: number
+): { start: number; end: number; token: string } | undefined => {
+  for (let i = startIdx; i < limit; i++) {
+    const ch = line.charAt(i);
+    if (ch !== '-' && ch !== '<' && ch !== '/' && ch !== '\\') {
+      continue;
+    }
+    // Skip `--->` / `--->>` runs (3+ dashes are invalid arrows, not valid `-->`/`-->>`!)
+    if (ch === '-' && line.charAt(i + 1) === '-' && line.charAt(i + 2) === '-') {
+      while (i + 1 < limit && line.charAt(i + 1) === '-') {
+        i++;
+      }
+      continue;
+    }
+    // Skip `<-->` (invalid bidirectional open arrow, NOT valid `-->`)
+    if (ch === '<' && line.startsWith('<-->', i)) {
+      i += 3;
+      continue;
+    }
+    for (const arrow of SEQ_ASCII_ARROWS) {
+      if (i + arrow.length <= limit && line.startsWith(arrow, i)) {
+        return { start: i, end: i + arrow.length, token: arrow };
+      }
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Finds the first full-width/typographic sequence arrow before `limit` in strictly O(L).
+ */
+const findSequenceFullwidthArrow = (
+  line: string,
+  startIdx: number,
+  limit: number
+): { start: number; end: number; token: string; ascii: string } | undefined => {
+  for (let i = startIdx; i < limit; i++) {
+    const ch = line.charAt(i);
+    if (ch !== '—' && ch !== '－' && ch !== '-') {
+      continue;
+    }
+    for (const entry of SEQ_FW_ARROWS) {
+      if (i + entry.token.length <= limit && line.startsWith(entry.token, i)) {
+        return {
+          start: i,
+          end: i + entry.token.length,
+          token: entry.token,
+          ascii: entry.ascii,
+        };
+      }
+    }
+  }
+  return undefined;
+};
+
+const SEQ_RESERVED_BLOCK_ACTOR_RE =
+  /^(?:box|loop|alt|else|opt|par_over|par|and|critical|option|break|rect|end|note)(?=$|\s|-)/i;
+const SEQ_RESERVED_DECL_ACTOR_RE =
+  /^(?:participant|actor|create|destroy|activate|deactivate|title|autonumber|over|left[\t ]+of|right[\t ]+of|acctitle|accdescr)(?=$|\s)/i;
+
+/**
+ * Checks whether a single trimmed sequence participant name is lexically valid as `ACTOR`
+ * in `sequenceDiagram.jison` (strictly O(L)) so `Try:` suggestions never fail parse.
+ */
+const isValidSequenceActorToken = (raw: string): boolean => {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (SEQ_RESERVED_BLOCK_ACTOR_RE.test(trimmed) || SEQ_RESERVED_DECL_ACTOR_RE.test(trimmed)) {
+    return false;
+  }
+  if (/[()+,/:;<>\\]/.test(trimmed) || trimmed.includes('--')) {
+    return false;
+  }
+  if (findSequenceAsciiArrow(trimmed, 0, trimmed.length) !== undefined) {
+    return false;
+  }
+  if (findSequenceFullwidthArrow(trimmed, 0, trimmed.length) !== undefined) {
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Validates the participant list between a `Note` placement and `:` (`1` actor for
+ * `left of`/`right of`, `1..2` comma-separated actors for `over`) in strictly O(L).
+ */
+const isValidSequenceNoteActors = (placement: string, actorsRaw: string): boolean => {
+  const isOver = placement.trim().toLowerCase() === 'over';
+  const parts = actorsRaw.split(',');
+  if (isOver) {
+    if (parts.length < 1 || parts.length > 2) {
+      return false;
+    }
+  } else if (parts.length !== 1) {
+    return false;
+  }
+  return parts.every((part) => isValidSequenceActorToken(part));
+};
+
+/**
+ * Validates that a rebuilt message line's sender and receiver will lex cleanly as `ACTOR`
+ * (allowing optional central-connection `()` and activation `+`/`-` markers) in strictly O(L).
+ */
+const isValidSequenceMessageCandidate = (senderRaw: string, receiverRaw: string): boolean => {
+  let sender = senderRaw.trim();
+  if (sender.endsWith('()')) {
+    sender = sender.slice(0, -2).trim();
+  }
+  let receiver = receiverRaw.trim();
+  if (receiver.startsWith('()')) {
+    receiver = receiver.slice(2).trim();
+  } else if (receiver.startsWith('+') || receiver.startsWith('-')) {
+    receiver = receiver.slice(1).trim();
+  }
+  return isValidSequenceActorToken(sender) && isValidSequenceActorToken(receiver);
+};
+
+/**
+ * Detects whether a line starting with a sequence block keyword actually looks like a
+ * participant message (e.g. `rect ->> Bob: hi`, `box-1->>Alice: Hello`, `loop->>Bob: hi`)
+ * in strictly O(L).
+ */
+const sequenceKeywordLineLooksLikeMessage = (afterKeyword: string): boolean => {
+  const codeEnd = findSequenceCodeEnd(afterKeyword);
+  const colonIdx = afterKeyword.indexOf(':');
+  const limit = colonIdx !== -1 && colonIdx < codeEnd ? colonIdx : codeEnd;
+  if (findSequenceAsciiArrow(afterKeyword, 0, limit) !== undefined) {
+    return true;
+  }
+  if (findSequenceFullwidthArrow(afterKeyword, 0, limit) !== undefined) {
+    return true;
+  }
+  // Also recognize flowchart-style `==>` / `--->>` / `--->` after keyword (`rect ==> Bob: hi`)
+  for (let i = 0; i < limit; i++) {
+    const ch = afterKeyword.charAt(i);
+    if (ch === '=' && afterKeyword.startsWith('=>', i)) {
+      return true;
+    }
+    if (ch === '-' && afterKeyword.startsWith('--->', i)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const SEQ_BLOCK_OPEN_RE = /^([\t ]*)(loop|alt|opt|par_over|par|critical|break|rect|box)\b/i;
+const SEQ_BRANCH_RE = /^([\t ]*)(else|and|option)\b/i;
+const SEQ_END_RE = /^([\t ]*)end\b/i;
+const SEQ_BOX_ALLOWED_RE = /^[\t ]*(?:participant|actor|destroy)\b/i;
+const SEQ_CREATE_RE = /^([\t ]*)create\b/i;
+
+/**
+ * Single-pass O(N) structural scanner for `sequenceDiagram` mirroring `sequenceDiagram.jison`'s
+ * block stack (`loop`/`alt`/`opt`/`par`/`par_over`/`critical`/`break`/`rect`/`box`),
+ * `accDescr { ... }` multiline blocks, `%%{...}%%` directives, and `participant @{...}` config blocks.
+ */
+export function scanSequenceStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): SequenceDiagramStructure {
+  const lineContexts: SequenceLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    isHeaderLine: false,
+    isComment: false,
+    inDirective: false,
+    inAccDescr: false,
+    inConfigBlock: false,
+  }));
+  const openStack: SequenceOpenBlock[] = [];
+  let firstUnmatchedBranch: SequenceUnmatchedBranch | undefined;
+  let firstUnmatchedEnd: { line: number; col: number } | undefined;
+  let firstBoxContentError: SequenceBoxContentError | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let inConfigBlock = false;
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNum = i + 1;
+    const rawLine = rawLines[i] ?? '';
+    const ctx = lineContexts[i];
+    ctx.enclosingBlock = openStack.at(-1)?.keyword;
+
+    if (i === headerIdx) {
+      ctx.isHeaderLine = true;
+      continue;
+    }
+
+    if (inDirective) {
+      ctx.inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir === -1) {
+        continue;
+      }
+      inDirective = false;
+      if (rawLine.slice(closeDir + 3).trim().length === 0) {
+        continue;
+      }
+      ctx.inDirective = false;
+    }
+
+    if (inAccDescr) {
+      ctx.inAccDescr = true;
+      if (rawLine.includes('}')) {
+        inAccDescr = false;
+      }
+      continue;
+    }
+
+    if (inConfigBlock) {
+      ctx.inConfigBlock = true;
+      if (rawLine.includes('}')) {
+        inConfigBlock = false;
+      }
+      continue;
+    }
+
+    const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(rawLine);
+    const trimmed = effectiveLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (effectiveLine.includes('%%{') && !effectiveLine.includes('}%%')) {
+      inDirective = true;
+      ctx.inDirective = true;
+      continue;
+    }
+    if (isSequenceCommentRawLine(effectiveLine)) {
+      ctx.isComment = true;
+      continue;
+    }
+
+    // Track multiline `accDescr { ... }` blocks (100% zero-FP for CJK inside `accDescr`)
+    const accDescrBrace = /^[\t ]*accdescr[\t ]*{/i.exec(effectiveLine);
+    if (accDescrBrace) {
+      ctx.inAccDescr = true;
+      const closeBrace = effectiveLine.indexOf('}', accDescrBrace[0].length);
+      if (closeBrace === -1) {
+        inAccDescr = true;
+      }
+      continue;
+    }
+
+    // Track single- or multi-line `participant`/`actor` `@{ ... }` metadata config blocks
+    const participantConfigMatch =
+      /^[\t ]*(?:create[\t ]+)?(?:participant|actor)[\t ]+[^\s,:;<>@]+[\t ]*@{/i.exec(
+        effectiveLine
+      );
+    if (participantConfigMatch) {
+      ctx.inConfigBlock = true;
+      const closeBrace = effectiveLine.indexOf('}', participantConfigMatch[0].length);
+      if (closeBrace === -1) {
+        inConfigBlock = true;
+      }
+      // Also check `create` inside `box` (invalid per `box_line` grammar)
+      if (openStack.at(-1)?.keyword === 'box' && SEQ_CREATE_RE.test(effectiveLine)) {
+        const cm = SEQ_CREATE_RE.exec(effectiveLine);
+        firstBoxContentError ??= {
+          line: lineNum,
+          col: leadingDirPrefix.length + (cm?.[1].length ?? 0) + 1,
+          kind: 'create',
+          token: 'create',
+          enclosingBox: openStack.at(-1),
+        };
+      }
+      continue;
+    }
+
+    const topBlock = openStack.at(-1);
+
+    // Check `end` first
+    const endMatch = SEQ_END_RE.exec(effectiveLine);
+    if (endMatch) {
+      const afterEnd = effectiveLine.slice(endMatch[0].length);
+      const isCleanEnd = /^[\t ]*(?:(?:[#;]|%%).*)?$/.test(afterEnd);
+      if (isCleanEnd) {
+        if (openStack.length > 0) {
+          openStack.pop();
+        } else {
+          firstUnmatchedEnd ??= {
+            line: lineNum,
+            col: leadingDirPrefix.length + endMatch[1].length + 1,
+          };
+        }
+        continue;
+      }
+    }
+
+    // Inside `box ... end`, only `participant`, `actor`, `destroy` (and `end`) are allowed
+    if (topBlock?.keyword === 'box') {
+      if (SEQ_BOX_ALLOWED_RE.test(effectiveLine)) {
+        continue;
+      }
+      const nestedBox = /^([\t ]*)box\b/i.exec(effectiveLine);
+      if (nestedBox) {
+        firstBoxContentError ??= {
+          line: lineNum,
+          col: leadingDirPrefix.length + nestedBox[1].length + 1,
+          kind: 'nested-box',
+          token: 'box',
+          enclosingBox: topBlock,
+        };
+        continue;
+      }
+      const createInBox = SEQ_CREATE_RE.exec(effectiveLine);
+      if (createInBox) {
+        firstBoxContentError ??= {
+          line: lineNum,
+          col: leadingDirPrefix.length + createInBox[1].length + 1,
+          kind: 'create',
+          token: 'create',
+          enclosingBox: topBlock,
+        };
+        continue;
+      }
+      const leadWsLen = effectiveLine.length - effectiveLine.trimStart().length;
+      firstBoxContentError ??= {
+        line: lineNum,
+        col: leadingDirPrefix.length + leadWsLen + 1,
+        kind: 'statement',
+        token: trimmed.split(/[\s:;]/)[0] ?? trimmed,
+        enclosingBox: topBlock,
+      };
+      continue;
+    }
+
+    // Check branch keywords (`else` -> `alt`, `and` -> `par`/`par_over`, `option` -> `critical`)
+    const branchMatch = SEQ_BRANCH_RE.exec(effectiveLine);
+    if (branchMatch) {
+      const kw = branchMatch[2].toLowerCase() as 'else' | 'and' | 'option';
+      const expectedParent: 'alt' | 'par' | 'critical' =
+        kw === 'else' ? 'alt' : kw === 'and' ? 'par' : 'critical';
+      const parentOk =
+        (kw === 'else' && topBlock?.keyword === 'alt') ||
+        (kw === 'and' && (topBlock?.keyword === 'par' || topBlock?.keyword === 'par_over')) ||
+        (kw === 'option' && topBlock?.keyword === 'critical');
+      if (!parentOk) {
+        firstUnmatchedBranch ??= {
+          keyword: kw,
+          expectedParent,
+          actualParent: topBlock?.keyword,
+          line: lineNum,
+          col: leadingDirPrefix.length + branchMatch[1].length + 1,
+        };
+      }
+      continue;
+    }
+
+    // Check block openers (`loop`, `alt`, `opt`, `par`, `par_over`, `critical`, `break`, `rect`, `box`)
+    const openMatch = SEQ_BLOCK_OPEN_RE.exec(effectiveLine);
+    if (openMatch) {
+      const kw = openMatch[2].toLowerCase() as SequenceBlockKind;
+      const afterKw = effectiveLine.slice(openMatch[0].length);
+      openStack.push({
+        keyword: kw,
+        line: lineNum,
+        col: leadingDirPrefix.length + openMatch[1].length + 1,
+        looksLikeMessage: sequenceKeywordLineLooksLikeMessage(afterKw),
+      });
+    }
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    openStack,
+    firstUnmatchedBranch,
+    firstUnmatchedEnd,
+    firstBoxContentError,
+  };
+}
+
+const SEQ_DECLARATION_OR_BLOCK_SKIP_RE =
+  /^[\t ]*(?:participant|actor|create|destroy|activate|deactivate|box|loop|alt|else|opt|par_over|par|and|critical|option|break|rect|title|autonumber|end|acctitle|accdescr)(?=[\s#;]|$)/i;
+
+/**
+ * Dedicated strictly-O(L) zero-FP CJK full-width scanner for `sequenceDiagram`.
+ * Never flags valid full-width punctuation inside actor IDs (`用户（前端）`, `用户【甲】`,
+ * `用户，甲`), aliases, free-text block headers, or multiline `accDescr { ... }` blocks;
+ * pinpoints only structural full-width tokens that actually fail `sequenceDiagram.jison`.
+ */
+const scanSequenceLineForFullwidth = (
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: SequenceDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+    return undefined;
+  }
+  const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(line);
+  const trimmed = effectiveLine.trim();
+  if (trimmed.length === 0 || isSequenceCommentRawLine(effectiveLine)) {
+    return undefined;
+  }
+
+  // Case 1: Header line trailing full-width punctuation (`sequenceDiagram：`, `sequenceDiagram；`)
+  if (lineNumber === headerIdx + 1) {
+    const hdrFw = /^([\t ]*)(sequencediagram)([\t ]*)([，：；])[\t ]*(?:(?:%%|#).*)?$/i.exec(
+      effectiveLine
+    );
+    if (hdrFw) {
+      const badChar = hdrFw[4];
+      const badCol =
+        leadingDirPrefix.length + hdrFw[1].length + hdrFw[2].length + hdrFw[3].length + 1;
+      const suggestion =
+        line.length <= MAX_SUGGESTION_LENGTH
+          ? `${leadingDirPrefix}sequenceDiagram`.trimStart()
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${badCol}: full-width '${badChar}' -> remove '${badChar}'`,
+        suggestion,
+      };
+    }
+    return undefined;
+  }
+
+  // Case 2a: Outer full-width `｛` / `｝` on `participant`/`actor` `@｛ ... ｝` lines
+  // (ASCII `@` not followed by `{` always fails `<ID>` in `sequenceDiagram.jison`, so zero FP)
+  const fwParticipantCfg =
+    /^([\t ]*(?:create[\t ]+)?(?:participant|actor)[\t ]+[^\s,:;<>@]+[\t ]*)@｛/i.exec(
+      effectiveLine
+    );
+  if (fwParticipantCfg) {
+    const startIdx = fwParticipantCfg[1].length;
+    const fwIssues: { column: number; token: string; ascii: string }[] = [];
+    const replacements: { idx: number; ascii: string }[] = [];
+    let totalFw = 0;
+    let inDq = false;
+    let inSq = false;
+    let endBraceIdx = -1;
+    for (let i = startIdx; i < effectiveLine.length; i++) {
+      const ch = effectiveLine.charAt(i);
+      if (ch === '\\' && inDq) {
+        i++;
+        continue;
+      }
+      if (ch === '"' && !inSq) {
+        inDq = !inDq;
+        continue;
+      }
+      if (ch === "'" && !inDq) {
+        inSq = !inSq;
+        continue;
+      }
+      if (inDq || inSq) {
+        continue;
+      }
+      const mapped = SEQ_CONFIG_FULLWIDTH_MAP.get(ch);
+      if (mapped !== undefined) {
+        totalFw++;
+        if (fwIssues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          fwIssues.push({ column: leadingDirPrefix.length + i + 1, token: ch, ascii: mapped });
+        }
+        if (line.length <= MAX_SUGGESTION_LENGTH) {
+          replacements.push({ idx: i, ascii: mapped });
+        }
+        if (ch === '｝') {
+          endBraceIdx = i;
+          break;
+        }
+        continue;
+      }
+      if (ch === '}') {
+        endBraceIdx = i;
+        break;
+      }
+    }
+    if (fwIssues.length > 0) {
+      let suggestion: string | undefined;
+      if (endBraceIdx !== -1 && line.length <= MAX_SUGGESTION_LENGTH) {
+        let rebuilt = '';
+        let copiedFrom = 0;
+        for (const r of replacements) {
+          rebuilt += effectiveLine.slice(copiedFrom, r.idx) + r.ascii;
+          copiedFrom = r.idx + 1;
+        }
+        rebuilt += effectiveLine.slice(copiedFrom);
+        const rebuiltAt = rebuilt.indexOf('@{', startIdx);
+        const rebuiltClose = rebuiltAt !== -1 ? rebuilt.indexOf('}', rebuiltAt + 2) : -1;
+        const rebuiltBody =
+          rebuiltAt !== -1 && rebuiltClose !== -1
+            ? rebuilt.slice(rebuiltAt + 2, rebuiltClose).trim()
+            : '';
+        if (rebuiltBody.length > 0 && isValidSequenceParticipantYaml(rebuiltBody)) {
+          suggestion = `${leadingDirPrefix}${rebuilt}`.trimStart();
+        }
+      }
+      const issueLines = fwIssues.map(
+        (issue) =>
+          `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+      );
+      if (totalFw > fwIssues.length) {
+        issueLines.push(`  ... and ${totalFw - fwIssues.length} more on line ${lineNumber}`);
+      }
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: fwIssues[0].column,
+        hint: `Full-width punctuation detected inside participant '@{ ... }' metadata:\n${issueLines.join('\n')}`,
+        suggestion,
+      };
+    }
+  }
+
+  // Case 2: Declarations, block headers, comments, free-text directives -> 0% FP skip
+  if (SEQ_DECLARATION_OR_BLOCK_SKIP_RE.test(effectiveLine)) {
+    return undefined;
+  }
+
+  const codeEnd = findSequenceCodeEnd(effectiveLine);
+  const asciiColonIdx = effectiveLine.indexOf(':');
+  const effectiveColonIdx = asciiColonIdx !== -1 && asciiColonIdx < codeEnd ? asciiColonIdx : -1;
+
+  // Case 3: `Note` lines — preserve valid full-width chars in actor names (`用户（后端）`);
+  // only flag a full-width colon `：` when no ASCII `:` precedes it.
+  const noteHeaderMatch = /^([\t ]*note[\t ]+(left[\t ]+of|right[\t ]+of|over)[\t ]+)/i.exec(
+    effectiveLine
+  );
+  if (noteHeaderMatch) {
+    if (effectiveColonIdx !== -1) {
+      return undefined;
+    }
+    const fwColonIdx = effectiveLine.indexOf('：', noteHeaderMatch[0].length);
+    if (fwColonIdx === -1 || fwColonIdx >= codeEnd) {
+      return undefined;
+    }
+    const col = leadingDirPrefix.length + fwColonIdx + 1;
+    const actorsBeforeColon = effectiveLine.slice(noteHeaderMatch[0].length, fwColonIdx);
+    const suggestion =
+      line.length <= MAX_SUGGESTION_LENGTH &&
+      isValidSequenceNoteActors(noteHeaderMatch[2], actorsBeforeColon)
+        ? `${leadingDirPrefix}${effectiveLine.slice(0, fwColonIdx)}:${effectiveLine.slice(fwColonIdx + 1)}`.trimStart()
+        : undefined;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${col}: full-width '：' -> use ':'`,
+      suggestion,
+    };
+  }
+
+  // Case 4: Message lines
+  const searchLimit = effectiveColonIdx !== -1 ? effectiveColonIdx : codeEnd;
+  const asciiArrow = findSequenceAsciiArrow(effectiveLine, 0, searchLimit);
+
+  // Case 4a: Full-width / typographic arrow before any ASCII arrow or `:` (`Alice——>>Bob: hi`)
+  if (asciiArrow === undefined) {
+    const fwArrow = findSequenceFullwidthArrow(effectiveLine, 0, searchLimit);
+    if (fwArrow !== undefined) {
+      const arrowCol = leadingDirPrefix.length + fwArrow.start + 1;
+      const issueLines = [
+        `  line ${lineNumber}, col ${arrowCol}: full-width '${fwArrow.token}' -> use '${fwArrow.ascii}'`,
+      ];
+      let rebuilt = `${leadingDirPrefix}${effectiveLine.slice(0, fwArrow.start)}${fwArrow.ascii}${effectiveLine.slice(fwArrow.end)}`;
+      let resolvedColonIdx = effectiveColonIdx;
+      if (effectiveColonIdx === -1) {
+        const fwColonAfter = effectiveLine.indexOf('：', fwArrow.end);
+        if (fwColonAfter !== -1 && fwColonAfter < codeEnd) {
+          resolvedColonIdx = fwColonAfter;
+          const colonCol = leadingDirPrefix.length + fwColonAfter + 1;
+          issueLines.push(`  line ${lineNumber}, col ${colonCol}: full-width '：' -> use ':'`);
+          const shiftedColon =
+            leadingDirPrefix.length +
+            fwArrow.start +
+            fwArrow.ascii.length +
+            (fwColonAfter - fwArrow.end);
+          rebuilt = `${rebuilt.slice(0, shiftedColon)}:${rebuilt.slice(shiftedColon + 1)}`;
+        }
+      }
+      const canSuggest =
+        line.length <= MAX_SUGGESTION_LENGTH &&
+        resolvedColonIdx !== -1 &&
+        isValidSequenceMessageCandidate(
+          effectiveLine.slice(0, fwArrow.start),
+          effectiveLine.slice(fwArrow.end, resolvedColonIdx)
+        );
+      const suggestion = canSuggest ? rebuilt.trimStart() : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: arrowCol,
+        hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+        suggestion,
+      };
+    }
+    return undefined;
+  }
+
+  // Case 4b: Valid ASCII arrow present and NO ASCII `:` before comment -> check for full-width `：`
+  // strictly AFTER the arrow, leaving all valid CJK punctuation in actor names (`（`/`）`) untouched!
+  if (effectiveColonIdx === -1) {
+    const fwColonIdx = effectiveLine.indexOf('：', asciiArrow.end);
+    if (fwColonIdx !== -1 && fwColonIdx < codeEnd) {
+      const col = leadingDirPrefix.length + fwColonIdx + 1;
+      const canSuggest =
+        line.length <= MAX_SUGGESTION_LENGTH &&
+        isValidSequenceMessageCandidate(
+          effectiveLine.slice(0, asciiArrow.start),
+          effectiveLine.slice(asciiArrow.end, fwColonIdx)
+        );
+      const suggestion = canSuggest
+        ? `${leadingDirPrefix}${effectiveLine.slice(0, fwColonIdx)}:${effectiveLine.slice(fwColonIdx + 1)}`.trimStart()
+        : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: col,
+        hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${col}: full-width '：' -> use ':'`,
+        suggestion,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const SEQ_CONFIG_FULLWIDTH_MAP = new Map<string, string>([
+  ['，', ','],
+  ['；', ','],
+  ['：', ':'],
+  ['｛', '{'],
+  ['｝', '}'],
+]);
+
+const isValidSequenceParticipantYaml = (configBody: string): boolean => {
+  const yamlData = configBody.includes('\n') ? `${configBody}\n` : `{\n${configBody}\n}`;
+  try {
+    yaml.load(yamlData, { schema: yaml.JSON_SCHEMA });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const detectSequenceDomainErrors = (
+  error: unknown,
   message: string,
   rawLines: readonly string[],
   mappedLine: number,
   column: number,
   bodyStartIdx: number,
-  hasExplicitPosition: boolean
+  hasExplicitPosition: boolean,
+  isSequence: boolean
 ): DiagnosticMistakeMatch | undefined => {
   const deactivateMatch = /trying to inactivate an inactive participant \((.+)\)/i.exec(message);
   if (deactivateMatch) {
@@ -4868,37 +5741,231 @@ const detectSequenceDomainErrors = (
     };
   }
 
+  const lowerMsg = message.toLowerCase();
+  const dupBoxPrefix = 'same participant should only be defined in one box:';
+  const dupPrefixIdx = lowerMsg.indexOf(dupBoxPrefix);
+  if (dupPrefixIdx !== -1) {
+    const afterPrefix = dupPrefixIdx + dupBoxPrefix.length;
+    const cantBeIdx = lowerMsg.indexOf(" can't be in '", afterPrefix);
+    const andInIdx = cantBeIdx !== -1 ? lowerMsg.indexOf("' and in '", cantBeIdx + 14) : -1;
+    const endIdx = andInIdx !== -1 ? lowerMsg.lastIndexOf("' at the same time") : -1;
+    if (cantBeIdx !== -1 && andInIdx > cantBeIdx + 14 && endIdx > andInIdx + 10) {
+      const actor = truncateHintExcerpt(message.slice(afterPrefix, cantBeIdx).trim(), 32);
+      const box1 = truncateHintExcerpt(message.slice(cantBeIdx + 14, andInIdx), 24);
+      const box2 = truncateHintExcerpt(message.slice(andInIdx + 10, endIdx), 24);
+      return {
+        code: 'SEQ_DUPLICATE_BOX_PARTICIPANT',
+        line: mappedLine,
+        column,
+        hint: `Participant '${actor}' is already defined in box '${box1}' and cannot also be declared in box '${box2}'. Remove the duplicate declaration or use a distinct participant ID.`,
+      };
+    }
+  }
+
+  // `participant A@{ ... }` / `actor A@{ ... }` `js-yaml` `YAMLException` (`sequenceDb.ts`)
+  if (isSequence && error instanceof Error && error.name === 'YAMLException') {
+    const safeLineIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+    let targetLineIdx = safeLineIdx;
+    // Locate enclosing `@{` on `safeLineIdx` or any earlier line back to `bodyStartIdx` (strictly O(N))
+    let openLineIdx = -1;
+    let openAtIdx = -1;
+    for (let i = safeLineIdx; i >= bodyStartIdx; i--) {
+      const candidateLine = rawLines[i] ?? '';
+      const idx = candidateLine.indexOf('@{');
+      if (idx !== -1) {
+        // An earlier single-line `participant Valid@{ ... }` cannot enclose a later line
+        if (i < safeLineIdx && candidateLine.includes('}', idx + 2)) {
+          continue;
+        }
+        openLineIdx = i;
+        openAtIdx = idx;
+        break;
+      }
+      // If we crossed a closing `}` on an intermediate line, stop searching past a previous block
+      if (i < safeLineIdx && candidateLine.includes('}')) {
+        break;
+      }
+    }
+    if (openLineIdx === -1 && !hasExplicitPosition) {
+      // Fallback only when no explicit location was registered: find first `@{` in body
+      for (let i = bodyStartIdx; i < Math.min(rawLines.length, bodyStartIdx + 200); i++) {
+        const idx = (rawLines[i] ?? '').indexOf('@{');
+        if (idx !== -1) {
+          openLineIdx = i;
+          openAtIdx = idx;
+          targetLineIdx = i;
+          break;
+        }
+      }
+    }
+
+    const rawLine = rawLines[targetLineIdx] ?? '';
+    const targetLineNum = targetLineIdx + 1;
+    const isSingleLine =
+      openLineIdx === targetLineIdx && openAtIdx !== -1 && rawLine.includes('}', openAtIdx + 2);
+    const scanStart = openLineIdx === targetLineIdx && openAtIdx !== -1 ? openAtIdx + 2 : 0;
+    const closeBracePos = rawLine.indexOf('}', scanStart);
+    const closeBraceIdx = closeBracePos !== -1 ? closeBracePos : rawLine.length;
+
+    // 1. Check for full-width structural punctuation outside quotes inside `@{ ... }`
+    const fwIssues: { column: number; token: string; ascii: string }[] = [];
+    const replacements: { idx: number; ascii: string }[] = [];
+    let totalFw = 0;
+    let inDq = false;
+    let inSq = false;
+    for (let i = scanStart; i < closeBraceIdx; i++) {
+      const ch = rawLine.charAt(i);
+      if (ch === '\\' && inDq) {
+        i++;
+        continue;
+      }
+      if (ch === '"' && !inSq) {
+        inDq = !inDq;
+        continue;
+      }
+      if (ch === "'" && !inDq) {
+        inSq = !inSq;
+        continue;
+      }
+      if (inDq || inSq) {
+        continue;
+      }
+      const mapped = SEQ_CONFIG_FULLWIDTH_MAP.get(ch);
+      if (mapped !== undefined) {
+        totalFw++;
+        if (fwIssues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          fwIssues.push({ column: i + 1, token: ch, ascii: mapped });
+        }
+        if (rawLine.length <= MAX_SUGGESTION_LENGTH) {
+          replacements.push({ idx: i, ascii: mapped });
+        }
+      }
+    }
+
+    if (fwIssues.length > 0) {
+      let suggestion: string | undefined;
+      if (isSingleLine && rawLine.length <= MAX_SUGGESTION_LENGTH) {
+        let rebuilt = '';
+        let copiedFrom = 0;
+        for (const r of replacements) {
+          rebuilt += rawLine.slice(copiedFrom, r.idx) + r.ascii;
+          copiedFrom = r.idx + 1;
+        }
+        rebuilt += rawLine.slice(copiedFrom);
+        const rebuiltClose = rebuilt.indexOf('}', openAtIdx + 2);
+        const rebuiltBody =
+          rebuiltClose !== -1 ? rebuilt.slice(openAtIdx + 2, rebuiltClose).trim() : '';
+        if (rebuiltBody.length > 0 && isValidSequenceParticipantYaml(rebuiltBody)) {
+          suggestion = rebuilt.trimStart();
+        }
+      }
+      const issueLines = fwIssues.map(
+        (issue) =>
+          `  line ${targetLineNum}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+      );
+      if (totalFw > fwIssues.length) {
+        issueLines.push(`  ... and ${totalFw - fwIssues.length} more on line ${targetLineNum}`);
+      }
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: targetLineNum,
+        column: fwIssues[0].column,
+        hint: `Full-width punctuation detected inside participant '@{ ... }' metadata:\n${issueLines.join('\n')}`,
+        suggestion,
+      };
+    }
+
+    // 2. Structural YAML syntax error inside `participant A@{ ... }`
+    const mark = extractYamlMark(error);
+    let exactCol = Math.max(1, column);
+    if (isSingleLine && openAtIdx !== -1 && mark !== undefined) {
+      let contentStart = openAtIdx + 2;
+      while (
+        contentStart < closeBraceIdx &&
+        (rawLine.charCodeAt(contentStart) === 0x20 || rawLine.charCodeAt(contentStart) === 0x09)
+      ) {
+        contentStart++;
+      }
+      exactCol = Math.min(rawLine.length + 1, contentStart + mark.column + 1);
+    }
+
+    if (isSingleLine && /missed comma between flow collection entries/i.test(message)) {
+      let insertAt = Math.min(closeBraceIdx, Math.max(scanStart, exactCol - 1));
+      while (
+        insertAt > scanStart &&
+        (rawLine.charCodeAt(insertAt - 1) === 0x20 || rawLine.charCodeAt(insertAt - 1) === 0x09)
+      ) {
+        insertAt--;
+      }
+      let suggestion: string | undefined;
+      if (rawLine.length <= MAX_SUGGESTION_LENGTH) {
+        const candidate = `${rawLine.slice(0, insertAt)},${rawLine.slice(insertAt)}`;
+        const candidateClose = candidate.indexOf('}', openAtIdx + 2);
+        if (
+          candidateClose !== -1 &&
+          isValidSequenceParticipantYaml(candidate.slice(openAtIdx + 2, candidateClose).trim())
+        ) {
+          suggestion = candidate.trimStart();
+        }
+      }
+      return {
+        code: 'SEQ_INVALID_PARTICIPANT_CONFIG',
+        line: targetLineNum,
+        column: exactCol,
+        hint: 'Participant \'@{ ... }\' metadata requires commas between entries (for example, \'@{ "type": "actor", "alias": "User" }\').',
+        suggestion,
+      };
+    }
+
+    return {
+      code: 'SEQ_INVALID_PARTICIPANT_CONFIG',
+      line: targetLineNum,
+      column: exactCol,
+      hint: `Invalid YAML/JSON inside participant '@{ ... }' metadata: ${truncateHintExcerpt(message.split('\n')[0] ?? message, 90)}. Use comma-separated key-value pairs (for example, '@{ "type": "actor", "alias": "User" }').`,
+    };
+  }
+
   return undefined;
 };
 
-const findUnclosedSequenceBlock = (
-  rawLines: readonly string[],
-  bodyStartIdx: number
-): DiagnosticMistakeMatch | undefined => {
-  const stack: { keyword: string; line: number; col: number }[] = [];
-  for (let i = bodyStartIdx; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    if (isSequenceCommentRawLine(line)) {
-      continue;
-    }
-    const openMatch = /^(\s*)(loop|alt|opt|par_over|par|critical|break|rect|box)(?=[\s#;]|$)/i.exec(
-      line
-    );
-    if (openMatch) {
-      stack.push({
-        keyword: openMatch[2].toLowerCase(),
-        line: i + 1,
-        col: openMatch[1].length + 1,
-      });
-      continue;
-    }
-    if (/^\s*end\s*(?:(?:[#;]|%%).*)?$/i.test(line) && stack.length > 0) {
-      stack.pop();
-    }
-  }
-  const opener = stack.at(-1);
-  if (!opener) {
-    return undefined;
+const SEQ_KEYWORD_ACTOR_RE =
+  /^([\t ]*)(note|end|else|and|option|rect|opt|loop|alt|par_over|par|critical|break|box)\b/i;
+
+const extractSequenceKeywordActorName = (
+  effectiveLine: string,
+  kwStart: number,
+  kwEnd: number
+): string => {
+  const afterKw = effectiveLine.slice(kwEnd);
+  const codeEnd = findSequenceCodeEnd(afterKw);
+  const colonIdx = afterKw.indexOf(':');
+  const limit = colonIdx !== -1 && colonIdx < codeEnd ? colonIdx : codeEnd;
+  const arrow =
+    findSequenceAsciiArrow(afterKw, 0, limit) ??
+    findSequenceFullwidthArrow(afterKw, 0, limit) ??
+    findSequenceInvalidArrow(afterKw, limit);
+  const rawSlice = arrow ? effectiveLine.slice(kwStart, kwEnd + arrow.start).trim() : '';
+  return rawSlice.length > 0 ? rawSlice : effectiveLine.slice(kwStart, kwEnd);
+};
+
+const buildSequenceUnclosedOrKeywordDiag = (
+  opener: SequenceOpenBlock,
+  rawLines: readonly string[]
+): DiagnosticMistakeMatch => {
+  if (opener.looksLikeMessage) {
+    const rawLine = rawLines[opener.line - 1] ?? '';
+    const { rest: effectiveLine } = splitLeadingInlineDirectives(rawLine);
+    const m = SEQ_KEYWORD_ACTOR_RE.exec(effectiveLine);
+    const rawName = m
+      ? extractSequenceKeywordActorName(effectiveLine, m[1].length, m[0].length)
+      : opener.keyword;
+    const safeName = rawName.includes('-') ? rawName.replaceAll('-', '_') : `${opener.keyword}_1`;
+    return {
+      code: 'SEQ_KEYWORD_AS_PARTICIPANT',
+      line: opener.line,
+      column: opener.col,
+      hint: `'${opener.keyword}' is a reserved block keyword in sequenceDiagram, so '${truncateHintExcerpt(rawName, 24)}' was parsed as a '${opener.keyword}' block opener instead of a participant. Rename it (for example, '${truncateHintExcerpt(safeName, 24)}') or declare 'participant ${truncateHintExcerpt(safeName, 24)} as ${truncateHintExcerpt(rawName, 24)}'.`,
+    };
   }
   return {
     code: 'SEQ_UNCLOSED_BLOCK',
@@ -4909,63 +5976,557 @@ const findUnclosedSequenceBlock = (
   };
 };
 
-const detectSequenceSyntaxMistakes = (
-  rawLines: readonly string[],
-  mappedLine: number,
-  bodyStartIdx: number,
-  isEofError: boolean
-): DiagnosticMistakeMatch | undefined => {
-  if (isEofError) {
-    const unclosedBlock = findUnclosedSequenceBlock(rawLines, bodyStartIdx);
-    if (unclosedBlock) {
-      return unclosedBlock;
+/**
+ * Finds common invalid arrow operators strictly BEFORE `limit` in O(L) with zero ReDoS.
+ */
+const findSequenceInvalidArrow = (
+  line: string,
+  limit: number
+):
+  | {
+      start: number;
+      end: number;
+      token: string;
+      replacement?: string;
+      hint: string;
     }
-  }
-
-  const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
-  const candidateIndices = [targetIdx];
-  if (targetIdx - 1 >= bodyStartIdx) {
-    candidateIndices.push(targetIdx - 1);
-  }
-
-  for (const idx of candidateIndices) {
-    const line = rawLines[idx] ?? '';
-    if (
-      isSequenceCommentRawLine(line) ||
-      line.includes(':') ||
-      SEQUENCE_NON_MESSAGE_LINE_RE.test(line)
-    ) {
+  | undefined => {
+  for (let i = 0; i < limit; i++) {
+    const ch = line.charAt(i);
+    // Flowchart thick arrows (`==>`, `===>`, `=>`)
+    if (ch === '=') {
+      let end = i + 1;
+      while (end < limit && line.charAt(end) === '=') {
+        end++;
+      }
+      if (end < limit && line.charAt(end) === '>') {
+        let gtEnd = end + 1;
+        while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+          gtEnd++;
+        }
+        const tok = line.slice(i, gtEnd);
+        return {
+          start: i,
+          end: gtEnd,
+          token: tok,
+          replacement: '->>',
+          hint: `Arrow '${tok}' is not valid in sequenceDiagram (use '->>' for solid arrow or '-->>' for dotted arrow).`,
+        };
+      }
+      i = end - 1;
       continue;
     }
-    const arrowMatch =
-      /^(\s*[^\s:][^\n:]*?(?:<<?--?>>?|--?>>?|--?[)x]|--?>)[+-]?\s*)([^\s,:;]+)(.*)$/.exec(line);
-    if (arrowMatch) {
-      const prefixWithArrow = arrowMatch[1];
-      const targetActor = arrowMatch[2];
-      const rest = arrowMatch[3].trim();
-      const targetEndIdx = prefixWithArrow.length + targetActor.length;
-      const beforeColon = line.slice(0, targetEndIdx).trimStart();
-      const displayBefore =
-        beforeColon.length > 40 ? `${beforeColon.slice(0, 37)}...` : beforeColon;
-      const displayRest = rest.length > 40 ? `${rest.slice(0, 37)}...` : rest;
-      const example = displayRest
-        ? `${displayBefore}: ${displayRest}`
-        : `${displayBefore}: message`;
-      let fullSuggestion: string | undefined;
-      if (line.length <= MAX_SUGGESTION_LENGTH) {
-        fullSuggestion = rest ? `${beforeColon}: ${rest}` : `${beforeColon}: message`;
+    // Over-long dash arrows (`--->`, `--->>`) or space inside arrow (`- >>`, `-- >>`)
+    if (ch === '-') {
+      let end = i + 1;
+      while (end < limit && line.charAt(end) === '-') {
+        end++;
+      }
+      const dashCount = end - i;
+      if (dashCount >= 3 && end < limit && line.charAt(end) === '>') {
+        let gtEnd = end + 1;
+        while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+          gtEnd++;
+        }
+        const tok = line.slice(i, gtEnd);
+        const replacement = gtEnd - end >= 2 ? '-->>' : '-->';
+        return {
+          start: i,
+          end: gtEnd,
+          token: tok,
+          replacement,
+          hint: `Sequence arrows use at most two dashes (not '${truncateHintExcerpt(tok, 16)}'). Use '${replacement}' instead.`,
+        };
+      }
+      if (dashCount <= 2) {
+        let spEnd = end;
+        while (
+          spEnd < limit &&
+          (line.charCodeAt(spEnd) === 0x20 || line.charCodeAt(spEnd) === 0x09)
+        ) {
+          spEnd++;
+        }
+        if (spEnd > end && spEnd < limit && line.charAt(spEnd) === '>') {
+          let gtEnd = spEnd + 1;
+          while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+            gtEnd++;
+          }
+          const tok = line.slice(i, gtEnd);
+          const replacement = `${'-'.repeat(dashCount)}${'>'.repeat(Math.min(2, gtEnd - spEnd))}`;
+          return {
+            start: i,
+            end: gtEnd,
+            token: tok,
+            replacement,
+            hint: `Do not put spaces inside sequence arrows ('${truncateHintExcerpt(tok, 16)}'). Use '${replacement}' without spaces.`,
+          };
+        }
+      }
+      i = end - 1;
+      continue;
+    }
+    // Reverse or flowchart bidirectional arrows (`<-->`, `<<-`, `<-`)
+    if (ch === '<') {
+      if (line.startsWith('<<-->>', i)) {
+        i += 5;
+        continue;
+      }
+      if (line.startsWith('<<->>', i)) {
+        i += 4;
+        continue;
+      }
+      if (line.startsWith('<-->', i)) {
+        return {
+          start: i,
+          end: i + 4,
+          token: '<-->',
+          replacement: '<<-->>',
+          hint: "Bidirectional arrows in sequenceDiagram use '<<->>' (solid) or '<<-->>' (dotted), not '<-->'.",
+        };
+      }
+      if (line.startsWith('<<-', i) || line.startsWith('<-', i)) {
+        const tok = line.startsWith('<<-', i) ? '<<-' : '<-';
+        return {
+          start: i,
+          end: i + tok.length,
+          token: tok,
+          hint: `Reverse arrow '${tok}' is not supported in sequenceDiagram. Write messages left-to-right (for example, 'B->>A: message') or use bidirectional '<<->>' / '<<-->>'.`,
+        };
+      }
+    }
+  }
+  return undefined;
+};
+
+const detectSequenceNoteMistake = (
+  rawLine: string,
+  leadingDirPrefix: string,
+  effectiveLine: string,
+  lineNum: number
+): DiagnosticMistakeMatch | undefined => {
+  const noteStart = /^([\t ]*)(note)\b/i.exec(effectiveLine);
+  if (!noteStart) {
+    return undefined;
+  }
+  const afterNoteOffset = noteStart[0].length;
+  const afterNote = effectiveLine.slice(afterNoteOffset);
+  const codeEnd = findSequenceCodeEnd(effectiveLine);
+  const asciiColonIdx = effectiveLine.indexOf(':');
+  const hasColon = asciiColonIdx !== -1 && asciiColonIdx < codeEnd;
+
+  // 1. Bare `Note: text` (missing placement)
+  if (/^[\t ]*:/.test(afterNote)) {
+    return {
+      code: 'SEQ_NOTE_SYNTAX',
+      line: lineNum,
+      column: leadingDirPrefix.length + afterNoteOffset + 1,
+      hint: "Sequence notes require a placement and participant before ':' (for example, 'Note right of Alice: text' or 'Note over Alice, Bob: text').",
+    };
+  }
+
+  // 2. Invalid placement keyword (`Note top of`, `Note bottom of`, `Note above`, `Note below`, `Note under`, `Note over of`)
+  const badPlace = /^([\t ]+)(top[\t ]+of|bottom[\t ]+of|above|below|under|over[\t ]+of)\b/i.exec(
+    afterNote
+  );
+  if (badPlace) {
+    const placeCol = leadingDirPrefix.length + afterNoteOffset + badPlace[1].length + 1;
+    let suggestion: string | undefined;
+    if (hasColon && rawLine.length <= MAX_SUGGESTION_LENGTH) {
+      const restAfterBad = afterNote.slice(badPlace[0].length);
+      const actorsBeforeColon = effectiveLine.slice(
+        afterNoteOffset + badPlace[0].length,
+        asciiColonIdx
+      );
+      if (isValidSequenceNoteActors('over', actorsBeforeColon)) {
+        suggestion = `${leadingDirPrefix}${noteStart[2]} over${restAfterBad}`.trimStart();
+      }
+    }
+    return {
+      code: 'SEQ_NOTE_SYNTAX',
+      line: lineNum,
+      column: placeCol,
+      hint: `Invalid note placement '${badPlace[2]}'. Sequence notes only support 'left of', 'right of', or 'over' (for example, 'Note over Alice: text').`,
+      suggestion,
+    };
+  }
+
+  // 3. Missing `'of'` after `left` / `right` (`Note right Alice: text`, `Note left Alice: text`)
+  const missingOf = /^([\t ]+)(left|right)([\t ]+)(?!of\b)([^\s:][^:]*)/i.exec(afterNote);
+  if (missingOf) {
+    const kwCol =
+      leadingDirPrefix.length + afterNoteOffset + missingOf[1].length + missingOf[2].length + 1;
+    let suggestion: string | undefined;
+    if (hasColon && rawLine.length <= MAX_SUGGESTION_LENGTH) {
+      const insertPos = afterNoteOffset + missingOf[1].length + missingOf[2].length;
+      const actorsBeforeColon = effectiveLine.slice(insertPos, asciiColonIdx);
+      if (isValidSequenceNoteActors(`${missingOf[2]} of`, actorsBeforeColon)) {
+        suggestion =
+          `${leadingDirPrefix}${effectiveLine.slice(0, insertPos)} of${effectiveLine.slice(insertPos)}`.trimStart();
+      }
+    }
+    return {
+      code: 'SEQ_NOTE_SYNTAX',
+      line: lineNum,
+      column: kwCol,
+      hint: `Missing 'of' in note placement. Use '${missingOf[2]} of' (for example, 'Note ${missingOf[2]} of Alice: text').`,
+      suggestion,
+    };
+  }
+
+  // 4. Valid placement (`left of`, `right of`, `over`)
+  const validPlace = /^([\t ]+)(left[\t ]+of|right[\t ]+of|over)\b/i.exec(afterNote);
+  if (!validPlace) {
+    return undefined;
+  }
+  const placement = validPlace[2];
+  const isOver = placement.toLowerCase() === 'over';
+  const afterPlaceOffset = afterNoteOffset + validPlace[0].length;
+  const afterPlace = effectiveLine.slice(afterPlaceOffset, codeEnd);
+
+  // 4a. Missing actor before `:` (`Note right of: text` / `Note over: text`)
+  const missingActor = /^[\t ]*:/.exec(afterPlace);
+  if (missingActor) {
+    return {
+      code: 'SEQ_NOTE_SYNTAX',
+      line: lineNum,
+      column: leadingDirPrefix.length + afterPlaceOffset + missingActor[0].length,
+      hint: `Missing participant name after 'Note ${placement}'. Specify a participant before ':' (for example, 'Note ${placement} Alice: text').`,
+    };
+  }
+
+  // 4b. 3+ actors in `Note over A, B, C: text`
+  if (isOver && hasColon) {
+    const actorsRaw = effectiveLine.slice(afterPlaceOffset, asciiColonIdx);
+    const firstComma = actorsRaw.indexOf(',');
+    const secondComma = firstComma !== -1 ? actorsRaw.indexOf(',', firstComma + 1) : -1;
+    if (secondComma !== -1) {
+      const parts = actorsRaw
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      let suggestion: string | undefined;
+      if (
+        parts.length >= 3 &&
+        rawLine.length <= MAX_SUGGESTION_LENGTH &&
+        isValidSequenceNoteActors('over', `${parts[0]}, ${parts.at(-1)}`)
+      ) {
+        suggestion =
+          `${leadingDirPrefix}${effectiveLine.slice(0, afterPlaceOffset)} ${parts[0]}, ${parts.at(-1)}${effectiveLine.slice(asciiColonIdx)}`.trimStart();
       }
       return {
-        code: 'SEQ_MISSING_COLON',
-        line: idx + 1,
-        column: targetEndIdx + 1,
-        hint: `Sequence messages require ':' before the message text. Did you mean '${example}'?`,
-        suggestion: fullSuggestion,
+        code: 'SEQ_NOTE_SYNTAX',
+        line: lineNum,
+        column: leadingDirPrefix.length + afterPlaceOffset + secondComma + 1,
+        hint: `'Note over' accepts at most two participants (start and end of the span). Use 'Note over ${truncateHintExcerpt(parts[0] ?? 'A', 20)}, ${truncateHintExcerpt(parts.at(-1) ?? 'C', 20)}: ...' to span across all participants between them.`,
+        suggestion,
       };
     }
   }
 
-  return findUnclosedSequenceBlock(rawLines, bodyStartIdx);
+  // 4c. Missing `:` (`Note right of Alice 校验参数`, `Note over Alice, Bob 校验参数`, `Note right of Alice`)
+  if (!hasColon) {
+    const actorBodyMatch = isOver
+      ? /^([\t ]+[^\s,:;]+(?:[\t ]*,[\t ]*[^\s,:;]+)?)(.*)$/.exec(afterPlace)
+      : /^([\t ]+[^\s,:;]+)(.*)$/.exec(afterPlace);
+    if (actorBodyMatch) {
+      const actorPart = actorBodyMatch[1];
+      const restText = actorBodyMatch[2].trim();
+      const colonInsertPos = afterPlaceOffset + actorPart.length;
+      const beforeColon =
+        `${leadingDirPrefix}${effectiveLine.slice(0, colonInsertPos)}`.trimStart();
+      const tailComment = effectiveLine.slice(codeEnd);
+      const example = restText
+        ? `${truncateHintExcerpt(beforeColon, 40)}: ${truncateHintExcerpt(restText, 32)}`
+        : `${truncateHintExcerpt(beforeColon, 40)}: text`;
+      let suggestion: string | undefined;
+      if (
+        rawLine.length <= MAX_SUGGESTION_LENGTH &&
+        isValidSequenceNoteActors(placement, actorPart)
+      ) {
+        suggestion = restText
+          ? `${beforeColon}: ${restText}${tailComment}`
+          : `${beforeColon}: text${tailComment}`;
+      }
+      return {
+        code: 'SEQ_NOTE_SYNTAX',
+        line: lineNum,
+        column: leadingDirPrefix.length + colonInsertPos + 1,
+        hint: `Sequence notes require ':' before the note text. Did you mean '${example}'?`,
+        suggestion,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const detectSequenceSyntaxMistakes = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  bodyStartIdx: number,
+  isEofError: boolean,
+  sequenceJisonHash: ReturnType<typeof extractJisonHash>,
+  structure: SequenceDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // P0: EOF -> unclosed block or keyword-as-participant that opened an unintended block
+  if (isEofError && structure.openStack.length > 0) {
+    return buildSequenceUnclosedOrKeywordDiag(structure.openStack.at(-1)!, rawLines);
+  }
+
+  const expected = Array.isArray(sequenceJisonHash?.expected) ? sequenceJisonHash.expected : [];
+  const isStatementBoundary = expected.includes("'NEWLINE'") && expected.includes("'participant'");
+  const isInsideBoxRejection = isStatementBoundary && !expected.includes("'ACTOR'");
+
+  // P1: Empty `participant A@{}` (`Expecting 'CONFIG_CONTENT', got 'CONFIG_END'`)
+  if (expected.includes("'CONFIG_CONTENT'") || /expecting\s+'config_content'/i.test(message)) {
+    const targetLineIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+    const rawLine = rawLines[targetLineIdx] ?? '';
+    const emptyIdx = rawLine.indexOf('@{}');
+    let suggestion: string | undefined;
+    if (emptyIdx !== -1 && rawLine.length <= MAX_SUGGESTION_LENGTH) {
+      suggestion = `${rawLine.slice(0, emptyIdx)}${rawLine.slice(emptyIdx + 3)}`.trimStart();
+    }
+    return {
+      code: 'SEQ_INVALID_PARTICIPANT_CONFIG',
+      line: targetLineIdx + 1,
+      column: emptyIdx !== -1 ? emptyIdx + 1 : 1,
+      hint: "Participant metadata '@{}' cannot be empty. Provide properties like '@{ \"type\": \"actor\" }' or remove '@{}'.",
+      suggestion,
+    };
+  }
+
+  // P2: Header line trailing junk (`sequenceDiagram TD`, `sequenceDiagram:`, `sequenceDiagram;`)
+  if (mappedLine === bodyStartIdx + 1) {
+    const hdrRaw = rawLines[bodyStartIdx] ?? '';
+    const { prefix: hdrPrefix, rest: hdrRestLine } = splitLeadingInlineDirectives(hdrRaw);
+    const hdrMatch = /^([\t ]*)(sequencediagram)([\t ]*)(.+)$/i.exec(hdrRestLine);
+    if (hdrMatch) {
+      const trailing = hdrMatch[4].trim();
+      if (trailing.length > 0 && !trailing.startsWith('%%') && !trailing.startsWith('#')) {
+        const normalized =
+          hdrRaw.length <= MAX_SUGGESTION_LENGTH
+            ? normalizeSequenceHeaderRest(hdrMatch[3] + hdrMatch[4])
+            : undefined;
+        return {
+          code: 'SEQ_HEADER_SYNTAX',
+          line: bodyStartIdx + 1,
+          column:
+            hdrPrefix.length + hdrMatch[1].length + hdrMatch[2].length + hdrMatch[3].length + 1,
+          hint: `Unexpected text '${truncateHintExcerpt(trailing, 28)}' on the 'sequenceDiagram' header line. Write 'sequenceDiagram' on its own line.`,
+          suggestion:
+            normalized !== undefined
+              ? `${hdrPrefix}sequenceDiagram${normalized}`.trimStart()
+              : undefined,
+        };
+      }
+    }
+  }
+
+  // P3: Inspect `mappedLine` (and `mappedLine - 1` only when NOT at an exact statement boundary)
+  const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+  const candidateIndices = [targetIdx];
+  if (!isStatementBoundary && targetIdx - 1 > bodyStartIdx) {
+    candidateIndices.push(targetIdx - 1);
+  }
+
+  // P3a: Inside `box ... end` rejection — distinguish `box-1->>Alice: Hello` keyword collision vs real invalid statement in `box`
+  if (isInsideBoxRejection || structure.firstBoxContentError?.line === targetIdx + 1) {
+    const boxErr =
+      structure.firstBoxContentError && structure.firstBoxContentError.line <= targetIdx + 1
+        ? structure.firstBoxContentError
+        : undefined;
+    const enclosingBox =
+      boxErr?.enclosingBox ??
+      [...structure.openStack]
+        .reverse()
+        .find((b) => b.keyword === 'box' && b.line <= targetIdx + 1);
+    if (enclosingBox?.looksLikeMessage) {
+      return buildSequenceUnclosedOrKeywordDiag(enclosingBox, rawLines);
+    }
+    const errLine = boxErr?.line ?? targetIdx + 1;
+    const errCol = boxErr?.col ?? 1;
+    return {
+      code: 'SEQ_BOX_CONTENT_SYNTAX',
+      line: errLine,
+      column: errCol,
+      hint:
+        boxErr?.kind === 'nested-box'
+          ? "Nested 'box' blocks are not supported in sequenceDiagram. Close the current 'box' with 'end' before starting another."
+          : boxErr?.kind === 'create'
+            ? "'create participant' cannot be placed inside a 'box ... end' block. Declare static participants inside 'box' and use 'create' outside."
+            : "A 'box ... end' block may only contain 'participant', 'actor', or 'destroy' declarations. Close the 'box' with 'end' before sending messages or notes.",
+    };
+  }
+
+  for (const idx of candidateIndices) {
+    const line = rawLines[idx] ?? '';
+    const lineNum = idx + 1;
+    const ctx = structure.lineContexts[idx];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.isHeaderLine) {
+      continue;
+    }
+    const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(line);
+    if (effectiveLine.trim().length === 0 || isSequenceCommentRawLine(effectiveLine)) {
+      continue;
+    }
+
+    // P3b: Reserved keyword used as message sender (`note->>Bob: hi`, `end->>Bob: hi`, `else->>Bob: hi`)
+    const kwActorMatch = SEQ_KEYWORD_ACTOR_RE.exec(effectiveLine);
+    if (kwActorMatch) {
+      const afterKw = effectiveLine.slice(kwActorMatch[0].length);
+      if (sequenceKeywordLineLooksLikeMessage(afterKw)) {
+        const kw = kwActorMatch[2].toLowerCase();
+        const rawName = extractSequenceKeywordActorName(
+          effectiveLine,
+          kwActorMatch[1].length,
+          kwActorMatch[0].length
+        );
+        const safeName = rawName.includes('-') ? rawName.replaceAll('-', '_') : `${kw}_1`;
+        return {
+          code: 'SEQ_KEYWORD_AS_PARTICIPANT',
+          line: lineNum,
+          column: leadingDirPrefix.length + kwActorMatch[1].length + 1,
+          hint: `'${kw}' is a reserved keyword in sequenceDiagram and cannot start a message line. Rename the participant (for example, '${truncateHintExcerpt(safeName, 24)}') or declare 'participant ${truncateHintExcerpt(safeName, 24)} as ${truncateHintExcerpt(rawName, 24)}'.`,
+        };
+      }
+    }
+
+    // P3c: Misplaced branch (`else` / `and` / `option`) or extra `end`
+    if (structure.firstUnmatchedBranch?.line === lineNum) {
+      const b = structure.firstUnmatchedBranch;
+      const parentDesc =
+        b.expectedParent === 'par' ? "'par' (or 'par_over')" : `'${b.expectedParent}'`;
+      return {
+        code: 'SEQ_UNMATCHED_BRANCH',
+        line: b.line,
+        column: b.col,
+        hint:
+          b.actualParent !== undefined
+            ? `'${b.keyword}' can only be used inside a ${parentDesc} block, not directly inside '${b.actualParent}'.`
+            : `Unexpected '${b.keyword}' outside a ${parentDesc} block. Open a ${parentDesc} block before using '${b.keyword}'.`,
+      };
+    }
+    if (structure.firstUnmatchedEnd?.line === lineNum) {
+      return {
+        code: 'SEQ_UNMATCHED_END',
+        line: structure.firstUnmatchedEnd.line,
+        column: structure.firstUnmatchedEnd.col,
+        hint: "Unexpected 'end' with no matching open block ('loop', 'alt', 'opt', 'par', 'critical', 'break', 'rect', or 'box'). Remove the extra 'end'.",
+      };
+    }
+
+    // P3d: `Note` syntax mistakes (missing colon, invalid placement, missing `of`, 3+ actors, missing actor)
+    const noteMistake = detectSequenceNoteMistake(line, leadingDirPrefix, effectiveLine, lineNum);
+    if (noteMistake) {
+      return noteMistake;
+    }
+
+    if (SEQUENCE_NON_MESSAGE_LINE_RE.test(effectiveLine)) {
+      continue;
+    }
+
+    const codeEnd = findSequenceCodeEnd(effectiveLine);
+    const asciiColonIdx = effectiveLine.indexOf(':');
+    const hasColon = asciiColonIdx !== -1 && asciiColonIdx < codeEnd;
+    const arrowSearchLimit = hasColon ? asciiColonIdx : codeEnd;
+
+    // P3e: Invalid arrow syntax (`==>`, `--->`, `--->>`, `- >>`, `-- >>`, `<-->`, `<-`, `<<-`)
+    const badArrow = findSequenceInvalidArrow(effectiveLine, arrowSearchLimit);
+    if (badArrow !== undefined) {
+      let suggestion: string | undefined;
+      if (badArrow.replacement !== undefined && hasColon && line.length <= MAX_SUGGESTION_LENGTH) {
+        const leftPart = effectiveLine.slice(0, badArrow.start).trimEnd();
+        const receiverBeforeColon = effectiveLine.slice(badArrow.end, asciiColonIdx);
+        const rightPart = effectiveLine.slice(badArrow.end).trimStart();
+        if (
+          isValidSequenceMessageCandidate(leftPart, receiverBeforeColon) &&
+          rightPart.length > 0
+        ) {
+          suggestion =
+            `${leadingDirPrefix}${leftPart}${badArrow.replacement}${rightPart}`.trimStart();
+        }
+      }
+      return {
+        code: 'SEQ_INVALID_ARROW',
+        line: lineNum,
+        column: leadingDirPrefix.length + badArrow.start + 1,
+        hint: badArrow.hint,
+        suggestion,
+      };
+    }
+
+    // P3f: Missing colon on valid-arrow message (`Alice->>Bob Hello there`) in strictly O(L)
+    if (!hasColon) {
+      const validArrow = findSequenceAsciiArrow(effectiveLine, 0, codeEnd);
+      if (validArrow !== undefined) {
+        const sender = effectiveLine.slice(0, validArrow.start).trim();
+        if (sender.length > 0) {
+          let afterArrowPos = validArrow.end;
+          if (
+            afterArrowPos < codeEnd &&
+            (effectiveLine.charAt(afterArrowPos) === '+' ||
+              effectiveLine.charAt(afterArrowPos) === '-')
+          ) {
+            afterArrowPos++;
+          } else if (effectiveLine.startsWith('()', afterArrowPos)) {
+            afterArrowPos += 2;
+          }
+          while (
+            afterArrowPos < codeEnd &&
+            (effectiveLine.charCodeAt(afterArrowPos) === 0x20 ||
+              effectiveLine.charCodeAt(afterArrowPos) === 0x09)
+          ) {
+            afterArrowPos++;
+          }
+          const targetStart = afterArrowPos;
+          while (
+            afterArrowPos < codeEnd &&
+            effectiveLine.charCodeAt(afterArrowPos) !== 0x20 &&
+            effectiveLine.charCodeAt(afterArrowPos) !== 0x09 &&
+            effectiveLine.charAt(afterArrowPos) !== ',' &&
+            effectiveLine.charAt(afterArrowPos) !== ';'
+          ) {
+            afterArrowPos++;
+          }
+          if (afterArrowPos > targetStart) {
+            const rest = effectiveLine.slice(afterArrowPos, codeEnd).trim();
+            const beforeColon =
+              `${leadingDirPrefix}${effectiveLine.slice(0, afterArrowPos)}`.trimStart();
+            const displayBefore =
+              beforeColon.length > 40 ? `${beforeColon.slice(0, 37)}...` : beforeColon;
+            const displayRest = rest.length > 40 ? `${rest.slice(0, 37)}...` : rest;
+            const example = displayRest
+              ? `${displayBefore}: ${displayRest}`
+              : `${displayBefore}: message`;
+            let fullSuggestion: string | undefined;
+            if (
+              line.length <= MAX_SUGGESTION_LENGTH &&
+              isValidSequenceMessageCandidate(
+                sender,
+                effectiveLine.slice(validArrow.end, afterArrowPos)
+              )
+            ) {
+              fullSuggestion = rest ? `${beforeColon}: ${rest}` : `${beforeColon}: message`;
+            }
+            return {
+              code: 'SEQ_MISSING_COLON',
+              line: lineNum,
+              column: leadingDirPrefix.length + afterArrowPos + 1,
+              hint: `Sequence messages require ':' before the message text. Did you mean '${example}'?`,
+              suggestion: fullSuggestion,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // P4: Fallback unclosed block
+  if (structure.openStack.length > 0) {
+    return buildSequenceUnclosedOrKeywordDiag(structure.openStack.at(-1)!, rawLines);
+  }
+  return undefined;
 };
 
 interface ClassBlockStackFrame {
@@ -45039,24 +46600,33 @@ export function buildErrorDiagnostic(
   const rawLines = normalizedRaw.split('\n');
 
   // 1. YAML frontmatter parse error (`js-yaml` YAMLException)
+  // Guard against Sequence `participant A@{...}` YAML metadata errors so they are never hijacked as frontmatter!
   if (error instanceof Error && error.name === 'YAMLException') {
-    const mark = extractYamlMark(error);
     const fmMatch = matchFrontMatter(normalizedRaw);
-    if (mark && fmMatch) {
-      const firstNewline = normalizedRaw.indexOf('\n');
-      const bodyStartIdx =
-        firstNewline !== -1 ? normalizedRaw.indexOf(fmMatch.body, firstNewline + 1) : 0;
-      const bodyStartLine =
-        bodyStartIdx > 0 ? (normalizedRaw.slice(0, bodyStartIdx).match(/\n/g) ?? []).length + 1 : 2;
-      return buildFrontmatterYamlDiagnostic(
-        message,
-        rawLines,
-        bodyStartLine + mark.line,
-        fmMatch.indent.length + mark.column + 1
-      );
-    }
-    if (mark) {
-      return buildFrontmatterYamlDiagnostic(message, rawLines, mark.line + 2, mark.column + 1);
+    const firstNonFmHeader = rawLines[findFirstDiagramHeaderLineIndex(rawLines, 0)] ?? '';
+    const isSequenceYamlConfigError =
+      diagnosticLocations.has(error) ||
+      (!fmMatch && isSequenceDiagram(options?.diagramType, firstNonFmHeader));
+    if (!isSequenceYamlConfigError) {
+      const mark = extractYamlMark(error);
+      if (mark && fmMatch) {
+        const firstNewline = normalizedRaw.indexOf('\n');
+        const bodyStartIdx =
+          firstNewline !== -1 ? normalizedRaw.indexOf(fmMatch.body, firstNewline + 1) : 0;
+        const bodyStartLine =
+          bodyStartIdx > 0
+            ? (normalizedRaw.slice(0, bodyStartIdx).match(/\n/g) ?? []).length + 1
+            : 2;
+        return buildFrontmatterYamlDiagnostic(
+          message,
+          rawLines,
+          bodyStartLine + mark.line,
+          fmMatch.indent.length + mark.column + 1
+        );
+      }
+      if (mark) {
+        return buildFrontmatterYamlDiagnostic(message, rawLines, mark.line + 2, mark.column + 1);
+      }
     }
   }
 
@@ -45090,6 +46660,7 @@ export function buildErrorDiagnostic(
   // 3. Map parser position (Jison / Langium / Chevrotain) back to exact raw-source coordinates
   const headerIdx = findFirstDiagramHeaderLineIndex(rawLines, frontmatterLineOffset);
   const headerLine = rawLines[headerIdx] ?? '';
+  const isSequence = isSequenceDiagram(options?.diagramType, headerLine);
   const isClass = isClassDiagram(options?.diagramType, headerLine);
   const isEr = isErDiagram(options?.diagramType, headerLine);
   const isState = isStateDiagram(options?.diagramType, headerLine);
@@ -45106,6 +46677,7 @@ export function buildErrorDiagnostic(
   const isBlock = isBlockDiagram(options?.diagramType, headerLine);
   const isC4 = isC4Diagram(options?.diagramType, headerLine);
   const isArchitecture = isArchitectureDiagram(options?.diagramType, headerLine);
+  const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -45117,6 +46689,9 @@ export function buildErrorDiagnostic(
   const reqJisonHash = isRequirement ? extractJisonHash(error) : undefined;
   const blockJisonHash = isBlock ? extractJisonHash(error) : undefined;
   const c4JisonHash = isC4 ? extractJisonHash(error) : undefined;
+  const rawSequenceToken = sequenceJisonHash?.token;
+  const rawSequenceTextHasNewline =
+    typeof sequenceJisonHash?.text === 'string' && /[\n\r]/.test(sequenceJisonHash.text);
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -45126,6 +46701,10 @@ export function buildErrorDiagnostic(
   const rawC4Token = c4JisonHash?.token;
   const rawC4TextHasNewline =
     typeof c4JisonHash?.text === 'string' && /[\n\r]/.test(c4JisonHash.text);
+  const isSequenceStatementBoundary =
+    Array.isArray(sequenceJisonHash?.expected) &&
+    sequenceJisonHash.expected.includes("'NEWLINE'") &&
+    sequenceJisonHash.expected.includes("'participant'");
   const isStateStatementBoundary =
     Array.isArray(stateJisonHash?.expected) && stateJisonHash.expected.includes("'HIDE_EMPTY'");
   const isGanttStatementBoundary =
@@ -45171,6 +46750,7 @@ export function buildErrorDiagnostic(
   const advanceLookahead =
     isClass ||
     isEr ||
+    (isSequence && isSequenceStatementBoundary && !rawSequenceTextHasNewline) ||
     (isState &&
       isStateStatementBoundary &&
       !rawStateTextHasNewline &&
@@ -45269,7 +46849,7 @@ export function buildErrorDiagnostic(
   }
 
   const isFlowchart = isFlowchartDiagram(options?.diagramType, headerLine);
-  const isSequence = isSequenceDiagram(options?.diagramType, headerLine);
+  const sequenceStructure = isSequence ? scanSequenceStructure(rawLines, headerIdx) : undefined;
   const classStructure = isClass ? scanClassDiagramStructure(rawLines, headerIdx) : undefined;
   const erStructure = isEr ? scanErDiagramStructure(rawLines, headerIdx) : undefined;
   const stateStructure = isState ? scanStateDiagramStructure(rawLines, headerIdx) : undefined;
@@ -45293,6 +46873,7 @@ export function buildErrorDiagnostic(
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
+  const isSequenceEofError = isEofError || rawSequenceToken === 1 || message.includes("got '1'");
   const isStateEofError = isEofError || rawStateToken === 1 || message.includes("got '1'");
   const rawGanttToken = ganttJisonHash?.token;
   const isGanttEofError = isEofError || rawGanttToken === 1 || message.includes("got '1'");
@@ -45358,18 +46939,21 @@ export function buildErrorDiagnostic(
     c4RawLines: rawLines,
     architectureStructure,
     architectureRawLines: rawLines,
+    sequenceStructure,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
   const domainMistake =
     detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
     detectSequenceDomainErrors(
+      error,
       message,
       rawLines,
       baseLine,
       baseColumn,
       headerIdx,
-      parsedPos.hasExplicitPosition
+      parsedPos.hasExplicitPosition,
+      isSequence
     ) ??
     (isState && stateStructure
       ? detectStateDomainErrors(message, rawLines, headerIdx, stateStructure)
@@ -45453,8 +47037,8 @@ export function buildErrorDiagnostic(
       message,
       line: domainMistake.line,
       column: domainMistake.column,
-      endLine: mappedEndLine,
-      endColumn: parsedPos.endColumn,
+      endLine: domainMistake.line === baseLine ? mappedEndLine : undefined,
+      endColumn: domainMistake.line === baseLine ? parsedPos.endColumn : undefined,
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
@@ -45488,8 +47072,16 @@ export function buildErrorDiagnostic(
   let syntaxMistake: DiagnosticMistakeMatch | undefined;
   if (isFlowchart) {
     syntaxMistake = detectFlowchartSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
-  } else if (isSequence) {
-    syntaxMistake = detectSequenceSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
+  } else if (isSequence && sequenceStructure) {
+    syntaxMistake = detectSequenceSyntaxMistakes(
+      message,
+      rawLines,
+      baseLine,
+      headerIdx,
+      isSequenceEofError,
+      sequenceJisonHash,
+      sequenceStructure
+    );
   } else if (isClass && classStructure) {
     syntaxMistake = detectClassSyntaxMistakes(
       error,
@@ -45585,8 +47177,8 @@ export function buildErrorDiagnostic(
       message,
       line: syntaxMistake.line,
       column: syntaxMistake.column,
-      endLine: mappedEndLine,
-      endColumn: parsedPos.endColumn,
+      endLine: syntaxMistake.line === baseLine ? mappedEndLine : undefined,
+      endColumn: syntaxMistake.line === baseLine ? parsedPos.endColumn : undefined,
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,

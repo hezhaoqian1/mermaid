@@ -170,12 +170,96 @@ export class SequenceDB implements DiagramDB {
     this.state.records.currentBox = this.state.records.boxes.slice(-1)[0];
   }
 
+  private computeYamlConfigLocation(
+    error: unknown,
+    metadata: string,
+    configLoc?: SequenceLoc,
+    rawMetadata?: string
+  ): SequenceLoc | undefined {
+    if (!configLoc || typeof configLoc.first_line !== 'number') {
+      return configLoc;
+    }
+    const mark =
+      error !== null && typeof error === 'object' && 'mark' in error
+        ? (error as { mark?: { line?: unknown; column?: unknown } }).mark
+        : undefined;
+    const markLine =
+      typeof mark?.line === 'number' && Number.isFinite(mark.line) && mark.line >= 0
+        ? Math.floor(mark.line)
+        : undefined;
+    const markCol =
+      typeof mark?.column === 'number' && Number.isFinite(mark.column) && mark.column >= 0
+        ? Math.floor(mark.column)
+        : 0;
+    if (markLine === undefined) {
+      return configLoc;
+    }
+    const baseLine = configLoc.first_line;
+    const contentCol = typeof configLoc.first_column === 'number' ? configLoc.first_column + 2 : 0;
+    let leadingNewlines = 0;
+    let leadingColsOnTrimLine = 0;
+    if (typeof rawMetadata === 'string') {
+      let idx = 0;
+      while (idx < rawMetadata.length && /\s/.test(rawMetadata.charAt(idx))) {
+        const ch = rawMetadata.charAt(idx);
+        if (ch === '\n') {
+          leadingNewlines++;
+          leadingColsOnTrimLine = 0;
+        } else if (ch !== '\r') {
+          leadingColsOnTrimLine++;
+        }
+        idx++;
+      }
+    }
+    const maxLine =
+      typeof configLoc.last_line === 'number' && configLoc.last_line >= baseLine
+        ? configLoc.last_line
+        : baseLine + leadingNewlines + markLine;
+    const firstTrimLineColBase = (leadingNewlines === 0 ? contentCol : 0) + leadingColsOnTrimLine;
+
+    if (!metadata.includes('\n')) {
+      const targetLine = Math.max(baseLine, Math.min(baseLine + leadingNewlines, maxLine));
+      const col =
+        markLine === 1
+          ? firstTrimLineColBase + markCol
+          : markLine >= 2
+            ? firstTrimLineColBase + metadata.length
+            : firstTrimLineColBase;
+      return {
+        first_line: targetLine,
+        last_line: targetLine,
+        first_column: col,
+        last_column: col,
+      };
+    }
+
+    const rawLine = baseLine + leadingNewlines + markLine;
+    const clampedLine = Math.max(baseLine, Math.min(rawLine, maxLine));
+    let col: number;
+    if (rawLine > maxLine) {
+      col = typeof configLoc.last_column === 'number' ? configLoc.last_column : 0;
+    } else if (markLine === 0) {
+      col = firstTrimLineColBase + markCol;
+    } else {
+      col = markCol;
+    }
+    return {
+      first_line: clampedLine,
+      last_line: clampedLine,
+      first_column: col,
+      last_column: col,
+    };
+  }
+
   public addActor(
     id: string,
     name: string,
     description: { text: string; wrap?: boolean | null; type: string },
     type: string,
-    metadata?: any
+    metadata?: any,
+    loc?: SequenceLoc,
+    configLoc?: SequenceLoc,
+    rawMetadata?: string
   ) {
     let assignedBox = this.state.records.currentBox;
     let doc;
@@ -187,7 +271,22 @@ export class SequenceDB implements DiagramDB {
       } else {
         yamlData = metadata + '\n';
       }
-      doc = yaml.load(yamlData, { schema: yaml.JSON_SCHEMA }) as ParticipantMetaData;
+      try {
+        doc = yaml.load(yamlData, { schema: yaml.JSON_SCHEMA }) as ParticipantMetaData;
+      } catch (err) {
+        if (err !== null && typeof err === 'object') {
+          const resolvedLoc = this.computeYamlConfigLocation(
+            err,
+            String(metadata),
+            configLoc ?? loc,
+            rawMetadata
+          );
+          if (resolvedLoc) {
+            registerDiagnosticLocation(err, resolvedLoc);
+          }
+        }
+        throw err;
+      }
     }
     type = doc?.type ?? type;
 
@@ -200,9 +299,13 @@ export class SequenceDB implements DiagramDB {
     if (old) {
       // If already set and trying to set to a new one throw error
       if (this.state.records.currentBox && old.box && this.state.records.currentBox !== old.box) {
-        throw new Error(
+        const error = new Error(
           `A same participant should only be defined in one Box: ${old.name} can't be in '${old.box.name}' and in '${this.state.records.currentBox.name}' at the same time.`
         );
+        if (loc) {
+          registerDiagnosticLocation(error, loc);
+        }
+        throw error;
       }
 
       // Don't change the box if already
@@ -615,7 +718,16 @@ export class SequenceDB implements DiagramDB {
           });
           break;
         case 'addParticipant':
-          this.addActor(param.actor, param.actor, param.description, param.draw, param.config);
+          this.addActor(
+            param.actor,
+            param.actor,
+            param.description,
+            param.draw,
+            param.config,
+            param.loc,
+            param.configLoc,
+            param.configRaw
+          );
           break;
         case 'createParticipant':
           if (this.state.records.actors.has(param.actor)) {
@@ -628,7 +740,16 @@ export class SequenceDB implements DiagramDB {
             throw error;
           }
           this.state.records.lastCreated = param.actor;
-          this.addActor(param.actor, param.actor, param.description, param.draw, param.config);
+          this.addActor(
+            param.actor,
+            param.actor,
+            param.description,
+            param.draw,
+            param.config,
+            param.loc,
+            param.configLoc,
+            param.configRaw
+          );
           this.state.records.createdActors.set(param.actor, this.state.records.messages.length);
           break;
         case 'destroyParticipant':
