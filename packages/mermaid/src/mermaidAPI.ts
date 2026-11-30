@@ -195,15 +195,18 @@ async function parse(
 async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseResult>;
 async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseResult | false> {
   addDiagrams();
+  let exceededMaxTextSize = false;
   try {
     const siteConfig = configApi.getSiteConfig();
     const siteMaxTextSize = siteConfig.maxTextSize ?? MAX_TEXTLENGTH;
     const isMaxTextSizeSecure = (siteConfig.secure ?? []).includes('maxTextSize');
     if (isMaxTextSizeSecure && exceedsRawMaxTextSize(text, siteMaxTextSize)) {
+      exceededMaxTextSize = true;
       throw new Error('Maximum text size in diagram exceeded');
     }
     const { code, config } = processAndSetConfigs(text);
     if (code.cleaned.length > (configApi.getConfig().maxTextSize ?? MAX_TEXTLENGTH)) {
+      exceededMaxTextSize = true;
       throw new Error('Maximum text size in diagram exceeded');
     }
     // Pass the whole DiagramCode object so diagrams that report source
@@ -217,7 +220,9 @@ async function parse(text: string, parseOptions?: ParseOptions): Promise<ParseRe
     if (parseOptions?.suppressErrors) {
       return false;
     }
-    attachErrorDiagnostic(error, text);
+    if (!exceededMaxTextSize) {
+      attachErrorDiagnostic(error, text);
+    }
     throw error;
   } finally {
     configApi.setDiagramConfigScope(undefined);

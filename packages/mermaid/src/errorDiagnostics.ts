@@ -1979,6 +1979,76 @@ const normalizeC4HeaderRest = (headerRest: string | undefined): string | undefin
   return undefined;
 };
 
+const stripTrailingColonsOrSemis = (s: string): string => {
+  let end = s.length;
+  while (end > 0) {
+    const ch = s.charAt(end - 1);
+    if (ch !== ':' && ch !== ';') {
+      break;
+    }
+    end--;
+  }
+  return end === s.length ? s : s.slice(0, end);
+};
+
+const stripLeadingAndTrailingHyphens = (s: string, stripLeading: boolean): string => {
+  let start = 0;
+  if (stripLeading) {
+    while (start < s.length && s.charAt(start) === '-') {
+      start++;
+    }
+  }
+  let end = s.length;
+  while (end > start && s.charAt(end - 1) === '-') {
+    end--;
+  }
+  return start === 0 && end === s.length ? s : s.slice(start, end);
+};
+
+const isArchIdTailCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f ||
+  code === 0x2d;
+
+const extractTrailingArchInClause = (
+  s: string
+): { index: number; full: string; groupId: string } | undefined => {
+  let end = s.length;
+  while (end > 0 && (s.charCodeAt(end - 1) === 0x20 || s.charCodeAt(end - 1) === 0x09)) {
+    end--;
+  }
+  const idEnd = end;
+  while (end > 0 && isArchIdTailCharCode(s.charCodeAt(end - 1))) {
+    end--;
+  }
+  const idStart = end;
+  if (idStart === idEnd) {
+    return undefined;
+  }
+  while (end > 0 && (s.charCodeAt(end - 1) === 0x20 || s.charCodeAt(end - 1) === 0x09)) {
+    end--;
+  }
+  const ws2Start = end;
+  if (ws2Start === idStart || ws2Start < 2 || s.slice(ws2Start - 2, ws2Start) !== 'in') {
+    return undefined;
+  }
+  end = ws2Start - 2;
+  const kwStart = end;
+  while (end > 0 && (s.charCodeAt(end - 1) === 0x20 || s.charCodeAt(end - 1) === 0x09)) {
+    end--;
+  }
+  if (end === kwStart) {
+    return undefined;
+  }
+  return {
+    index: end,
+    full: s.slice(end, idEnd),
+    groupId: s.slice(idStart, idEnd),
+  };
+};
+
 const resolveC4HeaderAlias = (lowerToken: string): C4CanonicalHeader | undefined => {
   if (C4_CANONICAL_BY_LOWER.has(lowerToken)) {
     return undefined;
@@ -2099,7 +2169,7 @@ const detectUnknownDiagramHeader = (
       }
     }
     if (firstFwIdx !== -1) {
-      const strippedToken = asciiToken.replace(/[:;]+$/, '');
+      const strippedToken = stripTrailingColonsOrSemis(asciiToken);
       const strippedLower = strippedToken.toLowerCase();
       const fwCanonical =
         C4_CANONICAL_BY_LOWER.get(strippedLower) ?? resolveC4HeaderAlias(strippedLower);
@@ -25491,8 +25561,17 @@ const scanQuadrantCore = (
         cur = wsEnd;
         continue;
       }
-      if (stopAtAxisDelim && isQuadrantAxisDelimAt(slice, cur) !== -1) {
-        break;
+      const ch = slice.charAt(cur);
+      if (ch === '-') {
+        let dashEnd = cur + 1;
+        while (dashEnd < slice.length && slice.charAt(dashEnd) === '-') {
+          dashEnd++;
+        }
+        if (stopAtAxisDelim && dashEnd - cur >= 2 && slice.charAt(dashEnd) === '>') {
+          break;
+        }
+        cur = dashEnd;
+        continue;
       }
       if (
         stopAtPointSyntax &&
@@ -25500,7 +25579,6 @@ const scanQuadrantCore = (
       ) {
         break;
       }
-      const ch = slice.charAt(cur);
       // Non-empty `STR` / `MD_STR` is NOT in `textNoTagsToken` (`"A" "B"` fails live)
       if (ch === '"') {
         break;
@@ -25515,7 +25593,7 @@ const scanQuadrantCore = (
         }
         continue;
       }
-      if (isQuadrantAlphaNumStart(ch, code) || ch === '-') {
+      if (isQuadrantAlphaNumStart(ch, code)) {
         cur++;
         continue;
       }
@@ -25788,16 +25866,26 @@ const scanQuadrantCore = (
         let cur = pos + 9;
         const idStart = cur;
         while (cur < slice.length) {
+          const ch = slice.charAt(cur);
+          if (ch === '-') {
+            let dashEnd = cur + 1;
+            while (dashEnd < slice.length && slice.charAt(dashEnd) === '-') {
+              dashEnd++;
+            }
+            if (dashEnd - cur >= 2 && slice.charAt(dashEnd) === '>') {
+              break;
+            }
+            cur = dashEnd;
+            continue;
+          }
           if (
-            slice.charAt(cur) === ';' ||
+            ch === ';' ||
             isXyCommentAt(slice, cur) ||
             slice.startsWith(':::', cur) ||
-            isQuadrantPointStartAt(slice, cur) !== -1 ||
-            isQuadrantAxisDelimAt(slice, cur) !== -1
+            isQuadrantPointStartAt(slice, cur) !== -1
           ) {
             break;
           }
-          const ch = slice.charAt(cur);
           const code = slice.charCodeAt(cur);
           if (isXyAlphaChar(code)) {
             if (isQuadrantReservedKwAt(slice, cur)) {
@@ -26761,12 +26849,32 @@ const scanQuadrantLineForFullwidth = (
     return `${prefix}${rebuilt}`;
   };
 
-  let suggestion = formatQuadrantSuggestion(
-    rawLines,
-    headerIdx,
-    lineNumber,
-    buildRebuiltCandidate(true)
-  );
+  const canPatchFixFullDoc =
+    structure.firstError === undefined ||
+    structure.firstError.line === lineNumber ||
+    structure.unclosedQuoteLine === lineNumber;
+
+  const isQuadrantCandidatePlausible = (candidate: string | undefined): boolean => {
+    if (candidate === undefined) {
+      return false;
+    }
+    const probe = lineNumber === headerIdx + 1 ? [candidate] : ['quadrantChart', candidate];
+    const single = scanQuadrantCore(probe, 0);
+    if (single.valid) {
+      return true;
+    }
+    return structure.unclosedQuoteLine !== undefined && single.unclosedQuoteLine !== undefined;
+  };
+
+  if (!hasNonCurlyQuoteHit && !canPatchFixFullDoc) {
+    return undefined;
+  }
+
+  const candidateWithCurly = buildRebuiltCandidate(true);
+  let suggestion =
+    canPatchFixFullDoc && isQuadrantCandidatePlausible(candidateWithCurly)
+      ? formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidateWithCurly)
+      : undefined;
   // Valid CJK curly quotes `“`/`”` are native `UNICODE_TEXT` in `quadrantChart`:
   // 1) If curly quotes are the only full-width hits and replacing them does not fix the diagram,
   //    yield to Step 7 (e.g. `项目“核心”: [1.0, 0.5]` -> `QUADRANT_INVALID_COORD`).
@@ -26777,13 +26885,11 @@ const scanQuadrantLineForFullwidth = (
   }
   let effectiveIssues = issues;
   let effectiveTotal = totalIssues;
-  if (hasNonCurlyQuoteHit && hasCurlyQuoteHit && suggestion === undefined) {
-    const noCurlySuggestion = formatQuadrantSuggestion(
-      rawLines,
-      headerIdx,
-      lineNumber,
-      buildRebuiltCandidate(false)
-    );
+  if (hasNonCurlyQuoteHit && hasCurlyQuoteHit && suggestion === undefined && canPatchFixFullDoc) {
+    const candidateWithoutCurly = buildRebuiltCandidate(false);
+    const noCurlySuggestion = isQuadrantCandidatePlausible(candidateWithoutCurly)
+      ? formatQuadrantSuggestion(rawLines, headerIdx, lineNumber, candidateWithoutCurly)
+      : undefined;
     if (noCurlySuggestion !== undefined) {
       suggestion = noCurlySuggestion;
       effectiveIssues = issues.filter((issue) => issue.token !== '“' && issue.token !== '”');
@@ -27320,6 +27426,8 @@ const detectQuadrantSyntaxMistakes = (
             i = end;
             continue;
           }
+          i = end - 1;
+          continue;
         }
         let badTok: string | undefined;
         if (codeTrimmed.startsWith('<->', i)) {
@@ -27379,6 +27487,8 @@ const detectQuadrantSyntaxMistakes = (
             delimEnd = end + 1;
             break;
           }
+          i = end - 1;
+          continue;
         }
       }
       if (delimStart !== -1) {
@@ -28095,6 +28205,7 @@ const scanSankeyCore = (
           processedLines[i] = '';
           continue;
         }
+        lineContexts[i].inDirective = false;
         lineContexts[i].hasInlineDirective = true;
       } else {
         processedLines[i] = '';
@@ -28620,6 +28731,9 @@ const scanSankeyLineForFullwidth = (
     lineNumber === headerIdx + 1
       ? candidate !== undefined && scanSankeyCore([candidate, 'A,B,10'], 0).valid
       : isSankeySingleRowValid(candidate);
+  if (!singleLineValid && !ctx?.inQuote && structure.unclosedQuoteLine === undefined) {
+    return undefined;
+  }
   const suggestion = formatSankeySuggestion(rawLines, headerIdx, lineNumber, candidate);
   if (!singleLineValid && suggestion === undefined) {
     return undefined;
@@ -31552,19 +31666,17 @@ const scanRequirementLineForFullwidth = (
 
   // Case 2: Standalone full-width closing brace `｝`
   const fwCloseBrace = /^([\t \u3000]*)｝[\t \u3000]*$/.exec(line);
-  if (fwCloseBrace) {
+  if (fwCloseBrace && (blockKind !== 'top' || structure.unclosedBlock !== undefined)) {
     const col = fwCloseBrace[1].length + 1;
     const candidate = `${fwCloseBrace[1]}}`;
     const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, candidate);
-    if (suggestion !== undefined || blockKind !== 'top' || structure.unclosedBlock !== undefined) {
-      return {
-        code: 'FULLWIDTH_PUNCTUATION',
-        line: lineNumber,
-        column: col,
-        hint: `Full-width punctuation detected:\n  line ${lineNumber}, col ${col}: full-width '｝' -> use '}'`,
-        suggestion,
-      };
-    }
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: `Full-width punctuation detected:\n  line ${lineNumber}, col ${col}: full-width '｝' -> use '}'`,
+      suggestion,
+    };
   }
 
   // Case 3: `<style>` lines (`style`, `classDef`, `class`) — full-width punctuation OUTSIDE quotes & inline directives
@@ -31610,8 +31722,8 @@ const scanRequirementLineForFullwidth = (
         copiedFrom = r.idx + 1;
       }
       rebuilt += line.slice(copiedFrom);
-      const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, rebuilt);
-      if (suggestion !== undefined || isReqSingleLineValid('top', rebuilt)) {
+      if (isReqSingleLineValid('top', rebuilt)) {
+        const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, rebuilt);
         const issueLines = issues.map(
           (issue) =>
             `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
@@ -31668,8 +31780,8 @@ const scanRequirementLineForFullwidth = (
       badChar === '｛'
         ? scanRequirementCore(['requirementDiagram', candidate, '}'], 0).valid
         : isReqSingleLineValid(blockKind, candidate);
-    const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, candidate);
-    if (singleValid || suggestion !== undefined) {
+    if (singleValid) {
+      const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, candidate);
       const issueLines = issues.map(
         (issue) =>
           `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
@@ -31770,10 +31882,10 @@ const scanRequirementLineForFullwidth = (
   rebuilt += line.slice(copiedFrom);
 
   const singleValid = isReqSingleLineValid(blockKind, rebuilt, isBlockOpenerLine);
-  const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, rebuilt);
-  if (!singleValid && suggestion === undefined) {
+  if (!singleValid) {
     return undefined;
   }
+  const suggestion = formatRequirementSuggestion(rawLines, headerIdx, lineNumber, rebuilt);
 
   const issueLines = issues.map(
     (issue) =>
@@ -34499,166 +34611,11 @@ const scanBlockCore = (
   let anonCounter = 0;
   let compositeDepth = 0;
   const openStack: BlockCompositeOpen[] = [];
-
-  const parseStatement = (outStmts: BlockSimStmt[]): boolean => {
-    const tok = peek();
-    if (tok.line - 1 >= 0 && tok.line - 1 < lineContexts.length) {
-      lineContexts[tok.line - 1].compositeDepth = compositeDepth;
-    }
-
-    if (tok.kind === 'NODE_ID') {
-      const res = parseNodeStatement(outStmts);
-      if (!res) {
-        return false;
-      }
-      markValidRange(res.startLine, res.endLine);
-      return true;
-    }
-
-    if (tok.kind === 'COLUMNS') {
-      advance();
-      const numeric = tok.value === 'auto' ? -1 : Number.parseInt(tok.value, 10);
-      outStmts.push({
-        kind: 'columns',
-        line: tok.line,
-        col: tok.col,
-        rawValue: tok.value,
-        value: numeric,
-      });
-      markValidRange(tok.line, tok.endLine);
-      return true;
-    }
-
-    if (tok.kind === 'SPACE_BLOCK') {
-      advance();
-      outStmts.push({ kind: 'space', width: Number.parseInt(tok.value, 10) });
-      markValidRange(tok.line, tok.endLine);
-      return true;
-    }
-
-    if (tok.kind === 'CLASSDEF') {
-      advance();
-      if (peek().kind !== 'CLASSDEF_ID') {
-        failAt(peek());
-        return false;
-      }
-      advance();
-      if (peek().kind !== 'CLASSDEF_STYLEOPTS') {
-        failAt(peek());
-        return false;
-      }
-      const optsTok = advance();
-      outStmts.push({ kind: 'classDef' });
-      markValidRange(tok.line, optsTok.endLine);
-      return true;
-    }
-
-    if (tok.kind === 'CLASS') {
-      advance();
-      if (peek().kind !== 'CLASS_ENTITY_IDS') {
-        failAt(peek());
-        return false;
-      }
-      const idsTok = advance();
-      if (peek().kind !== 'STYLE_CLASS') {
-        failAt(peek());
-        return false;
-      }
-      const clsTok = advance();
-      outStmts.push({ kind: 'applyClass', line: idsTok.line, ids: idsTok.value.trim() });
-      markValidRange(tok.line, clsTok.endLine);
-      return true;
-    }
-
-    if (tok.kind === 'STYLE') {
-      advance();
-      if (peek().kind !== 'STYLE_ENTITY_IDS') {
-        failAt(peek());
-        return false;
-      }
-      const idsTok = advance();
-      if (peek().kind !== 'STYLE_DEF_DATA') {
-        failAt(peek());
-        return false;
-      }
-      const defTok = advance();
-      outStmts.push({
-        kind: 'applyStyles',
-        line: idsTok.line,
-        col: idsTok.col,
-        id: idsTok.value.trim(),
-        stylesStr: defTok.value.trim(),
-      });
-      markValidRange(tok.line, defTok.endLine);
-      return true;
-    }
-
-    if (tok.kind === 'ID_BLOCK' || tok.kind === 'BLOCK_DIAGRAM_KEY') {
-      const isNamed = tok.kind === 'ID_BLOCK';
-      advance();
-      let compositeId = `__anon_${anonCounter++}`;
-      let headerEndLine = tok.endLine;
-      if (isNamed) {
-        const headerStmts: BlockSimStmt[] = [];
-        const headRes = parseNodeStatement(headerStmts);
-        if (!headRes) {
-          return false;
-        }
-        if (headRes.id !== undefined) {
-          compositeId = headRes.id;
-        }
-        headerEndLine = headRes.endLine;
-      }
-      markValidRange(tok.line, headerEndLine);
-      openStack.push({
-        line: tok.line,
-        col: tok.col,
-        id: isNamed ? compositeId : undefined,
-      });
-      compositeDepth++;
-
-      if (peek().kind === 'END') {
-        emptyComposite ??= { line: tok.line, col: tok.col, endLine: peek().line };
-        failAt(peek());
-        return false;
-      }
-      if (peek().kind === 'EOF') {
-        failAt(peek());
-        return false;
-      }
-
-      const childStmts: BlockSimStmt[] = [];
-      while (peek().kind !== 'END' && peek().kind !== 'EOF') {
-        if (!parseStatement(childStmts)) {
-          return false;
-        }
-      }
-      if (peek().kind !== 'END') {
-        failAt(peek());
-        return false;
-      }
-      const endTok = advance();
-      compositeDepth--;
-      openStack.pop();
-      markValidRange(endTok.line, endTok.endLine);
-      outStmts.push({
-        kind: 'composite',
-        line: tok.line,
-        id: compositeId,
-        children: childStmts,
-      });
-      return true;
-    }
-
-    if (tok.kind === 'END') {
-      unmatchedEnd ??= { line: tok.line, col: tok.col };
-      failAt(tok);
-      return false;
-    }
-
-    failAt(tok);
-    return false;
-  };
+  const compositeFrames: {
+    line: number;
+    id: string;
+    children: BlockSimStmt[];
+  }[] = [];
 
   const rootStmts: BlockSimStmt[] = [];
   if (valid) {
@@ -34676,9 +34633,173 @@ const scanBlockCore = (
         failAt(peek());
       } else {
         while (peek().kind !== 'EOF') {
-          if (!parseStatement(rootStmts)) {
-            break;
+          const tok = peek();
+          if (tok.line - 1 >= 0 && tok.line - 1 < lineContexts.length) {
+            lineContexts[tok.line - 1].compositeDepth = compositeDepth;
           }
+          const outStmts =
+            compositeFrames.length > 0
+              ? compositeFrames[compositeFrames.length - 1].children
+              : rootStmts;
+
+          if (tok.kind === 'NODE_ID') {
+            const res = parseNodeStatement(outStmts);
+            if (!res) {
+              break;
+            }
+            markValidRange(res.startLine, res.endLine);
+            continue;
+          }
+
+          if (tok.kind === 'COLUMNS') {
+            advance();
+            const numeric = tok.value === 'auto' ? -1 : Number.parseInt(tok.value, 10);
+            outStmts.push({
+              kind: 'columns',
+              line: tok.line,
+              col: tok.col,
+              rawValue: tok.value,
+              value: numeric,
+            });
+            markValidRange(tok.line, tok.endLine);
+            continue;
+          }
+
+          if (tok.kind === 'SPACE_BLOCK') {
+            advance();
+            outStmts.push({ kind: 'space', width: Number.parseInt(tok.value, 10) });
+            markValidRange(tok.line, tok.endLine);
+            continue;
+          }
+
+          if (tok.kind === 'CLASSDEF') {
+            advance();
+            if (peek().kind !== 'CLASSDEF_ID') {
+              failAt(peek());
+              break;
+            }
+            advance();
+            if (peek().kind !== 'CLASSDEF_STYLEOPTS') {
+              failAt(peek());
+              break;
+            }
+            const optsTok = advance();
+            outStmts.push({ kind: 'classDef' });
+            markValidRange(tok.line, optsTok.endLine);
+            continue;
+          }
+
+          if (tok.kind === 'CLASS') {
+            advance();
+            if (peek().kind !== 'CLASS_ENTITY_IDS') {
+              failAt(peek());
+              break;
+            }
+            const idsTok = advance();
+            if (peek().kind !== 'STYLE_CLASS') {
+              failAt(peek());
+              break;
+            }
+            const clsTok = advance();
+            outStmts.push({ kind: 'applyClass', line: idsTok.line, ids: idsTok.value.trim() });
+            markValidRange(tok.line, clsTok.endLine);
+            continue;
+          }
+
+          if (tok.kind === 'STYLE') {
+            advance();
+            if (peek().kind !== 'STYLE_ENTITY_IDS') {
+              failAt(peek());
+              break;
+            }
+            const idsTok = advance();
+            if (peek().kind !== 'STYLE_DEF_DATA') {
+              failAt(peek());
+              break;
+            }
+            const defTok = advance();
+            outStmts.push({
+              kind: 'applyStyles',
+              line: idsTok.line,
+              col: idsTok.col,
+              id: idsTok.value.trim(),
+              stylesStr: defTok.value.trim(),
+            });
+            markValidRange(tok.line, defTok.endLine);
+            continue;
+          }
+
+          if (tok.kind === 'ID_BLOCK' || tok.kind === 'BLOCK_DIAGRAM_KEY') {
+            const isNamed = tok.kind === 'ID_BLOCK';
+            advance();
+            let compositeId = `__anon_${anonCounter++}`;
+            let headerEndLine = tok.endLine;
+            if (isNamed) {
+              const headerStmts: BlockSimStmt[] = [];
+              const headRes = parseNodeStatement(headerStmts);
+              if (!headRes) {
+                break;
+              }
+              if (headRes.id !== undefined) {
+                compositeId = headRes.id;
+              }
+              headerEndLine = headRes.endLine;
+            }
+            markValidRange(tok.line, headerEndLine);
+            openStack.push({
+              line: tok.line,
+              col: tok.col,
+              id: isNamed ? compositeId : undefined,
+            });
+            compositeDepth++;
+
+            if (peek().kind === 'END') {
+              emptyComposite ??= { line: tok.line, col: tok.col, endLine: peek().line };
+              failAt(peek());
+              break;
+            }
+            if (peek().kind === 'EOF') {
+              failAt(peek());
+              break;
+            }
+
+            compositeFrames.push({
+              line: tok.line,
+              id: compositeId,
+              children: [],
+            });
+            continue;
+          }
+
+          if (tok.kind === 'END') {
+            const frame = compositeFrames.pop();
+            if (frame === undefined) {
+              unmatchedEnd ??= { line: tok.line, col: tok.col };
+              failAt(tok);
+              break;
+            }
+            const endTok = advance();
+            compositeDepth--;
+            openStack.pop();
+            markValidRange(endTok.line, endTok.endLine);
+            const parentOut =
+              compositeFrames.length > 0
+                ? compositeFrames[compositeFrames.length - 1].children
+                : rootStmts;
+            parentOut.push({
+              kind: 'composite',
+              line: frame.line,
+              id: frame.id,
+              children: frame.children,
+            });
+            continue;
+          }
+
+          failAt(tok);
+          break;
+        }
+        if (valid && compositeFrames.length > 0) {
+          failAt(peek());
         }
       }
     }
@@ -34693,31 +34814,39 @@ const scanBlockCore = (
   let columnsZeroError: BlockColumnsRuntimeError | undefined;
 
   if (valid) {
-    // Pass 1: collect all declared IDs across entire AST (so forward refs are distinguished cleanly)
-    const collectAllIds = (stmts: readonly BlockSimStmt[]): void => {
-      for (const s of stmts) {
-        if (s.kind === 'node') {
-          if (!declaredIds.has(s.id)) {
-            declaredIds.set(s.id, s.line);
-          }
-        } else if (s.kind === 'composite') {
-          if (!s.id.startsWith('__anon_') && !declaredIds.has(s.id)) {
-            declaredIds.set(s.id, s.line);
-          }
-          collectAllIds(s.children);
-        } else if (s.kind === 'applyClass') {
-          for (const rawId of s.ids.split(',')) {
-            const trimmedId = rawId.trim();
-            if (trimmedId.length > 0 && !declaredIds.has(trimmedId)) {
-              declaredIds.set(trimmedId, s.line);
-            }
+    // Pass 1: iterative pre-order walk collecting all declared IDs across entire AST
+    const idWalkStack: { stmts: readonly BlockSimStmt[]; idx: number }[] = [
+      { stmts: rootStmts, idx: 0 },
+    ];
+    while (idWalkStack.length > 0) {
+      const top = idWalkStack[idWalkStack.length - 1];
+      if (top.idx >= top.stmts.length) {
+        idWalkStack.pop();
+        continue;
+      }
+      const s = top.stmts[top.idx++];
+      if (s.kind === 'node') {
+        if (!declaredIds.has(s.id)) {
+          declaredIds.set(s.id, s.line);
+        }
+      } else if (s.kind === 'composite') {
+        if (!s.id.startsWith('__anon_') && !declaredIds.has(s.id)) {
+          declaredIds.set(s.id, s.line);
+        }
+        if (s.children.length > 0) {
+          idWalkStack.push({ stmts: s.children, idx: 0 });
+        }
+      } else if (s.kind === 'applyClass') {
+        for (const rawId of s.ids.split(',')) {
+          const trimmedId = rawId.trim();
+          if (trimmedId.length > 0 && !declaredIds.has(trimmedId)) {
+            declaredIds.set(trimmedId, s.line);
           }
         }
       }
-    };
-    collectAllIds(rootStmts);
+    }
 
-    // Pass 2: execute `populateBlockDatabase` in exact document order
+    // Pass 2: iterative pre-order walk executing `populateBlockDatabase` in exact document order
     const dbSeen = new Set<string>(['root']);
     const scopesInOrder: BlockSimScope[] = [];
     const rootScope: BlockSimScope = {
@@ -34728,73 +34857,83 @@ const scanBlockCore = (
     };
     scopesInOrder.push(rootScope);
 
-    const simulatePopulate = (stmts: readonly BlockSimStmt[], parentScope: BlockSimScope): void => {
-      for (const s of stmts) {
-        if (s.kind === 'classDef') {
-          continue;
-        }
-        if (s.kind === 'applyClass') {
-          for (const rawId of s.ids.split(',')) {
-            const trimmedId = rawId.trim();
-            if (trimmedId.length > 0) {
-              dbSeen.add(trimmedId);
-            }
+    const popStack: {
+      stmts: readonly BlockSimStmt[];
+      idx: number;
+      parentScope: BlockSimScope;
+    }[] = [{ stmts: rootStmts, idx: 0, parentScope: rootScope }];
+    while (popStack.length > 0) {
+      const top = popStack[popStack.length - 1];
+      if (top.idx >= top.stmts.length) {
+        popStack.pop();
+        continue;
+      }
+      const s = top.stmts[top.idx++];
+      const { parentScope } = top;
+      if (s.kind === 'classDef') {
+        continue;
+      }
+      if (s.kind === 'applyClass') {
+        for (const rawId of s.ids.split(',')) {
+          const trimmedId = rawId.trim();
+          if (trimmedId.length > 0) {
+            dbSeen.add(trimmedId);
           }
-          continue;
         }
-        if (s.kind === 'applyStyles') {
-          if (s.stylesStr.length > 0 && !dbSeen.has(s.id) && styleError === undefined) {
-            const isMultiTarget = s.id.includes(',');
-            const laterLine = declaredIds.get(s.id);
-            styleError = {
-              line: s.line,
-              col: s.col,
-              targetId: s.id,
-              stylesStr: s.stylesStr,
-              isMultiTarget,
-              declaredLaterLine:
-                laterLine !== undefined && laterLine >= s.line ? laterLine : undefined,
-            };
-          }
-          continue;
-        }
-        if (s.kind === 'columns') {
-          parentScope.columns = s.value;
-          parentScope.columnsLoc = { line: s.line, col: s.col, rawValue: s.rawValue };
-          continue;
-        }
-        if (s.kind === 'space') {
-          if (s.width > 0) {
-            parentScope.hasRenderedChild = true;
-          }
-          continue;
-        }
-        if (s.kind === 'node') {
-          if (!dbSeen.has(s.id)) {
-            dbSeen.add(s.id);
-            parentScope.hasRenderedChild = true;
-          }
-          continue;
-        }
-        if (s.kind === 'composite') {
-          const existed = dbSeen.has(s.id);
-          if (!existed) {
-            dbSeen.add(s.id);
-            parentScope.hasRenderedChild = true;
-          }
-          const childScope: BlockSimScope = {
-            id: s.id,
-            attached: parentScope.attached && !existed,
-            columns: -1,
-            hasRenderedChild: false,
+        continue;
+      }
+      if (s.kind === 'applyStyles') {
+        if (s.stylesStr.length > 0 && !dbSeen.has(s.id) && styleError === undefined) {
+          const isMultiTarget = s.id.includes(',');
+          const laterLine = declaredIds.get(s.id);
+          styleError = {
+            line: s.line,
+            col: s.col,
+            targetId: s.id,
+            stylesStr: s.stylesStr,
+            isMultiTarget,
+            declaredLaterLine:
+              laterLine !== undefined && laterLine >= s.line ? laterLine : undefined,
           };
-          scopesInOrder.push(childScope);
-          simulatePopulate(s.children, childScope);
+        }
+        continue;
+      }
+      if (s.kind === 'columns') {
+        parentScope.columns = s.value;
+        parentScope.columnsLoc = { line: s.line, col: s.col, rawValue: s.rawValue };
+        continue;
+      }
+      if (s.kind === 'space') {
+        if (s.width > 0) {
+          parentScope.hasRenderedChild = true;
+        }
+        continue;
+      }
+      if (s.kind === 'node') {
+        if (!dbSeen.has(s.id)) {
+          dbSeen.add(s.id);
+          parentScope.hasRenderedChild = true;
+        }
+        continue;
+      }
+      if (s.kind === 'composite') {
+        const existed = dbSeen.has(s.id);
+        if (!existed) {
+          dbSeen.add(s.id);
+          parentScope.hasRenderedChild = true;
+        }
+        const childScope: BlockSimScope = {
+          id: s.id,
+          attached: parentScope.attached && !existed,
+          columns: -1,
+          hasRenderedChild: false,
+        };
+        scopesInOrder.push(childScope);
+        if (s.children.length > 0) {
+          popStack.push({ stmts: s.children, idx: 0, parentScope: childScope });
         }
       }
-    };
-
-    simulatePopulate(rootStmts, rootScope);
+    }
 
     // Pass 3: mirror `layoutBlocks` check (`columns === 0 || !Number.isInteger(columns)`)
     if (styleError === undefined) {
@@ -35380,10 +35519,10 @@ const scanBlockLineForFullwidth = (
   rebuilt += line.slice(copiedFrom);
 
   const isCompositeOpener = /^\s*block(?::\S.*)?$/i.test(rebuilt);
-  const suggestion = formatBlockSuggestion(rawLines, headerIdx, lineNumber, rebuilt, true);
-  if (suggestion === undefined && !isBlockSingleLineValid(rebuilt, isCompositeOpener)) {
+  if (!isBlockSingleLineValid(rebuilt, isCompositeOpener)) {
     return undefined;
   }
+  const suggestion = formatBlockSuggestion(rawLines, headerIdx, lineNumber, rebuilt, true);
 
   const issueLines = issues.map(
     (issue) =>
@@ -41945,6 +42084,7 @@ const findUniqueFuzzyArchId = (
     return undefined;
   }
   const lowerTarget = target.toLowerCase();
+  const allowFuzzy = target.length <= 64;
   const maxDist = target.length <= 3 ? 1 : 2;
   let best: string | undefined;
   let bestDist = maxDist + 1;
@@ -41953,14 +42093,14 @@ const findUniqueFuzzyArchId = (
     if (exclude?.has(id)) {
       continue;
     }
-    if (Math.abs(id.length - target.length) > maxDist) {
+    if (id.length === target.length && id.toLowerCase() === lowerTarget) {
+      // Exact case-mismatch is always an unambiguous O(L) win
+      return id;
+    }
+    if (!allowFuzzy || id.length > 64 || Math.abs(id.length - target.length) > maxDist) {
       continue;
     }
     const dist = levenshteinDistance(lowerTarget, id.toLowerCase());
-    if (dist === 0) {
-      // Exact case-mismatch is always an unambiguous win
-      return id;
-    }
     if (dist < bestDist) {
       bestDist = dist;
       best = id;
@@ -42875,10 +43015,16 @@ const scanArchitectureLineForFullwidth = (
       continue;
     }
 
-    // Trailing fullwidth semicolon `；` before EOL or `%%` comment -> delete
+    // Trailing fullwidth semicolon `；` before EOL or `%%` comment -> delete (strictly O(L), zero slice)
     if (ch === '；') {
-      const rest = line.slice(i + 1).trimStart();
-      if (rest.length === 0 || rest.startsWith('%%')) {
+      let nextPos = i + 1;
+      while (
+        nextPos < line.length &&
+        (line.charCodeAt(nextPos) === 0x20 || line.charCodeAt(nextPos) === 0x09)
+      ) {
+        nextPos++;
+      }
+      if (nextPos >= line.length || line.startsWith('%%', nextPos)) {
         recordReplacement(i, 1, '；', '');
       } else {
         recordReplacement(i, 1, '；', ';');
@@ -42952,6 +43098,7 @@ const scanArchitectureLineForFullwidth = (
           }
         }
         afterBracket = betweenWs;
+        lastClosedBracketEnd = -1;
       }
 
       // Check if directly before an opening edge title bracket (`<——[标签]-`) -> single `-`!
@@ -43790,7 +43937,7 @@ const detectArchitectureSyntaxMistakes = (
         }
       }
       if (firstFwIdx !== -1) {
-        const strippedToken = asciiToken.replace(/[:;]+$/, '');
+        const strippedToken = stripTrailingColonsOrSemis(asciiToken);
         const strippedLower = strippedToken.toLowerCase();
         if (
           !ARCH_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
@@ -44379,7 +44526,7 @@ const detectArchitectureSyntaxMistakes = (
 
         // P6e: Invalid ID characters (leading/trailing `-`, `.`, `/`, `:`)
         if (rawId.endsWith('-') && rawId.length > 1) {
-          const trimmedId = rawId.replace(/-+$/, '');
+          const trimmedId = stripLeadingAndTrailingHyphens(rawId, false);
           const safeTrimmed = isArchDirectionPrefixId(trimmedId)
             ? makeSafeLowerArchId(trimmedId)
             : trimmedId;
@@ -44409,7 +44556,7 @@ const detectArchitectureSyntaxMistakes = (
           };
         }
         if (!/^\w(?:[\w-]*\w)?$/.test(rawId)) {
-          const sanitized = rawId.replace(/[./:]+/g, '_').replace(/^-+|-+$/g, '');
+          const sanitized = stripLeadingAndTrailingHyphens(rawId.replace(/[./:]+/g, '_'), true);
           const safeSanitized =
             sanitized.length > 0 && isArchDirectionPrefixId(sanitized)
               ? makeSafeLowerArchId(sanitized)
@@ -44484,9 +44631,9 @@ const detectArchitectureSyntaxMistakes = (
             trimmedAfter.startsWith('"') ||
             trimmedAfter.startsWith("'")
           ) {
-            const inClause = /([\t ]+in[\t ]+[\w-]+)$/.exec(afterIdRest.trimEnd());
+            const inClause = extractTrailingArchInClause(afterIdRest);
             const candidate = !hasMidDirective
-              ? `${candidateBase}junction ${rawId}${inClause ? inClause[1] : ''}${declComment}`
+              ? `${candidateBase}junction ${rawId}${inClause ? inClause.full : ''}${declComment}`
               : undefined;
             return {
               code: 'ARCH_ICON_SYNTAX',
@@ -44634,9 +44781,9 @@ const detectArchitectureSyntaxMistakes = (
           const lastCloseBr = afterOpenBr.lastIndexOf(']');
           if (lastCloseBr === -1) {
             // Unclosed `[` (only split before trailing `in <group>` if `<group>` is a declared group!)
-            const inTail = /([\t ]+in[\t ]+([\w-]+))[\t ]*$/.exec(afterOpenBr);
+            const inTail = extractTrailingArchInClause(afterOpenBr);
             const insertAt =
-              inTail !== null && structure.declaredGroups.has(inTail[2])
+              inTail !== undefined && structure.declaredGroups.has(inTail.groupId)
                 ? inTail.index
                 : afterOpenBr.trimEnd().length;
             const candidate = !hasMidDirective
@@ -44854,6 +45001,8 @@ const detectArchitectureSyntaxMistakes = (
   return undefined;
 };
 
+const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -44863,9 +45012,31 @@ export function buildErrorDiagnostic(
   rawText: string,
   options?: BuildErrorDiagnosticOptions
 ): MermaidErrorDiagnostic {
-  const normalizedRaw = normalizeNewlines(rawText ?? '');
-  const rawLines = normalizedRaw.split('\n');
+  const safeRaw = rawText ?? '';
   const message = extractRawErrorMessage(error);
+
+  // 0. Guard against `maxTextSize` errors & oversized inputs (prevent DoS bypass / bogus syntax codes)
+  if (
+    /maximum text size in diagram exceeded/i.test(message) ||
+    safeRaw.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH
+  ) {
+    const head = safeRaw.slice(0, 512);
+    const firstNl = head.indexOf('\n');
+    const firstCr = head.indexOf('\r');
+    const firstBreak =
+      firstNl === -1 ? firstCr : firstCr === -1 ? firstNl : Math.min(firstNl, firstCr);
+    const firstLine = firstBreak === -1 ? head : head.slice(0, firstBreak);
+    return finalizeDiagnostic({
+      message,
+      line: 1,
+      column: 1,
+      rawLines: [firstLine],
+      diagramType: options?.diagramType,
+    });
+  }
+
+  const normalizedRaw = normalizeNewlines(safeRaw);
+  const rawLines = normalizedRaw.split('\n');
 
   // 1. YAML frontmatter parse error (`js-yaml` YAMLException)
   if (error instanceof Error && error.name === 'YAMLException') {
