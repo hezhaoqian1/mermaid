@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -984,6 +984,73 @@ export interface KanbanDiagramStructure {
   valid: boolean;
 }
 
+export interface PacketLineContext {
+  inDirective: boolean;
+  isComment: boolean;
+  inAccDescr: boolean;
+  inString: boolean;
+}
+
+export interface PacketBlockRecord {
+  /** 1-based raw start line */
+  line: number;
+  /** 1-based raw end line (for multiline string labels) */
+  endLine: number;
+  /** 1-based column of the block start (`start` digit or `+`) */
+  col: number;
+  start?: number;
+  end?: number;
+  bits?: number;
+  startCol?: number;
+  endCol?: number;
+  bitsCol?: number;
+  /** Effective 0-based start bit after applying `start ??= lastBit + 1` */
+  effectiveStart: number;
+  /** Effective 0-based end bit */
+  effectiveEnd: number;
+  labelRaw: string;
+}
+
+export interface PacketDiagramStructure {
+  headerIdx: number;
+  headerValid: boolean;
+  headerKeyword?: 'packet' | 'packet-beta';
+  headerTrailingError?: { col: number; rest: string };
+  blocks: PacketBlockRecord[];
+  firstReversedRange?: {
+    line: number;
+    col: number;
+    start: number;
+    end: number;
+    labelRaw: string;
+  };
+  firstNonContiguous?: {
+    line: number;
+    col: number;
+    start: number;
+    end: number;
+    hasExplicitEnd: boolean;
+    expectedStart: number;
+    labelRaw: string;
+  };
+  firstZeroBits?: {
+    line: number;
+    col: number;
+    bitsCol: number;
+    effectiveStart: number;
+    labelRaw: string;
+  };
+  unclosedAccDescr?: { openLine: number; openCol: number };
+  unclosedString?: { openLine: number; openCol: number; quote: '"' | "'" };
+  lineContexts: PacketLineContext[];
+  validStatementLines: Set<number>;
+  firstError?: { line: number; col: number };
+  /** True iff live `packet.langium` parses this diagram cleanly (before semantic checks) */
+  syntaxValid: boolean;
+  /** True iff live `packet.langium` + `packet/parser.ts` accept this diagram cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -1111,6 +1178,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'block-beta',
   'block',
   'packet-beta',
+  'packet',
   'kanban',
   'architecture-beta',
   'radar-beta',
@@ -1981,6 +2049,48 @@ const ARCH_HEADER_ALIAS_TOKEN_RE =
 const KANBAN_EXCLUDED_HEADER_WORD_RE = /^(?:kanban(?:iz(?:e[ds]?|ing|ation)|ism|er)|kansas)\b/i;
 const KANBAN_HEADER_ALIAS_TOKEN_RE =
   /^(?:kanban[_-]?(?:board|diagram|chart|beta|v\d+)s?|kanbans)$/i;
+const PACKET_EXCLUDED_HEADER_WORD_RE =
+  /^(?:packet(?:iz(?:e[ds]?|ing|ation)|ful|er|ing)|pocket|picket|racket|jacket|bucket|socket|ticket|rocket|market|packed|packer|pack|locket|wicket|basket|gasket|casket|bracket|planet|parent|patent)s?\b/i;
+const PACKET_HEADER_ALIAS_TOKEN_RE =
+  /^(?:packet[_-]?(?:beta|alpha|v\d+|diagram|chart|layout)s?|packets)$/i;
+
+const normalizePacketHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  if (
+    /^title(?:$|[\t ]|(?=%%))/.test(trimmed) ||
+    /^accTitle[\t ]*:/.test(trimmed) ||
+    /^accDescr[\t ]*:/.test(trimmed)
+  ) {
+    return ` ${trimmed}`;
+  }
+  if (/^(?:accDescr\s*{|[\d+])/.test(trimmed)) {
+    const probe = scanPacketStructure([`packet ${trimmed}`], 0);
+    if (probe.valid) {
+      return ` ${trimmed}`;
+    }
+  }
+  const noiseMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?alpha|-?v\d+|diagram|chart|layout)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (noiseMatch) {
+    const comment = noiseMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
 
 const normalizeKanbanHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2462,6 +2572,25 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `kanban${normalizedRest}` : undefined,
         };
       }
+      if (
+        !PACKET_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+        (strippedLower === 'packet' ||
+          strippedLower === 'packet-beta' ||
+          PACKET_HEADER_ALIAS_TOKEN_RE.test(strippedLower))
+      ) {
+        const canonical = strippedLower.includes('beta') ? 'packet-beta' : 'packet';
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizePacketHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Packet diagram header '${displayToken}'. Use ASCII '${canonical}'.`,
+          suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -2589,6 +2718,25 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Catch spaced Packet headers (`packet beta`, `packet diagram`, `packet chart`, `packet layout`) BEFORE case/fuzzy
+  if (lowerToken === 'packet' && headerRest !== undefined) {
+    const spacedPacket = /^[\t ]+(?:beta|diagram|chart|layout|v\d+)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedPacket) {
+      const canonical = /^[\t ]+beta$/i.test(spacedPacket[0]) ? 'packet-beta' : 'packet';
+      const afterSpaced = headerRest.slice(spacedPacket[0].length);
+      const normalizedRest = normalizePacketHeaderRest(afterSpaced);
+      return {
+        code: 'PACKET_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Packet diagram header '${displayToken}${truncateHintExcerpt(spacedPacket[0], 24)}'. Use '${canonical}' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -2636,7 +2784,9 @@ const detectUnknownDiagramHeader = (
                                       ? normalizeClassHeaderRest(headerRest)
                                       : canonical === 'kanban'
                                         ? normalizeKanbanHeaderRest(headerRest)
-                                        : headerRest;
+                                        : canonical === 'packet' || canonical === 'packet-beta'
+                                          ? normalizePacketHeaderRest(headerRest)
+                                          : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2784,6 +2934,24 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Packet aliases checked BEFORE fuzzy Levenshtein (`packet_beta`, `packetBeta`, `packetDiagram`, `packet-chart`, `packets`, etc.)
+  if (
+    !PACKET_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'packet' &&
+    lowerToken !== 'packet-beta' &&
+    PACKET_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const canonical = lowerToken.includes('beta') ? 'packet-beta' : 'packet';
+    const normalizedRest = normalizePacketHeaderRest(headerRest);
+    return {
+      code: 'PACKET_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Packet diagram header '${displayToken}'. Use '${canonical}' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -2796,6 +2964,12 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'kanban' && KANBAN_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (
+        (canonical === 'packet' || canonical === 'packet-beta') &&
+        PACKET_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
+      ) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -2845,7 +3019,9 @@ const detectUnknownDiagramHeader = (
                                       ? normalizeClassHeaderRest(headerRest)
                                       : bestKeyword === 'kanban'
                                         ? normalizeKanbanHeaderRest(headerRest)
-                                        : headerRest;
+                                        : bestKeyword === 'packet' || bestKeyword === 'packet-beta'
+                                          ? normalizePacketHeaderRest(headerRest)
+                                          : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -3314,6 +3490,32 @@ export function isKanbanDiagram(diagramType?: string, headerLine?: string): bool
   return dt === 'kanban';
 }
 
+const PACKET_HEADER_FALLBACK_RE =
+  /^packet(?:$|-beta|[\s+:;：；]|(?=%%)|[_-]?(?:beta|alpha|v\d+|diagram|chart|layout)s?\b|s\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Packet diagram (`packet` or `packet-beta`). Guards strictly against
+ * `diagramType === 'error'` and unrelated English words (`packetize`, `packetful`,
+ * `pocket`, `ticket`, `socket`, etc.) even when `packet/detector.ts` (`/^\\s*packet(-beta)?/`
+ * without `\\b`) matched them as `'packet'`.
+ */
+export function isPacketDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (PACKET_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return PACKET_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'packet' || dt === 'packet-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -3401,6 +3603,9 @@ interface FullwidthScanOptions {
   isKanban?: boolean;
   kanbanStructure?: KanbanDiagramStructure;
   kanbanRawLines?: readonly string[];
+  isPacket?: boolean;
+  packetStructure?: PacketDiagramStructure;
+  packetRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -4273,6 +4478,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isKanban) {
+    return undefined;
+  }
+  if (options.isPacket) {
     return undefined;
   }
   if (
@@ -56575,6 +56783,967 @@ const detectKanbanSyntaxMistakes = (
   return undefined;
 };
 
+const isPacketKeywordBoundary = (src: string, idx: number): boolean => {
+  if (idx >= src.length) {
+    return true;
+  }
+  const c = src.charCodeAt(idx);
+  if (
+    c === 0x20 ||
+    c === 0x09 ||
+    c === 0x0a ||
+    c === 0x0d ||
+    c === 0x0b ||
+    c === 0x0c ||
+    c === 0x00a0 ||
+    c === 0x3000
+  ) {
+    return true;
+  }
+  return src.startsWith('%%', idx);
+};
+
+/**
+ * Strictly O(N) live-parity scanner mirroring `packet.langium`, `PacketTokenBuilder`,
+ * `common.langium`, and `packages/mermaid/src/diagrams/packet/parser.ts`.
+ */
+export function scanPacketStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): PacketDiagramStructure {
+  const lineContexts: PacketLineContext[] = rawLines.map(() => ({
+    inDirective: false,
+    isComment: false,
+    inAccDescr: false,
+    inString: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const blocks: PacketBlockRecord[] = [];
+
+  if (headerIdx < 0 || headerIdx >= rawLines.length) {
+    return {
+      headerIdx,
+      headerValid: false,
+      blocks,
+      lineContexts,
+      validStatementLines,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  const src = rawLines.slice(headerIdx).join('\n');
+  const len = src.length;
+  let pos = 0;
+  let line = headerIdx + 1;
+  let col = 1;
+  let headerValid = false;
+  let headerKeyword: 'packet' | 'packet-beta' | undefined;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+  let firstError: { line: number; col: number } | undefined;
+  let firstReversedRange: PacketDiagramStructure['firstReversedRange'];
+  let firstNonContiguous: PacketDiagramStructure['firstNonContiguous'];
+  let firstZeroBits: PacketDiagramStructure['firstZeroBits'];
+  let unclosedAccDescr: PacketDiagramStructure['unclosedAccDescr'];
+  let unclosedString: PacketDiagramStructure['unclosedString'];
+  let syntaxValid = true;
+  let semanticsValid = true;
+  let lastBit = -1;
+  let noMoreDirectiveClose = false;
+
+  const setFirstError = (errLine: number, errCol: number): void => {
+    syntaxValid = false;
+    semanticsValid = false;
+    firstError ??= { line: errLine, col: errCol };
+  };
+
+  const advanceChar = (): string => {
+    const ch = src.charAt(pos++);
+    if (ch === '\n') {
+      line++;
+      col = 1;
+    } else {
+      col++;
+    }
+    return ch;
+  };
+
+  const advanceBy = (count: number): void => {
+    for (let i = 0; i < count && pos < len; i++) {
+      advanceChar();
+    }
+  };
+
+  const skipHorizontalWs = (): void => {
+    while (pos < len) {
+      const c = src.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09) {
+        pos++;
+        col++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const skipInlineDirectiveIfPresent = (): boolean => {
+    if (!noMoreDirectiveClose && src.startsWith('%%{', pos)) {
+      const closeIdx = src.indexOf('}%%', pos + 3);
+      if (closeIdx !== -1) {
+        const endPos = closeIdx + 3;
+        while (pos < endPos) {
+          const ctx = lineContexts[line - 1];
+          if (ctx) {
+            ctx.inDirective = true;
+          }
+          advanceChar();
+        }
+        return true;
+      }
+      noMoreDirectiveClose = true;
+    }
+    return false;
+  };
+
+  const skipLineRemainderToNewline = (): void => {
+    while (pos < len && src.charAt(pos) !== '\n') {
+      pos++;
+      col++;
+    }
+    if (pos < len && src.charAt(pos) === '\n') {
+      advanceChar();
+    }
+  };
+
+  const consumeOptionalTrailingCommentAndEol = (stmtLine: number): boolean => {
+    for (;;) {
+      skipHorizontalWs();
+      if (skipInlineDirectiveIfPresent()) {
+        continue;
+      }
+      break;
+    }
+    if (src.startsWith('%%', pos)) {
+      while (pos < len && src.charAt(pos) !== '\n') {
+        pos++;
+        col++;
+      }
+    }
+    if (pos >= len) {
+      return true;
+    }
+    if (src.charAt(pos) === '\n') {
+      advanceChar();
+      return true;
+    }
+    if (stmtLine === headerIdx + 1 && !headerTrailingError) {
+      headerTrailingError = {
+        col,
+        rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, col - 1)),
+      };
+    }
+    setFirstError(line, col);
+    skipLineRemainderToNewline();
+    return false;
+  };
+
+  const readPacketInt = (): { value: number; col: number } | undefined => {
+    if (pos >= len) {
+      return undefined;
+    }
+    const startCol = col;
+    const c0 = src.charCodeAt(pos);
+    if (c0 === 0x30) {
+      const next = pos + 1 < len ? src.charCodeAt(pos + 1) : -1;
+      if ((next >= 0x30 && next <= 0x39) || next === 0x2e) {
+        return undefined;
+      }
+      pos++;
+      col++;
+      return { value: 0, col: startCol };
+    }
+    if (c0 < 0x31 || c0 > 0x39) {
+      return undefined;
+    }
+    const startPos = pos;
+    while (pos < len) {
+      const c = src.charCodeAt(pos);
+      if (c >= 0x30 && c <= 0x39) {
+        pos++;
+        col++;
+      } else {
+        break;
+      }
+    }
+    if (pos < len && src.charCodeAt(pos) === 0x2e) {
+      // Revert so error column points at the float/trailing-dot token start
+      col -= pos - startPos;
+      pos = startPos;
+      return undefined;
+    }
+    const value = Number(src.slice(startPos, pos));
+    if (!Number.isSafeInteger(value)) {
+      return undefined;
+    }
+    return { value, col: startCol };
+  };
+
+  // 1. Header on line `headerIdx + 1` (skipping leading spaces & leading `%%{...}%%` directives)
+  for (;;) {
+    skipHorizontalWs();
+    if (skipInlineDirectiveIfPresent()) {
+      continue;
+    }
+    break;
+  }
+  if (src.startsWith('packet-beta', pos)) {
+    // `PacketTokenBuilder` passes only `['packet']` to `AbstractMermaidTokenBuilder`, so
+    // `'packet-beta'` does NOT enforce `(?:(?=%%)|(?!\S))` (`packet-beta0-7: "a"` parses cleanly!).
+    headerValid = true;
+    headerKeyword = 'packet-beta';
+    advanceBy(11);
+  } else if (src.startsWith('packet', pos) && isPacketKeywordBoundary(src, pos + 6)) {
+    headerValid = true;
+    headerKeyword = 'packet';
+    advanceBy(6);
+  } else {
+    setFirstError(line, col);
+    return {
+      headerIdx,
+      headerValid: false,
+      blocks,
+      lineContexts,
+      validStatementLines,
+      firstError,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  // 2. Body loop (inline statements right after header OR on subsequent lines)
+  while (pos < len) {
+    skipHorizontalWs();
+    if (pos >= len) {
+      break;
+    }
+    if (src.charAt(pos) === '\n') {
+      advanceChar();
+      continue;
+    }
+    if (skipInlineDirectiveIfPresent()) {
+      continue;
+    }
+    if (src.startsWith('%%', pos)) {
+      const commentLine = line;
+      const ctx = lineContexts[commentLine - 1];
+      if (ctx && !validStatementLines.has(commentLine) && commentLine > headerIdx + 1) {
+        ctx.isComment = true;
+      }
+      skipLineRemainderToNewline();
+      continue;
+    }
+
+    const stmtLine = line;
+    const stmtCol = col;
+
+    // 2a. `accTitle`
+    if (src.startsWith('accTitle', pos)) {
+      const afterKw = pos + 8;
+      let j = afterKw;
+      while (j < len && (src.charCodeAt(j) === 0x20 || src.charCodeAt(j) === 0x09)) {
+        j++;
+      }
+      if (j < len && src.charAt(j) === ':') {
+        advanceBy(j - pos + 1);
+        while (pos < len && src.charAt(pos) !== '\n' && !src.startsWith('%%', pos)) {
+          pos++;
+          col++;
+        }
+        if (consumeOptionalTrailingCommentAndEol(stmtLine)) {
+          validStatementLines.add(stmtLine);
+        }
+        continue;
+      }
+    }
+
+    // 2b. `accDescr` (`accDescr: ...` or `accDescr { ... }`)
+    if (src.startsWith('accDescr', pos)) {
+      const afterKw = pos + 8;
+      let j = afterKw;
+      while (j < len && (src.charCodeAt(j) === 0x20 || src.charCodeAt(j) === 0x09)) {
+        j++;
+      }
+      if (j < len && src.charAt(j) === ':') {
+        advanceBy(j - pos + 1);
+        while (pos < len && src.charAt(pos) !== '\n' && !src.startsWith('%%', pos)) {
+          pos++;
+          col++;
+        }
+        if (consumeOptionalTrailingCommentAndEol(stmtLine)) {
+          validStatementLines.add(stmtLine);
+        }
+        continue;
+      }
+      let k = afterKw;
+      while (
+        k < len &&
+        (src.charCodeAt(k) === 0x20 ||
+          src.charCodeAt(k) === 0x09 ||
+          src.charCodeAt(k) === 0x0a ||
+          src.charCodeAt(k) === 0x0d)
+      ) {
+        k++;
+      }
+      if (k < len && src.charAt(k) === '{') {
+        advanceBy(k - pos);
+        const braceLine = line;
+        const braceCol = col;
+        advanceChar(); // consume '{'
+        let closed = false;
+        while (pos < len) {
+          const ctx = lineContexts[line - 1];
+          if (ctx) {
+            ctx.inAccDescr = true;
+          }
+          const ch = advanceChar();
+          if (ch === '}') {
+            closed = true;
+            break;
+          }
+        }
+        if (!closed) {
+          unclosedAccDescr ??= { openLine: braceLine, openCol: braceCol };
+          setFirstError(braceLine, braceCol);
+          break;
+        }
+        const closeLine = line;
+        if (consumeOptionalTrailingCommentAndEol(closeLine)) {
+          for (let ln = stmtLine; ln <= closeLine; ln++) {
+            validStatementLines.add(ln);
+          }
+        }
+        continue;
+      }
+    }
+
+    // 2c. `title` (`title` followed by space/tab, newline, EOF, or `%%`)
+    if (src.startsWith('title', pos)) {
+      const nextPos = pos + 5;
+      const nextCh = nextPos < len ? src.charAt(nextPos) : '';
+      if (
+        nextCh === '' ||
+        nextCh === '\n' ||
+        nextCh === ' ' ||
+        nextCh === '\t' ||
+        src.startsWith('%%', nextPos)
+      ) {
+        advanceBy(5);
+        if (nextCh === ' ' || nextCh === '\t') {
+          while (pos < len && src.charAt(pos) !== '\n' && !src.startsWith('%%', pos)) {
+            pos++;
+            col++;
+          }
+        }
+        if (consumeOptionalTrailingCommentAndEol(stmtLine)) {
+          validStatementLines.add(stmtLine);
+        }
+        continue;
+      }
+    }
+
+    // 2d. `PacketBlock`: `start(-end)? : STRING EOL` or `+ bits : STRING EOL`
+    const ch0 = src.charAt(pos);
+    const ch0Code = src.charCodeAt(pos);
+    if (ch0 === '+' || (ch0Code >= 0x30 && ch0Code <= 0x39)) {
+      let startVal: number | undefined;
+      let endVal: number | undefined;
+      let bitsVal: number | undefined;
+      let startCol: number | undefined;
+      let endCol: number | undefined;
+      let bitsCol: number | undefined;
+      let blockOk = true;
+
+      if (ch0 === '+') {
+        advanceChar();
+        skipHorizontalWs();
+        const parsedBits = readPacketInt();
+        if (!parsedBits) {
+          blockOk = false;
+        } else {
+          bitsVal = parsedBits.value;
+          bitsCol = parsedBits.col;
+        }
+      } else {
+        const parsedStart = readPacketInt();
+        if (!parsedStart) {
+          blockOk = false;
+        } else {
+          startVal = parsedStart.value;
+          startCol = parsedStart.col;
+          skipHorizontalWs();
+          if (pos < len && src.charAt(pos) === '-') {
+            advanceChar();
+            skipHorizontalWs();
+            const parsedEnd = readPacketInt();
+            if (!parsedEnd) {
+              blockOk = false;
+            } else {
+              endVal = parsedEnd.value;
+              endCol = parsedEnd.col;
+            }
+          }
+        }
+      }
+
+      if (blockOk) {
+        skipHorizontalWs();
+        if (pos >= len || src.charAt(pos) !== ':') {
+          blockOk = false;
+        } else {
+          advanceChar();
+          skipHorizontalWs();
+        }
+      }
+
+      let labelRaw = '';
+      let blockEndLine = stmtLine;
+      if (blockOk) {
+        const q = pos < len ? src.charAt(pos) : '';
+        if (q !== '"' && q !== "'") {
+          blockOk = false;
+        } else {
+          const openLine = line;
+          const openCol = col;
+          const strStart = pos;
+          advanceChar(); // opening quote
+          let closed = false;
+          while (pos < len) {
+            const c = src.charAt(pos);
+            if (c === '\\') {
+              if (pos + 1 < len && src.charAt(pos + 1) !== '\n' && src.charAt(pos + 1) !== '\r') {
+                advanceBy(2);
+                continue;
+              }
+              break;
+            }
+            if (c === q) {
+              advanceChar();
+              closed = true;
+              break;
+            }
+            if (c === '\n') {
+              advanceChar();
+              const contCtx = lineContexts[line - 1];
+              if (contCtx) {
+                contCtx.inString = true;
+              }
+              continue;
+            }
+            advanceChar();
+          }
+          if (!closed) {
+            unclosedString ??= { openLine, openCol, quote: q };
+            setFirstError(openLine, openCol);
+            break;
+          }
+          labelRaw = src.slice(strStart, pos);
+          blockEndLine = line;
+        }
+      }
+
+      if (!blockOk) {
+        if (stmtLine === headerIdx + 1 && !headerTrailingError) {
+          headerTrailingError = {
+            col: stmtCol,
+            rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, stmtCol - 1)),
+          };
+        }
+        setFirstError(line, col);
+        skipLineRemainderToNewline();
+        continue;
+      }
+
+      if (!consumeOptionalTrailingCommentAndEol(blockEndLine)) {
+        continue;
+      }
+
+      for (let ln = stmtLine; ln <= blockEndLine; ln++) {
+        validStatementLines.add(ln);
+      }
+
+      let effStart = startVal ?? lastBit + 1;
+      let effEnd = endVal ?? effStart + (bitsVal ?? 1) - 1;
+      if (semanticsValid) {
+        if (startVal !== undefined && endVal !== undefined && endVal < startVal) {
+          firstReversedRange = {
+            line: stmtLine,
+            col: startCol ?? stmtCol,
+            start: startVal,
+            end: endVal,
+            labelRaw,
+          };
+          semanticsValid = false;
+        } else {
+          effStart = startVal ?? lastBit + 1;
+          if (effStart !== lastBit + 1) {
+            firstNonContiguous = {
+              line: stmtLine,
+              col: startCol ?? stmtCol,
+              start: effStart,
+              end: endVal ?? effStart,
+              hasExplicitEnd: endVal !== undefined,
+              expectedStart: lastBit + 1,
+              labelRaw,
+            };
+            semanticsValid = false;
+          } else if (bitsVal === 0) {
+            firstZeroBits = {
+              line: stmtLine,
+              col: stmtCol,
+              bitsCol: bitsCol ?? stmtCol,
+              effectiveStart: effStart,
+              labelRaw,
+            };
+            semanticsValid = false;
+          } else {
+            effEnd = endVal ?? effStart + (bitsVal ?? 1) - 1;
+            lastBit = effEnd;
+          }
+        }
+      }
+
+      blocks.push({
+        line: stmtLine,
+        endLine: blockEndLine,
+        col: stmtCol,
+        start: startVal,
+        end: endVal,
+        bits: bitsVal,
+        startCol,
+        endCol,
+        bitsCol,
+        effectiveStart: effStart,
+        effectiveEnd: effEnd,
+        labelRaw,
+      });
+      continue;
+    }
+
+    // 2e. Unrecognized statement / trailing header junk
+    if (stmtLine === headerIdx + 1 && !headerTrailingError) {
+      headerTrailingError = {
+        col: stmtCol,
+        rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, stmtCol - 1)),
+      };
+    }
+    setFirstError(stmtLine, stmtCol);
+    skipLineRemainderToNewline();
+  }
+
+  return {
+    headerIdx,
+    headerValid,
+    headerKeyword,
+    headerTrailingError,
+    blocks,
+    firstReversedRange,
+    firstNonContiguous,
+    firstZeroBits,
+    unclosedAccDescr,
+    unclosedString,
+    lineContexts,
+    validStatementLines,
+    firstError,
+    syntaxValid,
+    valid: syntaxValid && semanticsValid,
+  };
+}
+
+const formatPacketSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  checkSemantics = true
+): string | undefined => {
+  if (candidateLine === undefined || candidateLine.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (candidateLine === orig) {
+    return undefined;
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = candidateLine;
+  const res = scanPacketStructure(patched, headerIdx);
+  if (checkSemantics ? !res.valid : !res.syntaxValid) {
+    return undefined;
+  }
+  return candidateLine;
+};
+
+const replacePacketBlockPrefixBeforeColon = (
+  rawLine: string,
+  blockCol: number,
+  replacementPrefix: string
+): string | undefined => {
+  const startIdx = Math.max(0, blockCol - 1);
+  const colonIdx = rawLine.indexOf(':', startIdx);
+  if (colonIdx === -1) {
+    return undefined;
+  }
+  let endBeforeWs = colonIdx;
+  while (
+    endBeforeWs > startIdx &&
+    (rawLine.charCodeAt(endBeforeWs - 1) === 0x20 || rawLine.charCodeAt(endBeforeWs - 1) === 0x09)
+  ) {
+    endBeforeWs--;
+  }
+  return `${rawLine.slice(0, startIdx)}${replacementPrefix}${rawLine.slice(endBeforeWs)}`;
+};
+
+const detectPacketDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  hasExplicitPosition: boolean,
+  structure: PacketDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `Packet block X - Y is invalid. End must be greater than start.` (`packet/parser.ts:20`)
+  const revMatch =
+    /packet block\s+(\d+)\s*-\s*(\d+)\s+is invalid\.\s*end must be greater than start/i.exec(
+      message
+    );
+  if (revMatch) {
+    const rec = structure.firstReversedRange;
+    const start = rec?.start ?? Number(revMatch[1]);
+    const end = rec?.end ?? Number(revMatch[2]);
+    const line = hasExplicitPosition ? baseLine : (rec?.line ?? baseLine);
+    const col = hasExplicitPosition ? baseColumn : (rec?.col ?? baseColumn);
+    const rawLine = rawLines[line - 1] ?? '';
+    const swappedLine = replacePacketBlockPrefixBeforeColon(rawLine, col, `${end}-${start}`);
+    return {
+      code: 'PACKET_REVERSED_RANGE',
+      line,
+      column: col,
+      hint: `On line ${line}, bit range '${start}-${end}' is reversed (end ${end} is less than start ${start}). Packet bit ranges must be written in ascending order (low-high, e.g. '${end}-${start}').`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, line, swappedLine, true),
+    };
+  }
+
+  // 2. `Packet block X - Y is not contiguous. It should start from N.` (`packet/parser.ts:25`)
+  const ncMatch =
+    /packet block\s+(\d+)\s*-\s*(\d+)\s+is not contiguous\.\s*it should start from\s+(\d+)/i.exec(
+      message
+    );
+  if (ncMatch) {
+    const rec = structure.firstNonContiguous;
+    const start = rec?.start ?? Number(ncMatch[1]);
+    const end = rec?.end ?? Number(ncMatch[2]);
+    const expectedStart = rec?.expectedStart ?? Number(ncMatch[3]);
+    const hasExplicitEnd = rec ? rec.hasExplicitEnd : start !== end;
+    const line = hasExplicitPosition ? baseLine : (rec?.line ?? baseLine);
+    const col = hasExplicitPosition ? baseColumn : (rec?.col ?? baseColumn);
+    const rawLine = rawLines[line - 1] ?? '';
+    const width = Math.max(1, end - start + 1);
+
+    const candidates: string[] = [];
+    if (expectedStart === 0 && start === 1) {
+      // 1-based indexing mistake: only suggest shifting down by 1 (preserving exact bit width!)
+      const shiftedRange = hasExplicitEnd ? `0-${end - 1}` : '0';
+      const c1 = replacePacketBlockPrefixBeforeColon(rawLine, col, shiftedRange);
+      if (c1 !== undefined) {
+        candidates.push(c1);
+      }
+    } else {
+      // Overlap or gap: prefer fixing start while keeping end (when valid), then shifting range keeping width
+      if (hasExplicitEnd && end >= expectedStart) {
+        const c1 = replacePacketBlockPrefixBeforeColon(rawLine, col, `${expectedStart}-${end}`);
+        if (c1 !== undefined) {
+          candidates.push(c1);
+        }
+      }
+      const shiftedRange = hasExplicitEnd
+        ? `${expectedStart}-${expectedStart + width - 1}`
+        : `${expectedStart}`;
+      const c2 = replacePacketBlockPrefixBeforeColon(rawLine, col, shiftedRange);
+      if (c2 !== undefined) {
+        candidates.push(c2);
+      }
+    }
+
+    let suggestion: string | undefined;
+    for (const candidateLine of candidates) {
+      const verified = formatPacketSuggestion(rawLines, headerIdx, line, candidateLine, true);
+      if (verified !== undefined) {
+        suggestion = verified;
+        break;
+      }
+    }
+
+    let hint: string;
+    if (expectedStart === 0 && start === 1) {
+      hint = `On line ${line}, packet bit numbering is 0-based (starts at bit 0, not 1). Start the first field at 0 (for example, '${hasExplicitEnd ? `0-${end - 1}` : '0'}') or use bit-width syntax '+${width}'.`;
+    } else if (start < expectedStart) {
+      hint = `On line ${line}, bit ${start} overlaps the previous block (which ended at bit ${expectedStart - 1}). Start this block at bit ${expectedStart}.`;
+    } else {
+      const gapDesc =
+        expectedStart === start - 1 ? `bit ${expectedStart}` : `bits ${expectedStart}-${start - 1}`;
+      hint = `On line ${line}, bit ${start} leaves a gap after bit ${expectedStart - 1} (missing ${gapDesc}). Start this block at ${expectedStart} or fill ${gapDesc} first.`;
+    }
+
+    return {
+      code: 'PACKET_NON_CONTIGUOUS',
+      line,
+      column: col,
+      hint,
+      suggestion,
+    };
+  }
+
+  // 3. `Packet block X is invalid. Cannot have a zero bit field.` (`packet/parser.ts:31`)
+  if (/packet block\s+\d+\s+is invalid\.\s*cannot have a zero bit field/i.test(message)) {
+    const rec = structure.firstZeroBits;
+    const line = hasExplicitPosition ? baseLine : (rec?.line ?? baseLine);
+    const col = hasExplicitPosition ? baseColumn : (rec?.bitsCol ?? baseColumn);
+    const rawLine = rawLines[line - 1] ?? '';
+    const blockCol = rec?.col ?? Math.max(1, col - 1);
+    const fixedLine = replacePacketBlockPrefixBeforeColon(rawLine, blockCol, '+1');
+    return {
+      code: 'PACKET_ZERO_BITS',
+      line,
+      column: col,
+      hint: `On line ${line}, '+0' defines a 0-bit field, which is not allowed in Packet diagrams. Use a positive bit width (at least '+1').`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, line, fixedLine, true),
+    };
+  }
+
+  // 4. `Block start X is greater than block end Y.` (`packet/parser.ts:68`, e.g. non-integer `bitsPerRow`)
+  if (/block start\s+\S+\s+is greater than block end\s+\S+/i.test(message)) {
+    return {
+      code: 'PACKET_INVALID_BLOCK_RANGE',
+      line: baseLine,
+      column: baseColumn,
+      hint: `On line ${baseLine}, packet row wrapping produced an invalid block range. Ensure 'bitsPerRow' is a positive integer and bit ranges are valid.`,
+    };
+  }
+
+  return undefined;
+};
+
+const detectPacketSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: PacketDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const indent = headerNoLeadingDir.slice(
+    0,
+    headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
+  );
+
+  // Header syntax errors (`packet:`, `packet-beta:`, `packet－beta`, `packet+8`, `packetDiagram`, `packet LR`)
+  if (!structure.headerValid) {
+    const tokenMatch = /^([\t ]*)(\S+)/.exec(headerNoLeadingDir);
+    if (tokenMatch) {
+      const token = tokenMatch[2];
+      const displayToken = truncateHintExcerpt(token, 40);
+      const col = leadingDirPrefix.length + tokenMatch[1].length + 1;
+      const headerRest =
+        headerLine.length <= MAX_SUGGESTION_LENGTH
+          ? headerNoLeadingDir.slice(tokenMatch[0].length)
+          : undefined;
+
+      // 1. Full-width punctuation/characters attached to `packet` (e.g. `packet－beta`, `packet：`)
+      let firstFwIdx = -1;
+      let asciiToken = '';
+      for (let i = 0; i < token.length; i++) {
+        const code = token.charCodeAt(i);
+        if (code >= 0xff01 && code <= 0xff5e) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += String.fromCharCode(code - 0xfee0);
+        } else if (code === 0x2013 || code === 0x2014) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += '-';
+        } else {
+          asciiToken += token.charAt(i);
+        }
+      }
+      if (firstFwIdx !== -1) {
+        const strippedToken = stripTrailingColonsOrSemis(asciiToken);
+        const strippedLower = strippedToken.toLowerCase();
+        if (
+          !PACKET_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+          (strippedLower === 'packet' ||
+            strippedLower === 'packet-beta' ||
+            PACKET_HEADER_ALIAS_TOKEN_RE.test(strippedLower))
+        ) {
+          const canonical = strippedLower.includes('beta') ? 'packet-beta' : 'packet';
+          const trailingPunctuation = asciiToken.slice(strippedToken.length);
+          const combinedRest =
+            headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+          const normalizedRest = !hasMidLineDir
+            ? normalizePacketHeaderRest(combinedRest)
+            : undefined;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: col + firstFwIdx,
+            hint: `Full-width characters detected in Packet diagram header '${displayToken}'. Use ASCII '${canonical}'.`,
+            suggestion:
+              normalizedRest !== undefined
+                ? formatPacketSuggestion(
+                    rawLines,
+                    headerIdx,
+                    headerLineNumber,
+                    `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`,
+                    true
+                  )
+                : undefined,
+          };
+        }
+      }
+
+      // 2. Stray `:` or `;` directly after `packet` (`packet:`, `packet;`)
+      if (/^packet[:;]/.test(token)) {
+        const restAfterPacket =
+          headerLine.length <= MAX_SUGGESTION_LENGTH
+            ? headerNoLeadingDir.slice(tokenMatch[1].length + 6)
+            : undefined;
+        const normalizedRest = !hasMidLineDir
+          ? normalizePacketHeaderRest(restAfterPacket)
+          : undefined;
+        return {
+          code: 'PACKET_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col + 6,
+          hint: `Unexpected '${token.charAt(6)}' directly after 'packet' on the header line. Place 'packet' alone on line ${headerLineNumber}.`,
+          suggestion:
+            normalizedRest !== undefined
+              ? formatPacketSuggestion(
+                  rawLines,
+                  headerIdx,
+                  headerLineNumber,
+                  `${leadingDirPrefix}${indent}packet${normalizedRest}`,
+                  true
+                )
+              : undefined,
+        };
+      }
+
+      // 3. Missing space between `packet` and an inline block (`packet+8: "Byte"`, `packet0-7: "a"`)
+      if (/^packet[\d+]/.test(token)) {
+        const restAfterPacket = headerNoLeadingDir.slice(tokenMatch[1].length + 6);
+        const candidate = `${leadingDirPrefix}${indent}packet ${restAfterPacket}`;
+        return {
+          code: 'PACKET_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col + 6,
+          hint: "Add a space or newline after 'packet' before starting a packet bit field.",
+          suggestion: formatPacketSuggestion(
+            rawLines,
+            headerIdx,
+            headerLineNumber,
+            candidate,
+            true
+          ),
+        };
+      }
+
+      // 4. Packet header aliases (`packet_beta`, `packetBeta`, `packetDiagram`, `packet-chart`, `packets`)
+      const strippedAlias = stripTrailingColonsOrSemis(token);
+      const lowerToken = strippedAlias.toLowerCase();
+      if (
+        !PACKET_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+        lowerToken !== 'packet' &&
+        lowerToken !== 'packet-beta' &&
+        PACKET_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+      ) {
+        const canonical = lowerToken.includes('beta') ? 'packet-beta' : 'packet';
+        const combinedRest =
+          headerRest !== undefined
+            ? `${token.slice(strippedAlias.length)}${headerRest}`
+            : undefined;
+        const normalizedRest = !hasMidLineDir ? normalizePacketHeaderRest(combinedRest) : undefined;
+        return {
+          code: 'PACKET_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col,
+          hint: `Invalid Packet diagram header '${displayToken}'. Use '${canonical}' on its own line.`,
+          suggestion:
+            normalizedRest !== undefined
+              ? formatPacketSuggestion(
+                  rawLines,
+                  headerIdx,
+                  headerLineNumber,
+                  `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`,
+                  true
+                )
+              : undefined,
+        };
+      }
+    }
+  } else if (structure.headerTrailingError !== undefined) {
+    const trailing = structure.headerTrailingError;
+    const canonical = structure.headerKeyword ?? 'packet';
+    const trimmedRest = trailing.rest.trim();
+    const firstCh = trimmedRest.charAt(0);
+    if (
+      firstCh === '：' ||
+      firstCh === '；' ||
+      firstCh === '－' ||
+      trailing.rest.startsWith('\u3000')
+    ) {
+      const normalizedRest = !hasMidLineDir ? normalizePacketHeaderRest(trailing.rest) : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: `Full-width punctuation '${firstCh || '\u3000'}' on the '${canonical}' header line breaks parsing. Use '${canonical}' alone on line ${headerLineNumber}.`,
+        suggestion:
+          normalizedRest !== undefined
+            ? formatPacketSuggestion(
+                rawLines,
+                headerIdx,
+                headerLineNumber,
+                `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`,
+                true
+              )
+            : undefined,
+      };
+    }
+    const normalizedRest = !hasMidLineDir ? normalizePacketHeaderRest(trailing.rest) : undefined;
+    return {
+      code: 'PACKET_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailing.col,
+      hint: `Unexpected text '${truncateHintExcerpt(trimmedRest, 28)}' on the '${canonical}' header line. Place '${canonical}' on its own line before packet fields.`,
+      suggestion:
+        normalizedRest !== undefined
+          ? formatPacketSuggestion(
+              rawLines,
+              headerIdx,
+              headerLineNumber,
+              `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`,
+              true
+            )
+          : undefined,
+    };
+  }
+
+  return undefined;
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -56695,6 +57864,7 @@ export function buildErrorDiagnostic(
   const isC4 = isC4Diagram(options?.diagramType, headerLine);
   const isArchitecture = isArchitectureDiagram(options?.diagramType, headerLine);
   const isKanban = isKanbanDiagram(options?.diagramType, headerLine);
+  const isPacket = isPacketDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -56947,6 +58117,7 @@ export function buildErrorDiagnostic(
     ? scanArchitectureStructure(rawLines, headerIdx)
     : undefined;
   const kanbanStructure = isKanban ? scanKanbanStructure(rawLines, headerIdx) : undefined;
+  const packetStructure = isPacket ? scanPacketStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -56987,6 +58158,7 @@ export function buildErrorDiagnostic(
     isC4,
     isArchitecture,
     isKanban,
+    isPacket,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -57019,6 +58191,8 @@ export function buildErrorDiagnostic(
     architectureRawLines: rawLines,
     kanbanStructure,
     kanbanRawLines: rawLines,
+    packetStructure,
+    packetRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -57142,6 +58316,17 @@ export function buildErrorDiagnostic(
           baseColumn,
           headerIdx,
           kanbanStructure
+        )
+      : undefined) ??
+    (isPacket && packetStructure
+      ? detectPacketDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          parsedPos.hasExplicitPosition,
+          packetStructure
         )
       : undefined);
   if (domainMistake) {
@@ -57298,6 +58483,8 @@ export function buildErrorDiagnostic(
       kanbanJisonHash,
       kanbanStructure
     );
+  } else if (isPacket && packetStructure) {
+    syntaxMistake = detectPacketSyntaxMistakes(rawLines, headerIdx, packetStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
