@@ -54923,7 +54923,12 @@ const scanKanbanLineForFullwidth = (
   }
 
   // 1. Full-width metadata opener (`＠{`, `@｛`, `＠｛`) outside quotes (check first match only -> strictly O(N)!)
-  if (line.length <= MAX_SUGGESTION_LENGTH) {
+  // P0-2 DoS guard: only invoke full-document `formatKanbanSuggestion` when this line can actually
+  // resolve `structure.firstError` (prevents O(N^2) + YAML-amplified rescans in Step 8 `detectFullwidthInBody`).
+  if (
+    line.length <= MAX_SUGGESTION_LENGTH &&
+    (structure.firstError === undefined || structure.firstError.line === lineNumber)
+  ) {
     let inQuote = false;
     for (let i = 0; i + 1 < line.length; i++) {
       const c0 = line.charAt(i);
