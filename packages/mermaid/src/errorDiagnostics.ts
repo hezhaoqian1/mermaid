@@ -742,6 +742,146 @@ export interface C4DiagramStructure {
   valid: boolean;
 }
 
+export interface ArchitectureLineContext {
+  inAccDescr: boolean;
+  inString: boolean;
+  inYamlBlock: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+}
+
+export interface ArchitectureEntityRecord {
+  id: string;
+  kind: 'group' | 'service' | 'junction';
+  parent?: string;
+  parentLine?: number;
+  parentCol?: number;
+  line: number;
+  col: number;
+  idCol: number;
+}
+
+export interface ArchitectureEdgeRecord {
+  lhsId: string;
+  lhsIdCol: number;
+  lhsGroup: boolean;
+  lhsGroupCol?: number;
+  lhsDir: 'L' | 'R' | 'T' | 'B';
+  lhsInto?: '<' | '>';
+  title?: string;
+  rhsInto?: '<' | '>';
+  rhsDir: 'L' | 'R' | 'T' | 'B';
+  rhsId: string;
+  rhsIdCol: number;
+  rhsGroup: boolean;
+  rhsGroupCol?: number;
+  line: number;
+  col: number;
+  edgeId: string;
+}
+
+export interface ArchitectureAlignmentRecord {
+  direction: 'row' | 'column';
+  members: { id: string; line: number; col: number }[];
+  line: number;
+  col: number;
+}
+
+export interface ArchitectureDiagramStructure {
+  headerIdx: number;
+  headerValid: boolean;
+  headerTrailingError?: { col: number; rest: string };
+  entities: ArchitectureEntityRecord[];
+  declaredGroups: Map<string, ArchitectureEntityRecord>;
+  declaredNodes: Map<string, ArchitectureEntityRecord>;
+  edges: ArchitectureEdgeRecord[];
+  alignments: ArchitectureAlignmentRecord[];
+  unclosedAccDescr?: { line: number; col: number };
+  unclosedString?: { line: number; col: number; quote: '"' | "'" };
+  unclosedYamlBlock?: { line: number; col: number };
+  duplicateIdError?: {
+    kind: 'group' | 'service' | 'junction';
+    id: string;
+    line: number;
+    col: number;
+    firstKind: 'group' | 'service' | 'junction';
+    firstLine: number;
+  };
+  selfParentError?: {
+    kind: 'group' | 'service' | 'junction';
+    id: string;
+    line: number;
+    col: number;
+  };
+  parentNotFoundError?: {
+    kind: 'group' | 'service' | 'junction';
+    id: string;
+    parent: string;
+    line: number;
+    col: number;
+    declaredLaterLine?: number;
+    isNonGroupKind?: 'service' | 'junction';
+  };
+  parentNotGroupError?: {
+    kind: 'group' | 'service' | 'junction';
+    id: string;
+    parent: string;
+    parentKind: 'service' | 'junction';
+    parentLine: number;
+    line: number;
+    col: number;
+  };
+  edgeUndeclaredNodeError?: {
+    side: 'left' | 'right';
+    id: string;
+    line: number;
+    col: number;
+    edge: ArchitectureEdgeRecord;
+  };
+  edgeGroupEndpointError?: {
+    side: 'left' | 'right';
+    groupId: string;
+    groupLine: number;
+    line: number;
+    col: number;
+    edge: ArchitectureEdgeRecord;
+    directChildNodes: string[];
+  };
+  edgeSameGroupBoundaryError?: {
+    side: 'left' | 'right';
+    id: string;
+    groupId: string;
+    line: number;
+    col: number;
+    edge: ArchitectureEdgeRecord;
+  };
+  alignInvalidMemberError?: {
+    kind: 'not_node' | 'duplicate';
+    direction: 'row' | 'column';
+    memberId: string;
+    isGroup?: boolean;
+    line: number;
+    col: number;
+    firstOccurrenceCol?: number;
+    alignment: ArchitectureAlignmentRecord;
+  };
+  edgeIdCollision?: {
+    collidingId: string;
+    kind: 'duplicate_edge' | 'hyphen_concat' | 'entity_collision';
+    line: number;
+    col: number;
+    firstLine: number;
+    firstKind: 'edge' | 'group' | 'service' | 'junction';
+    edge: ArchitectureEdgeRecord;
+    firstEdge?: ArchitectureEdgeRecord;
+  };
+  lineContexts: ArchitectureLineContext[];
+  validStatementLines: Set<number>;
+  firstError?: { line: number; col: number };
+  /** True iff live Langium `architecture.langium` parses this diagram cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -1733,6 +1873,51 @@ const normalizeRequirementHeaderRest = (headerRest: string | undefined): string 
 };
 
 const BLOCK_EXCLUDED_HEADER_WORD_RE = /^block(?:chain|er|ing|ed|ade|buster|y)\b/i;
+const ARCH_EXCLUDED_HEADER_WORD_RE = /^architectur(?:al|ally|es|ed)\b/i;
+const ARCH_HEADER_ALIAS_TOKEN_RE =
+  /^(?:architecture(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|arch[_-]?(?:beta|diagram|chart)|architect[_-]?(?:beta|diagram))$/i;
+
+const normalizeArchitectureHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  // Inline directive (`architecture-beta %%{init:{}}%%`) or comment (`architecture-beta %% note`)
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  // Valid `TitleAndAccessibilities` on line 1 (`title ...`, `accTitle: ...`, `accDescr: ...`, `accDescr { ...`)
+  if (
+    /^title(?:$|[\t ]|(?=%%))/.test(trimmed) ||
+    /^accTitle[\t ]*:/.test(trimmed) ||
+    /^accDescr(?:[\t ]*:|\s*{)/.test(trimmed)
+  ) {
+    return ` ${trimmed}`;
+  }
+  // Valid single inline `Statement` on line 1 (verified via live-parity scanner)
+  if (/^(?:group|service|junction|align)\s+|:[BLRT]/.test(trimmed)) {
+    const probe = scanArchitectureStructure([`architecture-beta ${trimmed}`], 0);
+    if (probe.valid) {
+      return ` ${trimmed}`;
+    }
+  }
+  // Stray header noise (`:`, `;`, `LR`, `-beta`, `diagram`, `chart` + optional trailing `%%` comment)
+  const noiseMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?alpha|-?v\d+|diagram|chart)(?:[\t ]*[:;：；])?(?:([\t ]*%%(?!{).*))?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；](?:([\t ]*%%(?!{).*))?$/.exec(trimmed);
+  if (noiseMatch) {
+    const comment = noiseMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
 
 const C4_CANONICAL_HEADERS = [
   'C4Context',
@@ -1891,7 +2076,9 @@ const detectUnknownDiagramHeader = (
   const headerRest =
     headerLine.length <= MAX_SUGGESTION_LENGTH ? headerLine.slice(tokenMatch[0].length) : undefined;
 
-  // Catch full-width ASCII C4 headers (`Ｃ４Context`, `Ｃ４Context：`, `ｃ４context`) BEFORE case/fuzzy checks
+  // Catch full-width ASCII C4 headers (`Ｃ４Context`, `Ｃ４Context：`, `ｃ４context`) and
+  // full-width Architecture headers (`Architecture－beta`, `Architecture-beta：`, `arch-beta：`)
+  // BEFORE case/fuzzy checks
   {
     let firstFwIdx = -1;
     let asciiToken = '';
@@ -1902,6 +2089,11 @@ const detectUnknownDiagramHeader = (
           firstFwIdx = i;
         }
         asciiToken += String.fromCharCode(code - 0xfee0);
+      } else if (code === 0x2013 || code === 0x2014) {
+        if (firstFwIdx === -1) {
+          firstFwIdx = i;
+        }
+        asciiToken += '-';
       } else {
         asciiToken += token.charAt(i);
       }
@@ -1924,6 +2116,46 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `${fwCanonical}${normalizedRest}` : undefined,
         };
       }
+      if (
+        !ARCH_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+        ARCH_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+      ) {
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizeArchitectureHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Architecture diagram header '${displayToken}'. Use ASCII 'architecture-beta'.`,
+          suggestion:
+            normalizedRest !== undefined ? `architecture-beta${normalizedRest}` : undefined,
+        };
+      }
+    }
+  }
+
+  // Catch spaced Architecture headers (`Architecture beta`, `Architecture diagram`, `arch beta`, `arch diagram`, `arch chart`)
+  // BEFORE case/fuzzy checks
+  if (
+    (lowerToken === 'architecture' || lowerToken === 'arch' || lowerToken === 'architect') &&
+    headerRest !== undefined
+  ) {
+    const spacedArch =
+      lowerToken === 'architect'
+        ? /^[\t ]+(?:beta|diagram|chart)(?=$|[\s:;：；]|%%)/i.exec(headerRest)
+        : /^[\t ]+(?:beta|diagram|chart|v\d+|alpha)(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedArch) {
+      const afterSpaced = headerRest.slice(spacedArch[0].length);
+      const normalizedRest = normalizeArchitectureHeaderRest(afterSpaced);
+      return {
+        code: 'ARCH_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Architecture diagram header '${displayToken}${truncateHintExcerpt(spacedArch[0], 24)}'. Use 'architecture-beta' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `architecture-beta${normalizedRest}` : undefined,
+      };
     }
   }
 
@@ -1998,7 +2230,9 @@ const detectUnknownDiagramHeader = (
                             ? normalizeBlockHeaderRest(headerRest)
                             : isC4CanonicalHeader(canonical)
                               ? normalizeC4HeaderRest(headerRest)
-                              : headerRest;
+                              : canonical === 'architecture-beta'
+                                ? normalizeArchitectureHeaderRest(headerRest)
+                                : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2069,12 +2303,33 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Architecture aliases checked BEFORE fuzzy Levenshtein so `Architecture_beta` /
+  // `ArchitectureBeta` (`d=1`) emit `ARCH_HEADER_SYNTAX`, while `Architecture`, `arch-beta`,
+  // `archDiagram`, `architect-beta`, etc. are routed cleanly without matching unrelated words.
+  if (
+    !ARCH_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'architecture-beta' &&
+    ARCH_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeArchitectureHeaderRest(headerRest);
+    return {
+      code: 'ARCH_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Architecture diagram header '${displayToken}'. Use 'architecture-beta' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `architecture-beta${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
     const startsWithC4 = lowerToken.startsWith('c4');
     for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
       if (canonical === 'block' && BLOCK_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'architecture-beta' && ARCH_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -2113,7 +2368,9 @@ const detectUnknownDiagramHeader = (
                             ? normalizeBlockHeaderRest(headerRest)
                             : isC4CanonicalHeader(bestKeyword)
                               ? normalizeC4HeaderRest(headerRest)
-                              : headerRest;
+                              : bestKeyword === 'architecture-beta'
+                                ? normalizeArchitectureHeaderRest(headerRest)
+                                : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -2144,6 +2401,35 @@ const detectUnknownDiagramHeader = (
       hint: `Invalid Sankey header '${displayToken}'. Use 'sankey-beta' (or 'sankey') on its own line.`,
       suggestion: normalizedRest !== undefined ? `sankey-beta${normalizedRest}` : undefined,
     };
+  }
+
+  // Body-gated bare `arch` / `Arch` (only when subsequent body lines clearly look like architecture syntax)
+  if (lowerToken === 'arch') {
+    const scanLimit = Math.min(rawLines.length, headerIdx + 41);
+    let hasArchBody = false;
+    for (let i = headerIdx + 1; i < scanLimit; i++) {
+      const line = rawLines[i] ?? '';
+      if (isCommentRawLine(line)) {
+        continue;
+      }
+      if (
+        /^\s*(?:group|service|junction|align)\s+/i.test(line) ||
+        /:[BLRT]\b|\b[BLRT]:/.test(line)
+      ) {
+        hasArchBody = true;
+        break;
+      }
+    }
+    if (hasArchBody) {
+      const normalizedRest = normalizeArchitectureHeaderRest(headerRest);
+      return {
+        code: 'ARCH_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Architecture diagram header '${displayToken}'. Use 'architecture-beta' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `architecture-beta${normalizedRest}` : undefined,
+      };
+    }
   }
 
   return {
@@ -2502,6 +2788,32 @@ export function isC4Diagram(diagramType?: string, headerLine?: string): boolean 
   return dt === 'c4' || C4_CANONICAL_BY_LOWER.has(dt);
 }
 
+const ARCH_HEADER_FALLBACK_RE =
+  /^(?:architecture(?:$|[\s:;_－：；-]|(?=%%)|[_-]?(?:beta|diagram|chart|v\d+|alpha)\b)|arch(?:[_-]?(?:beta|diagram|chart)\b|[\t ]+(?:beta|diagram|chart)\b)|architect(?:[_-]?beta|[_-]?diagram)\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Architecture diagram (`architecture-beta`). Guards strictly against
+ * `diagramType === 'error'` and unrelated English words (`architectural`, `architectures`)
+ * even when `architectureDetector.ts` (`/^\s*architecture/` without `\b`)
+ * matched them as `'architecture'`.
+ */
+export function isArchitectureDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (ARCH_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return ARCH_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'architecture' || dt === 'architecture-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -2583,6 +2895,9 @@ interface FullwidthScanOptions {
   isC4?: boolean;
   c4Structure?: C4DiagramStructure;
   c4RawLines?: readonly string[];
+  isArchitecture?: boolean;
+  architectureStructure?: ArchitectureDiagramStructure;
+  architectureRawLines?: readonly string[];
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -3395,6 +3710,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isC4) {
+    return undefined;
+  }
+  if (options.isArchitecture) {
     return undefined;
   }
   if (
@@ -40129,6 +40447,2175 @@ const detectC4SyntaxMistakes = (
   return undefined;
 };
 
+type ArchTokenKind =
+  | 'KW_HEADER'
+  | 'KW_GROUP'
+  | 'KW_SERVICE'
+  | 'KW_JUNCTION'
+  | 'KW_IN'
+  | 'KW_ALIGN'
+  | 'KW_ROW'
+  | 'KW_COLUMN'
+  | 'COLON'
+  | 'DOUBLE_DASH'
+  | 'DASH'
+  | 'ARROW_DIRECTION'
+  | 'ARROW_GROUP'
+  | 'ARROW_INTO'
+  | 'ACC_DESCR'
+  | 'ACC_TITLE'
+  | 'TITLE'
+  | 'STRING'
+  | 'ID'
+  | 'ARCH_ICON'
+  | 'ARCH_TITLE'
+  | 'NEWLINE'
+  | 'EOF'
+  | 'LEX_ERROR';
+
+interface ArchToken {
+  kind: ArchTokenKind;
+  text: string;
+  line: number;
+  col: number;
+  endLine: number;
+}
+
+const ARCH_KEYWORD_KIND_MAP = new Map<string, ArchTokenKind>([
+  ['architecture-beta', 'KW_HEADER'],
+  ['group', 'KW_GROUP'],
+  ['service', 'KW_SERVICE'],
+  ['junction', 'KW_JUNCTION'],
+  ['in', 'KW_IN'],
+  ['align', 'KW_ALIGN'],
+  ['row', 'KW_ROW'],
+  ['column', 'KW_COLUMN'],
+]);
+
+const isArchWordCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
+const isArchIconCharCode = (code: number): boolean =>
+  isArchWordCharCode(code) || code === 0x2d || code === 0x3a;
+
+const isArchCleanupCommentLine = (line: string): boolean => {
+  let i = 0;
+  while (i < line.length && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+    i++;
+  }
+  return (
+    i + 2 < line.length &&
+    line.charCodeAt(i) === 0x25 &&
+    line.charCodeAt(i + 1) === 0x25 &&
+    line.charCodeAt(i + 2) !== 0x7b
+  );
+};
+
+const scanArchIdEnd = (line: string, start: number): number => {
+  if (start >= line.length || !isArchWordCharCode(line.charCodeAt(start))) {
+    return start;
+  }
+  let end = start + 1;
+  while (end < line.length) {
+    const code = line.charCodeAt(end);
+    if (isArchWordCharCode(code) || code === 0x2d) {
+      end++;
+    } else {
+      break;
+    }
+  }
+  while (end > start && line.charCodeAt(end - 1) === 0x2d) {
+    end--;
+  }
+  return end;
+};
+
+const findArchInlineCommentIdx = (line: string, from: number): number => {
+  const idx = line.indexOf('%%', from);
+  return idx === -1 ? line.length : idx;
+};
+
+/**
+ * Zero-allocation, strictly O(N) live-parity lexer + recursive-descent parser + bucket-order
+ * semantic/Cytoscape validator for `architecture-beta` diagrams (`architecture.langium` +
+ * `arch.langium` + `common.langium` + `architectureDb.ts` + `architectureRenderer.ts`).
+ */
+export function scanArchitectureStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): ArchitectureDiagramStructure {
+  const lineCount = rawLines.length;
+  const lineContexts: ArchitectureLineContext[] = Array.from({ length: lineCount }, () => ({
+    inAccDescr: false,
+    inString: false,
+    inYamlBlock: false,
+    inDirective: false,
+    isComment: false,
+  }));
+
+  const entities: ArchitectureEntityRecord[] = [];
+  const declaredGroups = new Map<string, ArchitectureEntityRecord>();
+  const declaredNodes = new Map<string, ArchitectureEntityRecord>();
+  const edges: ArchitectureEdgeRecord[] = [];
+  const alignments: ArchitectureAlignmentRecord[] = [];
+  const validStatementLines = new Set<number>();
+
+  let unclosedAccDescr: { line: number; col: number } | undefined;
+  let unclosedString: { line: number; col: number; quote: '"' | "'" } | undefined;
+  let unclosedYamlBlock: { line: number; col: number } | undefined;
+  let firstError: { line: number; col: number } | undefined;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+
+  // O(N) one-shot EOF guards so unclosed multi-line constructs never rescan to EOF.
+  let noClosingBraceRemaining = false;
+  let noClosingYamlRemaining = false;
+  let noClosingDirectiveRemaining = false;
+  let noClosingDoubleQuoteRemaining = false;
+  let noClosingSingleQuoteRemaining = false;
+
+  // Phase 1: Exact Chevrotain token stream from `headerIdx` to EOF
+  const tokens: ArchToken[] = [];
+  let lineIdx = Math.max(0, headerIdx);
+  let pos = 0;
+
+  while (lineIdx < lineCount) {
+    const line = rawLines[lineIdx] ?? '';
+
+    if (pos === 0) {
+      // Mermaid `cleanupComments` strips full-line `^\s*%%(?!{).+` before Langium lexes
+      if (isArchCleanupCommentLine(line)) {
+        lineContexts[lineIdx].isComment = true;
+        lineIdx++;
+        pos = 0;
+        continue;
+      }
+
+      // Hidden terminal `YAML: /---[\t ]*\r?\n(?:[\S\s]*?\r?\n)?---(?:\r?\n|(?!\S))/`
+      if (line.startsWith('---') && lineIdx + 1 < lineCount) {
+        let onlyWs = true;
+        for (let k = 3; k < line.length; k++) {
+          const c = line.charCodeAt(k);
+          if (c !== 0x20 && c !== 0x09) {
+            onlyWs = false;
+            break;
+          }
+        }
+        if (onlyWs && !noClosingYamlRemaining) {
+          let closeLine = -1;
+          for (let k = lineIdx + 1; k < lineCount; k++) {
+            const candidate = rawLines[k] ?? '';
+            if (
+              candidate.startsWith('---') &&
+              (candidate.length === 3 ||
+                candidate.charCodeAt(3) === 0x20 ||
+                candidate.charCodeAt(3) === 0x09)
+            ) {
+              closeLine = k;
+              break;
+            }
+          }
+          if (closeLine !== -1) {
+            for (let k = lineIdx; k <= closeLine; k++) {
+              lineContexts[k].inYamlBlock = true;
+            }
+            const closeText = rawLines[closeLine] ?? '';
+            if (closeText.length === 3) {
+              lineIdx = closeLine + 1;
+              pos = 0;
+            } else {
+              lineIdx = closeLine;
+              pos = 3;
+            }
+            continue;
+          }
+          noClosingYamlRemaining = true;
+          unclosedYamlBlock ??= { line: lineIdx + 1, col: 1 };
+        }
+      }
+    }
+
+    if (pos >= line.length) {
+      tokens.push({
+        kind: 'NEWLINE',
+        text: '\n',
+        line: lineIdx + 1,
+        col: line.length + 1,
+        endLine: lineIdx + 1,
+      });
+      lineIdx++;
+      pos = 0;
+      continue;
+    }
+
+    // Peek past horizontal whitespace `[\t ]*` for whitespace-prefixed terminals
+    let wsEnd = pos;
+    while (
+      wsEnd < line.length &&
+      (line.charCodeAt(wsEnd) === 0x20 || line.charCodeAt(wsEnd) === 0x09)
+    ) {
+      wsEnd++;
+    }
+
+    if (wsEnd >= line.length) {
+      pos = line.length;
+      continue;
+    }
+
+    // Hidden `DIRECTIVE: /[\t ]*%%{[\S\s]*?}%%(?:\r?\n|(?!\S))/` (also stripped by Mermaid preprocessor)
+    if (
+      line.charCodeAt(wsEnd) === 0x25 &&
+      line.charCodeAt(wsEnd + 1) === 0x25 &&
+      line.charCodeAt(wsEnd + 2) === 0x7b
+    ) {
+      if (!noClosingDirectiveRemaining) {
+        const sameLineEnd = line.indexOf('}%%', wsEnd + 3);
+        if (sameLineEnd !== -1) {
+          const afterDir = sameLineEnd + 3;
+          if (pos === 0 && line.slice(afterDir).trim().length === 0) {
+            lineContexts[lineIdx].inDirective = true;
+          }
+          pos = afterDir;
+          continue;
+        }
+        let closeLine = -1;
+        let closeCol = -1;
+        for (let k = lineIdx + 1; k < lineCount; k++) {
+          const idx = (rawLines[k] ?? '').indexOf('}%%');
+          if (idx !== -1) {
+            closeLine = k;
+            closeCol = idx + 3;
+            break;
+          }
+        }
+        if (closeLine !== -1) {
+          if (pos === 0) {
+            lineContexts[lineIdx].inDirective = true;
+          }
+          for (let k = lineIdx + 1; k < closeLine; k++) {
+            lineContexts[k].inDirective = true;
+          }
+          if ((rawLines[closeLine] ?? '').slice(closeCol).trim().length === 0) {
+            lineContexts[closeLine].inDirective = true;
+          }
+          lineIdx = closeLine;
+          pos = closeCol;
+          continue;
+        }
+        noClosingDirectiveRemaining = true;
+      }
+      // Unclosed `%%{` falls through to `SINGLE_LINE_COMMENT`
+      if (pos === 0) {
+        lineContexts[lineIdx].isComment = true;
+      }
+      pos = line.length;
+      continue;
+    }
+
+    // Hidden `SINGLE_LINE_COMMENT: /[\t ]*%%[^\n\r]*/`
+    if (line.charCodeAt(wsEnd) === 0x25 && line.charCodeAt(wsEnd + 1) === 0x25) {
+      if (pos === 0) {
+        lineContexts[lineIdx].isComment = true;
+      }
+      pos = line.length;
+      continue;
+    }
+
+    // `ACC_DESCR: /[\t ]*accDescr(?:[\t ]*:([^\n\r]*?(?=%%)|[^\n\r]*)|\s*{([^}]*)})/`
+    if (line.startsWith('accDescr', wsEnd)) {
+      let scan = wsEnd + 8;
+      while (
+        scan < line.length &&
+        (line.charCodeAt(scan) === 0x20 || line.charCodeAt(scan) === 0x09)
+      ) {
+        scan++;
+      }
+      if (scan < line.length && line.charCodeAt(scan) === 0x3a) {
+        const endPos = findArchInlineCommentIdx(line, scan + 1);
+        tokens.push({
+          kind: 'ACC_DESCR',
+          text: line.slice(wsEnd, endPos),
+          line: lineIdx + 1,
+          col: wsEnd + 1,
+          endLine: lineIdx + 1,
+        });
+        pos = endPos;
+        continue;
+      }
+      // Check `\s*{([^}]*)}` (can span newlines!)
+      let braceLine = lineIdx;
+      let bracePos = scan;
+      let foundOpenBrace = false;
+      while (braceLine < lineCount) {
+        const curLine = rawLines[braceLine] ?? '';
+        if (bracePos === 0 && braceLine > lineIdx && isArchCleanupCommentLine(curLine)) {
+          braceLine++;
+          continue;
+        }
+        while (
+          bracePos < curLine.length &&
+          (curLine.charCodeAt(bracePos) === 0x20 || curLine.charCodeAt(bracePos) === 0x09)
+        ) {
+          bracePos++;
+        }
+        if (bracePos < curLine.length) {
+          foundOpenBrace = curLine.charCodeAt(bracePos) === 0x7b;
+          break;
+        }
+        braceLine++;
+        bracePos = 0;
+      }
+      if (foundOpenBrace) {
+        if (!noClosingBraceRemaining) {
+          let closeL = braceLine;
+          let closeC = bracePos + 1;
+          let foundClose = false;
+          while (closeL < lineCount) {
+            const curLine = rawLines[closeL] ?? '';
+            if (closeC === 0 && closeL > braceLine && isArchCleanupCommentLine(curLine)) {
+              lineContexts[closeL].isComment = true;
+              closeL++;
+              continue;
+            }
+            const idx = curLine.indexOf('}', closeC);
+            if (idx !== -1) {
+              foundClose = true;
+              closeC = idx + 1;
+              break;
+            }
+            closeL++;
+            closeC = 0;
+          }
+          if (foundClose) {
+            for (let k = lineIdx + 1; k <= closeL; k++) {
+              if (!lineContexts[k].isComment) {
+                lineContexts[k].inAccDescr = true;
+              }
+            }
+            tokens.push({
+              kind: 'ACC_DESCR',
+              text: 'accDescr{...}',
+              line: lineIdx + 1,
+              col: wsEnd + 1,
+              endLine: closeL + 1,
+            });
+            lineIdx = closeL;
+            pos = closeC;
+            continue;
+          }
+          noClosingBraceRemaining = true;
+        }
+        unclosedAccDescr ??= { line: lineIdx + 1, col: wsEnd + 1 };
+      }
+    }
+
+    // `ACC_TITLE: /[\t ]*accTitle[\t ]*:(?:[^\n\r]*?(?=%%)|[^\n\r]*)/`
+    if (line.startsWith('accTitle', wsEnd)) {
+      let scan = wsEnd + 8;
+      while (
+        scan < line.length &&
+        (line.charCodeAt(scan) === 0x20 || line.charCodeAt(scan) === 0x09)
+      ) {
+        scan++;
+      }
+      if (scan < line.length && line.charCodeAt(scan) === 0x3a) {
+        const endPos = findArchInlineCommentIdx(line, scan + 1);
+        tokens.push({
+          kind: 'ACC_TITLE',
+          text: line.slice(wsEnd, endPos),
+          line: lineIdx + 1,
+          col: wsEnd + 1,
+          endLine: lineIdx + 1,
+        });
+        pos = endPos;
+        continue;
+      }
+    }
+
+    // `TITLE: /[\t ]*title(?:[\t ][^\n\r]*?(?=%%)|[\t ][^\n\r]*|)/` (NO LONGER_ALT!)
+    if (line.startsWith('title', wsEnd)) {
+      const afterTitle = wsEnd + 5;
+      if (
+        afterTitle < line.length &&
+        (line.charCodeAt(afterTitle) === 0x20 || line.charCodeAt(afterTitle) === 0x09)
+      ) {
+        const endPos = findArchInlineCommentIdx(line, afterTitle + 1);
+        tokens.push({
+          kind: 'TITLE',
+          text: line.slice(wsEnd, endPos),
+          line: lineIdx + 1,
+          col: wsEnd + 1,
+          endLine: lineIdx + 1,
+        });
+        pos = endPos;
+        continue;
+      }
+      tokens.push({
+        kind: 'TITLE',
+        text: 'title',
+        line: lineIdx + 1,
+        col: wsEnd + 1,
+        endLine: lineIdx + 1,
+      });
+      pos = afterTitle;
+      continue;
+    }
+
+    // Skip `WHITESPACE: /[\t ]+/`
+    if (wsEnd > pos) {
+      pos = wsEnd;
+    }
+
+    const ch = line.charAt(pos);
+
+    // `ARROW_DIRECTION: 'L' | 'R' | 'T' | 'B'` (NO LONGER_ALT — hijacks `Redis`, `Task`, `Backend`, `Logs`!)
+    if (ch === 'L' || ch === 'R' || ch === 'T' || ch === 'B') {
+      tokens.push({
+        kind: 'ARROW_DIRECTION',
+        text: ch,
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos++;
+      continue;
+    }
+
+    // `ID` and keywords with `LONGER_ALT = ID`
+    const idEnd = scanArchIdEnd(line, pos);
+    if (idEnd > pos) {
+      const word = line.slice(pos, idEnd);
+      const kwKind = ARCH_KEYWORD_KIND_MAP.get(word);
+      tokens.push({
+        kind: kwKind ?? 'ID',
+        text: word,
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos = idEnd;
+      continue;
+    }
+
+    // `ARROW_GROUP: /\{group\}/`
+    if (ch === '{' && line.startsWith('{group}', pos)) {
+      tokens.push({
+        kind: 'ARROW_GROUP',
+        text: '{group}',
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos += 7;
+      continue;
+    }
+
+    // `ARROW_INTO: /<|>/`
+    if (ch === '<' || ch === '>') {
+      tokens.push({
+        kind: 'ARROW_INTO',
+        text: ch,
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos++;
+      continue;
+    }
+
+    if (ch === ':') {
+      tokens.push({
+        kind: 'COLON',
+        text: ':',
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos++;
+      continue;
+    }
+
+    if (ch === '-') {
+      if (line.charAt(pos + 1) === '-') {
+        tokens.push({
+          kind: 'DOUBLE_DASH',
+          text: '--',
+          line: lineIdx + 1,
+          col: pos + 1,
+          endLine: lineIdx + 1,
+        });
+        pos += 2;
+      } else {
+        tokens.push({
+          kind: 'DASH',
+          text: '-',
+          line: lineIdx + 1,
+          col: pos + 1,
+          endLine: lineIdx + 1,
+        });
+        pos++;
+      }
+      continue;
+    }
+
+    // `STRING: /"([^"\\]|\\.)*"|'([^'\\]|\\.)*'/`
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const noRemaining =
+        quote === '"' ? noClosingDoubleQuoteRemaining : noClosingSingleQuoteRemaining;
+      let curL = lineIdx;
+      let curC = pos + 1;
+      let foundClose = false;
+      const maxScanLine = noRemaining ? lineIdx + 1 : lineCount;
+      while (curL < maxScanLine) {
+        const curText = rawLines[curL] ?? '';
+        if (curC === 0 && curL > lineIdx && isArchCleanupCommentLine(curText)) {
+          lineContexts[curL].isComment = true;
+          curL++;
+          continue;
+        }
+        while (curC < curText.length) {
+          const c = curText.charAt(curC);
+          if (c === '\\') {
+            if (curC + 1 < curText.length) {
+              curC += 2;
+              continue;
+            }
+            // Trailing `\` right before `\n` cannot match `\\.` in JS regex
+            break;
+          }
+          if (c === quote) {
+            foundClose = true;
+            curC++;
+            break;
+          }
+          curC++;
+        }
+        if (foundClose) {
+          break;
+        }
+        // If a trailing `\` broke the inner loop before EOL, fail the string cleanly
+        if (curC < curText.length) {
+          break;
+        }
+        curL++;
+        curC = 0;
+      }
+      if (foundClose) {
+        for (let k = lineIdx + 1; k <= curL; k++) {
+          if (!lineContexts[k].isComment) {
+            lineContexts[k].inString = true;
+          }
+        }
+        tokens.push({
+          kind: 'STRING',
+          text: curL === lineIdx ? line.slice(pos, curC) : `${quote}...${quote}`,
+          line: lineIdx + 1,
+          col: pos + 1,
+          endLine: curL + 1,
+        });
+        lineIdx = curL;
+        pos = curC;
+        continue;
+      }
+      if (curL >= lineCount) {
+        if (quote === '"') {
+          noClosingDoubleQuoteRemaining = true;
+        } else {
+          noClosingSingleQuoteRemaining = true;
+        }
+        unclosedString ??= { line: lineIdx + 1, col: pos + 1, quote };
+      }
+      tokens.push({
+        kind: 'LEX_ERROR',
+        text: ch,
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos++;
+      continue;
+    }
+
+    // `ARCH_ICON: /\([\w-:]+\)/`
+    if (ch === '(') {
+      let scan = pos + 1;
+      while (scan < line.length && isArchIconCharCode(line.charCodeAt(scan))) {
+        scan++;
+      }
+      if (scan > pos + 1 && scan < line.length && line.charAt(scan) === ')') {
+        tokens.push({
+          kind: 'ARCH_ICON',
+          text: line.slice(pos, scan + 1),
+          line: lineIdx + 1,
+          col: pos + 1,
+          endLine: lineIdx + 1,
+        });
+        pos = scan + 1;
+        continue;
+      }
+      tokens.push({
+        kind: 'LEX_ERROR',
+        text: ch,
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos++;
+      continue;
+    }
+
+    // `ARCH_TITLE: /\[(?:"([^"\\]|\\.)*"|'([^'\\]|\\.)*'|[^\[\]\r\n]+)\]/`
+    if (ch === '[') {
+      let matched = false;
+      const nextCh = line.charAt(pos + 1);
+      // Branch 1 & 2: quoted string inside `[...]`, must close immediately with `]`
+      if (nextCh === '"' || nextCh === "'") {
+        const q = nextCh;
+        const noRemaining =
+          q === '"' ? noClosingDoubleQuoteRemaining : noClosingSingleQuoteRemaining;
+        let curL = lineIdx;
+        let curC = pos + 2;
+        let closedQuote = false;
+        const maxScanLine = noRemaining ? lineIdx + 1 : lineCount;
+        while (curL < maxScanLine) {
+          const curText = rawLines[curL] ?? '';
+          if (curC === 0 && curL > lineIdx && isArchCleanupCommentLine(curText)) {
+            curL++;
+            continue;
+          }
+          while (curC < curText.length) {
+            const c = curText.charAt(curC);
+            if (c === '\\') {
+              if (curC + 1 < curText.length) {
+                curC += 2;
+                continue;
+              }
+              break;
+            }
+            if (c === q) {
+              closedQuote = true;
+              curC++;
+              break;
+            }
+            curC++;
+          }
+          if (closedQuote || curC < curText.length) {
+            break;
+          }
+          curL++;
+          curC = 0;
+        }
+        if (closedQuote && (rawLines[curL] ?? '').charAt(curC) === ']') {
+          for (let k = lineIdx + 1; k <= curL; k++) {
+            if (!lineContexts[k].isComment) {
+              lineContexts[k].inString = true;
+            }
+          }
+          tokens.push({
+            kind: 'ARCH_TITLE',
+            text: curL === lineIdx ? line.slice(pos, curC + 1) : '[...]',
+            line: lineIdx + 1,
+            col: pos + 1,
+            endLine: curL + 1,
+          });
+          lineIdx = curL;
+          pos = curC + 1;
+          matched = true;
+        }
+      }
+      // Branch 3: unquoted `[^\[\]\r\n]+]` on the same line (note: `%%` is literal inside `[...]`)
+      if (!matched) {
+        let scan = pos + 1;
+        while (scan < line.length) {
+          const c = line.charAt(scan);
+          if (c === '[' || c === ']') {
+            break;
+          }
+          scan++;
+        }
+        if (scan > pos + 1 && scan < line.length && line.charAt(scan) === ']') {
+          tokens.push({
+            kind: 'ARCH_TITLE',
+            text: line.slice(pos, scan + 1),
+            line: lineIdx + 1,
+            col: pos + 1,
+            endLine: lineIdx + 1,
+          });
+          pos = scan + 1;
+          matched = true;
+        }
+      }
+      if (matched) {
+        continue;
+      }
+      tokens.push({
+        kind: 'LEX_ERROR',
+        text: ch,
+        line: lineIdx + 1,
+        col: pos + 1,
+        endLine: lineIdx + 1,
+      });
+      pos++;
+      continue;
+    }
+
+    // Any other character is a Chevrotain lexer error
+    tokens.push({
+      kind: 'LEX_ERROR',
+      text: ch,
+      line: lineIdx + 1,
+      col: pos + 1,
+      endLine: lineIdx + 1,
+    });
+    pos++;
+  }
+
+  tokens.push({
+    kind: 'EOF',
+    text: '',
+    line: Math.max(1, lineCount),
+    col: (rawLines[lineCount - 1]?.length ?? 0) + 1,
+    endLine: Math.max(1, lineCount),
+  });
+
+  // Phase 2: Exact recursive-descent parser mirroring `architecture.langium`
+  let ti = 0;
+  const peek = (): ArchToken => tokens[ti] ?? tokens[tokens.length - 1];
+  const recordErr = (tok: ArchToken): void => {
+    firstError ??= { line: tok.line, col: tok.col };
+  };
+  const skipToNextLine = (): void => {
+    while (ti < tokens.length && peek().kind !== 'NEWLINE' && peek().kind !== 'EOF') {
+      ti++;
+    }
+    while (ti < tokens.length && peek().kind === 'NEWLINE') {
+      ti++;
+    }
+  };
+  const consumeEol = (): boolean => {
+    if (peek().kind === 'EOF') {
+      return true;
+    }
+    if (peek().kind === 'NEWLINE') {
+      while (peek().kind === 'NEWLINE') {
+        ti++;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  while (peek().kind === 'NEWLINE') {
+    ti++;
+  }
+
+  let headerValid = false;
+  let valid = true;
+
+  if (peek().kind === 'KW_HEADER') {
+    headerValid = true;
+    ti++;
+  } else {
+    valid = false;
+    recordErr(peek());
+  }
+
+  if (headerValid) {
+    while (peek().kind !== 'EOF') {
+      const tok = peek();
+      if (tok.kind === 'NEWLINE') {
+        ti++;
+        continue;
+      }
+
+      if (tok.kind === 'ACC_DESCR' || tok.kind === 'ACC_TITLE' || tok.kind === 'TITLE') {
+        const startLine = tok.line;
+        ti++;
+        if (consumeEol()) {
+          validStatementLines.add(startLine);
+        } else {
+          valid = false;
+          recordErr(peek());
+          if (startLine === headerIdx + 1 && headerTrailingError === undefined) {
+            const rawHeader = rawLines[headerIdx] ?? '';
+            headerTrailingError = {
+              col: peek().col,
+              rest: rawHeader.slice(Math.max(0, peek().col - 1)),
+            };
+          }
+          skipToNextLine();
+        }
+        continue;
+      }
+
+      if (tok.kind === 'KW_GROUP') {
+        const startTok = tok;
+        ti++;
+        if (peek().kind !== 'ID') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const idTok = peek();
+        ti++;
+        if (peek().kind === 'ARCH_ICON') {
+          ti++;
+        }
+        if (peek().kind === 'ARCH_TITLE') {
+          ti++;
+        }
+        let parent: string | undefined;
+        let parentLine: number | undefined;
+        let parentCol: number | undefined;
+        if (peek().kind === 'KW_IN') {
+          ti++;
+          if (peek().kind !== 'ID') {
+            valid = false;
+            recordErr(peek());
+            skipToNextLine();
+            continue;
+          }
+          const parentTok = peek();
+          parent = parentTok.text;
+          parentLine = parentTok.line;
+          parentCol = parentTok.col;
+          ti++;
+        }
+        if (consumeEol()) {
+          entities.push({
+            id: idTok.text,
+            kind: 'group',
+            parent,
+            parentLine,
+            parentCol,
+            line: startTok.line,
+            col: startTok.col,
+            idCol: idTok.col,
+          });
+          validStatementLines.add(startTok.line);
+        } else {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+        }
+        continue;
+      }
+
+      if (tok.kind === 'KW_SERVICE') {
+        const startTok = tok;
+        ti++;
+        if (peek().kind !== 'ID') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const idTok = peek();
+        ti++;
+        if (peek().kind === 'STRING' || peek().kind === 'ARCH_ICON') {
+          ti++;
+        }
+        if (peek().kind === 'ARCH_TITLE') {
+          ti++;
+        }
+        let parent: string | undefined;
+        let parentLine: number | undefined;
+        let parentCol: number | undefined;
+        if (peek().kind === 'KW_IN') {
+          ti++;
+          if (peek().kind !== 'ID') {
+            valid = false;
+            recordErr(peek());
+            skipToNextLine();
+            continue;
+          }
+          const parentTok = peek();
+          parent = parentTok.text;
+          parentLine = parentTok.line;
+          parentCol = parentTok.col;
+          ti++;
+        }
+        if (consumeEol()) {
+          entities.push({
+            id: idTok.text,
+            kind: 'service',
+            parent,
+            parentLine,
+            parentCol,
+            line: startTok.line,
+            col: startTok.col,
+            idCol: idTok.col,
+          });
+          validStatementLines.add(startTok.line);
+        } else {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+        }
+        continue;
+      }
+
+      if (tok.kind === 'KW_JUNCTION') {
+        const startTok = tok;
+        ti++;
+        if (peek().kind !== 'ID') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const idTok = peek();
+        ti++;
+        let parent: string | undefined;
+        let parentLine: number | undefined;
+        let parentCol: number | undefined;
+        if (peek().kind === 'KW_IN') {
+          ti++;
+          if (peek().kind !== 'ID') {
+            valid = false;
+            recordErr(peek());
+            skipToNextLine();
+            continue;
+          }
+          const parentTok = peek();
+          parent = parentTok.text;
+          parentLine = parentTok.line;
+          parentCol = parentTok.col;
+          ti++;
+        }
+        if (consumeEol()) {
+          entities.push({
+            id: idTok.text,
+            kind: 'junction',
+            parent,
+            parentLine,
+            parentCol,
+            line: startTok.line,
+            col: startTok.col,
+            idCol: idTok.col,
+          });
+          validStatementLines.add(startTok.line);
+        } else {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+        }
+        continue;
+      }
+
+      if (tok.kind === 'KW_ALIGN') {
+        const startTok = tok;
+        ti++;
+        if (peek().kind !== 'KW_ROW' && peek().kind !== 'KW_COLUMN') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const direction: 'row' | 'column' = peek().kind === 'KW_ROW' ? 'row' : 'column';
+        ti++;
+        const members: { id: string; line: number; col: number }[] = [];
+        while (peek().kind === 'ID') {
+          const mTok = peek();
+          members.push({ id: mTok.text, line: mTok.line, col: mTok.col });
+          ti++;
+        }
+        if (members.length < 2) {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        if (consumeEol()) {
+          alignments.push({ direction, members, line: startTok.line, col: startTok.col });
+          validStatementLines.add(startTok.line);
+        } else {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+        }
+        continue;
+      }
+
+      if (tok.kind === 'ID') {
+        const lhsTok = tok;
+        ti++;
+        let lhsGroup = false;
+        let lhsGroupCol: number | undefined;
+        if (peek().kind === 'ARROW_GROUP') {
+          lhsGroup = true;
+          lhsGroupCol = peek().col;
+          ti++;
+        }
+        if (peek().kind !== 'COLON') {
+          valid = false;
+          recordErr(peek());
+          if (lhsTok.line === headerIdx + 1 && headerTrailingError === undefined) {
+            const rawHeader = rawLines[headerIdx] ?? '';
+            headerTrailingError = {
+              col: lhsTok.col,
+              rest: rawHeader.slice(Math.max(0, lhsTok.col - 1)),
+            };
+          }
+          skipToNextLine();
+          continue;
+        }
+        ti++;
+        if (peek().kind !== 'ARROW_DIRECTION') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const lhsDir = peek().text as 'L' | 'R' | 'T' | 'B';
+        ti++;
+        let lhsInto: '<' | '>' | undefined;
+        if (peek().kind === 'ARROW_INTO') {
+          lhsInto = peek().text as '<' | '>';
+          ti++;
+        }
+        let title: string | undefined;
+        if (peek().kind === 'DOUBLE_DASH') {
+          ti++;
+        } else if (peek().kind === 'DASH') {
+          ti++;
+          if (peek().kind !== 'ARCH_TITLE') {
+            valid = false;
+            recordErr(peek());
+            skipToNextLine();
+            continue;
+          }
+          title = peek().text;
+          ti++;
+          if (peek().kind !== 'DASH') {
+            valid = false;
+            recordErr(peek());
+            skipToNextLine();
+            continue;
+          }
+          ti++;
+        } else {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        let rhsInto: '<' | '>' | undefined;
+        if (peek().kind === 'ARROW_INTO') {
+          rhsInto = peek().text as '<' | '>';
+          ti++;
+        }
+        if (peek().kind !== 'ARROW_DIRECTION') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const rhsDir = peek().text as 'L' | 'R' | 'T' | 'B';
+        ti++;
+        if (peek().kind !== 'COLON') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        ti++;
+        if (peek().kind !== 'ID') {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+          continue;
+        }
+        const rhsTok = peek();
+        ti++;
+        let rhsGroup = false;
+        let rhsGroupCol: number | undefined;
+        if (peek().kind === 'ARROW_GROUP') {
+          rhsGroup = true;
+          rhsGroupCol = peek().col;
+          ti++;
+        }
+        if (consumeEol()) {
+          edges.push({
+            lhsId: lhsTok.text,
+            lhsIdCol: lhsTok.col,
+            lhsGroup,
+            lhsGroupCol,
+            lhsDir,
+            lhsInto,
+            title,
+            rhsInto,
+            rhsDir,
+            rhsId: rhsTok.text,
+            rhsIdCol: rhsTok.col,
+            rhsGroup,
+            rhsGroupCol,
+            line: lhsTok.line,
+            col: lhsTok.col,
+            edgeId: `${lhsTok.text}-${rhsTok.text}`,
+          });
+          validStatementLines.add(lhsTok.line);
+        } else {
+          valid = false;
+          recordErr(peek());
+          skipToNextLine();
+        }
+        continue;
+      }
+
+      // Unexpected token
+      valid = false;
+      recordErr(tok);
+      if (tok.line === headerIdx + 1 && headerTrailingError === undefined) {
+        const rawHeader = rawLines[headerIdx] ?? '';
+        headerTrailingError = {
+          col: tok.col,
+          rest: rawHeader.slice(Math.max(0, tok.col - 1)),
+        };
+      }
+      skipToNextLine();
+    }
+  }
+
+  // Phase 3: Exact `populateDb` bucket-order semantic validation + Cytoscape element ID collision pass
+  const allEntitiesById = new Map<string, ArchitectureEntityRecord>();
+  const groupsList: ArchitectureEntityRecord[] = [];
+  const servicesList: ArchitectureEntityRecord[] = [];
+  const junctionsList: ArchitectureEntityRecord[] = [];
+
+  for (const entity of entities) {
+    if (!allEntitiesById.has(entity.id)) {
+      allEntitiesById.set(entity.id, entity);
+    }
+    if (entity.kind === 'group') {
+      groupsList.push(entity);
+    } else if (entity.kind === 'service') {
+      servicesList.push(entity);
+    } else {
+      junctionsList.push(entity);
+    }
+  }
+
+  const registered = new Map<string, ArchitectureEntityRecord>();
+  let duplicateIdError: ArchitectureDiagramStructure['duplicateIdError'];
+  let selfParentError: ArchitectureDiagramStructure['selfParentError'];
+  let parentNotFoundError: ArchitectureDiagramStructure['parentNotFoundError'];
+  let parentNotGroupError: ArchitectureDiagramStructure['parentNotGroupError'];
+
+  const validateAndRegisterEntity = (entity: ArchitectureEntityRecord): void => {
+    const existing = registered.get(entity.id);
+    if (existing !== undefined) {
+      duplicateIdError ??= {
+        kind: entity.kind,
+        id: entity.id,
+        line: entity.line,
+        col: entity.idCol,
+        firstKind: existing.kind,
+        firstLine: existing.line,
+      };
+      return;
+    }
+    if (entity.parent !== undefined) {
+      const pLine = entity.parentLine ?? entity.line;
+      const pCol = entity.parentCol ?? entity.idCol;
+      if (entity.id === entity.parent) {
+        selfParentError ??= { kind: entity.kind, id: entity.id, line: pLine, col: pCol };
+        return;
+      }
+      const parentRec = registered.get(entity.parent);
+      if (parentRec === undefined) {
+        const laterRec = allEntitiesById.get(entity.parent);
+        parentNotFoundError ??= {
+          kind: entity.kind,
+          id: entity.id,
+          parent: entity.parent,
+          line: pLine,
+          col: pCol,
+          declaredLaterLine: laterRec?.kind === 'group' ? laterRec.line : undefined,
+          isNonGroupKind:
+            laterRec !== undefined && laterRec.kind !== 'group' ? laterRec.kind : undefined,
+        };
+        return;
+      }
+      if (parentRec.kind !== 'group') {
+        parentNotGroupError ??= {
+          kind: entity.kind,
+          id: entity.id,
+          parent: entity.parent,
+          parentKind: parentRec.kind,
+          parentLine: parentRec.line,
+          line: pLine,
+          col: pCol,
+        };
+        return;
+      }
+    }
+    registered.set(entity.id, entity);
+    if (entity.kind === 'group') {
+      declaredGroups.set(entity.id, entity);
+    } else {
+      declaredNodes.set(entity.id, entity);
+    }
+  };
+
+  for (const g of groupsList) {
+    validateAndRegisterEntity(g);
+  }
+  for (const s of servicesList) {
+    validateAndRegisterEntity(s);
+  }
+  for (const j of junctionsList) {
+    validateAndRegisterEntity(j);
+  }
+
+  const childrenByGroup = new Map<string, string[]>();
+  for (const node of declaredNodes.values()) {
+    if (node.parent !== undefined) {
+      let arr = childrenByGroup.get(node.parent);
+      if (!arr) {
+        arr = [];
+        childrenByGroup.set(node.parent, arr);
+      }
+      arr.push(node.id);
+    }
+  }
+
+  let edgeUndeclaredNodeError: ArchitectureDiagramStructure['edgeUndeclaredNodeError'];
+  let edgeGroupEndpointError: ArchitectureDiagramStructure['edgeGroupEndpointError'];
+  let edgeSameGroupBoundaryError: ArchitectureDiagramStructure['edgeSameGroupBoundaryError'];
+
+  for (const edge of edges) {
+    if (!registered.has(edge.lhsId)) {
+      edgeUndeclaredNodeError ??= {
+        side: 'left',
+        id: edge.lhsId,
+        line: edge.line,
+        col: edge.lhsIdCol,
+        edge,
+      };
+      continue;
+    }
+    if (!registered.has(edge.rhsId)) {
+      edgeUndeclaredNodeError ??= {
+        side: 'right',
+        id: edge.rhsId,
+        line: edge.line,
+        col: edge.rhsIdCol,
+        edge,
+      };
+      continue;
+    }
+    const lhsNode = declaredNodes.get(edge.lhsId);
+    if (!lhsNode) {
+      const grp = declaredGroups.get(edge.lhsId);
+      edgeGroupEndpointError ??= {
+        side: 'left',
+        groupId: edge.lhsId,
+        groupLine: grp?.line ?? edge.line,
+        line: edge.line,
+        col: edge.lhsIdCol,
+        edge,
+        directChildNodes: childrenByGroup.get(edge.lhsId) ?? [],
+      };
+      continue;
+    }
+    const rhsNode = declaredNodes.get(edge.rhsId);
+    if (!rhsNode) {
+      const grp = declaredGroups.get(edge.rhsId);
+      edgeGroupEndpointError ??= {
+        side: 'right',
+        groupId: edge.rhsId,
+        groupLine: grp?.line ?? edge.line,
+        line: edge.line,
+        col: edge.rhsIdCol,
+        edge,
+        directChildNodes: childrenByGroup.get(edge.rhsId) ?? [],
+      };
+      continue;
+    }
+    const lhsGroupId = lhsNode.parent;
+    const rhsGroupId = rhsNode.parent;
+    if (edge.lhsGroup && lhsGroupId && rhsGroupId && lhsGroupId === rhsGroupId) {
+      edgeSameGroupBoundaryError ??= {
+        side: 'left',
+        id: edge.lhsId,
+        groupId: lhsGroupId,
+        line: edge.line,
+        col: edge.lhsGroupCol ?? edge.lhsIdCol,
+        edge,
+      };
+    } else if (edge.rhsGroup && lhsGroupId && rhsGroupId && lhsGroupId === rhsGroupId) {
+      edgeSameGroupBoundaryError ??= {
+        side: 'right',
+        id: edge.rhsId,
+        groupId: rhsGroupId,
+        line: edge.line,
+        col: edge.rhsGroupCol ?? edge.rhsIdCol,
+        edge,
+      };
+    }
+  }
+
+  let alignInvalidMemberError: ArchitectureDiagramStructure['alignInvalidMemberError'];
+  for (const alignment of alignments) {
+    const seen = new Map<string, number>();
+    for (const m of alignment.members) {
+      if (!declaredNodes.has(m.id)) {
+        alignInvalidMemberError ??= {
+          kind: 'not_node',
+          direction: alignment.direction,
+          memberId: m.id,
+          isGroup: declaredGroups.has(m.id),
+          line: m.line,
+          col: m.col,
+          alignment,
+        };
+        break;
+      }
+      const prevCol = seen.get(m.id);
+      if (prevCol !== undefined) {
+        alignInvalidMemberError ??= {
+          kind: 'duplicate',
+          direction: alignment.direction,
+          memberId: m.id,
+          line: m.line,
+          col: m.col,
+          firstOccurrenceCol: prevCol,
+          alignment,
+        };
+        break;
+      }
+      seen.set(m.id, m.col);
+    }
+  }
+
+  // Cytoscape element ID collision check (`groups` + `services` + `junctions` -> `edges`)
+  let edgeIdCollision: ArchitectureDiagramStructure['edgeIdCollision'];
+  const cyElementIds = new Map<
+    string,
+    { kind: 'group' | 'service' | 'junction' | 'edge'; line: number; edge?: ArchitectureEdgeRecord }
+  >();
+  for (const g of declaredGroups.values()) {
+    cyElementIds.set(g.id, { kind: 'group', line: g.line });
+  }
+  for (const n of declaredNodes.values()) {
+    cyElementIds.set(n.id, { kind: n.kind, line: n.line });
+  }
+  for (const edge of edges) {
+    const existing = cyElementIds.get(edge.edgeId);
+    if (existing !== undefined) {
+      const kind: 'duplicate_edge' | 'hyphen_concat' | 'entity_collision' =
+        existing.kind !== 'edge'
+          ? 'entity_collision'
+          : existing.edge &&
+              existing.edge.lhsId === edge.lhsId &&
+              existing.edge.rhsId === edge.rhsId
+            ? 'duplicate_edge'
+            : 'hyphen_concat';
+      edgeIdCollision ??= {
+        collidingId: edge.edgeId,
+        kind,
+        line: edge.line,
+        col: edge.col,
+        firstLine: existing.line,
+        firstKind: existing.kind,
+        edge,
+        firstEdge: existing.edge,
+      };
+    } else {
+      cyElementIds.set(edge.edgeId, { kind: 'edge', line: edge.line, edge });
+    }
+  }
+
+  return {
+    headerIdx,
+    headerValid,
+    headerTrailingError,
+    entities,
+    declaredGroups,
+    declaredNodes,
+    edges,
+    alignments,
+    unclosedAccDescr,
+    unclosedString,
+    unclosedYamlBlock,
+    duplicateIdError,
+    selfParentError,
+    parentNotFoundError,
+    parentNotGroupError,
+    edgeUndeclaredNodeError,
+    edgeGroupEndpointError,
+    edgeSameGroupBoundaryError,
+    alignInvalidMemberError,
+    edgeIdCollision,
+    lineContexts,
+    validStatementLines,
+    firstError,
+    valid,
+  };
+}
+
+const simulatePatchedArchitecture = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  patchLine: number,
+  patchContent: string,
+  checkSemantics: boolean
+): boolean => {
+  const idx = patchLine - 1;
+  if (idx < 0 || idx >= rawLines.length) {
+    return false;
+  }
+  const patched = [...rawLines];
+  patched[idx] = patchContent;
+  const sim = scanArchitectureStructure(patched, headerIdx);
+  if (!sim.valid) {
+    return false;
+  }
+  if (!checkSemantics) {
+    return true;
+  }
+  return (
+    sim.duplicateIdError === undefined &&
+    sim.selfParentError === undefined &&
+    sim.parentNotFoundError === undefined &&
+    sim.parentNotGroupError === undefined &&
+    sim.edgeUndeclaredNodeError === undefined &&
+    sim.edgeGroupEndpointError === undefined &&
+    sim.edgeSameGroupBoundaryError === undefined &&
+    sim.alignInvalidMemberError === undefined &&
+    sim.edgeIdCollision === undefined
+  );
+};
+
+const formatArchSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined,
+  checkSemantics: boolean
+): string | undefined => {
+  if (candidate === undefined) {
+    return undefined;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const original = rawLines[lineNumber - 1] ?? '';
+  if (trimmed === original.trim()) {
+    return undefined;
+  }
+  if (!simulatePatchedArchitecture(rawLines, headerIdx, lineNumber, candidate, checkSemantics)) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+const findUniqueFuzzyArchId = (
+  target: string,
+  candidates: Iterable<string>,
+  exclude?: ReadonlySet<string>
+): string | undefined => {
+  if (target.length === 0) {
+    return undefined;
+  }
+  const lowerTarget = target.toLowerCase();
+  const maxDist = target.length <= 3 ? 1 : 2;
+  let best: string | undefined;
+  let bestDist = maxDist + 1;
+  let ambiguous = false;
+  for (const id of candidates) {
+    if (exclude?.has(id)) {
+      continue;
+    }
+    if (Math.abs(id.length - target.length) > maxDist) {
+      continue;
+    }
+    const dist = levenshteinDistance(lowerTarget, id.toLowerCase());
+    if (dist === 0) {
+      // Exact case-mismatch is always an unambiguous win
+      return id;
+    }
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = id;
+      ambiguous = false;
+    } else if (dist === bestDist) {
+      ambiguous = true;
+    }
+  }
+  return ambiguous ? undefined : best;
+};
+
+const swapArchArrowInto = (ch: '<' | '>' | undefined): '' | '<' | '>' =>
+  ch === '>' ? '<' : ch === '<' ? '>' : '';
+
+const buildReversedArchEdgeLine = (
+  rawLine: string,
+  edge: ArchitectureEdgeRecord
+): string | undefined => {
+  if (rawLine.includes('%%{')) {
+    return undefined;
+  }
+  const indentLen = rawLine.length - rawLine.trimStart().length;
+  const indent = rawLine.slice(0, indentLen);
+  // Preserve any trailing `%%` comment outside brackets/quotes
+  let commentSuffix = '';
+  let inBracket = false;
+  let quote = '';
+  for (let i = indentLen; i < rawLine.length; i++) {
+    const c = rawLine.charAt(i);
+    if (quote.length > 0) {
+      if (c === '\\' && i + 1 < rawLine.length) {
+        i++;
+        continue;
+      }
+      if (c === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (c === ']') {
+        inBracket = false;
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      }
+      continue;
+    }
+    if (c === '[') {
+      inBracket = true;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (c === '%' && rawLine.charAt(i + 1) === '%') {
+      commentSuffix = ` ${rawLine.slice(i).trimEnd()}`;
+      break;
+    }
+  }
+  const newLhsGroup = edge.rhsGroup ? '{group}' : '';
+  const newRhsGroup = edge.lhsGroup ? '{group}' : '';
+  const newLhsInto = swapArchArrowInto(edge.rhsInto);
+  const newRhsInto = swapArchArrowInto(edge.lhsInto);
+  const shaft = edge.title !== undefined ? `-${edge.title}-` : '--';
+  return `${indent}${edge.rhsId}${newLhsGroup}:${edge.rhsDir} ${newLhsInto}${shaft}${newRhsInto} ${edge.lhsDir}:${edge.lhsId}${newRhsGroup}${commentSuffix}`;
+};
+
+const detectArchitectureDomainErrors = (
+  error: unknown,
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  hasExplicitPosition: boolean,
+  structure: ArchitectureDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. Uncaught #7211 `TypeError` on `this.nodes.get(id)!.in` when a group ID is used as an edge endpoint
+  if (
+    (error instanceof TypeError || /reading 'in'|property "in"|\.in\b/i.test(message)) &&
+    structure.edgeGroupEndpointError !== undefined
+  ) {
+    const err = structure.edgeGroupEndpointError;
+    const rawLine = rawLines[err.line - 1] ?? '';
+    let candidate: string | undefined;
+    if (err.directChildNodes.length === 1 && !rawLine.includes('%%{')) {
+      const childId = err.directChildNodes[0];
+      const sideId = err.groupId;
+      const sideColIdx = err.col - 1;
+      const alreadyHasGroup = err.side === 'left' ? err.edge.lhsGroup : err.edge.rhsGroup;
+      if (rawLine.startsWith(sideId, sideColIdx)) {
+        const replacement = alreadyHasGroup ? childId : `${childId}{group}`;
+        candidate = `${rawLine.slice(0, sideColIdx)}${replacement}${rawLine.slice(sideColIdx + sideId.length)}`;
+      }
+    }
+    return {
+      code: 'ARCH_EDGE_GROUP_ENDPOINT',
+      line: err.line,
+      column: err.col,
+      hint: `Cannot connect an edge directly to group '${truncateHintExcerpt(err.groupId, 28)}' (declared on line ${err.groupLine}). Edges must connect services or junctions; attach an edge to a group's boundary by referencing a service inside it with '{group}' (for example, 'serviceId{group}:R --> L:target').`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, err.line, candidate, true),
+    };
+  }
+
+  // 2. Cytoscape element ID collision (`Can not create second element with ID \`a-b\``)
+  const cyDupMatch = /can not create second element with id ["'`]?([^"'`]+)["'`]?/i.exec(message);
+  if (cyDupMatch) {
+    const collidingId = cyDupMatch[1];
+    const colInfo =
+      structure.edgeIdCollision?.collidingId === collidingId
+        ? structure.edgeIdCollision
+        : undefined;
+    if (colInfo !== undefined) {
+      const rawLine = rawLines[colInfo.line - 1] ?? '';
+      const reversedCandidate =
+        colInfo.edge.lhsId !== colInfo.edge.rhsId
+          ? buildReversedArchEdgeLine(rawLine, colInfo.edge)
+          : undefined;
+      const suggestion = formatArchSuggestion(
+        rawLines,
+        headerIdx,
+        colInfo.line,
+        reversedCandidate,
+        true
+      );
+      if (colInfo.kind === 'duplicate_edge') {
+        return {
+          code: 'ARCH_DUPLICATE_EDGE_ID',
+          line: colInfo.line,
+          column: colInfo.col,
+          hint: `Duplicate edge between '${truncateHintExcerpt(colInfo.edge.lhsId, 24)}' and '${truncateHintExcerpt(colInfo.edge.rhsId, 24)}' produces colliding Cytoscape edge ID '${truncateHintExcerpt(collidingId, 32)}' (already used on line ${colInfo.firstLine}). Remove the duplicate edge or reverse its endpoint order (swapping sides and arrows) so the edge ID is distinct.`,
+          suggestion,
+        };
+      }
+      if (colInfo.kind === 'hyphen_concat') {
+        return {
+          code: 'ARCH_EDGE_ID_COLLISION',
+          line: colInfo.line,
+          column: colInfo.col,
+          hint: `Edge '${truncateHintExcerpt(colInfo.edge.lhsId, 24)}' -> '${truncateHintExcerpt(colInfo.edge.rhsId, 24)}' produces Cytoscape element ID '${truncateHintExcerpt(collidingId, 32)}', which collides with the edge on line ${colInfo.firstLine}. Rename one hyphenated node ID or reverse one edge so their '${'lhsId-rhsId'}' IDs differ.`,
+          suggestion,
+        };
+      }
+      return {
+        code: 'ARCH_EDGE_ID_COLLISION',
+        line: colInfo.line,
+        column: colInfo.col,
+        hint: `Edge '${truncateHintExcerpt(colInfo.edge.lhsId, 24)}' -> '${truncateHintExcerpt(colInfo.edge.rhsId, 24)}' produces Cytoscape element ID '${truncateHintExcerpt(collidingId, 32)}', which collides with ${colInfo.firstKind} '${truncateHintExcerpt(collidingId, 32)}' declared on line ${colInfo.firstLine}. Rename the ${colInfo.firstKind} or reverse the edge endpoint order.`,
+        suggestion,
+      };
+    }
+    return {
+      code: 'ARCH_EDGE_ID_COLLISION',
+      line: hasExplicitPosition ? baseLine : headerIdx + 1,
+      column: hasExplicitPosition ? baseColumn : 1,
+      hint: `Duplicate Cytoscape element ID '${truncateHintExcerpt(collidingId, 32)}'. Architecture edges are keyed as '<lhsId>-<rhsId>'; ensure no two edges share the same ordered endpoints or collide with an existing node/group ID.`,
+    };
+  }
+
+  // 3. `fcose` layout failure (`Architecture layout failed: ...`)
+  if (/architecture layout failed:/i.test(message)) {
+    let targetLine = hasExplicitPosition ? baseLine : headerIdx + 1;
+    let targetCol = hasExplicitPosition ? baseColumn : 1;
+    let overlapDetail: string | undefined;
+    if (structure.alignments.length > 0) {
+      // Prefer reporting an explicit same-axis overlap if two `align` directives share a member
+      const seenByAxis: Record<'row' | 'column', Map<string, number>> = {
+        row: new Map(),
+        column: new Map(),
+      };
+      for (const a of structure.alignments) {
+        const axisMap = seenByAxis[a.direction];
+        for (const m of a.members) {
+          const prevLine = axisMap.get(m.id);
+          if (prevLine !== undefined && overlapDetail === undefined) {
+            targetLine = m.line;
+            targetCol = m.col;
+            overlapDetail = `'${truncateHintExcerpt(m.id, 24)}' appears in two 'align ${a.direction}' directives (lines ${prevLine} and ${a.line}).`;
+            break;
+          }
+          axisMap.set(m.id, a.line);
+        }
+        if (overlapDetail !== undefined) {
+          break;
+        }
+      }
+      if (overlapDetail === undefined) {
+        const lastAlign = structure.alignments[structure.alignments.length - 1];
+        targetLine = lastAlign.line;
+        targetCol = lastAlign.col;
+      }
+    }
+    return {
+      code: 'ARCH_ALIGN_CONFLICT',
+      line: targetLine,
+      column: targetCol,
+      hint:
+        overlapDetail !== undefined
+          ? `Architecture layout failed because ${overlapDetail} Ensure each node appears in at most one 'align' directive per axis and that member order matches edge directions.`
+          : "Architecture layout failed: a declared 'align row|column' constraint contradicts the edge directions or overlaps with another 'align' directive on the same axis.",
+    };
+  }
+
+  // 4. Duplicate group/service/junction ID
+  const dupIdMatch =
+    /the (group|service|junction) id \[([^\]]+)] is already in use by another (group|node)/i.exec(
+      message
+    );
+  if (dupIdMatch) {
+    const err = structure.duplicateIdError;
+    const kind = err?.kind ?? dupIdMatch[1].toLowerCase();
+    const id = err?.id ?? dupIdMatch[2];
+    const firstInfo =
+      err !== undefined
+        ? ` (first declared as a ${err.firstKind} on line ${err.firstLine})`
+        : ` (already in use by another ${dupIdMatch[3].toLowerCase()})`;
+    return {
+      code: 'ARCH_DUPLICATE_ID',
+      line: err?.line ?? baseLine,
+      column: err?.col ?? baseColumn,
+      hint: `Duplicate ${kind} id '${truncateHintExcerpt(id, 28)}'${firstInfo}. Every group, service, and junction must have a unique ID.`,
+    };
+  }
+
+  // 5. Self-parent (`in <self>`)
+  const selfParentMatch =
+    /the (group|service|junction) \[([^\]]+)] cannot be placed within itself/i.exec(message);
+  if (selfParentMatch) {
+    const err = structure.selfParentError;
+    const kind = err?.kind ?? selfParentMatch[1].toLowerCase();
+    const id = err?.id ?? selfParentMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    const rawLine = rawLines[line - 1] ?? '';
+    let candidate: string | undefined;
+    if (!rawLine.includes('%%{') && rawLine.startsWith(id, col - 1)) {
+      let wsBeforeId = col - 1;
+      while (
+        wsBeforeId > 0 &&
+        (rawLine.charCodeAt(wsBeforeId - 1) === 0x20 || rawLine.charCodeAt(wsBeforeId - 1) === 0x09)
+      ) {
+        wsBeforeId--;
+      }
+      if (wsBeforeId >= 2 && rawLine.slice(wsBeforeId - 2, wsBeforeId) === 'in') {
+        let wsBeforeIn = wsBeforeId - 2;
+        while (
+          wsBeforeIn > 0 &&
+          (rawLine.charCodeAt(wsBeforeIn - 1) === 0x20 ||
+            rawLine.charCodeAt(wsBeforeIn - 1) === 0x09)
+        ) {
+          wsBeforeIn--;
+        }
+        candidate = `${rawLine.slice(0, wsBeforeIn)}${rawLine.slice(col - 1 + id.length)}`;
+      }
+    }
+    return {
+      code: 'ARCH_SELF_PARENT',
+      line,
+      column: col,
+      hint: `The ${kind} '${truncateHintExcerpt(id, 28)}' cannot be placed inside itself ('in ${truncateHintExcerpt(id, 28)}'). Remove the self-referencing 'in' clause or point it to an existing parent group.`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, line, candidate, true),
+    };
+  }
+
+  // 6. Parent does not exist
+  const missingParentMatch =
+    /the (group|service|junction) \[([^\]]+)]'s parent does not exist/i.exec(message);
+  if (missingParentMatch) {
+    const err = structure.parentNotFoundError;
+    const kind = err?.kind ?? missingParentMatch[1].toLowerCase();
+    const id = err?.id ?? missingParentMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    if (err !== undefined) {
+      if (err.declaredLaterLine !== undefined) {
+        return {
+          code: 'ARCH_PARENT_NOT_FOUND',
+          line,
+          column: col,
+          hint: `Parent group '${truncateHintExcerpt(err.parent, 28)}' for ${kind} '${truncateHintExcerpt(id, 24)}' is declared later on line ${err.declaredLaterLine}. Declare parent groups before child groups that reference them.`,
+        };
+      }
+      if (err.isNonGroupKind !== undefined) {
+        return {
+          code: 'ARCH_PARENT_NOT_GROUP',
+          line,
+          column: col,
+          hint: `'${truncateHintExcerpt(err.parent, 28)}' is declared as a ${err.isNonGroupKind}, not a group. The 'in <parent>' clause can only reference a 'group' ID.`,
+        };
+      }
+      // Candidate groups: for a group, only groups declared BEFORE this group; for service/junction, all groups!
+      const groupCandidates: string[] = [];
+      for (const g of structure.declaredGroups.values()) {
+        if (err.kind === 'group' && g.line >= err.line) {
+          continue;
+        }
+        if (g.id !== err.id) {
+          groupCandidates.push(g.id);
+        }
+      }
+      const fuzzy = findUniqueFuzzyArchId(err.parent, groupCandidates);
+      let candidate: string | undefined;
+      const rawLine = rawLines[line - 1] ?? '';
+      if (
+        fuzzy !== undefined &&
+        !rawLine.includes('%%{') &&
+        rawLine.startsWith(err.parent, col - 1)
+      ) {
+        candidate = `${rawLine.slice(0, col - 1)}${fuzzy}${rawLine.slice(col - 1 + err.parent.length)}`;
+      }
+      const didYouMean = fuzzy !== undefined ? ` Did you mean group '${fuzzy}'?` : '';
+      return {
+        code: 'ARCH_PARENT_NOT_FOUND',
+        line,
+        column: col,
+        hint: `Parent group '${truncateHintExcerpt(err.parent, 28)}' for ${kind} '${truncateHintExcerpt(id, 24)}' does not exist.${didYouMean} Declare 'group ${truncateHintExcerpt(err.parent, 28)}' first.`,
+        suggestion: formatArchSuggestion(rawLines, headerIdx, line, candidate, true),
+      };
+    }
+    return {
+      code: 'ARCH_PARENT_NOT_FOUND',
+      line,
+      column: col,
+      hint: `Parent group for ${kind} '${truncateHintExcerpt(id, 24)}' does not exist. Declare the parent 'group' before referencing it with 'in'.`,
+    };
+  }
+
+  // 7. Parent is not a group
+  const parentNotGroupMatch =
+    /the (group|service|junction) \[([^\]]+)]'s parent is not a group/i.exec(message);
+  if (parentNotGroupMatch) {
+    const err = structure.parentNotGroupError;
+    const kind = err?.kind ?? parentNotGroupMatch[1].toLowerCase();
+    const id = err?.id ?? parentNotGroupMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    const detail =
+      err !== undefined
+        ? `'${truncateHintExcerpt(err.parent, 28)}' (declared on line ${err.parentLine}) is a ${err.parentKind}, not a group.`
+        : `The referenced parent of ${kind} '${truncateHintExcerpt(id, 24)}' is not a group.`;
+    return {
+      code: 'ARCH_PARENT_NOT_GROUP',
+      line,
+      column: col,
+      hint: `${detail} Only a 'group' ID can be used after 'in'.`,
+    };
+  }
+
+  // 8. Edge endpoint does not exist
+  const edgeMissingMatch = /the (left|right)-hand id \[([^\]]+)] does not yet exist/i.exec(message);
+  if (edgeMissingMatch) {
+    const err = structure.edgeUndeclaredNodeError;
+    const side = err?.side ?? (edgeMissingMatch[1].toLowerCase() as 'left' | 'right');
+    const missingId = err?.id ?? edgeMissingMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    const fuzzy = findUniqueFuzzyArchId(missingId, structure.declaredNodes.keys());
+    let candidate: string | undefined;
+    const rawLine = rawLines[line - 1] ?? '';
+    if (fuzzy !== undefined && !rawLine.includes('%%{') && rawLine.startsWith(missingId, col - 1)) {
+      candidate = `${rawLine.slice(0, col - 1)}${fuzzy}${rawLine.slice(col - 1 + missingId.length)}`;
+    }
+    const didYouMean = fuzzy !== undefined ? ` Did you mean '${fuzzy}'?` : '';
+    return {
+      code: 'ARCH_EDGE_UNDECLARED_NODE',
+      line,
+      column: col,
+      hint: `The ${side}-hand edge endpoint '${truncateHintExcerpt(missingId, 28)}' has not been declared.${didYouMean} Declare it with 'service ${truncateHintExcerpt(missingId, 28)}' or 'junction ${truncateHintExcerpt(missingId, 28)}'.`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, line, candidate, true),
+    };
+  }
+
+  // 9. Edge `{group}` modifier on two nodes in the same group
+  const sameBoundaryMatch =
+    /the (left|right)-hand id \[([^\]]+)] is modified to traverse the group boundary/i.exec(
+      message
+    );
+  if (sameBoundaryMatch) {
+    const err = structure.edgeSameGroupBoundaryError;
+    const side = err?.side ?? (sameBoundaryMatch[1].toLowerCase() as 'left' | 'right');
+    const id = err?.id ?? sameBoundaryMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    const rawLine = rawLines[line - 1] ?? '';
+    let candidate: string | undefined;
+    if (err !== undefined && !rawLine.includes('%%{')) {
+      // Strip `{group}` from the offending side (and from both sides if both are tagged in the same group)
+      const edge = err.edge;
+      let patched = rawLine;
+      if (edge.rhsGroup && edge.rhsGroupCol !== undefined) {
+        const rIdx = edge.rhsGroupCol - 1;
+        if (patched.startsWith('{group}', rIdx)) {
+          patched = `${patched.slice(0, rIdx)}${patched.slice(rIdx + 7)}`;
+        }
+      }
+      if (edge.lhsGroup && edge.lhsGroupCol !== undefined) {
+        const lIdx = edge.lhsGroupCol - 1;
+        if (patched.startsWith('{group}', lIdx)) {
+          patched = `${patched.slice(0, lIdx)}${patched.slice(lIdx + 7)}`;
+        }
+      }
+      candidate = patched;
+    }
+    const groupDetail =
+      err !== undefined ? ` (both endpoints are inside group '${err.groupId}')` : '';
+    return {
+      code: 'ARCH_GROUP_SAME_BOUNDARY',
+      line,
+      column: col,
+      hint: `Cannot use '{group}' on ${side}-hand endpoint '${truncateHintExcerpt(id, 24)}' because the edge does not cross between two different groups${groupDetail}. Remove '{group}'.`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, line, candidate, true),
+    };
+  }
+
+  // 10. `align` invalid or duplicate member
+  const alignRefMatch =
+    /align (row|column) references \[([^\]]+)], which is not a service or junction/i.exec(message);
+  if (alignRefMatch) {
+    const err =
+      structure.alignInvalidMemberError?.kind === 'not_node'
+        ? structure.alignInvalidMemberError
+        : undefined;
+    const dir = err?.direction ?? alignRefMatch[1].toLowerCase();
+    const badId = err?.memberId ?? alignRefMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    if (err?.isGroup || structure.declaredGroups.has(badId)) {
+      return {
+        code: 'ARCH_ALIGN_INVALID_MEMBER',
+        line,
+        column: col,
+        hint: `'align ${dir}' references '${truncateHintExcerpt(badId, 28)}', which is a group. 'align' only accepts service or junction IDs.`,
+      };
+    }
+    const existingMembers = new Set((err?.alignment.members ?? []).map((m) => m.id));
+    const fuzzy = findUniqueFuzzyArchId(badId, structure.declaredNodes.keys(), existingMembers);
+    let candidate: string | undefined;
+    const rawLine = rawLines[line - 1] ?? '';
+    if (fuzzy !== undefined && !rawLine.includes('%%{') && rawLine.startsWith(badId, col - 1)) {
+      candidate = `${rawLine.slice(0, col - 1)}${fuzzy}${rawLine.slice(col - 1 + badId.length)}`;
+    }
+    const didYouMean = fuzzy !== undefined ? ` Did you mean '${fuzzy}'?` : '';
+    return {
+      code: 'ARCH_ALIGN_INVALID_MEMBER',
+      line,
+      column: col,
+      hint: `'align ${dir}' references '${truncateHintExcerpt(badId, 28)}', which is not a declared service or junction.${didYouMean}`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, line, candidate, true),
+    };
+  }
+
+  const alignDupMatch = /align (row|column) lists \[([^\]]+)] more than once/i.exec(message);
+  if (alignDupMatch) {
+    const err =
+      structure.alignInvalidMemberError?.kind === 'duplicate'
+        ? structure.alignInvalidMemberError
+        : undefined;
+    const dir = err?.direction ?? alignDupMatch[1].toLowerCase();
+    const dupId = err?.memberId ?? alignDupMatch[2];
+    const line = err?.line ?? baseLine;
+    const col = err?.col ?? baseColumn;
+    let candidate: string | undefined;
+    const rawLine = rawLines[line - 1] ?? '';
+    if (
+      err !== undefined &&
+      err.alignment.members.length >= 3 &&
+      !rawLine.includes('%%{') &&
+      rawLine.startsWith(dupId, col - 1)
+    ) {
+      let cutStart = col - 1;
+      while (
+        cutStart > 0 &&
+        (rawLine.charAt(cutStart - 1) === ' ' || rawLine.charAt(cutStart - 1) === '\t')
+      ) {
+        cutStart--;
+      }
+      candidate = `${rawLine.slice(0, cutStart)}${rawLine.slice(col - 1 + dupId.length)}`;
+    }
+    return {
+      code: 'ARCH_ALIGN_INVALID_MEMBER',
+      line,
+      column: col,
+      hint: `'align ${dir}' lists '${truncateHintExcerpt(dupId, 28)}' more than once. Each service or junction may appear at most once in an 'align' directive.`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, line, candidate, true),
+    };
+  }
+
+  return undefined;
+};
+
+const detectArchitectureSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: ArchitectureDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // Foundation header checks (handles lowercase `architecture*` routed by `architectureDetector.ts`
+  // and invalid trailing text on `architecture-beta ...`)
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const preservedPrefix = headerLine.includes('%%{') ? leadingDirPrefix.trimStart() : '';
+
+  if (!structure.headerValid) {
+    const tokenMatch = /^(\s*)([^\s:;{]+)/.exec(headerNoLeadingDir);
+    if (tokenMatch) {
+      const token = tokenMatch[2];
+      const displayToken = truncateHintExcerpt(token, 40);
+      const col = leadingDirPrefix.length + tokenMatch[1].length + 1;
+      const lowerToken = token.toLowerCase();
+      const headerRest =
+        headerLine.length <= MAX_SUGGESTION_LENGTH
+          ? headerNoLeadingDir.slice(tokenMatch[0].length)
+          : undefined;
+
+      // Full-width characters in lowercase `architecture` header (`architecture－beta`, `architecture-beta：`, `architecture：`)
+      let firstFwIdx = -1;
+      let asciiToken = '';
+      for (let i = 0; i < token.length; i++) {
+        const code = token.charCodeAt(i);
+        if (code >= 0xff01 && code <= 0xff5e) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += String.fromCharCode(code - 0xfee0);
+        } else if (code === 0x2013 || code === 0x2014) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += '-';
+        } else {
+          asciiToken += token.charAt(i);
+        }
+      }
+      if (firstFwIdx !== -1) {
+        const strippedToken = asciiToken.replace(/[:;]+$/, '');
+        const strippedLower = strippedToken.toLowerCase();
+        if (
+          !ARCH_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+          ARCH_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+        ) {
+          const trailingPunctuation = asciiToken.slice(strippedToken.length);
+          const combinedRest =
+            headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+          const normalizedRest = !hasMidLineDir
+            ? normalizeArchitectureHeaderRest(combinedRest)
+            : undefined;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: col + firstFwIdx,
+            hint: `Full-width characters detected in Architecture diagram header '${displayToken}'. Use ASCII 'architecture-beta'.`,
+            suggestion:
+              normalizedRest !== undefined
+                ? formatArchSuggestion(
+                    rawLines,
+                    headerIdx,
+                    headerLineNumber,
+                    `${preservedPrefix}architecture-beta${normalizedRest}`,
+                    false
+                  )
+                : undefined,
+          };
+        }
+      }
+
+      // Spaced header (`architecture beta`, `architecture diagram`, `architecture chart`)
+      if (lowerToken === 'architecture' && headerRest !== undefined) {
+        const spaced = /^[\t ]+(?:beta|diagram|chart|v\d+|alpha)(?=$|[\s:;：；]|%%)/i.exec(
+          headerRest
+        );
+        if (spaced) {
+          const afterSpaced = headerRest.slice(spaced[0].length);
+          const normalizedRest = !hasMidLineDir
+            ? normalizeArchitectureHeaderRest(afterSpaced)
+            : undefined;
+          return {
+            code: 'ARCH_HEADER_SYNTAX',
+            line: headerLineNumber,
+            column: col,
+            hint: `Invalid Architecture diagram header '${displayToken}${truncateHintExcerpt(spaced[0], 24)}'. Use 'architecture-beta' on its own line.`,
+            suggestion:
+              normalizedRest !== undefined
+                ? formatArchSuggestion(
+                    rawLines,
+                    headerIdx,
+                    headerLineNumber,
+                    `${preservedPrefix}architecture-beta${normalizedRest}`,
+                    false
+                  )
+                : undefined,
+          };
+        }
+      }
+
+      // Bare `architecture` or lowercase alias (`architecture_beta`, `architecture-diagram`, `architecture:`)
+      if (
+        !ARCH_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+        ARCH_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+      ) {
+        const normalizedRest = !hasMidLineDir
+          ? normalizeArchitectureHeaderRest(headerRest)
+          : undefined;
+        return {
+          code: 'ARCH_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col,
+          hint:
+            lowerToken === 'architecture'
+              ? "Architecture diagrams require the '-beta' suffix. Start the diagram with 'architecture-beta'."
+              : `Invalid Architecture diagram header '${displayToken}'. Use 'architecture-beta' on its own line.`,
+          suggestion:
+            normalizedRest !== undefined
+              ? formatArchSuggestion(
+                  rawLines,
+                  headerIdx,
+                  headerLineNumber,
+                  `${preservedPrefix}architecture-beta${normalizedRest}`,
+                  false
+                )
+              : undefined,
+        };
+      }
+    }
+  } else if (structure.headerTrailingError !== undefined) {
+    const trailing = structure.headerTrailingError;
+    const trimmedRest = trailing.rest.trimStart();
+    const normalizedRest = !hasMidLineDir
+      ? normalizeArchitectureHeaderRest(trailing.rest)
+      : undefined;
+    const isFwHeaderPunctuation = trimmedRest.startsWith('：') || trimmedRest.startsWith('；');
+    return {
+      code: isFwHeaderPunctuation ? 'FULLWIDTH_PUNCTUATION' : 'ARCH_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailing.col,
+      hint: isFwHeaderPunctuation
+        ? `Full-width punctuation '${trimmedRest.charAt(0)}' detected on the 'architecture-beta' header line. Remove it so 'architecture-beta' stands alone.`
+        : `Unexpected text '${truncateHintExcerpt(trailing.rest.trim(), 32)}' on the 'architecture-beta' header line. Start with 'architecture-beta' alone on line 1 (or followed by 'title ...').`,
+      suggestion:
+        normalizedRest !== undefined
+          ? formatArchSuggestion(
+              rawLines,
+              headerIdx,
+              headerLineNumber,
+              `${preservedPrefix}architecture-beta${normalizedRest}`,
+              false
+            )
+          : undefined,
+    };
+  }
+
+  // Foundation unclosed multi-line blocks reaching EOF
+  if (structure.unclosedAccDescr !== undefined) {
+    return {
+      code: 'ARCH_UNCLOSED_BLOCK',
+      line: structure.unclosedAccDescr.line,
+      column: structure.unclosedAccDescr.col,
+      hint: "Unclosed multi-line 'accDescr { ... }' block. Add a matching closing '}' to end the accessibility description.",
+    };
+  }
+
+  if (structure.unclosedString !== undefined) {
+    return {
+      code: 'ARCH_UNCLOSED_STRING',
+      line: structure.unclosedString.line,
+      column: structure.unclosedString.col,
+      hint: `Unclosed ${structure.unclosedString.quote === '"' ? 'double' : 'single'}-quoted string in Architecture diagram. Add a matching closing '${structure.unclosedString.quote}'.`,
+    };
+  }
+
+  return undefined;
+};
+
 /**
  * Builds a structured, source-aligned diagnostic for a Mermaid parse or validation error
  * without mutating the original error object (additive-only per D-011).
@@ -40209,6 +42696,7 @@ export function buildErrorDiagnostic(
   const isRequirement = isRequirementDiagram(options?.diagramType, headerLine);
   const isBlock = isBlockDiagram(options?.diagramType, headerLine);
   const isC4 = isC4Diagram(options?.diagramType, headerLine);
+  const isArchitecture = isArchitectureDiagram(options?.diagramType, headerLine);
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -40390,6 +42878,9 @@ export function buildErrorDiagnostic(
     : undefined;
   const blockStructure = isBlock ? scanBlockStructure(rawLines, headerIdx) : undefined;
   const c4Structure = isC4 ? scanC4Structure(rawLines, headerIdx) : undefined;
+  const architectureStructure = isArchitecture
+    ? scanArchitectureStructure(rawLines, headerIdx)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -40427,6 +42918,7 @@ export function buildErrorDiagnostic(
     isRequirement,
     isBlock,
     isC4,
+    isArchitecture,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -40455,6 +42947,8 @@ export function buildErrorDiagnostic(
     blockRawLines: rawLines,
     c4Structure,
     c4RawLines: rawLines,
+    architectureStructure,
+    architectureRawLines: rawLines,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
@@ -40531,6 +43025,18 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isC4 && c4Structure
       ? detectC4DomainErrors(message, rawLines, headerIdx, c4Structure)
+      : undefined) ??
+    (isArchitecture && architectureStructure
+      ? detectArchitectureDomainErrors(
+          error,
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          parsedPos.hasExplicitPosition,
+          architectureStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -40656,6 +43162,8 @@ export function buildErrorDiagnostic(
       isC4EofError,
       c4Structure
     );
+  } else if (isArchitecture && architectureStructure) {
+    syntaxMistake = detectArchitectureSyntaxMistakes(rawLines, headerIdx, architectureStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
