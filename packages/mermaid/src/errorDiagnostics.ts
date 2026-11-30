@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium leftright levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -896,6 +896,86 @@ export interface ArchitectureDiagramStructure {
   validStatementLines: Set<number>;
   firstError?: { line: number; col: number };
   /** True iff live Langium `architecture.langium` parses this diagram cleanly */
+  valid: boolean;
+}
+
+export interface KanbanLineContext {
+  isComment: boolean;
+  inDirective: boolean;
+  startedInsideOpenConstruct: boolean;
+  startState?: 'NODE' | 'NSTR' | 'NSTR2' | 'ICON' | 'shapeData' | 'shapeDataStr';
+}
+
+export interface KanbanOpenConstruct {
+  kind: 'node' | 'quote' | 'markdown_quote' | 'icon' | 'metadata' | 'metadata_quote';
+  openLine: number;
+  openCol: number;
+  openDelim: string;
+  shapeDelim?: string;
+  shapeCol?: number;
+  closedOnLine?: number;
+  unclosedAtEof: boolean;
+}
+
+export interface KanbanNodeRecord {
+  id: string;
+  label: string;
+  level: number;
+  indentText: string;
+  line: number;
+  col: number;
+  hasShape: boolean;
+  hasMetadata: boolean;
+  metadataOpenLine?: number;
+  metadataOpenCol?: number;
+  metadataText?: string;
+}
+
+export interface KanbanYamlErrorRecord {
+  nodeLine: number;
+  openLine: number;
+  openCol: number;
+  closeLine: number;
+  errorLine: number;
+  errorCol: number;
+  isMultiline: boolean;
+  shapeData: string;
+  reason: string;
+}
+
+export interface KanbanDiagramStructure {
+  headerIdx: number;
+  headerValid: boolean;
+  headerTrailingError?: { col: number; rest: string };
+  nodes: KanbanNodeRecord[];
+  /** First `level < nodes[0].level` violation triggered when any later node arrives (`kanbanDb.ts:38-40`) */
+  firstSectionViolation?: {
+    offendingNode: KanbanNodeRecord;
+    firstSectionNode: KanbanNodeRecord;
+    triggerLine: number;
+  };
+  firstYamlError?: KanbanYamlErrorRecord;
+  firstNullMetadata?: { line: number; col: number; openLine: number };
+  firstInvalidShape?: {
+    line: number;
+    col: number;
+    openLine: number;
+    badShape: string;
+    isNonString: boolean;
+  };
+  firstDecorationBeforeNode?: { kind: 'icon' | 'class'; line: number; col: number };
+  openConstructs: KanbanOpenConstruct[];
+  failedConstructByOpenLine: Map<number, KanbanOpenConstruct>;
+  bareAtLines: Map<number, number>;
+  caretInShapeDataLines: Map<number, number>;
+  keywordAsNodeLines: Map<number, number>;
+  shapeDataBlockCount: number;
+  lineContexts: KanbanLineContext[];
+  validStatementLines: Set<number>;
+  firstError?: { line: number; col: number };
+  /** True iff live `kanban.jison` parses this diagram cleanly (before DB semantics) */
+  syntaxValid: boolean;
+  /** True iff live `kanban.jison` + `kanbanDb.ts` accept this diagram cleanly */
   valid: boolean;
 }
 
@@ -1893,6 +1973,35 @@ const BLOCK_EXCLUDED_HEADER_WORD_RE = /^block(?:chain|er|ing|ed|ade|buster|y)\b/
 const ARCH_EXCLUDED_HEADER_WORD_RE = /^architectur(?:al|ally|es|ed)\b/i;
 const ARCH_HEADER_ALIAS_TOKEN_RE =
   /^(?:architecture(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|arch[_-]?(?:beta|diagram|chart)|architect[_-]?(?:beta|diagram))$/i;
+const KANBAN_EXCLUDED_HEADER_WORD_RE = /^(?:kanban(?:iz(?:e[ds]?|ing|ation)|ism|er)|kansas)\b/i;
+const KANBAN_HEADER_ALIAS_TOKEN_RE =
+  /^(?:kanban[_-]?(?:board|diagram|chart|beta|v\d+)s?|kanbans)$/i;
+
+const normalizeKanbanHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  // `kanban %%{init:{}}%%\n  todo` FAILS in `kanban.jison` because stripping leaves trailing space (`SPACELIST`)
+  if (trimmed.includes('%%{')) {
+    return undefined;
+  }
+  if (trimmed.startsWith('%%')) {
+    return ` ${trimmed}`;
+  }
+  const noiseMatch =
+    /^(?:[:;：；][\t ]*)?(?:board|diagram|chart|lr|tb|bt|td|rl|-?beta|-?v\d+)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (noiseMatch) {
+    const comment = noiseMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
 
 const normalizeArchitectureHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2332,6 +2441,22 @@ const detectUnknownDiagramHeader = (
             normalizedRest !== undefined ? `architecture-beta${normalizedRest}` : undefined,
         };
       }
+      if (
+        !KANBAN_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+        (strippedLower === 'kanban' || KANBAN_HEADER_ALIAS_TOKEN_RE.test(strippedLower))
+      ) {
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizeKanbanHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Kanban diagram header '${displayToken}'. Use ASCII 'kanban'.`,
+          suggestion: normalizedRest !== undefined ? `kanban${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -2441,6 +2566,24 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Catch spaced Kanban headers (`Kanban board`, `Kanban diagram`, `Kanban chart`, `Kanban beta`) BEFORE case/fuzzy
+  if (lowerToken === 'kanban' && headerRest !== undefined) {
+    const spacedKanban = /^[\t ]+(?:board|diagram|chart|beta|v\d+)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedKanban) {
+      const afterSpaced = headerRest.slice(spacedKanban[0].length);
+      const normalizedRest = normalizeKanbanHeaderRest(afterSpaced);
+      return {
+        code: 'KANBAN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Kanban diagram header '${displayToken}${truncateHintExcerpt(spacedKanban[0], 24)}'. Use 'kanban' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `kanban${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -2486,7 +2629,9 @@ const detectUnknownDiagramHeader = (
                                     : canonical === 'classDiagram' ||
                                         canonical === 'classDiagram-v2'
                                       ? normalizeClassHeaderRest(headerRest)
-                                      : headerRest;
+                                      : canonical === 'kanban'
+                                        ? normalizeKanbanHeaderRest(headerRest)
+                                        : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2618,6 +2763,22 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Explicit Kanban aliases checked BEFORE fuzzy Levenshtein (`KanbanBoard`, `Kanban-beta`, `Kanban_beta`, `Kanbans`, etc.)
+  if (
+    !KANBAN_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'kanban' &&
+    KANBAN_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeKanbanHeaderRest(headerRest);
+    return {
+      code: 'KANBAN_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Kanban diagram header '${displayToken}'. Use 'kanban' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `kanban${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -2627,6 +2788,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'architecture-beta' && ARCH_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'kanban' && KANBAN_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -2674,7 +2838,9 @@ const detectUnknownDiagramHeader = (
                                     : bestKeyword === 'classDiagram' ||
                                         bestKeyword === 'classDiagram-v2'
                                       ? normalizeClassHeaderRest(headerRest)
-                                      : headerRest;
+                                      : bestKeyword === 'kanban'
+                                        ? normalizeKanbanHeaderRest(headerRest)
+                                        : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -3118,6 +3284,31 @@ export function isArchitectureDiagram(diagramType?: string, headerLine?: string)
   return dt === 'architecture' || dt === 'architecture-beta';
 }
 
+const KANBAN_HEADER_FALLBACK_RE =
+  /^kanban(?:$|[\s:;：；-]|(?=%%)|[_-]?(?:board|diagram|chart|beta|v\d+)s?\b|s\b|(?:td|tb|bt|rl|lr)\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Kanban board (`kanban`). Guards strictly against `diagramType === 'error'` and
+ * unrelated English words (`kanbanize`, `kanbanism`, `kanbaner`, `kansas`) even when
+ * `kanban/detector.ts` (`/^\s*kanban/` without `\b`) matched them as `'kanban'`.
+ */
+export function isKanbanDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (KANBAN_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return KANBAN_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'kanban';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -3202,6 +3393,9 @@ interface FullwidthScanOptions {
   isArchitecture?: boolean;
   architectureStructure?: ArchitectureDiagramStructure;
   architectureRawLines?: readonly string[];
+  isKanban?: boolean;
+  kanbanStructure?: KanbanDiagramStructure;
+  kanbanRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -4062,6 +4256,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isClass) {
+    return undefined;
+  }
+  if (options.isKanban) {
     return undefined;
   }
   if (
@@ -52192,6 +52389,2613 @@ const detectArchitectureSyntaxMistakes = (
   return undefined;
 };
 
+type KanbanLexerState =
+  | 'INITIAL'
+  | 'NODE'
+  | 'NSTR'
+  | 'NSTR2'
+  | 'ICON'
+  | 'CLASS'
+  | 'shapeData'
+  | 'shapeDataStr';
+
+type KanbanTokenKind =
+  | 'KANBAN'
+  | 'SPACELINE'
+  | 'SPACELIST'
+  | 'NL'
+  | 'NODE_ID'
+  | 'NODE_DSTART'
+  | 'NODE_DESCR'
+  | 'NODE_DEND'
+  | 'ICON'
+  | 'CLASS'
+  | 'SHAPE_DATA'
+  | 'EOF'
+  | 'LEX_ERROR'
+  | 'END_UNEXPECTED';
+
+interface KanbanToken {
+  kind: KanbanTokenKind;
+  text: string;
+  startPos: number;
+  endPos: number;
+  line: number;
+  col: number;
+  endLine: number;
+  decoratorCol?: number;
+  fromShapeDataStr?: boolean;
+}
+
+const isKanbanNodeIdStopChar = (ch: string): boolean =>
+  ch === '(' || ch === '[' || ch === '\n' || ch === ')' || ch === '{' || ch === '}' || ch === '@';
+
+const checkKanbanYamlNestingDepth = (text: string, maxDepth: number): boolean => {
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charAt(i);
+    if (quote.length > 0) {
+      if (quote === '"' && c === '\\' && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (c === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '{' || c === '[') {
+      depth++;
+      if (depth > maxDepth) {
+        return false;
+      }
+    } else if ((c === '}' || c === ']') && depth > 0) {
+      depth--;
+    }
+  }
+  return true;
+};
+
+const findKanbanShapePropertyPos = (
+  shapeData: string,
+  openTok: KanbanToken,
+  isMultiline: boolean,
+  bufferLineToRawLine: readonly number[],
+  lastChunkEndLine: number
+): { line: number; col: number } | undefined => {
+  let lineOffset = 0;
+  let lineStartIdx = 0;
+  let depth = 0;
+  let quote = '';
+  let expectKey = true;
+
+  for (let i = 0; i < shapeData.length; i++) {
+    const ch = shapeData.charAt(i);
+    if (quote.length > 0) {
+      if (quote === '"' && ch === '\\' && i + 1 < shapeData.length) {
+        i++;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && shapeData.charAt(i + 1) === "'") {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      if (ch === '\n') {
+        lineOffset++;
+        lineStartIdx = i + 1;
+      }
+      continue;
+    }
+    if (ch === '\n') {
+      lineOffset++;
+      lineStartIdx = i + 1;
+      if (depth === 0) {
+        expectKey = true;
+      }
+      continue;
+    }
+    if (ch === '#') {
+      while (i + 1 < shapeData.length && shapeData.charAt(i + 1) !== '\n') {
+        i++;
+      }
+      continue;
+    }
+    if (depth === 0 && expectKey) {
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === ',') {
+        continue;
+      }
+      let keyEnd = -1;
+      if (shapeData.startsWith('shape', i)) {
+        keyEnd = i + 5;
+      } else if (shapeData.startsWith('"shape"', i) || shapeData.startsWith("'shape'", i)) {
+        keyEnd = i + 7;
+      }
+      if (keyEnd !== -1) {
+        let afterKey = keyEnd;
+        while (
+          afterKey < shapeData.length &&
+          (shapeData.charAt(afterKey) === ' ' || shapeData.charAt(afterKey) === '\t')
+        ) {
+          afterKey++;
+        }
+        if (shapeData.charAt(afterKey) === ':') {
+          if (shapeData.slice(0, i).includes('<br/>')) {
+            return undefined;
+          }
+          if (!isMultiline) {
+            return { line: openTok.line, col: Math.max(1, openTok.col + 2 + i) };
+          }
+          const mappedRawLine =
+            lineOffset < bufferLineToRawLine.length
+              ? bufferLineToRawLine[lineOffset]
+              : lastChunkEndLine;
+          const line = Math.max(openTok.line, Math.min(mappedRawLine, lastChunkEndLine));
+          const colOffset = i - lineStartIdx;
+          const col = lineOffset === 0 ? openTok.col + 2 + colOffset : colOffset + 1;
+          return { line, col: Math.max(1, col) };
+        }
+      }
+      expectKey = false;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+    } else if (ch === '}' || ch === ']') {
+      if (depth > 0) {
+        depth--;
+      }
+    } else if (ch === ',' && depth === 0) {
+      expectKey = true;
+    }
+  }
+  return undefined;
+};
+
+const findLeadingTabIndex = (s: string): number => {
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === 0x09) {
+      return i;
+    }
+    if (ch !== 0x20 && ch !== 0x0d) {
+      break;
+    }
+  }
+  return -1;
+};
+
+const scanKanbanCore = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  patchIdx?: number,
+  patchText?: string
+): KanbanDiagramStructure => {
+  const lineCount = rawLines.length;
+  const lineContexts: KanbanLineContext[] = Array.from({ length: lineCount }, () => ({
+    isComment: false,
+    inDirective: false,
+    startedInsideOpenConstruct: false,
+  }));
+
+  // Phase 0: Mirror Mermaid's exact preprocessing (`normalizeHtmlTagQuotes`, strip `%%{...}%%`,
+  // `cleanupComments` including inside multi-line `@{...}` while preserving bare `  %%\n`,
+  // `.trimStart()`, trailing `\n`) with exact raw-line & column-offset segment mapping.
+  const surviving: { text: string; rawLine: number; colOffset: number; hasNewline: boolean }[] = [];
+  let inDirective = false;
+  for (let i = Math.max(0, headerIdx); i < lineCount; i++) {
+    const raw = i === patchIdx && patchText !== undefined ? patchText : (rawLines[i] ?? '');
+    const normalized = normalizeHtmlTagQuotes(raw);
+    let processed = normalized;
+    let colOffset = 0;
+
+    if (inDirective) {
+      lineContexts[i].inDirective = true;
+      const closeIdx = processed.indexOf('}%%');
+      if (closeIdx === -1) {
+        continue;
+      }
+      inDirective = false;
+      const after = processed.slice(closeIdx + 3);
+      if (after.trim().length === 0) {
+        continue;
+      }
+      colOffset = closeIdx + 3;
+      processed = after;
+    }
+
+    if (processed.includes('%%{')) {
+      const parts: string[] = [];
+      let dirCursor = 0;
+      let sawPrefixContent = false;
+      let leadingDirEnd = 0;
+      while (dirCursor < processed.length) {
+        const openIdx = processed.indexOf('%%{', dirCursor);
+        if (openIdx === -1) {
+          parts.push(processed.slice(dirCursor));
+          break;
+        }
+        if (openIdx > dirCursor) {
+          sawPrefixContent = true;
+          parts.push(processed.slice(dirCursor, openIdx));
+        }
+        const closeIdx = processed.indexOf('}%%', openIdx + 3);
+        if (closeIdx === -1) {
+          inDirective = true;
+          break;
+        }
+        if (!sawPrefixContent) {
+          leadingDirEnd = closeIdx + 3;
+        }
+        dirCursor = closeIdx + 3;
+      }
+      const stripped = parts.join('');
+      if (stripped.trim().length === 0) {
+        lineContexts[i].inDirective = true;
+        continue;
+      }
+      colOffset += leadingDirEnd;
+      processed = stripped;
+    }
+
+    // `cleanupComments`: strips `^\s*%%(?!{)[^\n]+` (at least 1 char after `%%`), including
+    // immediately preceding blank lines consumed by `\s*`, while bare `^\s*%%$` survives for Jison.
+    const trimmedStart = processed.trimStart();
+    if (
+      trimmedStart.startsWith('%%') &&
+      trimmedStart.length > 2 &&
+      !trimmedStart.startsWith('%%{')
+    ) {
+      lineContexts[i].isComment = true;
+      while (surviving.length > 0 && surviving[surviving.length - 1].text.trim().length === 0) {
+        surviving.pop();
+      }
+      continue;
+    }
+    if (trimmedStart === '%%') {
+      lineContexts[i].isComment = true;
+    }
+
+    surviving.push({
+      text: processed,
+      rawLine: i + 1,
+      colOffset,
+      hasNewline: i + 1 < lineCount,
+    });
+  }
+
+  // Mirror `cleanupComments`'s trailing `.trimStart()`
+  let firstNonBlank = 0;
+  while (firstNonBlank < surviving.length && surviving[firstNonBlank].text.trim().length === 0) {
+    firstNonBlank++;
+  }
+  const activeLines = surviving.slice(firstNonBlank);
+  if (activeLines.length > 0) {
+    const first = activeLines[0];
+    const leadTrimmed = first.text.trimStart();
+    const leadRemoved = first.text.length - leadTrimmed.length;
+    if (leadRemoved > 0) {
+      activeLines[0] = {
+        ...first,
+        text: leadTrimmed,
+        colOffset: first.colOffset + leadRemoved,
+      };
+    }
+  }
+
+  const streamParts: string[] = [];
+  const segments: MindmapStreamSegment[] = [];
+  let streamLen = 0;
+  for (const item of activeLines) {
+    const start = streamLen;
+    const end = start + item.text.length;
+    segments.push({ start, end, rawLine: item.rawLine, colOffset: item.colOffset });
+    streamParts.push(item.text);
+    streamLen = end;
+    if (item.hasNewline) {
+      streamParts.push('\n');
+      streamLen += 1;
+    }
+  }
+  // Mirror `Diagram.ts`: `encodeEntities(source) + '\n'`
+  streamParts.push('\n');
+  const stream = streamParts.join('');
+  const len = stream.length;
+
+  let segCursor = 0;
+  const locatePos = (charPos: number): { line: number; col: number } => {
+    if (segments.length === 0) {
+      return { line: Math.min(headerIdx + 1, Math.max(1, lineCount)), col: 1 };
+    }
+    while (segCursor > 0 && charPos < segments[segCursor].start) {
+      segCursor--;
+    }
+    while (segCursor + 1 < segments.length && charPos >= segments[segCursor + 1].start) {
+      segCursor++;
+    }
+    const seg = segments[segCursor];
+    return {
+      line: seg.rawLine,
+      col: Math.max(1, seg.colOffset + Math.max(0, charPos - seg.start) + 1),
+    };
+  };
+
+  let ctxSegCursor = 0;
+  const markOpenStateSegments = (
+    spanStart: number,
+    spanEnd: number,
+    state: 'NODE' | 'NSTR' | 'NSTR2' | 'ICON' | 'shapeData' | 'shapeDataStr'
+  ): void => {
+    while (ctxSegCursor < segments.length && segments[ctxSegCursor].start <= spanStart) {
+      ctxSegCursor++;
+    }
+    while (ctxSegCursor < segments.length && segments[ctxSegCursor].start <= spanEnd) {
+      const rawLineIdx = segments[ctxSegCursor].rawLine - 1;
+      if (rawLineIdx >= 0 && rawLineIdx < lineContexts.length) {
+        lineContexts[rawLineIdx].startedInsideOpenConstruct = true;
+        lineContexts[rawLineIdx].startState = state;
+      }
+      ctxSegCursor++;
+    }
+  };
+
+  const openConstructs: KanbanOpenConstruct[] = [];
+  const failedConstructByOpenLine = new Map<number, KanbanOpenConstruct>();
+  const bareAtLines = new Map<number, number>();
+  const caretInShapeDataLines = new Map<number, number>();
+  const keywordAsNodeLines = new Map<number, number>();
+  const validStatementLines = new Set<number>();
+  const nodes: KanbanNodeRecord[] = [];
+
+  const registerFailedConstruct = (construct: KanbanOpenConstruct): void => {
+    openConstructs.push(construct);
+    if (!failedConstructByOpenLine.has(construct.openLine)) {
+      failedConstructByOpenLine.set(construct.openLine, construct);
+    }
+  };
+
+  const stateStack: KanbanLexerState[] = ['INITIAL'];
+  let pos = 0;
+  let activeNodeConstruct: KanbanOpenConstruct | undefined;
+  let activeQuoteConstruct: KanbanOpenConstruct | undefined;
+  let activeIconConstruct: KanbanOpenConstruct | undefined;
+  let activeMetadataConstruct: KanbanOpenConstruct | undefined;
+  let activeMetadataQuoteConstruct: KanbanOpenConstruct | undefined;
+  let pendingDecoratorCol: number | undefined;
+
+  const nextToken = (): KanbanToken => {
+    while (true) {
+      const state = stateStack[stateStack.length - 1] ?? 'INITIAL';
+      if (pos >= len) {
+        const endLoc = locatePos(Math.max(0, len - 1));
+        if (state === 'INITIAL') {
+          return {
+            kind: 'EOF',
+            text: '',
+            startPos: len,
+            endPos: len,
+            line: endLoc.line,
+            col: endLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+        return {
+          kind: 'END_UNEXPECTED',
+          text: '',
+          startPos: len,
+          endPos: len,
+          line: endLoc.line,
+          col: endLoc.col,
+          endLine: endLoc.line,
+        };
+      }
+
+      if (state === 'INITIAL') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+
+        // Rule 1 (`kanban.jison:24`): `@{` -> pushState('shapeData'), emit SHAPE_DATA("")
+        if (stream.charCodeAt(pos) === 0x40 && stream.charCodeAt(pos + 1) === 0x7b) {
+          pos += 2;
+          activeMetadataConstruct = {
+            kind: 'metadata',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '@{',
+            unclosedAtEof: false,
+          };
+          stateStack.push('shapeData');
+          return {
+            kind: 'SHAPE_DATA',
+            text: '',
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Contiguous whitespace scan for Rules 48 (`\s*%%.*`), 56 (`[\s]+[\n]`), 57 (`[\n]+`), 68 (`[\s]+`)
+        let wsEnd = pos;
+        let lastNlIdx = -1;
+        while (wsEnd < len && MINDMAP_WS_RE.test(stream.charAt(wsEnd))) {
+          if (stream.charCodeAt(wsEnd) === 0x0a) {
+            lastNlIdx = wsEnd;
+          }
+          wsEnd++;
+        }
+
+        // Rule 48: `\s*%%.*` -> SPACELINE
+        if (
+          wsEnd + 1 < len &&
+          stream.charCodeAt(wsEnd) === 0x25 &&
+          stream.charCodeAt(wsEnd + 1) === 0x25
+        ) {
+          let commentEnd = wsEnd + 2;
+          while (commentEnd < len && stream.charCodeAt(commentEnd) !== 0x0a) {
+            commentEnd++;
+          }
+          pos = commentEnd;
+          const endLoc = locatePos(Math.max(startPos, pos - 1));
+          return {
+            kind: 'SPACELINE',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+
+        if (wsEnd > pos) {
+          // Rule 56: `[\s]+[\n]` -> SPACELINE
+          if (lastNlIdx > pos) {
+            pos = lastNlIdx + 1;
+            const endLoc = locatePos(lastNlIdx);
+            return {
+              kind: 'SPACELINE',
+              text: stream.slice(startPos, pos),
+              startPos,
+              endPos: pos,
+              line: startLoc.line,
+              col: startLoc.col,
+              endLine: endLoc.line,
+            };
+          }
+          // Rule 57: `[\n]+` -> NL
+          if (stream.charCodeAt(pos) === 0x0a) {
+            pos = startPos + 1;
+            return {
+              kind: 'NL',
+              text: '\n',
+              startPos,
+              endPos: pos,
+              line: startLoc.line,
+              col: startLoc.col,
+              endLine: startLoc.line,
+            };
+          }
+          // Rule 68: `[\s]+` -> SPACELIST
+          pos = wsEnd;
+          const endLoc = locatePos(pos - 1);
+          return {
+            kind: 'SPACELIST',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+
+        // Rule 50: `"kanban"` (case-insensitive, Jison compiles word boundary `\b`)
+        if (
+          pos + 6 <= len &&
+          stream.slice(pos, pos + 6).toLowerCase() === 'kanban' &&
+          (pos + 6 === len || !isMindmapWordCharCode(stream.charCodeAt(pos + 6)))
+        ) {
+          pos += 6;
+          if (startLoc.line > headerIdx + 1 && !keywordAsNodeLines.has(startLoc.line)) {
+            keywordAsNodeLines.set(startLoc.line, startLoc.col);
+          }
+          return {
+            kind: 'KANBAN',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Rule 51: `":::"` -> push CLASS
+        if (stream.startsWith(':::', pos)) {
+          pendingDecoratorCol = startLoc.col;
+          stateStack.push('CLASS');
+          pos += 3;
+          continue;
+        }
+
+        // Rule 55: `"::icon("` (case-insensitive) -> push ICON
+        if (pos + 7 <= len && stream.slice(pos, pos + 7).toLowerCase() === '::icon(') {
+          pendingDecoratorCol = startLoc.col;
+          activeIconConstruct = {
+            kind: 'icon',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '::icon(',
+            unclosedAtEof: false,
+          };
+          stateStack.push('ICON');
+          pos += 7;
+          continue;
+        }
+
+        // Rules 60-67: shape openers in exact first-match order
+        let matchedOpen: string | undefined;
+        for (const delim of MINDMAP_OPEN_DELIMS) {
+          if (stream.startsWith(delim, pos)) {
+            matchedOpen = delim;
+            break;
+          }
+        }
+        if (matchedOpen !== undefined) {
+          pos += matchedOpen.length;
+          activeNodeConstruct = {
+            kind: 'node',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: matchedOpen,
+            unclosedAtEof: false,
+          };
+          stateStack.push('NODE');
+          return {
+            kind: 'NODE_DSTART',
+            text: matchedOpen,
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Rule 70: `[^\(\[\n\)\{\}@]+` -> NODE_ID
+        let idEnd = pos;
+        while (idEnd < len && !isKanbanNodeIdStopChar(stream.charAt(idEnd))) {
+          idEnd++;
+        }
+        if (idEnd > pos) {
+          pos = idEnd;
+          return {
+            kind: 'NODE_ID',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+
+        // Bare `@`, `{`, or `}` in INITIAL -> lexical error
+        const ch = stream.charAt(pos);
+        if (ch === '@' && !bareAtLines.has(startLoc.line)) {
+          bareAtLines.set(startLoc.line, startLoc.col);
+        }
+        pos += 1;
+        return {
+          kind: 'LEX_ERROR',
+          text: ch,
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'shapeData') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        const ch = stream.charAt(pos);
+        if (ch === '"') {
+          pos += 1;
+          activeMetadataQuoteConstruct = {
+            kind: 'metadata_quote',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '"',
+            unclosedAtEof: false,
+          };
+          stateStack.push('shapeDataStr');
+          return {
+            kind: 'SHAPE_DATA',
+            text: '"',
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+        if (ch === '}') {
+          pos += 1;
+          stateStack.pop();
+          if (activeMetadataConstruct) {
+            activeMetadataConstruct.closedOnLine = startLoc.line;
+            activeMetadataConstruct = undefined;
+          }
+          continue;
+        }
+        let end = pos;
+        while (end < len) {
+          const c = stream.charAt(end);
+          if (c === '}' || c === '^' || c === '"') {
+            break;
+          }
+          end++;
+        }
+        if (end > pos) {
+          markOpenStateSegments(startPos, end, 'shapeData');
+          pos = end;
+          const endLoc = locatePos(pos - 1);
+          return {
+            kind: 'SHAPE_DATA',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+        if (ch === '^' && !caretInShapeDataLines.has(startLoc.line)) {
+          caretInShapeDataLines.set(startLoc.line, startLoc.col);
+        }
+        pos += 1;
+        return {
+          kind: 'LEX_ERROR',
+          text: ch,
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'shapeDataStr') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        if (stream.charCodeAt(pos) === 0x22) {
+          pos += 1;
+          stateStack.pop();
+          if (activeMetadataQuoteConstruct) {
+            activeMetadataQuoteConstruct.closedOnLine = startLoc.line;
+            activeMetadataQuoteConstruct = undefined;
+          }
+          return {
+            kind: 'SHAPE_DATA',
+            text: '"',
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+            fromShapeDataStr: true,
+          };
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x22) {
+          end++;
+        }
+        markOpenStateSegments(startPos, end, 'shapeDataStr');
+        pos = end;
+        const endLoc = locatePos(Math.max(startPos, pos - 1));
+        const rawChunk = stream.slice(startPos, pos);
+        return {
+          kind: 'SHAPE_DATA',
+          text: rawChunk.replace(/\n\s*/g, '<br/>'),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+          fromShapeDataStr: true,
+        };
+      }
+
+      if (state === 'CLASS') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        const decCol = pendingDecoratorCol ?? startLoc.col;
+        pendingDecoratorCol = undefined;
+        if (stream.charCodeAt(pos) === 0x0a) {
+          stateStack.pop();
+          pos += 1;
+          continue;
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x0a) {
+          end++;
+        }
+        stateStack.pop();
+        pos = end;
+        return {
+          kind: 'CLASS',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+          decoratorCol: decCol,
+        };
+      }
+
+      if (state === 'ICON') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        if (stream.charCodeAt(pos) === 0x29) {
+          stateStack.pop();
+          pos += 1;
+          if (activeIconConstruct) {
+            activeIconConstruct.closedOnLine = startLoc.line;
+            activeIconConstruct = undefined;
+          }
+          pendingDecoratorCol = undefined;
+          continue;
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x29) {
+          end++;
+        }
+        markOpenStateSegments(startPos, end, 'ICON');
+        pos = end;
+        const endLoc = locatePos(Math.max(startPos, pos - 1));
+        const decCol = pendingDecoratorCol ?? startLoc.col;
+        return {
+          kind: 'ICON',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+          decoratorCol: decCol,
+        };
+      }
+
+      if (state === 'NODE') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        if (
+          stream.charCodeAt(pos) === 0x22 &&
+          pos + 1 < len &&
+          stream.charCodeAt(pos + 1) === 0x60
+        ) {
+          activeQuoteConstruct = {
+            kind: 'markdown_quote',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '"`',
+            shapeDelim: activeNodeConstruct?.openDelim,
+            shapeCol: activeNodeConstruct?.openCol,
+            unclosedAtEof: false,
+          };
+          stateStack.push('NSTR2');
+          pos += 2;
+          continue;
+        }
+        if (stream.charCodeAt(pos) === 0x22) {
+          activeQuoteConstruct = {
+            kind: 'quote',
+            openLine: startLoc.line,
+            openCol: startLoc.col,
+            openDelim: '"',
+            shapeDelim: activeNodeConstruct?.openDelim,
+            shapeCol: activeNodeConstruct?.openCol,
+            unclosedAtEof: false,
+          };
+          stateStack.push('NSTR');
+          pos += 1;
+          continue;
+        }
+        let matchedClose: string | undefined;
+        for (const delim of MINDMAP_CLOSE_DELIMS) {
+          if (stream.startsWith(delim, pos)) {
+            matchedClose = delim;
+            break;
+          }
+        }
+        if (matchedClose !== undefined) {
+          stateStack.pop();
+          pos += matchedClose.length;
+          if (activeNodeConstruct) {
+            activeNodeConstruct.closedOnLine = startLoc.line;
+            activeNodeConstruct = undefined;
+          }
+          return {
+            kind: 'NODE_DEND',
+            text: matchedClose,
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: startLoc.line,
+          };
+        }
+        let descrEnd = pos;
+        while (descrEnd < len && !isMindmapNodeDescrStopChar(stream.charAt(descrEnd))) {
+          descrEnd++;
+        }
+        if (descrEnd > pos) {
+          markOpenStateSegments(startPos, descrEnd, 'NODE');
+          pos = descrEnd;
+          const endLoc = locatePos(pos - 1);
+          return {
+            kind: 'NODE_DESCR',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+        let fallbackEnd = pos;
+        while (fallbackEnd < len && stream.charCodeAt(fallbackEnd) !== 0x0a) {
+          fallbackEnd++;
+        }
+        if (fallbackEnd > pos) {
+          markOpenStateSegments(startPos, fallbackEnd, 'NODE');
+          pos = fallbackEnd;
+          const endLoc = locatePos(pos - 1);
+          return {
+            kind: 'NODE_DESCR',
+            text: stream.slice(startPos, pos),
+            startPos,
+            endPos: pos,
+            line: startLoc.line,
+            col: startLoc.col,
+            endLine: endLoc.line,
+          };
+        }
+        pos += 1;
+        return {
+          kind: 'LEX_ERROR',
+          text: stream.charAt(startPos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: startLoc.line,
+        };
+      }
+
+      if (state === 'NSTR') {
+        const startPos = pos;
+        const startLoc = locatePos(startPos);
+        if (stream.charCodeAt(pos) === 0x22) {
+          stateStack.pop();
+          pos += 1;
+          if (activeQuoteConstruct) {
+            activeQuoteConstruct.closedOnLine = startLoc.line;
+            activeQuoteConstruct = undefined;
+          }
+          continue;
+        }
+        let end = pos;
+        while (end < len && stream.charCodeAt(end) !== 0x22) {
+          end++;
+        }
+        markOpenStateSegments(startPos, end, 'NSTR');
+        pos = end;
+        const endLoc = locatePos(Math.max(startPos, pos - 1));
+        return {
+          kind: 'NODE_DESCR',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+        };
+      }
+
+      // state === 'NSTR2'
+      const startPos = pos;
+      const startLoc = locatePos(startPos);
+      if (stream.charCodeAt(pos) === 0x60 && pos + 1 < len && stream.charCodeAt(pos + 1) === 0x22) {
+        stateStack.pop();
+        pos += 2;
+        if (activeQuoteConstruct) {
+          activeQuoteConstruct.closedOnLine = startLoc.line;
+          activeQuoteConstruct = undefined;
+        }
+        continue;
+      }
+      let end = pos;
+      while (end < len && stream.charCodeAt(end) !== 0x60 && stream.charCodeAt(end) !== 0x22) {
+        end++;
+      }
+      if (end > pos) {
+        markOpenStateSegments(startPos, end, 'NSTR2');
+        pos = end;
+        const endLoc = locatePos(pos - 1);
+        return {
+          kind: 'NODE_DESCR',
+          text: stream.slice(startPos, pos),
+          startPos,
+          endPos: pos,
+          line: startLoc.line,
+          col: startLoc.col,
+          endLine: endLoc.line,
+        };
+      }
+      pos += 1;
+      return {
+        kind: 'LEX_ERROR',
+        text: stream.charAt(startPos),
+        startPos,
+        endPos: pos,
+        line: startLoc.line,
+        col: startLoc.col,
+        endLine: startLoc.line,
+      };
+    }
+  };
+
+  // Phase 2: Exact recursive-descent parser mirroring `kanban.jison` + `kanbanDb.ts`
+  let current: KanbanToken = nextToken();
+  const peek = (): KanbanToken => current;
+  const advance = (): KanbanToken => {
+    const prev = current;
+    current = nextToken();
+    return prev;
+  };
+
+  let headerValid = false;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+  let syntaxValid = true;
+  let firstError: { line: number; col: number } | undefined;
+  let firstSectionViolation: KanbanDiagramStructure['firstSectionViolation'];
+  let firstYamlError: KanbanYamlErrorRecord | undefined;
+  let firstNullMetadata: KanbanDiagramStructure['firstNullMetadata'];
+  let firstInvalidShape: KanbanDiagramStructure['firstInvalidShape'];
+  let firstDecorationBeforeNode: KanbanDiagramStructure['firstDecorationBeforeNode'];
+  let shapeDataBlockCount = 0;
+  let totalYamlChars = 0;
+
+  let firstSectionNode: KanbanNodeRecord | undefined;
+  let pendingDedentedNode: KanbanNodeRecord | undefined;
+
+  const failAt = (tok: KanbanToken): void => {
+    syntaxValid = false;
+    firstError ??= { line: tok.line, col: tok.col };
+    if (activeMetadataQuoteConstruct) {
+      activeMetadataQuoteConstruct.unclosedAtEof = tok.kind === 'END_UNEXPECTED';
+      registerFailedConstruct(activeMetadataQuoteConstruct);
+    }
+    if (activeMetadataConstruct) {
+      activeMetadataConstruct.unclosedAtEof = tok.kind === 'END_UNEXPECTED';
+      registerFailedConstruct(activeMetadataConstruct);
+    }
+    if (activeQuoteConstruct) {
+      activeQuoteConstruct.unclosedAtEof = tok.kind === 'END_UNEXPECTED';
+      registerFailedConstruct(activeQuoteConstruct);
+    }
+    if (activeNodeConstruct) {
+      activeNodeConstruct.unclosedAtEof = tok.kind === 'END_UNEXPECTED';
+      registerFailedConstruct(activeNodeConstruct);
+    }
+    if (activeIconConstruct) {
+      activeIconConstruct.unclosedAtEof = tok.kind === 'END_UNEXPECTED';
+      registerFailedConstruct(activeIconConstruct);
+    }
+  };
+
+  if (peek().kind === 'SPACELINE') {
+    while (peek().kind === 'SPACELINE' || peek().kind === 'NL') {
+      advance();
+    }
+  }
+
+  if (peek().kind === 'KANBAN') {
+    headerValid = true;
+    advance();
+    if (peek().kind === 'NL') {
+      advance();
+    }
+  } else {
+    failAt(peek());
+  }
+
+  let statementCount = 0;
+
+  const parseNode = ():
+    | { id: string; label: string; line: number; col: number; hasShape: boolean }
+    | undefined => {
+    if (peek().kind === 'NODE_ID') {
+      const idTok = advance();
+      if (peek().kind === 'NODE_DSTART') {
+        advance();
+        if (peek().kind !== 'NODE_DESCR') {
+          failAt(peek());
+          return undefined;
+        }
+        const descrTok = advance();
+        if (peek().kind !== 'NODE_DEND') {
+          failAt(peek());
+          return undefined;
+        }
+        advance();
+        return {
+          id: idTok.text.trim(),
+          label: descrTok.text,
+          line: idTok.line,
+          col: idTok.col,
+          hasShape: true,
+        };
+      }
+      return {
+        id: idTok.text.trim(),
+        label: idTok.text.trim(),
+        line: idTok.line,
+        col: idTok.col,
+        hasShape: false,
+      };
+    }
+    if (peek().kind === 'NODE_DSTART') {
+      const openTok = advance();
+      if (peek().kind !== 'NODE_DESCR') {
+        failAt(peek());
+        return undefined;
+      }
+      const descrTok = advance();
+      if (peek().kind !== 'NODE_DEND') {
+        failAt(peek());
+        return undefined;
+      }
+      advance();
+      return {
+        id: descrTok.text,
+        label: descrTok.text,
+        line: openTok.line,
+        col: openTok.col,
+        hasShape: true,
+      };
+    }
+    return undefined;
+  };
+
+  const validateShapeData = (
+    nodeRec: KanbanNodeRecord,
+    chunks: readonly KanbanToken[],
+    openTok: KanbanToken
+  ): void => {
+    shapeDataBlockCount++;
+    // Live `kanbanDb.ts` aborts at the first YAML/null/shape error; also bound total blocks to
+    // prevent exception-flood DoS on thousands of tiny invalid `a@{@}` blocks.
+    if (
+      firstYamlError !== undefined ||
+      firstNullMetadata !== undefined ||
+      firstInvalidShape !== undefined ||
+      shapeDataBlockCount > 256
+    ) {
+      return;
+    }
+    let chunkTotalLen = 0;
+    for (const chunk of chunks) {
+      chunkTotalLen += chunk.text.length;
+    }
+    const blockCost = Math.max(32, chunkTotalLen);
+    if (chunkTotalLen > 8192 || totalYamlChars + blockCost > 32768) {
+      return;
+    }
+
+    const parts: string[] = [];
+    const bufferLineToRawLine: number[] = [openTok.line];
+    let lastChunkEndLine = openTok.line;
+
+    for (const chunk of chunks) {
+      parts.push(chunk.text);
+      if (chunk.endLine > lastChunkEndLine) {
+        lastChunkEndLine = chunk.endLine;
+      }
+      if (!chunk.fromShapeDataStr) {
+        for (let k = 0; k < chunk.text.length; k++) {
+          if (chunk.text.charCodeAt(k) === 0x0a) {
+            const nextPos = chunk.startPos + k + 1;
+            bufferLineToRawLine.push(locatePos(Math.min(nextPos, len - 1)).line);
+          }
+        }
+      }
+    }
+
+    const shapeData = parts.join('');
+    nodeRec.metadataText = shapeData;
+    if (
+      (shapeData.includes('&') && shapeData.includes('*')) ||
+      !checkKanbanYamlNestingDepth(shapeData, 16)
+    ) {
+      return;
+    }
+    totalYamlChars += blockCost;
+
+    const isMultiline = shapeData.includes('\n');
+    const yamlData = isMultiline ? `${shapeData}\n` : `{\n${shapeData}\n}`;
+    let doc: unknown;
+    try {
+      doc = yaml.load(yamlData, { schema: yaml.JSON_SCHEMA });
+    } catch (err) {
+      if (firstYamlError === undefined) {
+        const mark = extractYamlMark(err);
+        let errorLine = openTok.line;
+        let errorCol = openTok.col;
+        if (mark) {
+          if (!isMultiline) {
+            errorLine = openTok.line;
+            errorCol = openTok.col + 2 + (mark.line === 1 ? mark.column : 0);
+          } else {
+            const mappedRawLine =
+              mark.line < bufferLineToRawLine.length
+                ? bufferLineToRawLine[mark.line]
+                : lastChunkEndLine;
+            errorLine = Math.max(openTok.line, Math.min(mappedRawLine, lastChunkEndLine));
+            errorCol =
+              mark.line >= bufferLineToRawLine.length
+                ? Math.max(1, rawLines[errorLine - 1]?.length ?? 0)
+                : mark.line === 0
+                  ? openTok.col + 2 + mark.column
+                  : mark.column + 1;
+          }
+        }
+        const reason =
+          err !== null &&
+          typeof err === 'object' &&
+          'reason' in err &&
+          typeof err.reason === 'string'
+            ? err.reason
+            : extractRawErrorMessage(err);
+        firstYamlError = {
+          nodeLine: nodeRec.line,
+          openLine: openTok.line,
+          openCol: openTok.col,
+          closeLine: lastChunkEndLine,
+          errorLine,
+          errorCol: Math.max(1, errorCol),
+          isMultiline,
+          shapeData,
+          reason,
+        };
+      }
+      return;
+    }
+
+    // Mirror exact `kanbanDb.ts` semantics: `doc === null || doc === undefined` throws TypeError on `doc.shape`,
+    // whereas primitive scalars (e.g. `@{\n  foo\n}`) evaluate `doc.shape === undefined` and succeed.
+    if (doc === null || doc === undefined) {
+      firstNullMetadata ??= { line: openTok.line, col: openTok.col, openLine: openTok.line };
+      return;
+    }
+    if (typeof doc !== 'object') {
+      return;
+    }
+
+    const record = doc as Record<string, unknown>;
+    const shapeVal = record.shape;
+    if (shapeVal) {
+      const isNonString = typeof shapeVal !== 'string';
+      if (
+        typeof shapeVal !== 'string' ||
+        shapeVal !== shapeVal.toLowerCase() ||
+        shapeVal.includes('_')
+      ) {
+        const propPos = findKanbanShapePropertyPos(
+          shapeData,
+          openTok,
+          isMultiline,
+          bufferLineToRawLine,
+          lastChunkEndLine
+        );
+        firstInvalidShape ??= {
+          line: propPos?.line ?? openTok.line,
+          col: propPos?.col ?? openTok.col,
+          openLine: openTok.line,
+          badShape: typeof shapeVal === 'string' ? shapeVal : JSON.stringify(shapeVal),
+          isNonString,
+        };
+      }
+    }
+    if (typeof record.label === 'string' && record.label.length > 0) {
+      nodeRec.label = record.label;
+    }
+  };
+
+  if (headerValid) {
+    while (peek().kind !== 'EOF') {
+      const stmtStart = peek();
+      let matchedStmt = false;
+
+      if (peek().kind === 'SPACELINE') {
+        advance();
+        matchedStmt = true;
+      } else if (peek().kind === 'SPACELIST') {
+        const wsTok = advance();
+        if (peek().kind === 'NODE_ID' || peek().kind === 'NODE_DSTART') {
+          const parsedNode = parseNode();
+          if (!parsedNode) {
+            break;
+          }
+          const nodeRec: KanbanNodeRecord = {
+            id: parsedNode.id,
+            label: parsedNode.label,
+            level: wsTok.text.length,
+            indentText: wsTok.text,
+            line: parsedNode.line,
+            col: parsedNode.col,
+            hasShape: parsedNode.hasShape,
+            hasMetadata: false,
+          };
+          if (peek().kind === 'SHAPE_DATA') {
+            nodeRec.hasMetadata = true;
+            const openTok = peek();
+            nodeRec.metadataOpenLine = openTok.line;
+            nodeRec.metadataOpenCol = openTok.col;
+            const chunks: KanbanToken[] = [];
+            while (peek().kind === 'SHAPE_DATA') {
+              chunks.push(advance());
+            }
+            validateShapeData(nodeRec, chunks, openTok);
+          }
+          if (pendingDedentedNode !== undefined && firstSectionNode !== undefined) {
+            firstSectionViolation ??= {
+              offendingNode: pendingDedentedNode,
+              firstSectionNode,
+              triggerLine: nodeRec.line,
+            };
+          }
+          if (firstSectionNode === undefined) {
+            firstSectionNode = nodeRec;
+          } else if (nodeRec.level < firstSectionNode.level && pendingDedentedNode === undefined) {
+            pendingDedentedNode = nodeRec;
+          }
+          nodes.push(nodeRec);
+          matchedStmt = true;
+        } else if (peek().kind === 'ICON' || peek().kind === 'CLASS') {
+          const decTok = advance();
+          if (nodes.length === 0) {
+            firstDecorationBeforeNode ??= {
+              kind: decTok.kind === 'ICON' ? 'icon' : 'class',
+              line: decTok.line,
+              col: decTok.decoratorCol ?? decTok.col,
+            };
+          }
+          matchedStmt = true;
+        } else if (peek().kind === 'NL' || peek().kind === 'EOF' || peek().kind === 'SPACELINE') {
+          matchedStmt = true;
+        } else {
+          if (wsTok.line === headerIdx + 1 && headerTrailingError === undefined) {
+            headerTrailingError = {
+              col: wsTok.col,
+              rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, wsTok.col - 1)),
+            };
+          }
+          failAt(peek());
+          break;
+        }
+      } else if (peek().kind === 'NODE_ID' || peek().kind === 'NODE_DSTART') {
+        const parsedNode = parseNode();
+        if (!parsedNode) {
+          break;
+        }
+        const nodeRec: KanbanNodeRecord = {
+          id: parsedNode.id,
+          label: parsedNode.label,
+          level: 0,
+          indentText: '',
+          line: parsedNode.line,
+          col: parsedNode.col,
+          hasShape: parsedNode.hasShape,
+          hasMetadata: false,
+        };
+        if (peek().kind === 'SHAPE_DATA') {
+          nodeRec.hasMetadata = true;
+          const openTok = peek();
+          nodeRec.metadataOpenLine = openTok.line;
+          nodeRec.metadataOpenCol = openTok.col;
+          const chunks: KanbanToken[] = [];
+          while (peek().kind === 'SHAPE_DATA') {
+            chunks.push(advance());
+          }
+          validateShapeData(nodeRec, chunks, openTok);
+        }
+        if (pendingDedentedNode !== undefined && firstSectionNode !== undefined) {
+          firstSectionViolation ??= {
+            offendingNode: pendingDedentedNode,
+            firstSectionNode,
+            triggerLine: nodeRec.line,
+          };
+        }
+        if (firstSectionNode === undefined) {
+          firstSectionNode = nodeRec;
+        } else if (nodeRec.level < firstSectionNode.level && pendingDedentedNode === undefined) {
+          pendingDedentedNode = nodeRec;
+        }
+        nodes.push(nodeRec);
+        matchedStmt = true;
+      } else if (peek().kind === 'ICON' || peek().kind === 'CLASS') {
+        const decTok = advance();
+        if (nodes.length === 0) {
+          firstDecorationBeforeNode ??= {
+            kind: decTok.kind === 'ICON' ? 'icon' : 'class',
+            line: decTok.line,
+            col: decTok.decoratorCol ?? decTok.col,
+          };
+        }
+        matchedStmt = true;
+      } else {
+        if (stmtStart.line === headerIdx + 1 && headerTrailingError === undefined) {
+          headerTrailingError = {
+            col: stmtStart.col,
+            rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, stmtStart.col - 1)),
+          };
+        }
+        failAt(peek());
+        break;
+      }
+
+      if (!matchedStmt) {
+        break;
+      }
+
+      statementCount++;
+      if (peek().kind === 'NL' || peek().kind === 'EOF' || peek().kind === 'SPACELINE') {
+        const stmtLine = stmtStart.line;
+        if (peek().kind === 'SPACELINE') {
+          advance();
+        }
+        while (peek().kind === 'NL') {
+          advance();
+        }
+        validStatementLines.add(stmtLine);
+      } else {
+        if (stmtStart.line === headerIdx + 1 && headerTrailingError === undefined) {
+          const hdrCol = peek().line === headerIdx + 1 ? peek().col : stmtStart.col;
+          headerTrailingError = {
+            col: hdrCol,
+            rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, hdrCol - 1)),
+          };
+        }
+        failAt(peek());
+        break;
+      }
+    }
+
+    if (syntaxValid && statementCount === 0) {
+      failAt(peek());
+    }
+  }
+
+  const valid =
+    syntaxValid &&
+    firstSectionViolation === undefined &&
+    firstYamlError === undefined &&
+    firstNullMetadata === undefined &&
+    firstInvalidShape === undefined &&
+    firstDecorationBeforeNode === undefined;
+
+  return {
+    headerIdx,
+    headerValid,
+    headerTrailingError,
+    nodes,
+    firstSectionViolation,
+    firstYamlError,
+    firstNullMetadata,
+    firstInvalidShape,
+    firstDecorationBeforeNode,
+    openConstructs,
+    failedConstructByOpenLine,
+    bareAtLines,
+    caretInShapeDataLines,
+    keywordAsNodeLines,
+    shapeDataBlockCount,
+    lineContexts,
+    validStatementLines,
+    firstError,
+    syntaxValid,
+    valid,
+  };
+};
+
+/**
+ * Zero-allocation O(N) live-parity scanner for Mermaid Kanban boards (`kanban.jison` + `kanbanDb.ts`).
+ */
+export function scanKanbanStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): KanbanDiagramStructure {
+  return scanKanbanCore(rawLines, headerIdx);
+}
+
+const simulatePatchedKanban = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidateLine: string,
+  checkSemantics: boolean
+): boolean => {
+  const idx = lineNumber - 1;
+  if (idx < 0 || idx >= rawLines.length) {
+    return false;
+  }
+  const sim = scanKanbanCore(rawLines, headerIdx, idx, candidateLine);
+  return checkSemantics ? sim.valid : sim.syntaxValid;
+};
+
+const formatKanbanSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  lineNumber: number,
+  candidate: string | undefined,
+  checkSemantics: boolean
+): string | undefined => {
+  if (candidate === undefined) {
+    return undefined;
+  }
+  const rightTrimmed = candidate.trimEnd();
+  if (rightTrimmed.trim().length === 0 || rightTrimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const original = rawLines[lineNumber - 1] ?? '';
+  if (rightTrimmed === original) {
+    return undefined;
+  }
+  if (!simulatePatchedKanban(rawLines, headerIdx, lineNumber, rightTrimmed, checkSemantics)) {
+    return undefined;
+  }
+  return rightTrimmed;
+};
+
+const isKanbanYamlKeyStartCharCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+
+const isKanbanYamlKeyCharCode = (code: number): boolean =>
+  isKanbanYamlKeyStartCharCode(code) || (code >= 0x30 && code <= 0x39) || code === 0x2d;
+
+const quoteKanbanYamlValue = (val: string): string | undefined => {
+  if (!val.includes('"')) {
+    return `"${val}"`;
+  }
+  if (!val.includes("'")) {
+    return `'${val}'`;
+  }
+  return undefined;
+};
+
+const advancePastKanbanYamlEntry = (line: string, start: number, end: number): number => {
+  let depth = 0;
+  let quote = '';
+  for (let i = start; i < end; i++) {
+    const ch = line.charAt(i);
+    if (quote.length > 0) {
+      if (quote === '"' && ch === '\\' && i + 1 < end) {
+        i++;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && i + 1 < end && line.charAt(i + 1) === "'") {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+    } else if ((ch === '}' || ch === ']') && depth > 0) {
+      depth--;
+    } else if (ch === ',' && depth === 0) {
+      return i + 1;
+    }
+  }
+  return end;
+};
+
+const findKanbanYamlSemicolonFix = (
+  line: string,
+  spanStart: number,
+  spanEnd: number
+): { col: number; candidate: string } | undefined => {
+  const semiIndices: number[] = [];
+  let depth = 0;
+  let quote = '';
+  for (let i = spanStart; i < spanEnd; i++) {
+    const ch = line.charAt(i);
+    if (quote.length > 0) {
+      if (quote === '"' && ch === '\\' && i + 1 < spanEnd) {
+        i++;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && i + 1 < spanEnd && line.charAt(i + 1) === "'") {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+    } else if ((ch === '}' || ch === ']') && depth > 0) {
+      depth--;
+    } else if (ch === ';' && depth === 0) {
+      semiIndices.push(i);
+    }
+  }
+  if (semiIndices.length === 0) {
+    return undefined;
+  }
+  let lastNonWs = spanEnd - 1;
+  while (lastNonWs >= spanStart) {
+    const code = line.charCodeAt(lastNonWs);
+    if (code !== 0x20 && code !== 0x09 && code !== 0x0d && code !== 0x0a) {
+      break;
+    }
+    lastNonWs--;
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const idx of semiIndices) {
+    parts.push(line.slice(cursor, idx));
+    if (idx < lastNonWs) {
+      parts.push(',');
+    }
+    cursor = idx + 1;
+  }
+  parts.push(line.slice(cursor));
+  return { col: semiIndices[0] + 1, candidate: parts.join('') };
+};
+
+const findKanbanYamlEqualsFix = (
+  line: string,
+  spanStart: number,
+  spanEnd: number
+): { col: number; key: string; candidate: string } | undefined => {
+  const matches: { key: string; keyEnd: number; opIdx: number; valStart: number }[] = [];
+  let pos = spanStart;
+  while (pos < spanEnd) {
+    let i = pos;
+    while (i < spanEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+      i++;
+    }
+    const keyStart = i;
+    if (i < spanEnd && isKanbanYamlKeyStartCharCode(line.charCodeAt(i))) {
+      i++;
+      while (i < spanEnd && isKanbanYamlKeyCharCode(line.charCodeAt(i))) {
+        i++;
+      }
+      const keyEnd = i;
+      while (i < spanEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+        i++;
+      }
+      if (i < spanEnd && line.charAt(i) === '=' && line.charAt(i + 1) !== '=') {
+        let valStart = i + 1;
+        while (
+          valStart < spanEnd &&
+          (line.charCodeAt(valStart) === 0x20 || line.charCodeAt(valStart) === 0x09)
+        ) {
+          valStart++;
+        }
+        if (valStart < spanEnd) {
+          matches.push({
+            key: line.slice(keyStart, keyEnd),
+            keyEnd,
+            opIdx: i,
+            valStart,
+          });
+        }
+      }
+    }
+    pos = advancePastKanbanYamlEntry(line, pos, spanEnd);
+  }
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const m of matches) {
+    parts.push(line.slice(cursor, m.keyEnd), ': ');
+    cursor = m.valStart;
+  }
+  parts.push(line.slice(cursor));
+  return { col: matches[0].opIdx + 1, key: matches[0].key, candidate: parts.join('') };
+};
+
+const findKanbanYamlReservedValueFix = (
+  line: string,
+  spanStart: number,
+  spanEnd: number
+): { col: number; indicator: string; rawVal: string; candidate: string } | undefined => {
+  let pos = spanStart;
+  while (pos < spanEnd) {
+    const entryEnd = advancePastKanbanYamlEntry(line, pos, spanEnd);
+    const contentEnd =
+      entryEnd > pos && entryEnd <= spanEnd && line.charAt(entryEnd - 1) === ','
+        ? entryEnd - 1
+        : entryEnd;
+    let i = pos;
+    while (i < contentEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+      i++;
+    }
+    if (i < contentEnd && isKanbanYamlKeyStartCharCode(line.charCodeAt(i))) {
+      i++;
+      while (i < contentEnd && isKanbanYamlKeyCharCode(line.charCodeAt(i))) {
+        i++;
+      }
+      while (i < contentEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+        i++;
+      }
+      if (i < contentEnd && line.charAt(i) === ':') {
+        let valStart = i + 1;
+        while (
+          valStart < contentEnd &&
+          (line.charCodeAt(valStart) === 0x20 || line.charCodeAt(valStart) === 0x09)
+        ) {
+          valStart++;
+        }
+        const firstCh = valStart < contentEnd ? line.charAt(valStart) : '';
+        if (firstCh === '@' || firstCh === '`' || firstCh === '%') {
+          let valEnd = contentEnd;
+          while (
+            valEnd > valStart &&
+            (line.charCodeAt(valEnd - 1) === 0x20 || line.charCodeAt(valEnd - 1) === 0x09)
+          ) {
+            valEnd--;
+          }
+          const rawVal = line.slice(valStart, valEnd);
+          const quoted = quoteKanbanYamlValue(rawVal);
+          if (quoted !== undefined) {
+            return {
+              col: valStart + 1,
+              indicator: firstCh,
+              rawVal,
+              candidate: `${line.slice(0, valStart)}${quoted}${line.slice(valEnd)}`,
+            };
+          }
+        }
+      }
+    }
+    pos = entryEnd;
+  }
+  return undefined;
+};
+
+const findKanbanYamlMissingSpaceAfterColonFix = (
+  line: string,
+  spanStart: number,
+  spanEnd: number
+): { col: number; key: string; candidate: string } | undefined => {
+  const matches: { key: string; colonIdx: number }[] = [];
+  let pos = spanStart;
+  while (pos < spanEnd) {
+    const entryEnd = advancePastKanbanYamlEntry(line, pos, spanEnd);
+    const contentEnd =
+      entryEnd > pos && entryEnd <= spanEnd && line.charAt(entryEnd - 1) === ','
+        ? entryEnd - 1
+        : entryEnd;
+    let i = pos;
+    while (i < contentEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+      i++;
+    }
+    const keyStart = i;
+    if (i < contentEnd && isKanbanYamlKeyStartCharCode(line.charCodeAt(i))) {
+      i++;
+      while (i < contentEnd && isKanbanYamlKeyCharCode(line.charCodeAt(i))) {
+        i++;
+      }
+      const keyEnd = i;
+      if (i < contentEnd && line.charAt(i) === ':' && i + 1 < contentEnd) {
+        const nextCh = line.charAt(i + 1);
+        if (
+          nextCh !== ' ' &&
+          nextCh !== '\t' &&
+          nextCh !== '\r' &&
+          nextCh !== '\n' &&
+          nextCh !== '/'
+        ) {
+          matches.push({ key: line.slice(keyStart, keyEnd), colonIdx: i });
+        }
+      }
+    }
+    pos = entryEnd;
+  }
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const m of matches) {
+    parts.push(line.slice(cursor, m.colonIdx + 1), ' ');
+    cursor = m.colonIdx + 1;
+  }
+  parts.push(line.slice(cursor));
+  return { col: matches[0].colonIdx + 2, key: matches[0].key, candidate: parts.join('') };
+};
+
+const findKanbanYamlUnquotedColonValueFix = (
+  line: string,
+  spanStart: number,
+  spanEnd: number
+): { col: number; key: string; rawVal: string; candidate: string } | undefined => {
+  let pos = spanStart;
+  while (pos < spanEnd) {
+    const entryEnd = advancePastKanbanYamlEntry(line, pos, spanEnd);
+    const contentEnd =
+      entryEnd > pos && entryEnd <= spanEnd && line.charAt(entryEnd - 1) === ','
+        ? entryEnd - 1
+        : entryEnd;
+    let i = pos;
+    while (i < contentEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+      i++;
+    }
+    const keyStart = i;
+    if (i < contentEnd && isKanbanYamlKeyStartCharCode(line.charCodeAt(i))) {
+      i++;
+      while (i < contentEnd && isKanbanYamlKeyCharCode(line.charCodeAt(i))) {
+        i++;
+      }
+      const keyEnd = i;
+      while (i < contentEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+        i++;
+      }
+      if (i < contentEnd && line.charAt(i) === ':') {
+        let valStart = i + 1;
+        while (
+          valStart < contentEnd &&
+          (line.charCodeAt(valStart) === 0x20 || line.charCodeAt(valStart) === 0x09)
+        ) {
+          valStart++;
+        }
+        const firstCh = valStart < contentEnd ? line.charAt(valStart) : '';
+        if (
+          valStart < contentEnd &&
+          firstCh !== '"' &&
+          firstCh !== "'" &&
+          firstCh !== '{' &&
+          firstCh !== '['
+        ) {
+          let valEnd = contentEnd;
+          while (
+            valEnd > valStart &&
+            (line.charCodeAt(valEnd - 1) === 0x20 || line.charCodeAt(valEnd - 1) === 0x09)
+          ) {
+            valEnd--;
+          }
+          // Find an unquoted `:` followed by whitespace or end-of-value
+          let secondColon = -1;
+          for (let k = valStart; k < valEnd; k++) {
+            if (line.charAt(k) === ':') {
+              const after = k + 1 < valEnd ? line.charAt(k + 1) : '';
+              if (after === '' || after === ' ' || after === '\t') {
+                secondColon = k;
+                break;
+              }
+            }
+          }
+          if (secondColon !== -1) {
+            const rawVal = line.slice(valStart, valEnd);
+            const quoted = quoteKanbanYamlValue(rawVal);
+            if (quoted !== undefined) {
+              return {
+                col: secondColon + 1,
+                key: line.slice(keyStart, keyEnd),
+                rawVal,
+                candidate: `${line.slice(0, valStart)}${quoted}${line.slice(valEnd)}`,
+              };
+            }
+          }
+        }
+      }
+    }
+    pos = entryEnd;
+  }
+  return undefined;
+};
+
+const findKanbanYamlMissingColonFix = (
+  line: string,
+  spanStart: number,
+  spanEnd: number
+): { col: number; key: string; candidate: string } | undefined => {
+  const matches: { key: string; keyEnd: number }[] = [];
+  let pos = spanStart;
+  while (pos < spanEnd) {
+    const entryEnd = advancePastKanbanYamlEntry(line, pos, spanEnd);
+    const contentEnd =
+      entryEnd > pos && entryEnd <= spanEnd && line.charAt(entryEnd - 1) === ','
+        ? entryEnd - 1
+        : entryEnd;
+    let i = pos;
+    while (i < contentEnd && (line.charCodeAt(i) === 0x20 || line.charCodeAt(i) === 0x09)) {
+      i++;
+    }
+    const keyStart = i;
+    if (i < contentEnd && isKanbanYamlKeyStartCharCode(line.charCodeAt(i))) {
+      i++;
+      while (i < contentEnd && isKanbanYamlKeyCharCode(line.charCodeAt(i))) {
+        i++;
+      }
+      const keyEnd = i;
+      let valStart = i;
+      while (
+        valStart < contentEnd &&
+        (line.charCodeAt(valStart) === 0x20 || line.charCodeAt(valStart) === 0x09)
+      ) {
+        valStart++;
+      }
+      if (valStart > keyEnd && valStart < contentEnd) {
+        const nextCh = line.charAt(valStart);
+        if (nextCh !== ':' && nextCh !== '=' && nextCh !== '#') {
+          let hasUnquotedColonOrEq = false;
+          let quote = '';
+          for (let k = valStart; k < contentEnd; k++) {
+            const c = line.charAt(k);
+            if (quote.length > 0) {
+              if (quote === '"' && c === '\\' && k + 1 < contentEnd) {
+                k++;
+                continue;
+              }
+              if (c === quote) {
+                quote = '';
+              }
+              continue;
+            }
+            if (c === '"' || c === "'") {
+              quote = c;
+            } else if (c === ':' || c === '=') {
+              hasUnquotedColonOrEq = true;
+              break;
+            }
+          }
+          if (!hasUnquotedColonOrEq) {
+            matches.push({ key: line.slice(keyStart, keyEnd), keyEnd });
+          }
+        }
+      }
+    }
+    pos = entryEnd;
+  }
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const m of matches) {
+    parts.push(line.slice(cursor, m.keyEnd), ':');
+    cursor = m.keyEnd;
+  }
+  parts.push(line.slice(cursor));
+  return { col: matches[0].keyEnd + 1, key: matches[0].key, candidate: parts.join('') };
+};
+
+const KANBAN_UNSUPPORTED_STYLE_LINE_RE = /^(?:style|classdef|class|linkstyle)\b/i;
+const KANBAN_UNSUPPORTED_TITLE_ACC_RE = /^(?:title\b|acctitle[\t ]*:|accdescr[\t ]*[:{])/i;
+
+const detectKanbanDomainErrors = (
+  error: unknown,
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  structure: KanbanDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `Items without section detected, found section ("...")` (`kanbanDb.ts:39`)
+  if (/items without section detected/i.test(message)) {
+    const v = structure.firstSectionViolation;
+    if (v !== undefined) {
+      const off = v.offendingNode;
+      const first = v.firstSectionNode;
+      const offRaw = rawLines[off.line - 1] ?? '';
+      const offTrim = offRaw.trim();
+
+      if (first.line === headerIdx + 1) {
+        const hdrLine = rawLines[headerIdx] ?? '';
+        const hdrIndent = hdrLine.slice(0, hdrLine.length - hdrLine.trimStart().length);
+        const candidate = `${hdrIndent}kanban`;
+        return {
+          code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+          line: headerIdx + 1,
+          column: first.col,
+          hint: `Trailing text '${truncateHintExcerpt(first.label, 24)}' on the 'kanban' header line was parsed as the first column, causing column '${truncateHintExcerpt(off.label, 24)}' on line ${off.line} to have smaller indentation. Place 'kanban' alone on line ${headerIdx + 1}.`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, headerIdx + 1, candidate, true),
+        };
+      }
+
+      if (KANBAN_UNSUPPORTED_STYLE_LINE_RE.test(offTrim)) {
+        return {
+          code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+          line: off.line,
+          column: off.col,
+          hint: `Flowchart styling directive '${truncateHintExcerpt(offTrim, 28)}' is not supported in Kanban boards and was parsed as a dedented column. Remove it or attach classes with ':::className' indented under a card.`,
+        };
+      }
+
+      if (KANBAN_UNSUPPORTED_TITLE_ACC_RE.test(offTrim)) {
+        return {
+          code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+          line: off.line,
+          column: off.col,
+          hint: `'${truncateHintExcerpt(offTrim, 28)}' is not supported as a top-level statement in Kanban boards (use YAML frontmatter 'title:' instead).`,
+        };
+      }
+
+      if (/[\u00a0\u3000]/.test(off.indentText)) {
+        const candidate = `${first.indentText}${offTrim}`;
+        return {
+          code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+          line: off.line,
+          column: 1,
+          hint: `Column '${truncateHintExcerpt(off.label, 24)}' uses full-width or non-breaking spaces in its indentation. Use ASCII spaces aligned with the first column on line ${first.line} (${first.level} spaces).`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, off.line, candidate, true),
+        };
+      }
+
+      if (off.indentText.includes('\t') !== first.indentText.includes('\t')) {
+        const candidate = `${first.indentText}${offTrim}`;
+        return {
+          code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+          line: off.line,
+          column: off.col,
+          hint: `Column '${truncateHintExcerpt(off.label, 24)}' mixes tabs and spaces with the first column on line ${first.line} (indent width ${off.level} vs ${first.level}). Use consistent indentation (${first.level} spaces).`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, off.line, candidate, true),
+        };
+      }
+
+      const candidate = `${first.indentText}${offTrim}`;
+      return {
+        code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+        line: off.line,
+        column: off.col,
+        hint: `Column '${truncateHintExcerpt(off.label, 28)}' is indented less than the first column on line ${first.line} (${off.level} vs ${first.level} spaces). Align all Kanban columns to the same indentation (${first.level} spaces) or indent items deeper than ${first.level} spaces.`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, off.line, candidate, true),
+      };
+    }
+
+    return {
+      code: 'KANBAN_ITEMS_WITHOUT_SECTION',
+      line: baseLine,
+      column: baseColumn,
+      hint: 'A Kanban column is indented less than the first column. Align all top-level columns to the same indentation and indent cards deeper under their column.',
+    };
+  }
+
+  // 2. Empty or null metadata block (`@{\n}` / `# comment` / `null`) — verbatim TypeError from `doc.shape`
+  if (
+    /empty or null metadata block in kanban/i.test(message) ||
+    ((error instanceof TypeError ||
+      /reading 'shape'|property "shape"|is null|is undefined/i.test(message)) &&
+      structure.firstNullMetadata !== undefined)
+  ) {
+    const nm = structure.firstNullMetadata;
+    return {
+      code: 'KANBAN_EMPTY_METADATA',
+      line: nm?.line ?? baseLine,
+      column: nm?.col ?? baseColumn,
+      hint: "Metadata block '@{ ... }' is empty or evaluates to null. Add key-value properties (for example, '@{ priority: 'High', assigned: 'alice' }') or remove the empty '@{ ... }' block.",
+    };
+  }
+
+  // 3. Invalid `shape` metadata value (`No such shape: ...` or verbatim TypeError on non-string `doc.shape`)
+  const shapeMatch = /no such shape:\s*([^.]+)\./i.exec(message);
+  if (
+    shapeMatch ||
+    ((error instanceof TypeError || /tolowercase is not a function/i.test(message)) &&
+      structure.firstInvalidShape?.isNonString === true)
+  ) {
+    const bad = structure.firstInvalidShape;
+    const badVal = bad?.badShape ?? shapeMatch?.[1]?.trim() ?? '';
+    const line = bad?.line ?? baseLine;
+    const col = bad?.col ?? baseColumn;
+    let candidate: string | undefined;
+    if (bad !== undefined && !bad.isNonString) {
+      const fixedShape = badVal.toLowerCase().replaceAll('_', '');
+      const rawLine = rawLines[line - 1] ?? '';
+      const valIdx = rawLine.indexOf(badVal, Math.max(0, col - 1));
+      if (valIdx !== -1 && fixedShape.length > 0 && fixedShape !== badVal) {
+        candidate = `${rawLine.slice(0, valIdx)}${fixedShape}${rawLine.slice(valIdx + badVal.length)}`;
+      }
+    }
+    return {
+      code: 'KANBAN_INVALID_SHAPE',
+      line,
+      column: col,
+      hint: bad?.isNonString
+        ? `Invalid Kanban metadata 'shape: ${truncateHintExcerpt(badVal, 24)}'. Shape names must be lowercase strings.`
+        : `Invalid Kanban metadata shape '${truncateHintExcerpt(badVal, 24)}'. Shape names must be lowercase without underscores.`,
+      suggestion: formatKanbanSuggestion(rawLines, headerIdx, line, candidate, true),
+    };
+  }
+
+  // 4. Decoration (`::icon(...)` / `:::class`) before any node is defined — verbatim TypeError on `node.icon`/`node.cssClasses`
+  if (
+    /cannot attach .* before any node is defined in kanban/i.test(message) ||
+    ((error instanceof TypeError || /setting '(?:icon|cssclasses)'/i.test(message)) &&
+      structure.firstDecorationBeforeNode !== undefined)
+  ) {
+    const dec = structure.firstDecorationBeforeNode;
+    return {
+      code: 'KANBAN_DECORATION_BEFORE_NODE',
+      line: dec?.line ?? baseLine,
+      column: dec?.col ?? baseColumn,
+      hint:
+        dec?.kind === 'icon'
+          ? "Cannot attach '::icon(...)' before any Kanban column or card is defined. Place '::icon(...)' on the line after a column or card."
+          : "Cannot attach ':::class' before any Kanban column or card is defined. Place ':::class' on the line after a column or card.",
+    };
+  }
+
+  // 5. Invalid YAML inside `@{ ... }` (`YAMLException` from `kanbanDb.ts`)
+  if (error instanceof Error && error.name === 'YAMLException') {
+    const ye = structure.firstYamlError;
+    const errLine = ye?.errorLine ?? baseLine;
+    const errCol = ye?.errorCol ?? baseColumn;
+    const rawErrLine = rawLines[errLine - 1] ?? '';
+    const reason = ye?.reason ?? message;
+    const metaStart =
+      ye !== undefined && errLine === ye.openLine ? Math.min(rawErrLine.length, ye.openCol + 1) : 0;
+    let metaEnd = rawErrLine.length;
+    if (ye !== undefined && !ye.isMultiline) {
+      const closeIdx = rawErrLine.indexOf('}', metaStart);
+      if (closeIdx !== -1) {
+        metaEnd = closeIdx;
+      }
+    }
+
+    const concatIdx = rawErrLine.indexOf('}@{');
+    if (concatIdx !== -1) {
+      const candidate = `${rawErrLine.slice(0, concatIdx)}, ${rawErrLine.slice(concatIdx + 3)}`;
+      const verified = formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true);
+      if (verified !== undefined) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_YAML',
+          line: errLine,
+          column: concatIdx + 2,
+          hint: `On line ${errLine}, multiple '@{ ... }' metadata blocks on one card must be combined into a single comma-separated block (for example, '@{ ticket: 'APP-1', priority: 'High' }').`,
+          suggestion: verified,
+        };
+      }
+    }
+
+    const inlineCommentIdx = rawErrLine.indexOf('%%', Math.max(0, (ye?.openCol ?? 1) - 1));
+    if (inlineCommentIdx !== -1) {
+      const closeBraceAfter = rawErrLine.indexOf('}', inlineCommentIdx + 2);
+      const candidate =
+        closeBraceAfter !== -1
+          ? `${rawErrLine.slice(0, inlineCommentIdx).trimEnd()} ${rawErrLine.slice(closeBraceAfter)}`
+          : rawErrLine.slice(0, inlineCommentIdx).trimEnd();
+      const verified = formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true);
+      if (verified !== undefined) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_YAML',
+          line: errLine,
+          column: inlineCommentIdx + 1,
+          hint: `On line ${errLine}, inline '%%' comments are not valid inside '@{ ... }' YAML metadata. Move the comment onto its own line.`,
+          suggestion: verified,
+        };
+      }
+    }
+
+    if (ye !== undefined && !ye.isMultiline) {
+      const semiFix = findKanbanYamlSemicolonFix(rawErrLine, metaStart, metaEnd);
+      if (semiFix !== undefined) {
+        const verified = formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          errLine,
+          semiFix.candidate,
+          true
+        );
+        if (verified !== undefined) {
+          return {
+            code: 'KANBAN_INVALID_METADATA_YAML',
+            line: errLine,
+            column: semiFix.col,
+            hint: `On line ${errLine}, single-line '@{ ... }' metadata separates entries with commas (','), not semicolons (';').`,
+            suggestion: verified,
+          };
+        }
+      }
+    }
+
+    if (ye !== undefined) {
+      const checkYamlLineFixes = (
+        lineText: string,
+        lineNum: number,
+        spanStart: number,
+        spanEnd: number,
+        requireVerified: boolean
+      ): DiagnosticMistakeMatch | undefined => {
+        const eqFix = findKanbanYamlEqualsFix(lineText, spanStart, spanEnd);
+        if (eqFix !== undefined) {
+          const verified = formatKanbanSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            eqFix.candidate,
+            true
+          );
+          if (!requireVerified || verified !== undefined) {
+            return {
+              code: 'KANBAN_INVALID_METADATA_YAML',
+              line: lineNum,
+              column: eqFix.col,
+              hint: `On line ${lineNum}, Kanban metadata uses YAML 'key: value' syntax with a colon (':'), not '=' (use '${truncateHintExcerpt(eqFix.key, 20)}: ...').`,
+              suggestion: verified,
+            };
+          }
+        }
+
+        const reservedFix = findKanbanYamlReservedValueFix(lineText, spanStart, spanEnd);
+        if (reservedFix !== undefined) {
+          const verified = formatKanbanSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            reservedFix.candidate,
+            true
+          );
+          if (!requireVerified || verified !== undefined) {
+            return {
+              code: 'KANBAN_INVALID_METADATA_YAML',
+              line: lineNum,
+              column: reservedFix.col,
+              hint: `On line ${lineNum}, the metadata value '${truncateHintExcerpt(reservedFix.rawVal, 24)}' starts with '${reservedFix.indicator}', which is reserved in YAML. Wrap it in quotes (for example, '"${truncateHintExcerpt(reservedFix.rawVal, 24)}"').`,
+              suggestion: verified,
+            };
+          }
+        }
+
+        const missingSpaceFix = findKanbanYamlMissingSpaceAfterColonFix(
+          lineText,
+          spanStart,
+          spanEnd
+        );
+        if (missingSpaceFix !== undefined) {
+          const verified = formatKanbanSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            missingSpaceFix.candidate,
+            true
+          );
+          if (verified !== undefined) {
+            return {
+              code: 'KANBAN_INVALID_METADATA_YAML',
+              line: lineNum,
+              column: missingSpaceFix.col,
+              hint: `On line ${lineNum}, add a space after ':' in '${truncateHintExcerpt(missingSpaceFix.key, 20)}:' (YAML requires 'key: value' with a space after the colon).`,
+              suggestion: verified,
+            };
+          }
+        }
+
+        const unquotedColonFix = findKanbanYamlUnquotedColonValueFix(lineText, spanStart, spanEnd);
+        if (unquotedColonFix !== undefined) {
+          const verified = formatKanbanSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            unquotedColonFix.candidate,
+            true
+          );
+          if (verified !== undefined) {
+            return {
+              code: 'KANBAN_INVALID_METADATA_YAML',
+              line: lineNum,
+              column: unquotedColonFix.col,
+              hint: `On line ${lineNum}, the value for '${truncateHintExcerpt(unquotedColonFix.key, 20)}' contains an unquoted ':'. Wrap the value in quotes (for example, ${truncateHintExcerpt(unquotedColonFix.key, 20)}: "${truncateHintExcerpt(unquotedColonFix.rawVal, 28)}").`,
+              suggestion: verified,
+            };
+          }
+        }
+
+        const missingColonFix = findKanbanYamlMissingColonFix(lineText, spanStart, spanEnd);
+        if (missingColonFix !== undefined) {
+          const verified = formatKanbanSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            missingColonFix.candidate,
+            true
+          );
+          if (verified !== undefined) {
+            return {
+              code: 'KANBAN_INVALID_METADATA_YAML',
+              line: lineNum,
+              column: missingColonFix.col,
+              hint: `On line ${lineNum}, missing ':' between metadata key '${truncateHintExcerpt(missingColonFix.key, 20)}' and its value (use '${truncateHintExcerpt(missingColonFix.key, 20)}: ...').`,
+              suggestion: verified,
+            };
+          }
+        }
+
+        return undefined;
+      };
+
+      const errLineFix = checkYamlLineFixes(rawErrLine, errLine, metaStart, metaEnd, false);
+      if (errLineFix !== undefined) {
+        return errLineFix;
+      }
+
+      // In multi-line YAML, a broken line like `priority:'High'` or `priority = 'High'` is parsed
+      // as a plain scalar until `js-yaml` hits the NEXT key line (`assigned: bob`) and throws there.
+      // Check the immediately preceding metadata line (strictly requiring a verified live-parity fix).
+      if (ye.isMultiline && errLine > ye.openLine + 1) {
+        for (let prevLn = errLine - 1; prevLn > ye.openLine; prevLn--) {
+          const prevText = rawLines[prevLn - 1] ?? '';
+          const prevTrim = prevText.trim();
+          if (prevTrim.length === 0 || prevTrim.startsWith('#') || prevTrim.startsWith('%%')) {
+            continue;
+          }
+          const prevFix = checkYamlLineFixes(prevText, prevLn, 0, prevText.length, true);
+          if (prevFix !== undefined) {
+            return prevFix;
+          }
+          if (prevTrim.endsWith(',')) {
+            const commaIdx = prevText.lastIndexOf(',');
+            const candidate = `${prevText.slice(0, commaIdx)}${prevText.slice(commaIdx + 1)}`;
+            const verified = formatKanbanSuggestion(rawLines, headerIdx, prevLn, candidate, true);
+            if (verified !== undefined) {
+              return {
+                code: 'KANBAN_INVALID_METADATA_YAML',
+                line: prevLn,
+                column: commaIdx + 1,
+                hint: `On line ${prevLn}, multi-line '@{ ... }' metadata uses YAML block syntax without trailing commas. Remove the trailing ','.`,
+                suggestion: verified,
+              };
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    if (
+      ye !== undefined &&
+      !ye.isMultiline &&
+      /missed comma between flow collection entries/i.test(reason)
+    ) {
+      let insertAt = Math.min(rawErrLine.length, Math.max(0, errCol - 1));
+      while (
+        insertAt > 0 &&
+        (rawErrLine.charCodeAt(insertAt - 1) === 0x20 ||
+          rawErrLine.charCodeAt(insertAt - 1) === 0x09)
+      ) {
+        insertAt--;
+      }
+      const candidate = `${rawErrLine.slice(0, insertAt)},${rawErrLine.slice(insertAt)}`;
+      return {
+        code: 'KANBAN_INVALID_METADATA_YAML',
+        line: errLine,
+        column: errCol,
+        hint: `On line ${errLine}, single-line '@{ ... }' metadata is missing a comma (',') between entries (e.g. '@{ priority: 'High', assigned: 'bob' }').`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true),
+      };
+    }
+
+    if (ye?.isMultiline && rawErrLine.trimEnd().endsWith(',')) {
+      const commaIdx = rawErrLine.lastIndexOf(',');
+      const candidate = `${rawErrLine.slice(0, commaIdx)}${rawErrLine.slice(commaIdx + 1)}`;
+      const verified = formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true);
+      if (verified !== undefined) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_YAML',
+          line: errLine,
+          column: commaIdx + 1,
+          hint: `On line ${errLine}, multi-line '@{ ... }' metadata uses YAML block syntax without trailing commas. Remove the trailing ','.`,
+          suggestion: verified,
+        };
+      }
+    }
+
+    if (ye?.isMultiline) {
+      const leadingTabIdx = findLeadingTabIndex(rawErrLine);
+      if (leadingTabIdx !== -1) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_YAML',
+          line: errLine,
+          column: leadingTabIdx + 1,
+          hint: `On line ${errLine}, YAML inside multi-line '@{ ... }' does not allow tabs for indentation. Replace leading tabs with spaces.`,
+        };
+      }
+    }
+
+    if (ye?.isMultiline && rawErrLine.includes(',') && rawErrLine.includes(':')) {
+      let unquotedCommaIdx = -1;
+      let quote = '';
+      for (let i = 0; i < rawErrLine.length; i++) {
+        const c = rawErrLine.charAt(i);
+        if (quote.length > 0) {
+          if (quote === '"' && c === '\\' && i + 1 < rawErrLine.length) {
+            i++;
+            continue;
+          }
+          if (c === quote) {
+            quote = '';
+          }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          quote = c;
+        } else if (c === ',') {
+          unquotedCommaIdx = i;
+          break;
+        }
+      }
+      if (unquotedCommaIdx !== -1) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_YAML',
+          line: errLine,
+          column: unquotedCommaIdx + 1,
+          hint: `On line ${errLine}, multi-line '@{ ... }' metadata uses YAML block syntax: place each 'key: value' pair on its own indented line without commas.`,
+        };
+      }
+    }
+
+    if (ye?.isMultiline) {
+      const openLineText = rawLines[ye.openLine - 1] ?? '';
+      const afterOpen = openLineText.slice(ye.openCol + 1).trim();
+      if (afterOpen.length > 0) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_YAML',
+          line: errLine,
+          column: errCol,
+          hint: `On line ${ye.openLine}, start the first 'key: value' pair on a new line after '@{' so all properties in the multi-line block align at the same indentation.`,
+        };
+      }
+
+      if (
+        errLine > ye.openLine + 1 &&
+        /bad indentation of a mapping entry|end of the stream|implicit key/i.test(reason)
+      ) {
+        let refLineNum = -1;
+        let expectedIndent = '';
+        for (let ln = ye.openLine + 1; ln < errLine; ln++) {
+          const prev = rawLines[ln - 1] ?? '';
+          const prevTrim = prev.trim();
+          if (prevTrim.length === 0 || prevTrim.startsWith('#') || prevTrim.startsWith('%%')) {
+            continue;
+          }
+          refLineNum = ln;
+          expectedIndent = prev.slice(0, prev.length - prev.trimStart().length);
+          break;
+        }
+        if (refLineNum !== -1) {
+          const actualIndent = rawErrLine.slice(
+            0,
+            rawErrLine.length - rawErrLine.trimStart().length
+          );
+          if (actualIndent.length !== expectedIndent.length) {
+            const candidate = `${expectedIndent}${rawErrLine.trimStart()}`;
+            const verified = formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true);
+            return {
+              code: 'KANBAN_INVALID_METADATA_YAML',
+              line: errLine,
+              column: actualIndent.length + 1,
+              hint: `On line ${errLine}, metadata key indentation (${actualIndent.length} spaces) does not align with line ${refLineNum} (${expectedIndent.length} spaces). Align all properties inside '@{ ... }' to ${expectedIndent.length} spaces.`,
+              suggestion: verified,
+            };
+          }
+        }
+      }
+    }
+
+    if (/single quoted scalar/i.test(reason)) {
+      const closeBraceIdx = !ye?.isMultiline
+        ? rawErrLine.indexOf('}', Math.max(0, (ye?.openCol ?? 1) + 1))
+        : -1;
+      let insertAt = rawErrLine.trimEnd().length;
+      if (closeBraceIdx !== -1) {
+        insertAt = closeBraceIdx;
+        while (insertAt > 0 && rawErrLine.charCodeAt(insertAt - 1) === 0x20) {
+          insertAt--;
+        }
+      }
+      const candidate = `${rawErrLine.slice(0, insertAt)}'${rawErrLine.slice(insertAt)}`;
+      return {
+        code: 'KANBAN_INVALID_METADATA_YAML',
+        line: errLine,
+        column: errCol,
+        hint: `On line ${errLine}, single quote (') is not closed inside '@{ ... }' metadata. Add the matching closing quote.`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true),
+      };
+    }
+
+    if (/duplicated mapping key/i.test(reason)) {
+      return {
+        code: 'KANBAN_INVALID_METADATA_YAML',
+        line: errLine,
+        column: errCol,
+        hint: `On line ${errLine}, duplicate property key inside '@{ ... }' metadata. Each metadata key may appear only once per card.`,
+      };
+    }
+
+    if (ye !== undefined && !ye.isMultiline) {
+      const afterOpenStart = ye.openCol + 1;
+      const leadingCommaMatch = /^([\t ]*)(,)([\t ]*)/.exec(rawErrLine.slice(afterOpenStart));
+      if (leadingCommaMatch) {
+        const commaAbs = afterOpenStart + leadingCommaMatch[1].length;
+        const candidate = `${rawErrLine.slice(0, commaAbs)}${rawErrLine.slice(commaAbs + 1)}`;
+        const verified = formatKanbanSuggestion(rawLines, headerIdx, errLine, candidate, true);
+        if (verified !== undefined) {
+          return {
+            code: 'KANBAN_INVALID_METADATA_YAML',
+            line: errLine,
+            column: commaAbs + 1,
+            hint: `On line ${errLine}, unexpected leading ',' at the start of '@{ ... }' metadata. Remove the leading comma.`,
+            suggestion: verified,
+          };
+        }
+      }
+    }
+
+    return {
+      code: 'KANBAN_INVALID_METADATA_YAML',
+      line: errLine,
+      column: errCol,
+      hint: `On line ${errLine}, invalid YAML inside '@{ ... }' metadata: ${truncateHintExcerpt(reason, 90)}. Use comma-separated 'key: value' pairs on one line, or one 'key: value' per indented line without commas.`,
+    };
+  }
+
+  return undefined;
+};
+
+const detectKanbanSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: KanbanDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const indent = headerNoLeadingDir.slice(
+    0,
+    headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
+  );
+
+  if (structure.headerValid && structure.nodes.length === 0 && rawLines.length <= headerIdx + 1) {
+    const trimmedHdr = headerNoLeadingDir.trim();
+    if (trimmedHdr.toLowerCase() === 'kanban') {
+      return {
+        code: 'KANBAN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: Math.max(1, headerLine.length + 1),
+        hint: "Kanban diagram is empty after the 'kanban' header. Add at least one column indented on the next line.",
+      };
+    }
+  }
+
+  if (!structure.headerValid) {
+    const tokenMatch = /^(\s*)([^\s(:;[\]{]+)/.exec(headerNoLeadingDir);
+    if (tokenMatch) {
+      const token = tokenMatch[2];
+      const displayToken = truncateHintExcerpt(token, 40);
+      const col = leadingDirPrefix.length + tokenMatch[1].length + 1;
+      const lowerToken = token.toLowerCase();
+      const headerRest =
+        headerLine.length <= MAX_SUGGESTION_LENGTH
+          ? headerNoLeadingDir.slice(tokenMatch[0].length)
+          : undefined;
+
+      if (
+        !KANBAN_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+        KANBAN_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+      ) {
+        const normalizedRest = !hasMidLineDir ? normalizeKanbanHeaderRest(headerRest) : undefined;
+        return {
+          code: 'KANBAN_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col,
+          hint: `Invalid Kanban diagram header '${displayToken}'. Start the diagram with 'kanban' on its own line.`,
+          suggestion:
+            normalizedRest !== undefined
+              ? formatKanbanSuggestion(
+                  rawLines,
+                  headerIdx,
+                  headerLineNumber,
+                  `${indent}kanban${normalizedRest}`,
+                  true
+                )
+              : undefined,
+        };
+      }
+    }
+  } else if (structure.headerTrailingError !== undefined) {
+    const trailing = structure.headerTrailingError;
+    const rawAfterKanban = headerLine.slice(Math.max(0, trailing.col - 1));
+    if (/^[\t ]+$/.test(rawAfterKanban)) {
+      return {
+        code: 'KANBAN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: "Trailing spaces after 'kanban' on the header line cause a parse error. Remove trailing whitespace after 'kanban'.",
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          `${indent}kanban`,
+          true
+        ),
+      };
+    }
+    if (rawAfterKanban.includes('\u3000')) {
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: headerLineNumber,
+        column: headerLine.indexOf('\u3000') + 1,
+        hint: "Full-width space (U+3000) after 'kanban' breaks the header line. Remove trailing whitespace after 'kanban'.",
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          `${indent}kanban`,
+          true
+        ),
+      };
+    }
+    if (headerLine.includes('%%{')) {
+      return {
+        code: 'KANBAN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: "Inline '%%{...}%%' directive separated by a space after 'kanban' leaves trailing whitespace on the header line. Place the directive on the line above 'kanban'.",
+      };
+    }
+    const normalizedRest = !hasMidLineDir ? normalizeKanbanHeaderRest(rawAfterKanban) : undefined;
+    return {
+      code: 'KANBAN_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailing.col,
+      hint: `Unexpected text '${truncateHintExcerpt(rawAfterKanban.trim(), 28)}' on the 'kanban' header line. Place 'kanban' alone on line ${headerLineNumber}.`,
+      suggestion:
+        normalizedRest !== undefined
+          ? formatKanbanSuggestion(
+              rawLines,
+              headerIdx,
+              headerLineNumber,
+              `${indent}kanban${normalizedRest}`,
+              true
+            )
+          : undefined,
+    };
+  }
+
+  return undefined;
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -52230,7 +55034,7 @@ export function buildErrorDiagnostic(
   const rawLines = normalizedRaw.split('\n');
 
   // 1. YAML frontmatter parse error (`js-yaml` YAMLException)
-  // Guard against Sequence `participant A@{...}` and Flowchart `A@{...}` YAML metadata errors so they are never hijacked as frontmatter!
+  // Guard against Sequence `participant A@{...}`, Flowchart `A@{...}`, and Kanban `id@{...}` YAML metadata errors so they are never hijacked as frontmatter!
   if (error instanceof Error && error.name === 'YAMLException') {
     const fmMatch = matchFrontMatter(normalizedRaw);
     const firstNonFmHeader = rawLines[findFirstDiagramHeaderLineIndex(rawLines, 0)] ?? '';
@@ -52238,7 +55042,8 @@ export function buildErrorDiagnostic(
       diagnosticLocations.has(error) ||
       (!fmMatch &&
         (isSequenceDiagram(options?.diagramType, firstNonFmHeader) ||
-          isFlowchartDiagram(options?.diagramType, firstNonFmHeader)));
+          isFlowchartDiagram(options?.diagramType, firstNonFmHeader) ||
+          isKanbanDiagram(options?.diagramType, firstNonFmHeader)));
     if (!isDiagramYamlConfigError) {
       const mark = extractYamlMark(error);
       if (mark && fmMatch) {
@@ -52310,6 +55115,7 @@ export function buildErrorDiagnostic(
   const isBlock = isBlockDiagram(options?.diagramType, headerLine);
   const isC4 = isC4Diagram(options?.diagramType, headerLine);
   const isArchitecture = isArchitectureDiagram(options?.diagramType, headerLine);
+  const isKanban = isKanbanDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -52323,6 +55129,7 @@ export function buildErrorDiagnostic(
   const reqJisonHash = isRequirement ? extractJisonHash(error) : undefined;
   const blockJisonHash = isBlock ? extractJisonHash(error) : undefined;
   const c4JisonHash = isC4 ? extractJisonHash(error) : undefined;
+  const kanbanJisonHash = isKanban ? extractJisonHash(error) : undefined;
   const rawSequenceToken = sequenceJisonHash?.token;
   const rawSequenceTextHasNewline =
     typeof sequenceJisonHash?.text === 'string' && /[\n\r]/.test(sequenceJisonHash.text);
@@ -52381,6 +55188,8 @@ export function buildErrorDiagnostic(
     Array.isArray(c4JisonHash?.expected) &&
     ((c4JisonHash.expected.includes("'PERSON'") && c4JisonHash.expected.includes("'SYSTEM'")) ||
       (c4JisonHash.expected.length === 1 && c4JisonHash.expected[0] === "'EOF'"));
+  const isKanbanStatementBoundary =
+    Array.isArray(kanbanJisonHash?.expected) && kanbanJisonHash.expected.includes("'NODE_ID'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -52398,7 +55207,8 @@ export function buildErrorDiagnostic(
     (isSankey && isSankeyStatementBoundary) ||
     (isRequirement && isRequirementStatementBoundary) ||
     (isBlock && isBlockStatementBoundary && !rawBlockTextHasNewline) ||
-    (isC4 && isC4StatementBoundary && !rawC4TextHasNewline);
+    (isC4 && isC4StatementBoundary && !rawC4TextHasNewline) ||
+    (isKanban && isKanbanStatementBoundary);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
@@ -52557,6 +55367,7 @@ export function buildErrorDiagnostic(
   const architectureStructure = isArchitecture
     ? scanArchitectureStructure(rawLines, headerIdx)
     : undefined;
+  const kanbanStructure = isKanban ? scanKanbanStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -52596,6 +55407,7 @@ export function buildErrorDiagnostic(
     isBlock,
     isC4,
     isArchitecture,
+    isKanban,
     stopAtAsciiColon,
     skipFreeTextDecl,
     classLineContexts: classStructure?.lineContexts,
@@ -52626,6 +55438,8 @@ export function buildErrorDiagnostic(
     c4RawLines: rawLines,
     architectureStructure,
     architectureRawLines: rawLines,
+    kanbanStructure,
+    kanbanRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -52739,6 +55553,17 @@ export function buildErrorDiagnostic(
           parsedPos.hasExplicitPosition,
           architectureStructure
         )
+      : undefined) ??
+    (isKanban && kanbanStructure
+      ? detectKanbanDomainErrors(
+          error,
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          kanbanStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -52751,7 +55576,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
-      preserveSuggestionIndent: isMindmap,
+      preserveSuggestionIndent: isMindmap || isKanban,
       diagramType: options?.diagramType,
     });
   }
@@ -52772,7 +55597,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap,
+      preserveSuggestionIndent: isMindmap || isKanban,
       diagramType: options?.diagramType,
     });
   }
@@ -52886,6 +55711,8 @@ export function buildErrorDiagnostic(
       headerIdx,
       architectureStructure
     );
+  } else if (isKanban && kanbanStructure) {
+    syntaxMistake = detectKanbanSyntaxMistakes(rawLines, headerIdx, kanbanStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -52898,7 +55725,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
-      preserveSuggestionIndent: isMindmap,
+      preserveSuggestionIndent: isMindmap || isKanban,
       diagramType: options?.diagramType,
     });
   }
@@ -52919,7 +55746,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap,
+      preserveSuggestionIndent: isMindmap || isKanban,
       diagramType: options?.diagramType,
     });
   }

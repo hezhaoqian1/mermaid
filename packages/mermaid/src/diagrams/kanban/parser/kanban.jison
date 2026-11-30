@@ -124,15 +124,15 @@ document
 	;
 
 statement
-	: SPACELIST node shapeData      { yy.getLogger().info('Node: ',$2.id);yy.addNode($1.length, $2.id, $2.descr, $2.type, $3);  }
-	| SPACELIST node      { yy.getLogger().info('Node: ',$2.id);yy.addNode($1.length, $2.id, $2.descr, $2.type);  }
-	| SPACELIST ICON       { yy.getLogger().trace('Icon: ',$2);yy.decorateNode({icon: $2}); }
-	| SPACELIST CLASS      { yy.decorateNode({class: $2}); }
+	: SPACELIST node shapeData      { yy.getLogger().info('Node: ',$2.id);yy.addNode($1.length, $2.id, $2.descr, $2.type, $3, @2, @3);  }
+	| SPACELIST node      { yy.getLogger().info('Node: ',$2.id);yy.addNode($1.length, $2.id, $2.descr, $2.type, undefined, @2);  }
+	| SPACELIST ICON       { yy.getLogger().trace('Icon: ',$2);yy.decorateNode({icon: $2}, @2); }
+	| SPACELIST CLASS      { yy.decorateNode({class: $2}, @2); }
   | SPACELINE { yy.getLogger().trace('SPACELIST');}
-	| node shapeData       { yy.getLogger().trace('Node: ',$1.id);yy.addNode(0, $1.id, $1.descr, $1.type, $2);  }
-	| node					       { yy.getLogger().trace('Node: ',$1.id);yy.addNode(0, $1.id, $1.descr, $1.type);  }
-	| ICON                 { yy.decorateNode({icon: $1}); }
-	| CLASS                { yy.decorateNode({class: $1}); }
+	| node shapeData       { yy.getLogger().trace('Node: ',$1.id);yy.addNode(0, $1.id, $1.descr, $1.type, $2, @1, @2);  }
+	| node					       { yy.getLogger().trace('Node: ',$1.id);yy.addNode(0, $1.id, $1.descr, $1.type, undefined, @1);  }
+	| ICON                 { yy.decorateNode({icon: $1}, @1); }
+	| CLASS                { yy.decorateNode({class: $1}, @1); }
   | SPACELIST
 	;
 
