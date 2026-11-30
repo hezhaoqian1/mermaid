@@ -947,6 +947,7 @@ export interface KanbanDiagramStructure {
   headerIdx: number;
   headerValid: boolean;
   headerTrailingError?: { col: number; rest: string };
+  headerBlankLineAfter?: number;
   nodes: KanbanNodeRecord[];
   /** First `level < nodes[0].level` violation triggered when any later node arrives (`kanbanDb.ts:38-40`) */
   firstSectionViolation?: {
@@ -967,7 +968,11 @@ export interface KanbanDiagramStructure {
   openConstructs: KanbanOpenConstruct[];
   failedConstructByOpenLine: Map<number, KanbanOpenConstruct>;
   bareAtLines: Map<number, number>;
+  bareBraceLines: Map<number, { col: number; inNode: boolean }>;
   caretInShapeDataLines: Map<number, number>;
+  inlineDecorationLines: Map<number, { kind: 'icon' | 'class'; col: number }>;
+  emptyClassLines: number[];
+  spaceBeforeMetadataLines: Map<number, number>;
   keywordAsNodeLines: Map<number, number>;
   shapeDataBlockCount: number;
   lineContexts: KanbanLineContext[];
@@ -4257,6 +4262,15 @@ const scanLineForFullwidth = (
   }
   if (options.isClass) {
     return undefined;
+  }
+  if (options.isKanban && options.kanbanStructure) {
+    return scanKanbanLineForFullwidth(
+      options.kanbanRawLines ?? [],
+      line,
+      lineNumber,
+      options.kanbanStructure.headerIdx,
+      options.kanbanStructure
+    );
   }
   if (options.isKanban) {
     return undefined;
@@ -52748,7 +52762,11 @@ const scanKanbanCore = (
   const openConstructs: KanbanOpenConstruct[] = [];
   const failedConstructByOpenLine = new Map<number, KanbanOpenConstruct>();
   const bareAtLines = new Map<number, number>();
+  const bareBraceLines = new Map<number, { col: number; inNode: boolean }>();
   const caretInShapeDataLines = new Map<number, number>();
+  const inlineDecorationLines = new Map<number, { kind: 'icon' | 'class'; col: number }>();
+  const emptyClassLines: number[] = [];
+  const spaceBeforeMetadataLines = new Map<number, number>();
   const keywordAsNodeLines = new Map<number, number>();
   const validStatementLines = new Set<number>();
   const nodes: KanbanNodeRecord[] = [];
@@ -52992,6 +53010,8 @@ const scanKanbanCore = (
         const ch = stream.charAt(pos);
         if (ch === '@' && !bareAtLines.has(startLoc.line)) {
           bareAtLines.set(startLoc.line, startLoc.col);
+        } else if ((ch === '{' || ch === '}') && !bareBraceLines.has(startLoc.line)) {
+          bareBraceLines.set(startLoc.line, { col: startLoc.col, inNode: false });
         }
         pos += 1;
         return {
@@ -53122,6 +53142,7 @@ const scanKanbanCore = (
         const decCol = pendingDecoratorCol ?? startLoc.col;
         pendingDecoratorCol = undefined;
         if (stream.charCodeAt(pos) === 0x0a) {
+          emptyClassLines.push(startLoc.line);
           stateStack.pop();
           pos += 1;
           continue;
@@ -53254,6 +53275,9 @@ const scanKanbanCore = (
             endLine: endLoc.line,
           };
         }
+        if (stream.charAt(startPos) === '}' && !bareBraceLines.has(startLoc.line)) {
+          bareBraceLines.set(startLoc.line, { col: startLoc.col, inNode: true });
+        }
         let fallbackEnd = pos;
         while (fallbackEnd < len && stream.charCodeAt(fallbackEnd) !== 0x0a) {
           fallbackEnd++;
@@ -53368,6 +53392,7 @@ const scanKanbanCore = (
 
   let headerValid = false;
   let headerTrailingError: { col: number; rest: string } | undefined;
+  let headerBlankLineAfter: number | undefined;
   let syntaxValid = true;
   let firstError: { line: number; col: number } | undefined;
   let firstSectionViolation: KanbanDiagramStructure['firstSectionViolation'];
@@ -53417,6 +53442,12 @@ const scanKanbanCore = (
     advance();
     if (peek().kind === 'NL') {
       advance();
+    } else if (
+      peek().kind === 'SPACELINE' &&
+      peek().text.startsWith('\n') &&
+      peek().text.trim().length === 0
+    ) {
+      headerBlankLineAfter = headerIdx + 2;
     }
   } else {
     failAt(peek());
@@ -53779,7 +53810,36 @@ const scanKanbanCore = (
             rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, hdrCol - 1)),
           };
         }
-        failAt(peek());
+        const badTok = peek();
+        if (badTok.kind === 'ICON' || badTok.kind === 'CLASS') {
+          if (!inlineDecorationLines.has(badTok.line)) {
+            inlineDecorationLines.set(badTok.line, {
+              kind: badTok.kind === 'ICON' ? 'icon' : 'class',
+              col: badTok.decoratorCol ?? badTok.col,
+            });
+          }
+          activeIconConstruct = undefined;
+          failAt(badTok);
+        } else if (badTok.kind === 'SPACELIST') {
+          const ws = advance();
+          const afterWs = peek();
+          if (afterWs.kind === 'SHAPE_DATA' && !spaceBeforeMetadataLines.has(ws.line)) {
+            spaceBeforeMetadataLines.set(ws.line, ws.col);
+            activeMetadataConstruct = undefined;
+          } else if (
+            (afterWs.kind === 'ICON' || afterWs.kind === 'CLASS') &&
+            !inlineDecorationLines.has(afterWs.line)
+          ) {
+            inlineDecorationLines.set(afterWs.line, {
+              kind: afterWs.kind === 'ICON' ? 'icon' : 'class',
+              col: afterWs.decoratorCol ?? afterWs.col,
+            });
+            activeIconConstruct = undefined;
+          }
+          failAt(ws);
+        } else {
+          failAt(badTok);
+        }
         break;
       }
     }
@@ -53801,6 +53861,7 @@ const scanKanbanCore = (
     headerIdx,
     headerValid,
     headerTrailingError,
+    headerBlankLineAfter,
     nodes,
     firstSectionViolation,
     firstYamlError,
@@ -53810,7 +53871,11 @@ const scanKanbanCore = (
     openConstructs,
     failedConstructByOpenLine,
     bareAtLines,
+    bareBraceLines,
     caretInShapeDataLines,
+    inlineDecorationLines,
+    emptyClassLines,
+    spaceBeforeMetadataLines,
     keywordAsNodeLines,
     shapeDataBlockCount,
     lineContexts,
@@ -54301,6 +54366,639 @@ const findKanbanYamlMissingColonFix = (
 const KANBAN_UNSUPPORTED_STYLE_LINE_RE = /^(?:style|classdef|class|linkstyle)\b/i;
 const KANBAN_UNSUPPORTED_TITLE_ACC_RE = /^(?:title\b|acctitle[\t ]*:|accdescr[\t ]*[:{])/i;
 
+const KANBAN_FLOW_ARROWS = ['<-->', '-.->', '<->', '<--', '-->', '==>', '---', '<-', '->'] as const;
+
+const findKanbanArrowAfterShape = (rawLine: string): { arrow: string; col: number } | undefined => {
+  let quote = '';
+  let seenShapeCloser = false;
+  let inMetadata = false;
+  let outerOpener = '';
+  let outerDepth = 0;
+  let justOpenedShape = false;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine.charAt(i);
+    if (quote.length > 0) {
+      if (quote === '"' && ch === '\\' && i + 1 < rawLine.length) {
+        i++;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && rawLine.charAt(i + 1) === "'") {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (inMetadata) {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === '}') {
+        inMetadata = false;
+      }
+      continue;
+    }
+    if (justOpenedShape) {
+      justOpenedShape = false;
+      if (ch === '"') {
+        quote = '"';
+        continue;
+      }
+    }
+    if (ch === '@' && rawLine.charAt(i + 1) === '{') {
+      inMetadata = true;
+      i++;
+      continue;
+    }
+    if (ch === '%' && rawLine.charAt(i + 1) === '%') {
+      break;
+    }
+    if (!seenShapeCloser) {
+      if (outerOpener.length === 0) {
+        if (ch === '(' && rawLine.charAt(i + 1) === '(') {
+          outerOpener = '((';
+          outerDepth = 1;
+          justOpenedShape = true;
+          i++;
+        } else if (ch === '{' && rawLine.charAt(i + 1) === '{') {
+          outerOpener = '{{';
+          outerDepth = 1;
+          justOpenedShape = true;
+          i++;
+        } else if (ch === '[' || ch === '(') {
+          outerOpener = ch;
+          outerDepth = 1;
+          justOpenedShape = true;
+        }
+      } else if (outerOpener === '((') {
+        if (ch === ')' && rawLine.charAt(i + 1) === ')') {
+          seenShapeCloser = true;
+          i++;
+        }
+      } else if (outerOpener === '{{') {
+        if (ch === '}' && rawLine.charAt(i + 1) === '}') {
+          seenShapeCloser = true;
+          i++;
+        }
+      } else if (outerOpener === '[') {
+        if (ch === '[') {
+          outerDepth++;
+        } else if (ch === ']') {
+          outerDepth--;
+          if (outerDepth === 0) {
+            seenShapeCloser = true;
+          }
+        }
+      } else if (outerOpener === '(') {
+        if (ch === '(') {
+          outerDepth++;
+        } else if (ch === ')') {
+          outerDepth--;
+          if (outerDepth === 0) {
+            seenShapeCloser = true;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === '-' || ch === '<' || ch === '=') {
+      for (const arrow of KANBAN_FLOW_ARROWS) {
+        if (rawLine.startsWith(arrow, i)) {
+          let after = i + arrow.length;
+          while (
+            after < rawLine.length &&
+            (rawLine.charCodeAt(after) === 0x20 || rawLine.charCodeAt(after) === 0x09)
+          ) {
+            after++;
+          }
+          if (after < rawLine.length && rawLine.charAt(after) !== '%') {
+            return { arrow, col: i + 1 };
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+};
+
+const findKanbanTrailingSemicolon = (
+  rawLine: string
+): { col: number; candidate: string } | undefined => {
+  const { code, comment } = splitMindmapTrailingCommentAfter(rawLine, 0);
+  const trimmedEnd = code.trimEnd();
+  if (!trimmedEnd.endsWith(';')) {
+    return undefined;
+  }
+  let semiStart = trimmedEnd.length;
+  while (semiStart > 0 && trimmedEnd.charAt(semiStart - 1) === ';') {
+    semiStart--;
+  }
+  let beforeSemi = semiStart;
+  while (
+    beforeSemi > 0 &&
+    (trimmedEnd.charCodeAt(beforeSemi - 1) === 0x20 ||
+      trimmedEnd.charCodeAt(beforeSemi - 1) === 0x09)
+  ) {
+    beforeSemi--;
+  }
+  if (beforeSemi === 0) {
+    return undefined;
+  }
+  const prevCh = trimmedEnd.charAt(beforeSemi - 1);
+  if (prevCh !== ']' && prevCh !== ')' && prevCh !== '}') {
+    return undefined;
+  }
+  return {
+    col: semiStart + 1,
+    candidate: `${trimmedEnd.slice(0, beforeSemi)}${comment}`,
+  };
+};
+
+const findKanbanDiamondNode = (rawLine: string): { col: number; candidate: string } | undefined => {
+  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  const { code, comment } = splitMindmapTrailingCommentAfter(rest, 0);
+  const trimmed = code.trimEnd();
+  const openIdx = trimmed.indexOf('{');
+  if (openIdx <= 0 || !trimmed.endsWith('}') || trimmed.endsWith('}}')) {
+    return undefined;
+  }
+  if (trimmed.charAt(openIdx + 1) === '{' || trimmed.charAt(openIdx - 1) === '@') {
+    return undefined;
+  }
+  const prefix = trimmed.slice(0, openIdx);
+  for (let i = 0; i < prefix.length; i++) {
+    const c = prefix.charAt(i);
+    if (c === '{' || c === '}' || c === '(' || c === ')' || c === '[' || c === ']' || c === '@') {
+      return undefined;
+    }
+  }
+  const inner = trimmed.slice(openIdx + 1, -1);
+  if (inner.length === 0 || inner.includes('{') || inner.includes('}')) {
+    return undefined;
+  }
+  return {
+    col: indent.length + openIdx + 1,
+    candidate: `${indent}${prefix}{{${inner}}}${comment}`,
+  };
+};
+
+const hasAnyKanbanFullwidthDelimiter = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c < 0x2018) {
+      continue;
+    }
+    if (
+      c === 0x2018 ||
+      c === 0x2019 ||
+      c === 0x201c ||
+      c === 0x201d ||
+      c === 0x3010 ||
+      c === 0x3011 ||
+      c === 0xff08 ||
+      c === 0xff09 ||
+      c === 0xff0c ||
+      c === 0xff1a ||
+      c === 0xff1b ||
+      c === 0xff20 ||
+      c === 0xff3b ||
+      c === 0xff3d ||
+      c === 0xff5b ||
+      c === 0xff5d
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const scanKanbanMetadataLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  spanStart: number,
+  spanEnd: number,
+  isMultiline: boolean
+): DiagnosticMistakeMatch | undefined => {
+  if (!hasAnyKanbanFullwidthDelimiter(line)) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  let firstBadCol = -1;
+  let firstBadChar = '';
+  let firstReplacement = '';
+  let asciiQuote = '';
+  let curlyDoubleOpen = false;
+  let curlySingleOpen = false;
+  const lastDoubleQuote = spanEnd > spanStart ? line.lastIndexOf('"', spanEnd - 1) : -1;
+  const lastSingleQuote = spanEnd > spanStart ? line.lastIndexOf("'", spanEnd - 1) : -1;
+
+  const replaceAt = (idx: number, bad: string, repl: string): void => {
+    if (firstBadCol === -1) {
+      firstBadCol = idx + 1;
+      firstBadChar = bad;
+      firstReplacement = repl;
+    }
+    parts.push(line.slice(cursor, idx), repl);
+    cursor = idx + 1;
+  };
+
+  for (let i = spanStart; i < spanEnd; i++) {
+    const ch = line.charAt(i);
+    if (asciiQuote.length > 0) {
+      if (asciiQuote === '"' && ch === '\\' && i + 1 < spanEnd) {
+        i++;
+        continue;
+      }
+      if (asciiQuote === "'" && ch === "'" && i + 1 < spanEnd && line.charAt(i + 1) === "'") {
+        i++;
+        continue;
+      }
+      if (ch === asciiQuote) {
+        asciiQuote = '';
+      } else if (asciiQuote === '"' && ch === '”' && lastDoubleQuote <= i) {
+        replaceAt(i, '”', '"');
+        asciiQuote = '';
+      } else if (asciiQuote === "'" && ch === '’' && lastSingleQuote <= i) {
+        replaceAt(i, '’', "'");
+        asciiQuote = '';
+      }
+      continue;
+    }
+    if (curlyDoubleOpen) {
+      if (ch === '”') {
+        replaceAt(i, '”', '"');
+        curlyDoubleOpen = false;
+      }
+      continue;
+    }
+    if (curlySingleOpen) {
+      if (ch === '’') {
+        replaceAt(i, '’', "'");
+        curlySingleOpen = false;
+      }
+      continue;
+    }
+
+    if (
+      ch === '#' &&
+      (i === spanStart || line.charCodeAt(i - 1) === 0x20 || line.charCodeAt(i - 1) === 0x09)
+    ) {
+      break;
+    } else if (ch === '"' || ch === "'") {
+      asciiQuote = ch;
+    } else if (ch === '“') {
+      replaceAt(i, '“', '"');
+      curlyDoubleOpen = true;
+    } else if (ch === '”') {
+      replaceAt(i, '”', '"');
+    } else if (ch === '‘') {
+      replaceAt(i, '‘', "'");
+      curlySingleOpen = true;
+    } else if (ch === '’') {
+      replaceAt(i, '’', "'");
+    } else if (ch === '：') {
+      replaceAt(i, '：', ':');
+    } else if (ch === '，') {
+      replaceAt(i, '，', isMultiline ? '' : ',');
+    } else if (ch === '；') {
+      replaceAt(i, '；', isMultiline ? '' : ',');
+    } else if (ch === '｝') {
+      replaceAt(i, '｝', '}');
+    }
+  }
+
+  if (firstBadCol === -1) {
+    return undefined;
+  }
+  parts.push(line.slice(cursor));
+  const fixed = parts.join('');
+  const verified = formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true);
+  if (verified === undefined) {
+    return undefined;
+  }
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: firstBadCol,
+    hint:
+      firstReplacement.length === 0
+        ? `On line ${lineNumber}, remove full-width '${firstBadChar}' inside multi-line '@{ ... }' metadata (multi-line YAML does not use trailing separators).`
+        : `On line ${lineNumber}, full-width punctuation '${firstBadChar}' inside '@{ ... }' metadata breaks YAML parsing. Use ASCII '${firstReplacement}' instead.`,
+    suggestion: verified,
+  };
+};
+
+const scanKanbanLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: KanbanDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1 || !hasAnyKanbanFullwidthDelimiter(line)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (
+    ctx?.inDirective ||
+    ctx?.isComment ||
+    ctx?.startedInsideOpenConstruct ||
+    structure.validStatementLines.has(lineNumber)
+  ) {
+    return undefined;
+  }
+
+  // 1. Full-width metadata opener (`＠{`, `@｛`, `＠｛`) outside quotes (check first match only -> strictly O(N)!)
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    let inQuote = false;
+    for (let i = 0; i + 1 < line.length; i++) {
+      const c0 = line.charAt(i);
+      if (c0 === '"') {
+        inQuote = !inQuote;
+        continue;
+      }
+      if (inQuote) {
+        continue;
+      }
+      const c1 = line.charAt(i + 1);
+      if ((c0 === '＠' && (c1 === '{' || c1 === '｛')) || (c0 === '@' && c1 === '｛')) {
+        const badTok = `${c0}${c1}`;
+        let fixed = `${line.slice(0, i)}@{${line.slice(i + 2)}`;
+        const fwCloseIdx = fixed.lastIndexOf('｝');
+        if (fwCloseIdx > i + 1 && !fixed.includes('}', i + 2)) {
+          fixed = `${fixed.slice(0, fwCloseIdx)}}${fixed.slice(fwCloseIdx + 1)}`;
+        }
+        const verified = formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true);
+        if (verified !== undefined) {
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: lineNumber,
+            column: i + 1,
+            hint: `Full-width metadata opener '${badTok}' cannot start Kanban metadata. Use ASCII '@{ ... }'.`,
+            suggestion: verified,
+          };
+        }
+        break;
+      }
+    }
+  }
+
+  // 2. Markdown quote `"` + `` ` `` immediately after shape opener closed with full-width `` `” `` / `` `“ ``
+  const mdOpenIdx = line.indexOf('"`');
+  const beforeMd = mdOpenIdx > 0 ? line.charAt(mdOpenIdx - 1) : '';
+  const mdFollowsShapeOpener =
+    beforeMd === '[' || beforeMd === '(' || beforeMd === '{' || beforeMd === ')';
+  if (mdFollowsShapeOpener && (line.includes('`”') || line.includes('`“'))) {
+    const closeQuoteIdx = Math.max(
+      line.indexOf('`”', mdOpenIdx + 2),
+      line.indexOf('`“', mdOpenIdx + 2)
+    );
+    if (closeQuoteIdx !== -1 && !line.slice(mdOpenIdx + 2, closeQuoteIdx).includes('`"')) {
+      const badQuote = line.charAt(closeQuoteIdx + 1);
+      let fixed = `${line.slice(0, closeQuoteIdx + 1)}"${line.slice(closeQuoteIdx + 2)}`;
+      const afterQuote = fixed.slice(closeQuoteIdx + 2).trimEnd();
+      if (afterQuote === '】' || afterQuote === '］') {
+        const idx = fixed.indexOf(afterQuote, closeQuoteIdx + 2);
+        fixed = `${fixed.slice(0, idx)}]${fixed.slice(idx + 1)}`;
+      } else if (afterQuote === '）') {
+        const idx = fixed.indexOf('）', closeQuoteIdx + 2);
+        fixed = `${fixed.slice(0, idx)})${fixed.slice(idx + 1)}`;
+      }
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: closeQuoteIdx + 2,
+        hint: `Full-width closing quote '${badQuote}' inside markdown string. Use ASCII '"' to close '"\`...\`"'.`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true),
+      };
+    }
+  }
+
+  // 3. Half-width construct failed to close cleanly due to a full-width closer
+  let failedOpen = structure.failedConstructByOpenLine.get(lineNumber);
+  let isRecoveredSpill = false;
+  // If a half-width shape opener spilled across newline onto the next line (e.g. `todo[待办】\n    t1(任务)`
+  // where `(` on line 3 accidentally closed `[` from line 2), recover the spilled opener ONLY when
+  // the next line actually failed with no matching closer and no independent metadata/decorator error.
+  const nextLineNum = lineNumber + 1;
+  if (
+    !failedOpen &&
+    structure.firstError?.line === nextLineNum &&
+    structure.lineContexts[lineNumber]?.startedInsideOpenConstruct &&
+    structure.lineContexts[lineNumber]?.startState === 'NODE' &&
+    !structure.spaceBeforeMetadataLines.has(nextLineNum) &&
+    !structure.inlineDecorationLines.has(nextLineNum) &&
+    !structure.bareAtLines.has(nextLineNum) &&
+    !structure.caretInShapeDataLines.has(nextLineNum) &&
+    !structure.bareBraceLines.has(nextLineNum)
+  ) {
+    let spillDelim: string | undefined;
+    let spillIdx = -1;
+    for (const delim of MINDMAP_OPEN_DELIMS) {
+      const idx = line.indexOf(delim);
+      if (idx !== -1 && (spillIdx === -1 || idx < spillIdx)) {
+        spillIdx = idx;
+        spillDelim = delim;
+      }
+    }
+    const expectedCloser =
+      spillDelim !== undefined ? MINDMAP_CLOSER_BY_OPENER.get(spillDelim) : undefined;
+    const nextRawLine = rawLines[nextLineNum - 1] ?? '';
+    if (
+      spillDelim !== undefined &&
+      spillIdx !== -1 &&
+      expectedCloser !== undefined &&
+      !nextRawLine.includes(expectedCloser)
+    ) {
+      failedOpen = {
+        kind: 'node',
+        openLine: lineNumber,
+        openCol: spillIdx + 1,
+        openDelim: spillDelim,
+        unclosedAtEof: false,
+      };
+      isRecoveredSpill = true;
+    }
+  }
+  if (failedOpen) {
+    const openIdx = failedOpen.openCol - 1;
+    const afterOpenStart = openIdx + failedOpen.openDelim.length;
+
+    if (failedOpen.kind === 'metadata_quote') {
+      const afterOpen = line.slice(afterOpenStart);
+      const closeFwQuoteIdx = afterOpen.indexOf('”');
+      if (closeFwQuoteIdx !== -1 && !afterOpen.includes('“')) {
+        const absIdx = afterOpenStart + closeFwQuoteIdx;
+        let fixed = `${line.slice(0, absIdx)}"${line.slice(absIdx + 1)}`;
+        const fwBrace = fixed.indexOf('｝', absIdx + 1);
+        if (fwBrace !== -1 && !fixed.includes('}', absIdx + 1)) {
+          fixed = `${fixed.slice(0, fwBrace)}}${fixed.slice(fwBrace + 1)}`;
+        }
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: absIdx + 1,
+          hint: "Full-width closing quote '”' cannot close an ASCII '\"' string inside '@{ ... }' metadata. Use ASCII '\"' instead.",
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true),
+        };
+      }
+    }
+
+    if (failedOpen.kind === 'metadata') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      if (trimmedCode.endsWith('｝')) {
+        const fixed = `${trimmedCode.slice(0, -1)}}${comment}`;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: trimmedCode.length,
+          hint: "Full-width '｝' cannot close '@{ ... }' metadata. Use ASCII '}' instead.",
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true),
+        };
+      }
+    }
+
+    if (failedOpen.kind === 'quote') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      const shapeCloser = failedOpen.shapeDelim
+        ? (MINDMAP_CLOSER_BY_OPENER.get(failedOpen.shapeDelim) ?? '')
+        : '';
+      let quoteEndIdx = trimmedCode.length;
+      let replacementShapeCloser = '';
+      if (shapeCloser.length > 0 && trimmedCode.endsWith(shapeCloser)) {
+        quoteEndIdx = trimmedCode.length - shapeCloser.length;
+        replacementShapeCloser = shapeCloser;
+      } else if (
+        failedOpen.shapeDelim === '[' &&
+        (trimmedCode.endsWith('】') || trimmedCode.endsWith('］'))
+      ) {
+        quoteEndIdx = trimmedCode.length - 1;
+        replacementShapeCloser = ']';
+      } else if (failedOpen.shapeDelim === '(' && trimmedCode.endsWith('）')) {
+        quoteEndIdx = trimmedCode.length - 1;
+        replacementShapeCloser = ')';
+      } else if (failedOpen.shapeDelim === '((' && trimmedCode.endsWith('））')) {
+        quoteEndIdx = trimmedCode.length - 2;
+        replacementShapeCloser = '))';
+      } else if (failedOpen.shapeDelim === '{{' && trimmedCode.endsWith('｝｝')) {
+        quoteEndIdx = trimmedCode.length - 2;
+        replacementShapeCloser = '}}';
+      }
+      if (quoteEndIdx > afterOpenStart) {
+        const lastCh = trimmedCode.charAt(quoteEndIdx - 1);
+        const insideQuote = trimmedCode.slice(afterOpenStart, quoteEndIdx);
+        const isUnmatchedClose =
+          (lastCh === '”' &&
+            countCharOccurrences(insideQuote, '“') < countCharOccurrences(insideQuote, '”')) ||
+          (lastCh === '“' && countCharOccurrences(insideQuote, '”') === 0);
+        if (isUnmatchedClose) {
+          const fixed = `${trimmedCode.slice(0, quoteEndIdx - 1)}"${replacementShapeCloser || shapeCloser}${comment}`;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: lineNumber,
+            column: quoteEndIdx,
+            hint: `Full-width closing quote '${lastCh}' cannot close an ASCII '"' label. Use ASCII '"' instead.`,
+            suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true),
+          };
+        }
+      }
+    }
+
+    if (failedOpen.kind === 'icon') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      const insideIcon = trimmedCode.slice(afterOpenStart);
+      if (
+        trimmedCode.endsWith('）') &&
+        countCharOccurrences(insideIcon, '（') < countCharOccurrences(insideIcon, '）')
+      ) {
+        const fixed = `${trimmedCode.slice(0, -1)})${comment}`;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: trimmedCode.length,
+          hint: "Full-width '）' cannot close '::icon('. Use ASCII ')' instead.",
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true),
+        };
+      }
+    }
+
+    if (failedOpen.kind === 'node') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(line, afterOpenStart);
+      const trimmedCode = code.trimEnd();
+      const inside = trimmedCode.slice(afterOpenStart);
+      const openDelim = failedOpen.openDelim;
+
+      const buildCloserMatch = (
+        badToken: string,
+        asciiCloser: string,
+        replaceLen: number,
+        badCol: number
+      ): DiagnosticMistakeMatch | undefined => {
+        const fixed = `${trimmedCode.slice(0, trimmedCode.length - replaceLen)}${asciiCloser}${comment}`;
+        const verified = formatKanbanSuggestion(rawLines, headerIdx, lineNumber, fixed, true);
+        if (isRecoveredSpill && verified === undefined) {
+          return undefined;
+        }
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: badCol,
+          hint: `Full-width '${badToken}' cannot close Kanban shape '${openDelim}...${asciiCloser}'. Use ASCII '${asciiCloser}' instead.`,
+          suggestion: verified,
+        };
+      };
+
+      if (openDelim === '(' && trimmedCode.endsWith('）')) {
+        if (countCharOccurrences(inside, '（') < countCharOccurrences(inside, '）')) {
+          return buildCloserMatch('）', ')', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '((') {
+        const openCount = countCharOccurrences(inside, '（');
+        const closeCount = countCharOccurrences(inside, '）');
+        if (trimmedCode.endsWith('））') && closeCount - openCount >= 2) {
+          return buildCloserMatch('））', '))', 2, trimmedCode.length - 1);
+        }
+        if (trimmedCode.endsWith('）') && closeCount > openCount) {
+          return buildCloserMatch('）', '))', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '[') {
+        if (
+          trimmedCode.endsWith('】') &&
+          countCharOccurrences(inside, '【') < countCharOccurrences(inside, '】')
+        ) {
+          return buildCloserMatch('】', ']', 1, trimmedCode.length);
+        }
+        if (
+          trimmedCode.endsWith('］') &&
+          countCharOccurrences(inside, '［') < countCharOccurrences(inside, '］')
+        ) {
+          return buildCloserMatch('］', ']', 1, trimmedCode.length);
+        }
+      } else if (openDelim === '{{') {
+        const openCount = countCharOccurrences(inside, '｛');
+        const closeCount = countCharOccurrences(inside, '｝');
+        if (trimmedCode.endsWith('｝｝') && closeCount - openCount >= 2) {
+          return buildCloserMatch('｝｝', '}}', 2, trimmedCode.length - 1);
+        }
+        if (trimmedCode.endsWith('｝') && closeCount > openCount) {
+          return buildCloserMatch('｝', '}}', 1, trimmedCode.length);
+        }
+      }
+    }
+  }
+
+  return undefined;
+};
+
 const detectKanbanDomainErrors = (
   error: unknown,
   message: string,
@@ -54484,6 +55182,44 @@ const detectKanbanDomainErrors = (
           hint: `On line ${errLine}, multiple '@{ ... }' metadata blocks on one card must be combined into a single comma-separated block (for example, '@{ ticket: 'APP-1', priority: 'High' }').`,
           suggestion: verified,
         };
+      }
+    }
+
+    // Check structural full-width punctuation inside `@{ ... }` YAML (`：`, `，`, `；`, `“`/`”`) BEFORE generic YAML errors
+    if (ye !== undefined) {
+      const fwMetaHit = scanKanbanMetadataLineForFullwidth(
+        rawLines,
+        rawErrLine,
+        errLine,
+        headerIdx,
+        metaStart,
+        metaEnd,
+        ye.isMultiline
+      );
+      if (fwMetaHit !== undefined) {
+        return fwMetaHit;
+      }
+      if (ye.isMultiline && errLine > ye.openLine + 1) {
+        for (let prevLn = errLine - 1; prevLn > ye.openLine; prevLn--) {
+          const prevText = rawLines[prevLn - 1] ?? '';
+          const prevTrim = prevText.trim();
+          if (prevTrim.length === 0 || prevTrim.startsWith('#') || prevTrim.startsWith('%%')) {
+            continue;
+          }
+          const prevFwHit = scanKanbanMetadataLineForFullwidth(
+            rawLines,
+            prevText,
+            prevLn,
+            headerIdx,
+            0,
+            prevText.length,
+            true
+          );
+          if (prevFwHit !== undefined) {
+            return prevFwHit;
+          }
+          break;
+        }
       }
     }
 
@@ -54871,13 +55607,192 @@ const detectKanbanDomainErrors = (
   return undefined;
 };
 
+const findKanbanCompoundShapeMistake = (
+  rawLines: readonly string[],
+  rawLine: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  const { code, comment } = splitMindmapTrailingCommentAfter(rest, 0);
+  const trimmed = code.trimEnd();
+  // Preserve optional trailing `@{ ... }` metadata block
+  const metaIdx = trimmed.indexOf('@{');
+  const nodePart = metaIdx !== -1 ? trimmed.slice(0, metaIdx) : trimmed;
+  const metaSuffix = metaIdx !== -1 ? trimmed.slice(metaIdx) : '';
+
+  const patterns: { open: string; close: string; canonicalOpen: string; canonicalClose: string }[] =
+    [
+      { open: '([', close: '])', canonicalOpen: '(', canonicalClose: ')' },
+      { open: '[[', close: ']]', canonicalOpen: '[', canonicalClose: ']' },
+      { open: '[(', close: ')]', canonicalOpen: '[', canonicalClose: ']' },
+      { open: '(((', close: ')))', canonicalOpen: '((', canonicalClose: '))' },
+    ];
+  for (const pat of patterns) {
+    const openIdx = nodePart.indexOf(pat.open);
+    if (openIdx !== -1 && nodePart.endsWith(pat.close)) {
+      const inner = nodePart.slice(openIdx + pat.open.length, nodePart.length - pat.close.length);
+      if (inner.length > 0 && !inner.includes('\n')) {
+        const prefix = nodePart.slice(0, openIdx);
+        const candidate = `${indent}${prefix}${pat.canonicalOpen}${inner}${pat.canonicalClose}${metaSuffix}${comment}`;
+        const verified = formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true);
+        if (verified !== undefined) {
+          return {
+            code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+            line: lineNum,
+            column: indent.length + openIdx + 1,
+            hint: `Kanban cards do not support flowchart compound shape '${pat.open}...${pat.close}'. Use '${pat.canonicalOpen}...${pat.canonicalClose}' instead.`,
+            suggestion: verified,
+          };
+        }
+      }
+    }
+  }
+  return undefined;
+};
+
+const findKanbanNestedShapeCharsMistake = (
+  rawLines: readonly string[],
+  rawLine: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const { ws: indent, rest } = extractLeadingWhitespace(rawLine);
+  const { code, comment } = splitMindmapTrailingCommentAfter(rest, 0);
+  const trimmed = code.trimEnd();
+  const metaIdx = trimmed.indexOf('@{');
+  const nodePart = metaIdx !== -1 ? trimmed.slice(0, metaIdx) : trimmed;
+  const metaSuffix = metaIdx !== -1 ? trimmed.slice(metaIdx) : '';
+
+  const pairs: { open: string; close: string }[] = [
+    { open: '((', close: '))' },
+    { open: '{{', close: '}}' },
+    { open: '[', close: ']' },
+    { open: '(', close: ')' },
+  ];
+  for (const pair of pairs) {
+    const openIdx = nodePart.indexOf(pair.open);
+    if (openIdx === -1) {
+      continue;
+    }
+    if (!nodePart.endsWith(pair.close)) {
+      continue;
+    }
+    const prefix = nodePart.slice(0, openIdx);
+    let prefixHasShapeDelim = false;
+    for (let i = 0; i < prefix.length; i++) {
+      const pc = prefix.charAt(i);
+      if (pc === '(' || pc === ')' || pc === '[' || pc === ']' || pc === '{' || pc === '}') {
+        prefixHasShapeDelim = true;
+        break;
+      }
+    }
+    if (prefixHasShapeDelim) {
+      continue;
+    }
+    const innerStart = openIdx + pair.open.length;
+    const innerEnd = nodePart.length - pair.close.length;
+    if (innerEnd <= innerStart) {
+      continue;
+    }
+    const inner = nodePart.slice(innerStart, innerEnd);
+    if (inner.startsWith('"')) {
+      continue;
+    }
+    if (
+      (pair.open === '(' || pair.open === '[') &&
+      countCharOccurrences(inner, pair.open) > countCharOccurrences(inner, pair.close)
+    ) {
+      continue;
+    }
+    let badChar = '';
+    let badRelIdx = -1;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner.charAt(i);
+      if (ch === '(' || ch === ')' || ch === '[' || ch === ']' || ch === '{' || ch === '}') {
+        badChar = ch;
+        badRelIdx = i;
+        break;
+      }
+    }
+    if (badRelIdx !== -1) {
+      const candidate = !inner.includes('"')
+        ? `${indent}${prefix}${pair.open}"${inner}"${pair.close}${metaSuffix}${comment}`
+        : undefined;
+      return {
+        code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+        line: lineNum,
+        column: indent.length + innerStart + badRelIdx + 1,
+        hint: `Unquoted '${badChar}' inside '${pair.open}...${pair.close}' breaks the Kanban shape parser. Wrap the card text in double quotes (for example, '${truncateHintExcerpt(prefix, 20)}${pair.open}"${truncateHintExcerpt(inner, 32)}"${pair.close}').`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+  }
+  return undefined;
+};
+
+const findKanbanCaretInMetadataFix = (
+  rawLines: readonly string[],
+  rawLine: string,
+  lineNum: number,
+  caretCol: number,
+  headerIdx: number
+): string | undefined => {
+  const caretIdx = caretCol - 1;
+  if (caretIdx < 0 || caretIdx >= rawLine.length) {
+    return undefined;
+  }
+  const openMeta = rawLine.lastIndexOf('@{', caretIdx);
+  const spanStart = openMeta !== -1 ? openMeta + 2 : 0;
+  const closeMeta = rawLine.indexOf('}', caretIdx);
+  const spanEnd = closeMeta !== -1 ? closeMeta : rawLine.length;
+
+  let valStart = caretIdx;
+  while (valStart > spanStart) {
+    const c = rawLine.charAt(valStart - 1);
+    if (c === ':' || c === ',') {
+      break;
+    }
+    valStart--;
+  }
+  while (
+    valStart < caretIdx &&
+    (rawLine.charCodeAt(valStart) === 0x20 || rawLine.charCodeAt(valStart) === 0x09)
+  ) {
+    valStart++;
+  }
+  let valEnd = caretIdx + 1;
+  while (valEnd < spanEnd) {
+    const c = rawLine.charAt(valEnd);
+    if (c === ',' || c === '}') {
+      break;
+    }
+    valEnd++;
+  }
+  while (
+    valEnd > caretIdx + 1 &&
+    (rawLine.charCodeAt(valEnd - 1) === 0x20 || rawLine.charCodeAt(valEnd - 1) === 0x09)
+  ) {
+    valEnd--;
+  }
+  const rawVal = rawLine.slice(valStart, valEnd);
+  if (rawVal.length === 0 || rawVal.includes('"')) {
+    return undefined;
+  }
+  const candidate = `${rawLine.slice(0, valStart)}"${rawVal}"${rawLine.slice(valEnd)}`;
+  return formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true);
+};
+
 const detectKanbanSyntaxMistakes = (
   rawLines: readonly string[],
+  mappedLine: number,
   headerIdx: number,
+  jisonHash: JisonHashLike | undefined,
   structure: KanbanDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
   const headerLine = rawLines[headerIdx] ?? '';
   const headerLineNumber = headerIdx + 1;
+  const primaryLine = Math.max(headerLineNumber, Math.min(mappedLine, rawLines.length));
   const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
     splitLeadingInlineDirectives(headerLine);
   const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
@@ -54886,6 +55801,7 @@ const detectKanbanSyntaxMistakes = (
     headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
   );
 
+  // P0: `KANBAN_HEADER_SYNTAX` (empty board, blank line right after `kanban`, alias, trailing tokens)
   if (structure.headerValid && structure.nodes.length === 0 && rawLines.length <= headerIdx + 1) {
     const trimmedHdr = headerNoLeadingDir.trim();
     if (trimmedHdr.toLowerCase() === 'kanban') {
@@ -54896,6 +55812,15 @@ const detectKanbanSyntaxMistakes = (
         hint: "Kanban diagram is empty after the 'kanban' header. Add at least one column indented on the next line.",
       };
     }
+  }
+
+  if (structure.headerBlankLineAfter !== undefined && structure.nodes.length === 0) {
+    return {
+      code: 'KANBAN_HEADER_SYNTAX',
+      line: structure.headerBlankLineAfter,
+      column: 1,
+      hint: "Do not leave a blank line immediately after 'kanban'. Start the first column on the very next line.",
+    };
   }
 
   if (!structure.headerValid) {
@@ -54991,6 +55916,660 @@ const detectKanbanSyntaxMistakes = (
             )
           : undefined,
     };
+  }
+
+  // P1: Unclosed metadata / quotes / shapes / icon (with distant CJK full-width closer check first!)
+  const firstOpen = structure.openConstructs[0];
+  if (firstOpen) {
+    const openRaw = rawLines[firstOpen.openLine - 1] ?? '';
+    const distantFullwidth = scanKanbanLineForFullwidth(
+      rawLines,
+      openRaw,
+      firstOpen.openLine,
+      headerIdx,
+      structure
+    );
+    if (distantFullwidth) {
+      return distantFullwidth;
+    }
+
+    if (firstOpen.kind === 'metadata_quote') {
+      const { code, comment } = splitMindmapTrailingCommentAfter(openRaw, firstOpen.openCol);
+      const trimmedEnd = code.trimEnd();
+      const closeBrace = trimmedEnd.endsWith('}') ? '}' : '';
+      const beforeBrace = closeBrace.length > 0 ? trimmedEnd.slice(0, -1).trimEnd() : trimmedEnd;
+      const candidate = `${beforeBrace}"${closeBrace || '}'}${comment}`;
+      return {
+        code: 'KANBAN_UNCLOSED_METADATA',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unclosed double quote (") inside '@{ ... }' metadata opened on line ${firstOpen.openLine}. Add the matching closing '"'.`,
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          firstOpen.openLine,
+          candidate,
+          true
+        ),
+      };
+    }
+
+    if (firstOpen.kind === 'metadata') {
+      // If `^` inside `@{ ... }` caused a lexer error while `shapeData` was open, diagnose the `^`!
+      const caretColOnOpen = structure.caretInShapeDataLines.get(firstOpen.openLine);
+      if (caretColOnOpen !== undefined) {
+        const verified = findKanbanCaretInMetadataFix(
+          rawLines,
+          openRaw,
+          firstOpen.openLine,
+          caretColOnOpen,
+          headerIdx
+        );
+        return {
+          code: 'KANBAN_INVALID_METADATA_SYNTAX',
+          line: firstOpen.openLine,
+          column: caretColOnOpen,
+          hint: `On line ${firstOpen.openLine}, unquoted '^' inside '@{ ... }' metadata breaks the Kanban lexer. Wrap the value in double quotes ("...") so '^' is parsed inside a string.`,
+          suggestion: verified,
+        };
+      }
+      // Also check multiline `@{ ... }` where `^` appeared on a later line inside the block!
+      if (structure.caretInShapeDataLines.size > 0) {
+        for (const [cLine, cCol] of structure.caretInShapeDataLines.entries()) {
+          if (cLine >= firstOpen.openLine) {
+            const cRaw = rawLines[cLine - 1] ?? '';
+            const verified = findKanbanCaretInMetadataFix(rawLines, cRaw, cLine, cCol, headerIdx);
+            return {
+              code: 'KANBAN_INVALID_METADATA_SYNTAX',
+              line: cLine,
+              column: cCol,
+              hint: `On line ${cLine}, unquoted '^' inside '@{ ... }' metadata breaks the Kanban lexer. Wrap the value in double quotes ("...") so '^' is parsed inside a string.`,
+              suggestion: verified,
+            };
+          }
+        }
+      }
+      const { code, comment } = splitMindmapTrailingCommentAfter(openRaw, firstOpen.openCol);
+      const candidate = `${code.trimEnd()}}${comment}`;
+      return {
+        code: 'KANBAN_UNCLOSED_METADATA',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unclosed metadata block '@{ ... }' opened on line ${firstOpen.openLine}. Add a closing '}'.`,
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          firstOpen.openLine,
+          candidate,
+          true
+        ),
+      };
+    }
+
+    // Yield numbered/lettered lists (`1) First`, `a) Option`, `-) Bullet`) directly to unquoted special chars
+    if (
+      firstOpen.kind === 'node' &&
+      (firstOpen.openDelim === ')' || firstOpen.openDelim === '-)') &&
+      MINDMAP_NUMBERED_LIST_RE.test(openRaw)
+    ) {
+      const { ws: lineIndent, rest: trimmed } = extractLeadingWhitespace(openRaw);
+      const cleanTrimmed = trimmed.trimEnd();
+      const candidate = !cleanTrimmed.includes('"')
+        ? `${lineIndent}["${cleanTrimmed}"]`
+        : undefined;
+      return {
+        code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unquoted '${firstOpen.openDelim}' in '${truncateHintExcerpt(cleanTrimmed, 40)}' is parsed as a Kanban shape delimiter. Wrap the card label in double quotes inside brackets (e.g. '["${truncateHintExcerpt(cleanTrimmed, 32)}"]').`,
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          firstOpen.openLine,
+          candidate,
+          true
+        ),
+      };
+    }
+
+    if (firstOpen.kind === 'quote' || firstOpen.kind === 'markdown_quote') {
+      const quoteClose = firstOpen.kind === 'markdown_quote' ? '`"' : '"';
+      const shapeClose = firstOpen.shapeDelim
+        ? (MINDMAP_CLOSER_BY_OPENER.get(firstOpen.shapeDelim) ?? '')
+        : '';
+      const { code, comment } = splitMindmapTrailingCommentAfter(openRaw, firstOpen.openCol);
+      const trimmedEnd = code.trimEnd();
+      const candidate =
+        shapeClose.length > 0 && trimmedEnd.endsWith(shapeClose)
+          ? `${trimmedEnd.slice(0, trimmedEnd.length - shapeClose.length)}${quoteClose}${shapeClose}${comment}`
+          : `${trimmedEnd}${quoteClose}${shapeClose}${comment}`;
+      return {
+        code: 'KANBAN_UNCLOSED_SHAPE',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unclosed ${firstOpen.kind === 'markdown_quote' ? 'markdown string' : 'quoted label'} opened on line ${firstOpen.openLine}. Close it with '${quoteClose}${shapeClose}'.`,
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          firstOpen.openLine,
+          candidate,
+          true
+        ),
+      };
+    }
+
+    if (firstOpen.kind === 'icon') {
+      const candidate = `${openRaw.trimEnd()})`;
+      return {
+        code: 'KANBAN_UNCLOSED_SHAPE',
+        line: firstOpen.openLine,
+        column: firstOpen.openCol,
+        hint: `Unclosed '::icon(...)' opened on line ${firstOpen.openLine}. Add a closing ')'.`,
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          firstOpen.openLine,
+          candidate,
+          true
+        ),
+      };
+    }
+
+    // Flowchart compound shapes (`t1([Start])`, `t1[(DB)]`, `t1(((Circle)))`) leave a trailing `)`
+    // that opens an unclosed cloud node; classify them as compound shapes instead of unclosed!
+    const openCompoundHit = findKanbanCompoundShapeMistake(
+      rawLines,
+      openRaw,
+      firstOpen.openLine,
+      headerIdx
+    );
+    if (openCompoundHit) {
+      return openCompoundHit;
+    }
+
+    // Unquoted nested parens/brackets inside shape (`t1(Step [1])`) where inner `]` closes `(`
+    // and leaves trailing `)` as an unclosed cloud node!
+    const openNestedHit = findKanbanNestedShapeCharsMistake(
+      rawLines,
+      openRaw,
+      firstOpen.openLine,
+      headerIdx
+    );
+    if (openNestedHit) {
+      return openNestedHit;
+    }
+
+    // Single `}` closing `{{` hexagon (`t1{{Unclosed hex}`)
+    const { code, comment } = splitMindmapTrailingCommentAfter(openRaw, firstOpen.openCol);
+    const trimmedCode = code.trimEnd();
+    if (
+      firstOpen.openDelim === '{{' &&
+      trimmedCode.endsWith('}') &&
+      !trimmedCode.endsWith('}}') &&
+      !trimmedCode.slice(firstOpen.openCol + 1, -1).includes('{')
+    ) {
+      const candidate = `${trimmedCode}}${comment}`;
+      return {
+        code: 'KANBAN_UNCLOSED_SHAPE',
+        line: firstOpen.openLine,
+        column: trimmedCode.length,
+        hint: "Hexagon shape '{{...}}' requires two closing braces '}}', found only a single '}'.",
+        suggestion: formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          firstOpen.openLine,
+          candidate,
+          true
+        ),
+      };
+    }
+
+    const closer = MINDMAP_CLOSER_BY_OPENER.get(firstOpen.openDelim) ?? ']';
+    const candidate = `${trimmedCode}${closer}${comment}`;
+    return {
+      code: 'KANBAN_UNCLOSED_SHAPE',
+      line: firstOpen.openLine,
+      column: firstOpen.openCol,
+      hint: `Unclosed Kanban card shape '${firstOpen.openDelim}...${closer}' opened on line ${firstOpen.openLine}. Add a closing '${closer}'.`,
+      suggestion: formatKanbanSuggestion(rawLines, headerIdx, firstOpen.openLine, candidate, true),
+    };
+  }
+
+  const candidateLines: number[] = [];
+  if (structure.firstError && structure.firstError.line > headerLineNumber) {
+    candidateLines.push(structure.firstError.line);
+  }
+  if (!candidateLines.includes(primaryLine)) {
+    candidateLines.push(primaryLine);
+  }
+  if (primaryLine - 1 > headerLineNumber && !candidateLines.includes(primaryLine - 1)) {
+    candidateLines.push(primaryLine - 1);
+  }
+
+  const expected = Array.isArray(jisonHash?.expected) ? jisonHash.expected : [];
+  const isEmptyShapeParserHint =
+    jisonHash?.token === 'NODE_DEND' && expected.includes("'NODE_DESCR'");
+
+  for (const lineNum of candidateLines) {
+    if (
+      lineNum !== primaryLine &&
+      lineNum !== structure.firstError?.line &&
+      structure.validStatementLines.has(lineNum)
+    ) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const ctx = structure.lineContexts[lineNum - 1];
+
+    // P1b: single `}` closing `{{` hexagon (`a{{label}`)
+    const braceInfo = structure.bareBraceLines.get(lineNum);
+    if (braceInfo?.inNode) {
+      const { code, comment } = splitMindmapTrailingCommentAfter(rawLine, 0);
+      const trimmedEnd = code.trimEnd();
+      const hexOpen = trimmedEnd.indexOf('{{');
+      if (
+        hexOpen !== -1 &&
+        trimmedEnd.endsWith('}') &&
+        !trimmedEnd.endsWith('}}') &&
+        !trimmedEnd.slice(hexOpen + 2, -1).includes('{')
+      ) {
+        const candidate = `${trimmedEnd}}${comment}`;
+        return {
+          code: 'KANBAN_UNCLOSED_SHAPE',
+          line: lineNum,
+          column: braceInfo.col,
+          hint: "Hexagon shape '{{...}}' requires two closing braces '}}', found only a single '}'.",
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+    }
+
+    // P2: `KANBAN_INVALID_METADATA_SYNTAX` (space before `@{`, `^` inside `@{...}`, bare `@`)
+    const spaceBeforeMetaCol = structure.spaceBeforeMetadataLines.get(lineNum);
+    if (spaceBeforeMetaCol !== undefined) {
+      const atIdx = rawLine.indexOf('@{', Math.max(0, spaceBeforeMetaCol - 1));
+      const candidate =
+        atIdx !== -1
+          ? `${rawLine.slice(0, spaceBeforeMetaCol - 1)}${rawLine.slice(atIdx)}`
+          : undefined;
+      return {
+        code: 'KANBAN_INVALID_METADATA_SYNTAX',
+        line: lineNum,
+        column: spaceBeforeMetaCol,
+        hint: `On line ${lineNum}, do not put whitespace between a card shape and '@{ ... }' metadata. Attach '@{' directly after the closing bracket (for example, 't1[Task]@{ priority: "High" }').`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    const caretCol = structure.caretInShapeDataLines.get(lineNum);
+    if (caretCol !== undefined) {
+      const verified = findKanbanCaretInMetadataFix(
+        rawLines,
+        rawLine,
+        lineNum,
+        caretCol,
+        headerIdx
+      );
+      return {
+        code: 'KANBAN_INVALID_METADATA_SYNTAX',
+        line: lineNum,
+        column: caretCol,
+        hint: `On line ${lineNum}, unquoted '^' inside '@{ ... }' metadata breaks the Kanban lexer. Wrap the value in double quotes ("...") so '^' is parsed inside a string.`,
+        suggestion: verified,
+      };
+    }
+
+    const bareAtCol = structure.bareAtLines.get(lineNum);
+    if (bareAtCol !== undefined) {
+      const atIdx = bareAtCol - 1;
+      const afterAt = rawLine.slice(atIdx + 1);
+      // Space between `@` and `{` (`t1[Task] @ { ... }` or `t1[Task]@ { ... }`)
+      let wsAfterAt = 0;
+      while (
+        wsAfterAt < afterAt.length &&
+        (afterAt.charCodeAt(wsAfterAt) === 0x20 || afterAt.charCodeAt(wsAfterAt) === 0x09)
+      ) {
+        wsAfterAt++;
+      }
+      if (wsAfterAt > 0 && afterAt.charAt(wsAfterAt) === '{') {
+        let beforeAtEnd = atIdx;
+        while (
+          beforeAtEnd > 0 &&
+          (rawLine.charCodeAt(beforeAtEnd - 1) === 0x20 ||
+            rawLine.charCodeAt(beforeAtEnd - 1) === 0x09)
+        ) {
+          beforeAtEnd--;
+        }
+        const prevCh = beforeAtEnd > 0 ? rawLine.charAt(beforeAtEnd - 1) : '';
+        const prefixSlice =
+          prevCh === ']' || prevCh === ')' || prevCh === '}'
+            ? rawLine.slice(0, beforeAtEnd)
+            : rawLine.slice(0, atIdx);
+        const candidate = `${prefixSlice}@{${afterAt.slice(wsAfterAt + 1)}`;
+        return {
+          code: 'KANBAN_INVALID_METADATA_SYNTAX',
+          line: lineNum,
+          column: bareAtCol,
+          hint: `On line ${lineNum}, do not put whitespace between '@' and '{' when starting metadata. Use '@{ ... }' attached directly to the card.`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+      if (afterAt.startsWith('(') || afterAt.startsWith('[')) {
+        return {
+          code: 'KANBAN_INVALID_METADATA_SYNTAX',
+          line: lineNum,
+          column: bareAtCol,
+          hint: `On line ${lineNum}, Kanban card metadata uses curly braces '@{ key: value }' rather than '@${afterAt.charAt(0)}...'.`,
+        };
+      }
+      const { ws: lineIndent, rest: trimmed } = extractLeadingWhitespace(rawLine);
+      const { code: body, comment } = splitMindmapTrailingCommentAfter(trimmed, 0);
+      const cleanBody = body.trimEnd();
+      const candidate =
+        !cleanBody.includes('"') && !cleanBody.includes('[') && !cleanBody.includes(']')
+          ? `${lineIndent}["${cleanBody}"]${comment}`
+          : undefined;
+      return {
+        code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+        line: lineNum,
+        column: bareAtCol,
+        hint: `On line ${lineNum}, bare '@' in '${truncateHintExcerpt(cleanBody, 36)}' breaks the Kanban parser (outside shapes, '@' is reserved for '@{ ... }' metadata). Wrap the label in double quotes inside brackets (e.g. '["${truncateHintExcerpt(cleanBody, 28)}"]').`,
+        suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // P3: `KANBAN_INLINE_DECORATION`
+    const inlineDec = structure.inlineDecorationLines.get(lineNum);
+    if (inlineDec) {
+      const syntax = inlineDec.kind === 'icon' ? '::icon(...)' : ':::className';
+      return {
+        code: 'KANBAN_INLINE_DECORATION',
+        line: lineNum,
+        column: inlineDec.col,
+        hint: `In Kanban boards, '${syntax}' must be on its own indented line directly below the column or card rather than inline on the same line.`,
+      };
+    }
+    if (structure.emptyClassLines.includes(lineNum)) {
+      const col = rawLine.indexOf(':::') + 1;
+      return {
+        code: 'KANBAN_INLINE_DECORATION',
+        line: lineNum,
+        column: Math.max(1, col),
+        hint: "Empty ':::' class decorator. Add CSS class names after ':::' (e.g. ':::urgent') or remove this line.",
+      };
+    }
+    const iconTrailing = MINDMAP_INLINE_ICON_TRAILING_RE.exec(rawLine);
+    if (iconTrailing && !iconTrailing[3].startsWith('%%')) {
+      return {
+        code: 'KANBAN_INLINE_DECORATION',
+        line: lineNum,
+        column: iconTrailing[1].length + iconTrailing[2].length + 1,
+        hint: "Unexpected text after '::icon(...)'. Place '::icon(...)' on its own line with no trailing text.",
+      };
+    }
+
+    // P4: `KANBAN_UNSUPPORTED_EDGE` & `KANBAN_UNQUOTED_SPECIAL_CHARS`
+    if (
+      !ctx?.inDirective &&
+      !ctx?.isComment &&
+      !ctx?.startedInsideOpenConstruct &&
+      !structure.keywordAsNodeLines.has(lineNum)
+    ) {
+      const arrowHit = findKanbanArrowAfterShape(rawLine);
+      if (arrowHit) {
+        return {
+          code: 'KANBAN_UNSUPPORTED_EDGE',
+          line: lineNum,
+          column: arrowHit.col,
+          hint: `Kanban boards organize cards by indentation under columns and do not support flowchart arrows ('${arrowHit.arrow}'). Place each card indented on its own line under its column.`,
+        };
+      }
+
+      const trailSemi = findKanbanTrailingSemicolon(rawLine);
+      if (trailSemi) {
+        const verified = formatKanbanSuggestion(
+          rawLines,
+          headerIdx,
+          lineNum,
+          trailSemi.candidate,
+          true
+        );
+        if (verified !== undefined) {
+          return {
+            code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+            line: lineNum,
+            column: trailSemi.col,
+            hint: `On line ${lineNum}, Kanban statements do not use trailing semicolons (';'). Remove the trailing ';'.`,
+            suggestion: verified,
+          };
+        }
+      }
+
+      if (braceInfo && !braceInfo.inNode) {
+        const { prefix: dirPrefix, rest } = splitLeadingInlineDirectives(rawLine);
+        const { ws: lineIndent, rest: trimmedRest } = extractLeadingWhitespace(rest);
+        const { code: body, comment } = splitMindmapTrailingCommentAfter(trimmedRest, 0);
+        const trimmed = body.trimEnd();
+
+        const hexOpenIdx = trimmed.indexOf('{{');
+        if (hexOpenIdx !== -1 && trimmed.endsWith('}}}')) {
+          const prefix = trimmed.slice(0, hexOpenIdx);
+          const inner = trimmed.slice(hexOpenIdx + 2, -2);
+          const candidate = !inner.includes('"')
+            ? `${dirPrefix}${lineIndent}${prefix}{{"${inner}"}}${comment}`
+            : undefined;
+          return {
+            code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+            line: lineNum,
+            column: braceInfo.col,
+            hint: 'Unquoted braces inside a hexagon shape break the Kanban parser. Wrap the card label in double quotes (for example, \'{{"Config {prod}"}}\').',
+            suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+          };
+        }
+
+        const diamondHit = findKanbanDiamondNode(rawLine);
+        if (diamondHit) {
+          return {
+            code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+            line: lineNum,
+            column: diamondHit.col,
+            hint: "Kanban does not support flowchart diamond '{...}' syntax. Use '{{...}}' for a hexagon shape or wrap literal braces in quotes inside brackets.",
+            suggestion: formatKanbanSuggestion(
+              rawLines,
+              headerIdx,
+              lineNum,
+              diamondHit.candidate,
+              true
+            ),
+          };
+        }
+
+        const candidate = !trimmed.includes('"')
+          ? `${dirPrefix}${lineIndent}["${trimmed}"]${comment}`
+          : undefined;
+        return {
+          code: 'KANBAN_UNQUOTED_SPECIAL_CHARS',
+          line: lineNum,
+          column: braceInfo.col,
+          hint: `Unquoted '${rawLine.charAt(braceInfo.col - 1) || '{'}' is not allowed in plain Kanban cards. Wrap the label in double quotes inside brackets (e.g. '["${truncateHintExcerpt(trimmed, 36)}"]').`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+
+      const compoundHit = findKanbanCompoundShapeMistake(rawLines, rawLine, lineNum, headerIdx);
+      if (compoundHit) {
+        return compoundHit;
+      }
+
+      // Check empty shapes (`t1[]`, `t1()`, `t1(())`, `t1{{}}`) BEFORE nested shape chars
+      // so `t1(())` is never misclassified as `(` containing unquoted `()`!
+      const emptyShapeMatch = MINDMAP_EMPTY_SHAPE_RE.exec(rawLine);
+      if (
+        emptyShapeMatch &&
+        MINDMAP_CLOSER_BY_OPENER.get(emptyShapeMatch[3]) === emptyShapeMatch[4]
+      ) {
+        const lineIndent = emptyShapeMatch[1];
+        const id = emptyShapeMatch[2];
+        const openDelim = emptyShapeMatch[3];
+        const closeDelim = emptyShapeMatch[4];
+        const comment = emptyShapeMatch[5];
+        const candidate = id.length > 0 ? `${lineIndent}${id}${comment}` : undefined;
+        return {
+          code: 'KANBAN_EMPTY_SHAPE',
+          line: lineNum,
+          column: lineIndent.length + id.length + 1,
+          hint: id
+            ? `Kanban shape '${openDelim}${closeDelim}' cannot be empty. Add label text inside the shape or remove the empty brackets to use '${truncateHintExcerpt(id, 24)}' as a plain card.`
+            : `Kanban shape '${openDelim}${closeDelim}' cannot be empty. Add label text inside the shape.`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+
+      const nestedHit = findKanbanNestedShapeCharsMistake(rawLines, rawLine, lineNum, headerIdx);
+      if (nestedHit) {
+        return nestedHit;
+      }
+
+      // Unclosed outer shape (`t1[Foo (a(b))`) where an unquoted inner delimiter prematurely closed
+      // `<NODE>` in `kanban.jison` so `openConstructs` is empty. Only check on the exact failing line
+      // when the next line did not continue an open multi-line node.
+      if (
+        lineNum === (structure.firstError?.line ?? primaryLine) &&
+        !structure.lineContexts[lineNum]?.startedInsideOpenConstruct
+      ) {
+        const { ws: lineIndent, rest: trimmedRest } = extractLeadingWhitespace(rawLine);
+        const { code: body, comment } = splitMindmapTrailingCommentAfter(trimmedRest, 0);
+        const trimmed = body.trimEnd();
+        const metaIdx = trimmed.indexOf('@{');
+        const nodePart = metaIdx !== -1 ? trimmed.slice(0, metaIdx) : trimmed;
+        const metaSuffix = metaIdx !== -1 ? trimmed.slice(metaIdx) : '';
+        let firstIdx = -1;
+        let firstOpen = '';
+        let firstClose = '';
+        for (let i = 0; i < nodePart.length; i++) {
+          const ch = nodePart.charAt(i);
+          if (ch === '(' && nodePart.charAt(i + 1) === '(') {
+            firstIdx = i;
+            firstOpen = '((';
+            firstClose = '))';
+            break;
+          }
+          if (ch === '{' && nodePart.charAt(i + 1) === '{') {
+            firstIdx = i;
+            firstOpen = '{{';
+            firstClose = '}}';
+            break;
+          }
+          if (ch === '[') {
+            firstIdx = i;
+            firstOpen = '[';
+            firstClose = ']';
+            break;
+          }
+          if (ch === '(') {
+            firstIdx = i;
+            firstOpen = '(';
+            firstClose = ')';
+            break;
+          }
+          if (ch === ']' || ch === ')' || ch === '{' || ch === '}') {
+            break;
+          }
+        }
+        if (firstIdx !== -1) {
+          const inner = nodePart.slice(firstIdx + firstOpen.length);
+          if (inner.length > 0 && !inner.startsWith('"')) {
+            let isOuterClosed = false;
+            if (firstOpen === '((' || firstOpen === '{{') {
+              isOuterClosed = inner.includes(firstClose);
+            } else {
+              let depth = 1;
+              for (let i = 0; i < inner.length; i++) {
+                const c = inner.charAt(i);
+                if (c === firstOpen) {
+                  depth++;
+                } else if (c === firstClose) {
+                  depth--;
+                  if (depth === 0) {
+                    isOuterClosed = true;
+                    break;
+                  }
+                }
+              }
+            }
+            let hasInnerDelim = false;
+            if (!isOuterClosed) {
+              for (let i = 0; i < inner.length; i++) {
+                const c = inner.charAt(i);
+                if (c === '(' || c === ')' || c === '[' || c === ']' || c === '{' || c === '}') {
+                  hasInnerDelim = true;
+                  break;
+                }
+              }
+            }
+            if (!isOuterClosed && hasInnerDelim) {
+              const prefix = nodePart.slice(0, firstIdx);
+              const candidate = !inner.includes('"')
+                ? `${lineIndent}${prefix}${firstOpen}"${inner}"${firstClose}${metaSuffix}${comment}`
+                : undefined;
+              return {
+                code: 'KANBAN_UNCLOSED_SHAPE',
+                line: lineNum,
+                column: lineIndent.length + firstIdx + 1,
+                hint: `Unclosed Kanban card shape '${firstOpen}...${firstClose}' opened on line ${lineNum} (an unquoted inner bracket or parenthesis broke parsing before '${firstClose}'). Add a closing '${firstClose}' and wrap text containing brackets in double quotes.`,
+                suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+              };
+            }
+          }
+        }
+      }
+    }
+
+    // P5: `KANBAN_EMPTY_SHAPE` (fallback when Jison reports NODE_DEND expecting NODE_DESCR)
+    if (isEmptyShapeParserHint && lineNum === primaryLine) {
+      const openIdx = rawLine.search(/\(\(|{{|\(|\[/);
+      if (openIdx !== -1) {
+        return {
+          code: 'KANBAN_EMPTY_SHAPE',
+          line: lineNum,
+          column: openIdx + 1,
+          hint: 'Kanban card shapes cannot be empty. Add label text inside the shape delimiters.',
+        };
+      }
+    }
+
+    // P6: `KANBAN_RESERVED_KEYWORD` (`kanban`, `Kanban Board`, `kanban[Board]`)
+    if (lineNum > headerLineNumber) {
+      const kwCol = structure.keywordAsNodeLines.get(lineNum);
+      const kwMatch = /^([\t ]*)(kanban)(.*)$/i.exec(rawLine);
+      if (kwCol !== undefined || (jisonHash?.token === 'KANBAN' && kwMatch)) {
+        const lineIndent = kwMatch?.[1] ?? extractLeadingWhitespace(rawLine).ws;
+        const col = kwCol ?? lineIndent.length + 1;
+        const afterKw = rawLine.slice(col - 1 + 6);
+        const afterTrimStart = afterKw.trimStart();
+        let startsWithShape = false;
+        for (const delim of MINDMAP_OPEN_DELIMS) {
+          if (afterTrimStart.startsWith(delim)) {
+            startsWithShape = true;
+            break;
+          }
+        }
+        const trimmedLine = rawLine.trim();
+        let candidate: string | undefined;
+        if (startsWithShape) {
+          candidate = `${lineIndent}${afterTrimStart}`;
+        } else if (!trimmedLine.includes('"')) {
+          candidate = `${lineIndent}["${trimmedLine}"]`;
+        }
+        return {
+          code: 'KANBAN_RESERVED_KEYWORD',
+          line: lineNum,
+          column: col,
+          hint: `'kanban' is a reserved diagram keyword and cannot start a plain column or card name on line ${lineNum}. Wrap the label in double quotes inside brackets (e.g. '["${truncateHintExcerpt(trimmedLine, 32)}"]') or use a different node ID.`,
+          suggestion: formatKanbanSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+    }
   }
 
   return undefined;
@@ -55712,7 +57291,13 @@ export function buildErrorDiagnostic(
       architectureStructure
     );
   } else if (isKanban && kanbanStructure) {
-    syntaxMistake = detectKanbanSyntaxMistakes(rawLines, headerIdx, kanbanStructure);
+    syntaxMistake = detectKanbanSyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      kanbanJisonHash,
+      kanbanStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

@@ -680,4 +680,396 @@ describe('PR #2V-1: Kanban diagram diagnostics infrastructure & live-parity foun
       expect(performance.now() - t6).toBeLessThan(100);
     });
   });
+
+  describe('PR #2V-2: Top 10 Kanban body mistakes & zero-FP CJK fullwidth scanner', () => {
+    it('diagnoses blank line immediately after kanban header (KANBAN_HEADER_SYNTAX)', async () => {
+      const code = `kanban\n\n  todo[Todo]\n    t1[Task]`;
+      const { diagnostic } = await parseAndCaptureError(code);
+      expect(diagnostic.code).toBe('KANBAN_HEADER_SYNTAX');
+      expect(diagnostic.line).toBe(2);
+      expect(diagnostic.hint).toMatch(/blank line/i);
+    });
+
+    it('diagnoses unclosed metadata blocks and unclosed double quotes inside @{ ... } (KANBAN_UNCLOSED_METADATA)', async () => {
+      const unclosedMeta = `kanban\n  todo[Todo]\n    t1[Task]@{ priority: "High"`;
+      const mRes = await parseAndCaptureError(unclosedMeta);
+      expect(mRes.diagnostic.code).toBe('KANBAN_UNCLOSED_METADATA');
+      expect(mRes.diagnostic.line).toBe(3);
+      await applyKanbanSuggestionAndVerify(
+        unclosedMeta,
+        mRes.diagnostic.line,
+        mRes.diagnostic.suggestion
+      );
+
+      const unclosedQuote = `kanban\n  todo[Todo]\n    t1[Task]@{ priority: "High }`;
+      const qRes = await parseAndCaptureError(unclosedQuote);
+      expect(qRes.diagnostic.code).toBe('KANBAN_UNCLOSED_METADATA');
+      expect(qRes.diagnostic.line).toBe(3);
+      await applyKanbanSuggestionAndVerify(
+        unclosedQuote,
+        qRes.diagnostic.line,
+        qRes.diagnostic.suggestion
+      );
+    });
+
+    it('diagnoses unclosed shapes, quotes, markdown strings, hexagon single }, and ::icon( (KANBAN_UNCLOSED_SHAPE)', async () => {
+      const cases = [
+        `kanban\n  todo[Todo]\n    t1[Unclosed rect`,
+        `kanban\n  todo[Todo]\n    t1(Unclosed rounded`,
+        `kanban\n  todo[Todo]\n    t1((Unclosed circle`,
+        `kanban\n  todo[Todo]\n    t1{{Unclosed hex}`,
+        `kanban\n  todo[Todo]\n    t1["Unclosed quote]`,
+        'kanban\n  todo[Todo]\n    t1["`Unclosed md]',
+        `kanban\n  todo[Todo]\n    t1[Task]\n    ::icon(fa fa-bolt`,
+      ];
+      for (const code of cases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `code:\n${code}`).toBe('KANBAN_UNCLOSED_SHAPE');
+        await applyKanbanSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('diagnoses space before @{, space between @ and {, @(...), and ^ inside @{ ... } (KANBAN_INVALID_METADATA_SYNTAX)', async () => {
+      const spaceBeforeMeta = `kanban\n  todo[Todo]\n    t1[Build API] @{ priority: 'High' }`;
+      const spRes = await parseAndCaptureError(spaceBeforeMeta);
+      expect(spRes.diagnostic.code).toBe('KANBAN_INVALID_METADATA_SYNTAX');
+      expect(spRes.diagnostic.line).toBe(3);
+      expect(spRes.diagnostic.column).toBe(18);
+      await applyKanbanSuggestionAndVerify(
+        spaceBeforeMeta,
+        spRes.diagnostic.line,
+        spRes.diagnostic.suggestion
+      );
+
+      const spaceBetweenAtBrace = `kanban\n  todo[Todo]\n    t1[Build API] @ { priority: 'High' }`;
+      const abRes = await parseAndCaptureError(spaceBetweenAtBrace);
+      expect(abRes.diagnostic.code).toBe('KANBAN_INVALID_METADATA_SYNTAX');
+      expect(abRes.diagnostic.line).toBe(3);
+      await applyKanbanSuggestionAndVerify(
+        spaceBetweenAtBrace,
+        abRes.diagnostic.line,
+        abRes.diagnostic.suggestion
+      );
+
+      const atParens = `kanban\n  todo[Todo]\n    t1[Build API]@(priority: high)`;
+      const apRes = await parseAndCaptureError(atParens);
+      expect(apRes.diagnostic.code).toBe('KANBAN_INVALID_METADATA_SYNTAX');
+      expect(apRes.diagnostic.line).toBe(3);
+      expect(apRes.diagnostic.hint).toMatch(/curly braces/i);
+
+      const caretInMeta = `kanban\n  todo[Todo]\n    t1[Release]@{ ticket: ^1.0.0 }`;
+      const cRes = await parseAndCaptureError(caretInMeta);
+      expect(cRes.diagnostic.code).toBe('KANBAN_INVALID_METADATA_SYNTAX');
+      expect(cRes.diagnostic.line).toBe(3);
+      expect(cRes.diagnostic.hint).toContain("'^'");
+      await applyKanbanSuggestionAndVerify(
+        caretInMeta,
+        cRes.diagnostic.line,
+        cRes.diagnostic.suggestion
+      );
+    });
+
+    it('diagnoses inline decorations, empty :::, and trailing text after ::icon(...) (KANBAN_INLINE_DECORATION)', async () => {
+      const inlineClass = `kanban\n  todo[Todo]\n    t1[Task] :::urgent`;
+      const icRes = await parseAndCaptureError(inlineClass);
+      expect(icRes.diagnostic.code).toBe('KANBAN_INLINE_DECORATION');
+      expect(icRes.diagnostic.line).toBe(3);
+
+      const inlineClassGlued = `kanban\n  todo[Todo]\n    t1[Task]:::urgent`;
+      const icgRes = await parseAndCaptureError(inlineClassGlued);
+      expect(icgRes.diagnostic.code).toBe('KANBAN_INLINE_DECORATION');
+      expect(icgRes.diagnostic.line).toBe(3);
+
+      const inlineIcon = `kanban\n  todo[Todo]\n    t1[Task] ::icon(fa fa-bolt)`;
+      const iiRes = await parseAndCaptureError(inlineIcon);
+      expect(iiRes.diagnostic.code).toBe('KANBAN_INLINE_DECORATION');
+      expect(iiRes.diagnostic.line).toBe(3);
+
+      const emptyClass = `kanban\n  todo[Todo]\n    t1[Task]\n    :::\n    t2[Other]`;
+      const ecRes = await parseAndCaptureError(emptyClass);
+      expect(ecRes.diagnostic.code).toBe('KANBAN_INLINE_DECORATION');
+      expect(ecRes.diagnostic.line).toBe(4);
+
+      const trailingIcon = `kanban\n  todo[Todo]\n    t1[Task]\n    ::icon(fa fa-bolt) extra`;
+      const tiRes = await parseAndCaptureError(trailingIcon);
+      expect(tiRes.diagnostic.code).toBe('KANBAN_INLINE_DECORATION');
+      expect(tiRes.diagnostic.line).toBe(4);
+    });
+
+    it('diagnoses flowchart arrows after closed shapes (KANBAN_UNSUPPORTED_EDGE)', async () => {
+      for (const arrow of ['-->', '-.->', '==>', '->']) {
+        const code = `kanban\n  todo[Todo]\n    t1[Build API] ${arrow} t2[Deploy]`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `arrow=${arrow}`).toBe('KANBAN_UNSUPPORTED_EDGE');
+        expect(diagnostic.line).toBe(3);
+      }
+
+      // Single-quote apostrophe inside card text must not disable arrow detection
+      const apostropheArrow = `kanban\n  todo[Todo]\n    t1[Bob's API] --> t2[Deploy]`;
+      const apoRes = await parseAndCaptureError(apostropheArrow);
+      expect(apoRes.diagnostic.code).toBe('KANBAN_UNSUPPORTED_EDGE');
+      expect(apoRes.diagnostic.line).toBe(3);
+    });
+
+    it('diagnoses bare @/braces, diamond, compound shapes, numbered lists, nested parens, and trailing ; (KANBAN_UNQUOTED_SPECIAL_CHARS)', async () => {
+      const fixableCases = [
+        `kanban\n  todo[Todo]\n    contact user@example.com`,
+        `kanban\n  todo[Todo]\n    t1{Decision}`,
+        `kanban\n  todo[Todo]\n    Config {prod}`,
+        `kanban\n  todo[Todo]\n    t1{{Config {prod}}}`,
+        `kanban\n  todo[Todo]\n    t1([Start])`,
+        `kanban\n  todo[Todo]\n    t1[[Subprocess]]`,
+        `kanban\n  todo[Todo]\n    t1[(Database)]`,
+        `kanban\n  todo[Todo]\n    t1(((Circle)))`,
+        `kanban\n  todo[Todo]\n    1) First task`,
+        `kanban\n  todo[Todo]\n    -) Bullet task`,
+        `kanban\n  todo[Todo]\n    t1[Build API (v2)]`,
+        `kanban\n  todo[Todo]\n    t1[API (v1) -> v2]`,
+        `kanban\n  todo[Todo]\n    t1(API (v1) -> v2)`,
+        `kanban\n  todo[Todo]\n    t1(Step [1])`,
+        `kanban\n  todo[Todo]\n    t1[Build API];`,
+        `kanban\n  todo[Todo]\n    t1[Build API]@{ priority: 'High' };`,
+      ];
+      for (const code of fixableCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `code:\n${code}`).toBe('KANBAN_UNQUOTED_SPECIAL_CHARS');
+        expect(diagnostic.line).toBe(3);
+        await applyKanbanSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('diagnoses empty shapes (KANBAN_EMPTY_SHAPE) and reserved kanban keyword (KANBAN_RESERVED_KEYWORD)', async () => {
+      for (const emptyLine of ['    t1[]', '    t1()', '    t1(())', '    t1{{}}']) {
+        const code = `kanban\n  todo[Todo]\n${emptyLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `line=${emptyLine}`).toBe('KANBAN_EMPTY_SHAPE');
+        expect(diagnostic.line).toBe(3);
+        await applyKanbanSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const bareEmpty = `kanban\n  todo[Todo]\n    []`;
+      const beRes = await parseAndCaptureError(bareEmpty);
+      expect(beRes.diagnostic.code).toBe('KANBAN_EMPTY_SHAPE');
+      expect(beRes.diagnostic.line).toBe(3);
+
+      for (const kwLine of ['    kanban', '    Kanban Board', '    kanban[Board]']) {
+        const code = `kanban\n  todo[Todo]\n${kwLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `line=${kwLine}`).toBe('KANBAN_RESERVED_KEYWORD');
+        expect(diagnostic.line).toBe(3);
+        await applyKanbanSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('diagnoses structural full-width punctuation in Kanban shapes, icons, and @{ ... } YAML while preserving inner CJK text', async () => {
+      const fwCases = [
+        `kanban\n  todo[待办】\n    t1(任务)`,
+        `kanban\n  todo[待办］\n    t1(任务)`,
+        `kanban\n  todo(圆角）\n    task1`,
+        `kanban\n  todo((圆形））\n    task1`,
+        `kanban\n  todo{{六边形｝｝\n    task1`,
+        `kanban\n  todo["待办（一期）”]\n    task1`,
+        'kanban\n  todo["`重点（一）`”]\n    task1',
+        `kanban\n  todo[待办]\n  ::icon(fa fa-star）`,
+        `kanban\n  todo[待办]\n    t1[任务]＠{ assigned: "张三" }`,
+        `kanban\n  todo[待办]\n    t1[任务]@｛ assigned: "张三" ｝`,
+        `kanban\n  todo[待办]\n    t1[任务]@{ assigned: "张三"｝`,
+        `kanban\n  todo[待办]\n    t1[任务]@{ assigned: "张三” }`,
+        `kanban\n  todo[待办]\n    t1[任务]@{ priority: "高"， assigned: "张三" }`,
+        `kanban\n  todo[待办]\n    t1[任务]@{\n      priority： "高"\n      assigned: "张三"\n    }`,
+        `kanban\n  todo[待办]\n    t1[任务]@{\n      # 中文注释：这里不应被误报\n      priority: "高"，\n      assigned: "张三"\n    }`,
+        `kanban\n  todo[待办]\n    t1[任务]@{ label: “修复（一期）：登录”， assigned: “张三” }`,
+      ];
+      for (const code of fwCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, `code:\n${code}`).toBe('FULLWIDTH_PUNCTUATION');
+        const patched = await applyKanbanSuggestionAndVerify(
+          code,
+          diagnostic.line,
+          diagnostic.suggestion
+        );
+        // Verify valid inner CJK punctuation was preserved untouched!
+        if (code.includes('修复（一期）：登录')) {
+          expect(patched).toContain('"修复（一期）：登录"');
+        }
+        if (code.includes('待办（一期）')) {
+          expect(patched).toContain('"待办（一期）"');
+        }
+        if (code.includes('这里不应被误报')) {
+          expect(diagnostic.line).toBe(5);
+          expect(diagnostic.hint).toMatch(/remove full-width/i);
+          expect(patched).toContain('# 中文注释：这里不应被误报');
+        }
+      }
+    });
+
+    it('enforces ZERO false positives across 10 complex valid CJK/Unicode Kanban boards (live parse + scanner + distant error isolation)', async () => {
+      const validComplexBoards = [
+        // 1. Plain CJK columns/cards with fullwidth parens, colons, commas, semicolons
+        `kanban\n  待办（Q4）：核心需求\n    支付接口：联调（含灰度），优先级：高；`,
+        // 2. ASCII shapes containing balanced CJK punctuation & fullwidth quotes
+        `kanban\n  todo[待办事项（2026）：第一期]\n    t1(评审：“架构设计”，负责人：张三)`,
+        // 3. Quoted & markdown labels with mixed ASCII/CJK symbols
+        'kanban\n  todo["需求列表 [核心]（Q4）：v2"]\n    t1["`**重点**：修复（登录）[紧急]**`"]',
+        // 4. Single-line CJK metadata with fullwidth punctuation inside double & single quotes
+        `kanban\n  todo[待办]\n    t1[接口]@{ assigned: "张三（前端）", label: '修复（紧急）：支付，回调；', ticket: "APP-101", priority: "High" }`,
+        // 5. Multi-line CJK metadata with `# comment` and `R&D` ampersand
+        [
+          'kanban',
+          '  todo[研发任务]',
+          '    t1[网关改造]@{',
+          '      # 中文注释：保留全角（括号）',
+          '      assigned: "R&D（网关组）"',
+          '      label: "限流：v2，灰度；"',
+          '      ticket: "GW-42"',
+          '    }',
+        ].join('\n'),
+        // 6. YAML frontmatter with CJK title & config
+        [
+          '---',
+          'title: "迭代看板（2026年）：第四季度"',
+          'config:',
+          '  kanban:',
+          '    ticketBaseUrl: "https://tracker.example.com/#TICKET#"',
+          '---',
+          'kanban',
+          '  todo[待办（核心）]',
+          '    t1[需求评审]@{ ticket: "PROJ-9", assigned: "李四" }',
+        ].join('\n'),
+        // 7. Full-line & trailing CJK comments + directives
+        [
+          '%%{init: {"theme": "base"}}%%',
+          'kanban',
+          '  %% 看板注释（全角）：列定义',
+          '  todo[待办] %% 行尾注释：待开发',
+          '    t1[实现API]',
+        ].join('\n'),
+        // 8. Email / `@` inside shape brackets (valid in `<NODE>`) + `kanban2` ID
+        `kanban\n  todo[Contact]\n    kanban2[Email ops@example.com]\n    t2(Notify @oncall)`,
+        // 9. Plain node ID with space before `@{` (`NODE_ID` absorbs trailing space, valid in `kanban.jison`)
+        `kanban\n  todo[Todo]\n    taskOne @{ assigned: "alice", priority: "High" }`,
+        // 10. All shape variants + `::icon(...)` + `:::class` + deeper card nesting
+        [
+          'kanban',
+          '  col1[Backlog]',
+          '    c1(Rounded card)',
+          '    ::icon(fa fa-rocket)',
+          '    :::priority-high',
+          '      sub1((Circle card))',
+          '      sub2{{Hexagon card}}',
+          '  col2[Done]',
+          '    c2["Done [v1.0]（已上线）"]',
+        ].join('\n'),
+        // 11. Bare `%%` comment line right after `kanban` header (must NOT trigger headerBlankLineAfter!)
+        `kanban\n  %%\n  todo[Todo]\n    t1[Task]`,
+      ];
+
+      for (const board of validComplexBoards) {
+        // 1. Live Mermaid parser accepts cleanly
+        expect(await mermaidAPI.parse(board), `Live parse failed for:\n${board}`).toBeTruthy();
+
+        // 2. Live-parity scanner agrees 100%
+        const rawLines = board.split('\n');
+        let startIdx = 0;
+        if (rawLines[0]?.trim() === '---') {
+          const fmClose = rawLines.findIndex((l, idx) => idx > 0 && l.trim() === '---');
+          if (fmClose !== -1) {
+            startIdx = fmClose + 1;
+          }
+        }
+        const headerIdx = rawLines.findIndex(
+          (l, idx) => idx >= startIdx && l.trim().startsWith('kanban')
+        );
+        const struct = scanKanbanStructure(rawLines, headerIdx);
+        expect(struct.valid, `scanKanbanStructure.valid false for:\n${board}`).toBe(true);
+
+        // 3. Even when an unrelated syntax error is appended at the end, ZERO valid CJK lines above may be falsely blamed!
+        const withTailError = `${board}\n    brokenTail[`;
+        const { diagnostic } = await parseAndCaptureError(withTailError);
+        const tailLine = withTailError.split('\n').length;
+        expect(diagnostic.code, `Valid CJK lines hijacked on:\n${withTailError}`).toBe(
+          'KANBAN_UNCLOSED_SHAPE'
+        );
+        expect(diagnostic.line).toBe(tailLine);
+      }
+
+      // 4. Zero-FP on valid multiline nodes ending with fullwidth closers followed by line-3 errors
+      const multiLineValidPlusSpaceErr = `kanban\n  todo[第一行】\n    第二行] @{ priority: 'High' }`;
+      const mlRes = await parseAndCaptureError(multiLineValidPlusSpaceErr);
+      expect(mlRes.diagnostic.code).toBe('KANBAN_INVALID_METADATA_SYNTAX');
+      expect(mlRes.diagnostic.line).toBe(3);
+
+      const multiLineValidPlusClassErr = `kanban\n  todo(Step 1）\n    Step 2) :::urgent`;
+      const mlClassRes = await parseAndCaptureError(multiLineValidPlusClassErr);
+      expect(mlClassRes.diagnostic.code).toBe('KANBAN_INLINE_DECORATION');
+      expect(mlClassRes.diagnostic.line).toBe(3);
+
+      // 5. Unclosed outer `[` or `(` containing nested `(` must report KANBAN_UNCLOSED_SHAPE,
+      // while CLOSED shapes followed by trailing text (`t1[Task] extra`) must NEVER be misclassified as unclosed!
+      for (const unclosedNested of [
+        `kanban\n  todo[Todo]\n    t1[Foo (a(b))`,
+        `kanban\n  todo[Todo]\n    t1(Foo (a)`,
+      ]) {
+        const uoRes = await parseAndCaptureError(unclosedNested);
+        expect(uoRes.diagnostic.code, unclosedNested).toBe('KANBAN_UNCLOSED_SHAPE');
+        expect(uoRes.diagnostic.line).toBe(3);
+      }
+      for (const closedWithTrailing of [
+        `kanban\n  todo[Todo]\n    t1[Task] extra`,
+        `kanban\n  todo[Todo]\n    t1(Task) extra`,
+        `kanban\n  todo[Todo]\n    t1((Task)) extra`,
+        `kanban\n  todo[Todo]\n    t1{{Task}} extra`,
+      ]) {
+        const ctRes = await parseAndCaptureError(closedWithTrailing);
+        expect(ctRes.diagnostic.code, closedWithTrailing).not.toBe('KANBAN_UNCLOSED_SHAPE');
+        expect(ctRes.diagnostic.line).toBe(3);
+      }
+
+      // 6. Zero-FP on `->` inside single-quoted YAML metadata when line ends with stray `;`
+      const arrowInMetaPlusSemi = `kanban\n  todo[Todo]\n    t1[API]@{ label: 'A -> B' };`;
+      const aimRes = await parseAndCaptureError(arrowInMetaPlusSemi);
+      expect(aimRes.diagnostic.code).toBe('KANBAN_UNQUOTED_SPECIAL_CHARS');
+      expect(aimRes.diagnostic.line).toBe(3);
+      await applyKanbanSuggestionAndVerify(
+        arrowInMetaPlusSemi,
+        aimRes.diagnostic.line,
+        aimRes.diagnostic.suggestion
+      );
+
+      // 7. Zero-FP on closed markdown string followed by `”` inside metadata on a line with space before `@{`
+      const closedMdPlusMetaQuote = 'kanban\n  todo[Todo]\n    t1["`hello`"] @{ label: "x`”" }';
+      const cmdRes = await parseAndCaptureError(closedMdPlusMetaQuote);
+      expect(cmdRes.diagnostic.code).toBe('KANBAN_INVALID_METADATA_SYNTAX');
+      expect(cmdRes.diagnostic.line).toBe(3);
+    });
+
+    it('keeps PR #2V-2 linear scanners strictly O(N) (< 100ms) on 40KB adversarial lines', () => {
+      // 1. 40KB repeated `] ` line with no arrow (tests findKanbanArrowAfterShape & findKanbanTrailingSemicolon)
+      const bracketFlood = `kanban\n  todo[Todo]\n    a[${'] '.repeat(20_000)}x`;
+      const t0 = performance.now();
+      const d0 = buildErrorDiagnostic(new Error('Parse error on line 3'), bracketFlood, {
+        diagramType: 'kanban',
+      });
+      expect(d0.line).toBe(3);
+      expect(performance.now() - t0).toBeLessThan(100);
+
+      // 2. 8KB repeated fullwidth closing quotes inside ASCII quote (tests scanKanbanMetadataLineForFullwidth)
+      const fwQuoteFlood = `kanban\n  todo[Todo]\n    t1[Task]@{ label: "${'”'.repeat(7500)}" bad }`;
+      const fakeYamlErr = new Error('missed comma between flow collection entries');
+      fakeYamlErr.name = 'YAMLException';
+      const t1 = performance.now();
+      const d1 = buildErrorDiagnostic(fakeYamlErr, fwQuoteFlood, { diagramType: 'kanban' });
+      expect(d1.line).toBe(3);
+      expect(performance.now() - t1).toBeLessThan(100);
+
+      // 3. 40KB repeated fullwidth `＠{` opener flood (must be O(N), not O(N^2)!)
+      const fwMetaFlood = `kanban\n  todo[Todo]\n    t1[Task]${'＠{'.repeat(20_000)}`;
+      const t2 = performance.now();
+      const d2 = buildErrorDiagnostic(new Error('Parse error on line 3'), fwMetaFlood, {
+        diagramType: 'kanban',
+      });
+      expect(d2.line).toBe(3);
+      expect(performance.now() - t2).toBeLessThan(100);
+    });
+  });
 });
