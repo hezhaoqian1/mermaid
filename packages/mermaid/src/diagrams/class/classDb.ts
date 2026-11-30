@@ -27,6 +27,7 @@ import type {
 } from './classTypes.js';
 import type { Node, Edge } from '../../rendering-util/types.js';
 import type { DiagramDB } from '../../diagram-api/types.js';
+import { registerDiagnosticLocation, type DiagnosticLocation } from '../../errorDiagnostics.js';
 import DOMPurify from 'dompurify';
 
 const MERMAID_DOM_ID_PREFIX = 'classId-';
@@ -260,9 +261,16 @@ export class ClassDB implements DiagramDB {
    * @param annotation - The name of the annotation without any brackets
    * @public
    */
-  public addAnnotation(className: string, annotation: string) {
+  public addAnnotation(className: string, annotation: string, loc?: DiagnosticLocation) {
     const validatedClassName = this.splitClassNameAndType(className).className;
-    this.classes.get(validatedClassName)!.annotations.push(annotation);
+    try {
+      this.classes.get(validatedClassName)!.annotations.push(annotation);
+    } catch (error) {
+      if (loc && error !== null && typeof error === 'object') {
+        registerDiagnosticLocation(error, loc);
+      }
+      throw error;
+    }
   }
 
   /**

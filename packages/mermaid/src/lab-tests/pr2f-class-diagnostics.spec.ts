@@ -1,4 +1,4 @@
-// cspell:ignore accdescr backticked classdef classdiagram fullwidth jison lookback unquoted
+// cspell:ignore accdescr backticked braceless classchart classdef classdiagram fullwidth jison lookback unquoted
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import type { DiagnosticError, MermaidErrorDiagnostic } from '../errorDiagnostics.js';
@@ -1976,6 +1976,925 @@ describe('PR #2F-1 classDiagram Diagnostics Infrastructure & D-011 Contract Lock
           `Unbounded suggestion length for ${probe.name}`
         ).toBeLessThanOrEqual(160);
         expect(elapsedMs, `Exceeded 100ms budget for ${probe.name}`).toBeLessThan(100);
+      }
+    });
+  });
+
+  describe('10. PR #2F-2 Deep Hardening: 14 Real-World Mistakes, WeakMap Crash, Zero-FP Matrix & 50KB Probes', () => {
+    async function captureAnyParseError(input: string): Promise<JisonDiagnosticError> {
+      try {
+        await mermaidAPI.parse(input);
+      } catch (error) {
+        expect(error).toBeInstanceOf(Error);
+        return error as JisonDiagnosticError;
+      }
+      throw new Error(`Expected mermaidAPI.parse() to reject for input:\n${input}`);
+    }
+
+    async function applySuggestionAndVerify(
+      input: string,
+      lineNumber: number,
+      suggestion: string | undefined,
+      contextId: string
+    ): Promise<void> {
+      expect(suggestion, `Expected Try suggestion for ${contextId}`).toBeDefined();
+      const lines = input.replace(/\r\n?/g, '\n').split('\n');
+      const indent = /^[\t ]*/.exec(lines[lineNumber - 1] ?? '')?.[0] ?? '';
+      lines[lineNumber - 1] = `${indent}${suggestion!}`;
+      const patched = lines.join('\n');
+      const result = await mermaidAPI.parse(patched);
+      expect(result, `Patched suggestion must parse cleanly for ${contextId}`).toBeTruthy();
+    }
+
+    it('1. fixes P0 broken Try on flowchart dotted arrows (A -.-> B, <-.->, <-.-) via CLASS_INVALID_ARROW', async () => {
+      const cases: readonly { id: string; body: string; expectedSugg: string }[] = [
+        { id: 'dotted-right', body: '  A -.-> B', expectedSugg: 'A ..> B' },
+        { id: 'dotted-bidir', body: '  A <-.-> B', expectedSugg: 'A <..> B' },
+        { id: 'dotted-left', body: '  A <-.- B', expectedSugg: 'A <.. B' },
+      ];
+      for (const tc of cases) {
+        const input = ['classDiagram', tc.body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, tc.id);
+        expect(diag.code).toBe('CLASS_INVALID_ARROW');
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(tc.expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, tc.id);
+      }
+    });
+
+    it('2. eliminates P0 CJK full-width hijacks on unquoted notes, labels, class names, headers, and adds full-width arrow variants', async () => {
+      // Unquoted note with valid CJK parens -> CLASS_UNQUOTED_NOTE (NOT FULLWIDTH_PUNCTUATION!)
+      const noteForCjk = ['classDiagram', '  note for A 用户（备注）'].join('\n');
+      const e1 = await captureParseError(noteForCjk);
+      const d1 = assertValidDiagnostic(e1.diagnostic, noteForCjk, 'cjk-note-for');
+      expect(d1.code).toBe('CLASS_UNQUOTED_NOTE');
+      expect(d1.suggestion).toBe('note for A "用户（备注）"');
+      await applySuggestionAndVerify(noteForCjk, d1.line, d1.suggestion, 'cjk-note-for');
+
+      const noteStandaloneCjk = ['classDiagram', '  note 用户（备注）'].join('\n');
+      const e2 = await captureParseError(noteStandaloneCjk);
+      const d2 = assertValidDiagnostic(e2.diagnostic, noteStandaloneCjk, 'cjk-note-standalone');
+      expect(d2.code).toBe('CLASS_UNQUOTED_NOTE');
+      expect(d2.suggestion).toBe('note "用户（备注）"');
+      await applySuggestionAndVerify(
+        noteStandaloneCjk,
+        d2.line,
+        d2.suggestion,
+        'cjk-note-standalone'
+      );
+
+      const noteColonCjk = ['classDiagram', '  note for A：用户（备注）'].join('\n');
+      const e2b = await captureParseError(noteColonCjk);
+      const d2b = assertValidDiagnostic(e2b.diagnostic, noteColonCjk, 'cjk-note-fw-colon');
+      expect(d2b.code).toBe('CLASS_UNQUOTED_NOTE');
+      expect(d2b.suggestion).toBe('note for A "用户（备注）"');
+      await applySuggestionAndVerify(noteColonCjk, d2b.line, d2b.suggestion, 'cjk-note-fw-colon');
+
+      // Smart quotes containing valid CJK parens -> preserve CJK parens inside quotes!
+      const noteSmartCjk = ['classDiagram', '  note for Animal “能飞（主）”'].join('\n');
+      const e2c = await captureParseError(noteSmartCjk);
+      const d2c = assertValidDiagnostic(e2c.diagnostic, noteSmartCjk, 'cjk-note-smart-quotes');
+      expect(d2c.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d2c.suggestion).toBe('note for Animal "能飞（主）"');
+      await applySuggestionAndVerify(
+        noteSmartCjk,
+        d2c.line,
+        d2c.suggestion,
+        'cjk-note-smart-quotes'
+      );
+
+      // Unquoted class label with valid CJK parens -> CLASS_UNQUOTED_LABEL
+      const unquotedLabelCjk = ['classDiagram', '  class A[用户（主）]'].join('\n');
+      const e3 = await captureParseError(unquotedLabelCjk);
+      const d3 = assertValidDiagnostic(e3.diagnostic, unquotedLabelCjk, 'cjk-class-label');
+      expect(d3.code).toBe('CLASS_UNQUOTED_LABEL');
+      expect(d3.suggestion).toBe('class A["用户（主）"]');
+      await applySuggestionAndVerify(unquotedLabelCjk, d3.line, d3.suggestion, 'cjk-class-label');
+
+      // Class name with CJK parens -> CLASS_INVALID_NAME_CHARS with backticks (TRY_OK!)
+      const cjkClassName = ['classDiagram', '  class 用户（主）'].join('\n');
+      const e4 = await captureParseError(cjkClassName);
+      const d4 = assertValidDiagnostic(e4.diagnostic, cjkClassName, 'cjk-class-name');
+      expect(d4.code).toBe('CLASS_INVALID_NAME_CHARS');
+      expect(d4.suggestion).toBe('class `用户（主）`');
+      await applySuggestionAndVerify(cjkClassName, d4.line, d4.suggestion, 'cjk-class-name');
+
+      const cjkRelName = ['classDiagram', '  用户（主） --> 订单（副） : 下单（异步）'].join('\n');
+      const e4b = await captureParseError(cjkRelName);
+      const d4b = assertValidDiagnostic(e4b.diagnostic, cjkRelName, 'cjk-rel-name');
+      expect(d4b.code).toBe('CLASS_INVALID_NAME_CHARS');
+      expect(d4b.suggestion).toBe('`用户（主）` --> `订单（副）` : 下单（异步）');
+      await applySuggestionAndVerify(cjkRelName, d4b.line, d4b.suggestion, 'cjk-rel-name');
+
+      // Full-width colon on header -> CLASS_HEADER_SYNTAX (NOT FULLWIDTH_PUNCTUATION TRY_FAIL!)
+      const fwHeader = ['classDiagram：', '  class Animal'].join('\n');
+      const e5 = await captureParseError(fwHeader);
+      const d5 = assertValidDiagnostic(e5.diagnostic, fwHeader, 'cjk-header-colon');
+      expect(d5.code).toBe('CLASS_HEADER_SYNTAX');
+      expect(d5.line).toBe(1);
+      expect(d5.suggestion).toBe('classDiagram');
+      await applySuggestionAndVerify(fwHeader, d5.line, d5.suggestion, 'cjk-header-colon');
+
+      // Additional full-width arrow forms (`－－>`, `－>`, `-》`, `..》`)
+      const fwArrows: readonly [string, string][] = [
+        ['  A －－> B', 'A --> B'],
+        ['  A －> B', 'A --> B'],
+        ['  A -》 B', 'A --> B'],
+        ['  A ..》 B', 'A ..> B'],
+      ];
+      for (const [body, expected] of fwArrows) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `fw-arrow-${body}`);
+        expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.suggestion).toBe(expected);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, `fw-arrow-${body}`);
+      }
+    });
+
+    it('3. diagnoses P0 undeclared-class annotation TypeError crash via D-011 WeakMap location past YAML frontmatter', async () => {
+      const input = [
+        '---',
+        'title: Geometry',
+        '---',
+        '%% comment line 4',
+        'classDiagram',
+        '  <<interface>> Shape',
+        '  class Shape {',
+        '    +draw()',
+        '  }',
+      ].join('\n');
+      const err = await captureAnyParseError(input);
+      // D-011 lock: original TypeError class, message, and absence of synthetic hash are preserved.
+      expect(err).toBeInstanceOf(TypeError);
+      expect(err.message).toMatch(/annotations/i);
+      expect(err.hash).toBeUndefined();
+
+      const diag = assertValidDiagnostic(err.diagnostic, input, 'undeclared-annotation-fm');
+      expect(diag.code).toBe('CLASS_ANNOTATION_UNDECLARED_CLASS');
+      expect(diag.line).toBe(6);
+      expect(diag.column).toBe(3);
+      expect(diag.sourceLine).toBe('  <<interface>> Shape');
+      expect(diag.hint).toMatch(/before it is declared/i);
+      expect(diag.suggestion).toBe('class Shape <<interface>>');
+      await applySuggestionAndVerify(input, diag.line, diag.suggestion, 'undeclared-annotation-fm');
+    });
+
+    it('4. diagnoses unsupported OOP/UML declaration keywords (interface, abstract class, enum, struct) with TRY_OK suggestions', async () => {
+      const cases: readonly {
+        id: string;
+        input: string;
+        expectedLine: number;
+        expectedSugg: string;
+      }[] = [
+        {
+          id: 'interface-block',
+          input: ['classDiagram', '  interface Drawable {', '    +draw()', '  }'].join('\n'),
+          expectedLine: 2,
+          expectedSugg: 'class Drawable <<interface>> {',
+        },
+        {
+          id: 'interface-generic',
+          input: ['classDiagram', '  interface Repo<T> {', '    +get() T', '  }'].join('\n'),
+          expectedLine: 2,
+          expectedSugg: 'class Repo~T~ <<interface>> {',
+        },
+        {
+          id: 'abstract-class-block',
+          input: ['classDiagram', '  abstract class BaseEntity {', '    +id', '  }'].join('\n'),
+          expectedLine: 2,
+          expectedSugg: 'class BaseEntity <<abstract>> {',
+        },
+        {
+          id: 'abstract-class-bare',
+          input: ['classDiagram', '  abstract class BaseEntity'].join('\n'),
+          expectedLine: 2,
+          expectedSugg: 'class BaseEntity <<abstract>>',
+        },
+        {
+          id: 'enum-block',
+          input: ['classDiagram', '  enum OrderStatus {', '    PENDING', '    PAID', '  }'].join(
+            '\n'
+          ),
+          expectedLine: 2,
+          expectedSugg: 'class OrderStatus <<enumeration>> {',
+        },
+      ];
+      for (const tc of cases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.id);
+        expect(diag.code).toBe('CLASS_UNSUPPORTED_TYPE_KEYWORD');
+        expect(diag.line).toBe(tc.expectedLine);
+        expect(diag.suggestion).toBe(tc.expectedSugg);
+        await applySuggestionAndVerify(tc.input, diag.line, diag.suggestion, tc.id);
+      }
+    });
+
+    it('5. diagnoses fat, 3-dash, pipe-labeled, inline-labeled, dangling arrows & empty colon labels', async () => {
+      const arrowCases: readonly { id: string; body: string; expectedSugg: string }[] = [
+        { id: 'fat-arrow', body: '  A ==> B', expectedSugg: 'A --> B' },
+        { id: 'rocket-arrow', body: '  A => B', expectedSugg: 'A --> B' },
+        { id: 'triple-dash', body: '  A ---> B', expectedSugg: 'A --> B' },
+        { id: 'triple-dot', body: '  A ...> B', expectedSugg: 'A ..> B' },
+        { id: 'pipe-label', body: '  A -->|uses| B', expectedSugg: 'A --> B : uses' },
+        { id: 'pipe-dotted', body: '  A -.->|calls| B', expectedSugg: 'A ..> B : calls' },
+        { id: 'inline-label', body: '  A -- uses --> B', expectedSugg: 'A --> B : uses' },
+        { id: 'inline-dotted', body: '  A -. calls .-> B', expectedSugg: 'A ..> B : calls' },
+      ];
+      for (const tc of arrowCases) {
+        const input = ['classDiagram', tc.body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, tc.id);
+        expect(diag.code).toBe('CLASS_INVALID_ARROW');
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(tc.expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, tc.id);
+      }
+
+      const dangling = ['classDiagram', '  A -->'].join('\n');
+      const eDang = await captureParseError(dangling);
+      const dDang = assertValidDiagnostic(eDang.diagnostic, dangling, 'dangling-rel');
+      expect(dDang.code).toBe('CLASS_DANGLING_RELATION');
+      expect(dDang.line).toBe(2);
+      expect(dDang.suggestion).toBeUndefined();
+
+      const emptyLabel = ['classDiagram', '  A --> B :'].join('\n');
+      const eEmpty = await captureParseError(emptyLabel);
+      const dEmpty = assertValidDiagnostic(eEmpty.diagnostic, emptyLabel, 'empty-rel-label');
+      expect(dEmpty.code).toBe('CLASS_EMPTY_RELATION_LABEL');
+      expect(dEmpty.line).toBe(2);
+      expect(dEmpty.suggestion).toBe('A --> B');
+      await applySuggestionAndVerify(emptyLabel, dEmpty.line, dEmpty.suggestion, 'empty-rel-label');
+    });
+
+    it('6. diagnoses extra closing brace } on exact line and omits broken Try on multi-line method bodies', async () => {
+      const extraBrace = ['classDiagram', '  class Animal {', '    +int age', '  }', '  }'].join(
+        '\n'
+      );
+      const e1 = await captureParseError(extraBrace);
+      const d1 = assertValidDiagnostic(e1.diagnostic, extraBrace, 'extra-close-brace');
+      expect(d1.code).toBe('CLASS_EXTRA_CLOSE_BRACE');
+      expect(d1.line).toBe(5);
+      expect(d1.column).toBe(3);
+      expect(d1.suggestion).toBeUndefined();
+
+      // Multi-line method body must NOT emit a single-line Try that leaves an orphan `}`
+      const multiLineMethod = [
+        'classDiagram',
+        '  class User {',
+        '    +save() {',
+        '      return true',
+        '    }',
+        '  }',
+      ].join('\n');
+      const e2 = await captureParseError(multiLineMethod);
+      const d2 = assertValidDiagnostic(e2.diagnostic, multiLineMethod, 'multiline-method-body');
+      expect(d2.code).toBe('CLASS_NESTED_BRACE_IN_CLASS');
+      expect(d2.line).toBe(3);
+      expect(d2.suggestion).toBeUndefined();
+    });
+
+    it('7. diagnoses unquoted labels, flowchart shapes, unclosed quotes & unquoted cardinalities with TRY_OK', async () => {
+      const cases: readonly { id: string; body: string; code: string; expectedSugg: string }[] = [
+        {
+          id: 'unquoted-label',
+          body: '  class Foo[My Label]',
+          code: 'CLASS_UNQUOTED_LABEL',
+          expectedSugg: 'class Foo["My Label"]',
+        },
+        {
+          id: 'flowchart-shape-label',
+          body: '  class Foo("My Label")',
+          code: 'CLASS_UNQUOTED_LABEL',
+          expectedSugg: 'class Foo["My Label"]',
+        },
+        {
+          id: 'unclosed-quote-label',
+          body: '  class A["User]',
+          code: 'CLASS_UNCLOSED_QUOTE',
+          expectedSugg: 'class A["User"]',
+        },
+        {
+          id: 'unquoted-card-star',
+          body: '  A 1 --> * B',
+          code: 'CLASS_UNQUOTED_CARDINALITY',
+          expectedSugg: 'A "1" --> "*" B',
+        },
+        {
+          id: 'unquoted-card-range',
+          body: '  A 1..* --> 0..1 B',
+          code: 'CLASS_UNQUOTED_CARDINALITY',
+          expectedSugg: 'A "1..*" --> "0..1" B',
+        },
+      ];
+      for (const tc of cases) {
+        const input = ['classDiagram', tc.body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, tc.id);
+        expect(diag.code).toBe(tc.code);
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(tc.expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, tc.id);
+      }
+    });
+
+    it('8. diagnoses annotation order, multi-word annotations, single-angle annotations & standalone annotations', async () => {
+      const tryCases: readonly { id: string; body: string; expectedSugg: string }[] = [
+        {
+          id: 'reversed-annotation',
+          body: '  <<interface>> class Shape',
+          expectedSugg: 'class Shape <<interface>>',
+        },
+        {
+          id: 'multi-word-annotation',
+          body: '  <<abstract class>> Shape',
+          expectedSugg: 'class Shape <<abstract>>',
+        },
+        {
+          id: 'single-angle-annotation',
+          body: '  <interface> Shape',
+          expectedSugg: 'class Shape <<interface>>',
+        },
+      ];
+      for (const tc of tryCases) {
+        const input = ['classDiagram', tc.body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, tc.id);
+        expect(diag.code).toBe('CLASS_INVALID_ANNOTATION');
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(tc.expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, tc.id);
+      }
+
+      const standalone = ['classDiagram', '  <<interface>>'].join('\n');
+      const eSt = await captureParseError(standalone);
+      const dSt = assertValidDiagnostic(eSt.diagnostic, standalone, 'standalone-ann');
+      expect(dSt.code).toBe('CLASS_INVALID_ANNOTATION');
+      expect(dSt.line).toBe(2);
+      expect(dSt.suggestion).toBeUndefined();
+    });
+
+    it('9. diagnoses namespace restrictions: empty namespace, braceless namespace, direction, colon member & standalone annotation', async () => {
+      const emptyNs = ['classDiagram', '  namespace Core {}'].join('\n');
+      const e1 = await captureParseError(emptyNs);
+      const d1 = assertValidDiagnostic(e1.diagnostic, emptyNs, 'empty-namespace');
+      expect(d1.code).toBe('CLASS_NAMESPACE_SYNTAX');
+      expect(d1.line).toBe(2);
+
+      const bracelessNs = ['classDiagram', '  namespace Core', '    class A'].join('\n');
+      const e2 = await captureParseError(bracelessNs);
+      const d2 = assertValidDiagnostic(e2.diagnostic, bracelessNs, 'braceless-namespace');
+      expect(d2.code).toBe('CLASS_NAMESPACE_SYNTAX');
+      expect(d2.line).toBe(2);
+
+      const dirInNs = [
+        'classDiagram',
+        '  namespace Core {',
+        '    direction LR',
+        '    class A',
+        '  }',
+      ].join('\n');
+      const e3 = await captureParseError(dirInNs);
+      const d3 = assertValidDiagnostic(e3.diagnostic, dirInNs, 'direction-in-namespace');
+      expect(d3.code).toBe('CLASS_NAMESPACE_SYNTAX');
+      expect(d3.line).toBe(3);
+
+      const colonInNs = [
+        'classDiagram',
+        '  namespace Core {',
+        '    class A',
+        '    A : +int x',
+        '  }',
+      ].join('\n');
+      const e4 = await captureParseError(colonInNs);
+      const d4 = assertValidDiagnostic(e4.diagnostic, colonInNs, 'colon-member-in-namespace');
+      expect(d4.code).toBe('CLASS_NAMESPACE_SYNTAX');
+      expect(d4.line).toBe(4);
+      expect(d4.suggestion).toBe('class A { +int x }');
+      await applySuggestionAndVerify(
+        colonInNs,
+        d4.line,
+        d4.suggestion,
+        'colon-member-in-namespace'
+      );
+
+      const annInNs = [
+        'classDiagram',
+        '  namespace Core {',
+        '    class A',
+        '    <<interface>> A',
+        '  }',
+      ].join('\n');
+      const e5 = await captureParseError(annInNs);
+      const d5 = assertValidDiagnostic(e5.diagnostic, annInNs, 'ann-in-namespace');
+      expect(d5.code).toBe('CLASS_NAMESPACE_SYNTAX');
+      expect(d5.line).toBe(4);
+      expect(d5.suggestion).toBe('class A <<interface>>');
+      await applySuggestionAndVerify(annInNs, d5.line, d5.suggestion, 'ann-in-namespace');
+    });
+
+    it('10. diagnoses class declaration traps, header syntax, styling/click mistakes & trailing semicolons', async () => {
+      // Declaration traps
+      const colonWithClass = ['classDiagram', '  class Foo : +int x'].join('\n');
+      const e1 = await captureParseError(colonWithClass);
+      const d1 = assertValidDiagnostic(e1.diagnostic, colonWithClass, 'class-colon-member');
+      expect(d1.code).toBe('CLASS_COLON_MEMBER_WITH_KEYWORD');
+      expect(d1.suggestion).toBe('Foo : +int x');
+      await applySuggestionAndVerify(colonWithClass, d1.line, d1.suggestion, 'class-colon-member');
+
+      const multiDecl = ['classDiagram', '  class A, B'].join('\n');
+      const e2 = await captureParseError(multiDecl);
+      const d2 = assertValidDiagnostic(e2.diagnostic, multiDecl, 'class-comma-list');
+      expect(d2.code).toBe('CLASS_MULTIPLE_DECLARATION');
+      expect(d2.line).toBe(2);
+
+      const styleOnRel = ['classDiagram', '  A:::hot --> B'].join('\n');
+      const e3 = await captureParseError(styleOnRel);
+      const d3 = assertValidDiagnostic(e3.diagnostic, styleOnRel, 'style-shorthand-on-rel');
+      expect(d3.code).toBe('CLASS_STYLE_SHORTHAND_ON_RELATION');
+      expect(d3.line).toBe(2);
+
+      const nodeMeta = ['classDiagram', '  class A@{ shape: rect }'].join('\n');
+      const e4 = await captureParseError(nodeMeta);
+      const d4 = assertValidDiagnostic(e4.diagnostic, nodeMeta, 'node-metadata');
+      expect(d4.code).toBe('CLASS_UNSUPPORTED_NODE_METADATA');
+      expect(d4.line).toBe(2);
+
+      // Header mistakes
+      for (const [hdr, expectedCode, expectedSugg] of [
+        ['classDiagram:', 'CLASS_HEADER_SYNTAX', 'classDiagram'],
+        ['classDiagram;', 'CLASS_HEADER_SYNTAX', 'classDiagram'],
+        ['classDiagram UP', 'CLASS_HEADER_DIRECTION', 'direction BT'],
+        ['class diagram', 'CLASS_HEADER_SYNTAX', 'classDiagram'],
+        ['class-diagram', 'CLASS_HEADER_SYNTAX', 'classDiagram'],
+      ] as const) {
+        const input = [hdr, '  class A'].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `hdr-${hdr}`);
+        expect(diag.code).toBe(expectedCode);
+        expect(diag.line).toBe(1);
+        expect(diag.suggestion).toBe(expectedSugg);
+      }
+
+      const emptyDiagram = 'classDiagram';
+      const eEmpty = await captureParseError(emptyDiagram);
+      const dEmpty = assertValidDiagnostic(eEmpty.diagnostic, emptyDiagram, 'empty-diagram');
+      expect(dEmpty.code).toBe('CLASS_EMPTY_DIAGRAM');
+      expect(dEmpty.line).toBe(1);
+
+      // Styling & interactivity mistakes
+      const styleClickTryCases: readonly {
+        id: string;
+        body: string;
+        code: string;
+        expectedSugg: string;
+      }[] = [
+        {
+          id: 'cssclass-unquoted',
+          body: '  cssClass A hot',
+          code: 'CLASS_STYLE_SYNTAX',
+          expectedSugg: 'cssClass "A" hot',
+        },
+        {
+          id: 'click-href-unquoted',
+          body: '  click A href https://example.com',
+          code: 'CLASS_CLICK_SYNTAX',
+          expectedSugg: 'click A href "https://example.com"',
+        },
+        {
+          id: 'link-unquoted',
+          body: '  link A https://example.com',
+          code: 'CLASS_CLICK_SYNTAX',
+          expectedSugg: 'link A "https://example.com"',
+        },
+        {
+          id: 'click-bare-cb',
+          body: '  click A myCb',
+          code: 'CLASS_CLICK_SYNTAX',
+          expectedSugg: 'click A call myCb()',
+        },
+        {
+          id: 'click-missing-href',
+          body: '  click A "https://example.com"',
+          code: 'CLASS_CLICK_SYNTAX',
+          expectedSugg: 'click A href "https://example.com"',
+        },
+        {
+          id: 'callback-unquoted',
+          body: '  callback A myFn',
+          code: 'CLASS_CLICK_SYNTAX',
+          expectedSugg: 'callback A "myFn"',
+        },
+      ];
+      for (const tc of styleClickTryCases) {
+        const input = ['classDiagram', '  class A', tc.body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, tc.id);
+        expect(diag.code).toBe(tc.code);
+        expect(diag.line).toBe(3);
+        expect(diag.suggestion).toBe(tc.expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, tc.id);
+      }
+
+      for (const [id, body] of [
+        ['empty-style', '  style A'],
+        ['empty-classdef', '  classDef hot'],
+      ] as const) {
+        const input = ['classDiagram', '  class A', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code).toBe('CLASS_STYLE_SYNTAX');
+        expect(diag.line).toBe(3);
+      }
+
+      // Trailing semicolons (ASCII and full-width)
+      for (const [id, body, expectedSugg] of [
+        ['semi-rel', '  A --> B;', 'A --> B'],
+        ['semi-class', '  class A;', 'class A'],
+        ['semi-label', '  A --> B : uses;', 'A --> B : uses'],
+        ['fw-semi-rel', '  A --> B；', 'A --> B'],
+      ] as const) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code).toBe('CLASS_TRAILING_SEMICOLON');
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, id);
+      }
+    });
+
+    it('11. maintains 39/39 zero false positives across 13 adversarial valid classDiagrams (parse + known decoy + Step 8 body scan)', async () => {
+      const validDiagrams: readonly [string, string][] = [
+        ['V01-v2-direction', ['classDiagram-v2', '  direction RL', '  A --> B'].join('\n')],
+        [
+          'V02-nested-generics',
+          ['classDiagram', '  class Map~K, V~ {', '    +List~Entry~K, V~~ entries', '  }'].join(
+            '\n'
+          ),
+        ],
+        [
+          'V03-backtick-cjk-parens',
+          [
+            'classDiagram',
+            '  class `用户（核心）` {',
+            '    +String 名称（主）',
+            '  }',
+            '  `用户（核心）` --> `订单（模块）` : 下单（异步）',
+          ].join('\n'),
+        ],
+        [
+          'V04-labels-css-ann-modifiers',
+          [
+            'classDiagram',
+            '  class A["用户（前端）"]:::hot',
+            '  class B["服务（后端）"] <<interface>> {',
+            '    +handle(req) Response*',
+            '    +VERSION$ String',
+            '  }',
+          ].join('\n'),
+        ],
+        [
+          'V05-namespace-notes-visibilities',
+          [
+            'classDiagram',
+            '  namespace Core.Auth ["认证（核心）"] {',
+            '    class User {',
+            '      <<entity>>',
+            '      +id int',
+            '      #token String',
+            '      ~role String',
+            '      -secret String',
+            '    }',
+            '    note for User "认证实体（主）"',
+            '  }',
+            '  note "全局说明（中文）"',
+          ].join('\n'),
+        ],
+        [
+          'V06-all-uml-arrows-and-cardinalities',
+          [
+            'classDiagram',
+            '  A "1" <|-- "*" B',
+            '  B "0..1" *-- "1..*" C',
+            '  C o-- D',
+            '  D --> E',
+            '  E ..> F',
+            '  F ..|> G',
+            '  G -- H',
+            '  H .. I',
+            '  I ()-- J',
+            '  J <--> K',
+            '  K <..> L',
+            '  L <|--|> M',
+            '  M *--* N',
+            '  N o--o O',
+          ].join('\n'),
+        ],
+        [
+          'V07-toplevel-ann-and-colon-cjk',
+          [
+            'classDiagram',
+            '  class Shape',
+            '  <<interface>> Shape',
+            '  Shape : +draw() void*',
+            '  Shape : +String name（主）',
+          ].join('\n'),
+        ],
+        [
+          'V08-empty-inline-annotated-classes',
+          [
+            'classDiagram',
+            '  class Empty {}',
+            '  class Inline { +int x }',
+            '  class Marker <<interface>> {}',
+          ].join('\n'),
+        ],
+        [
+          'V09-acc-title-and-multiline-descr-cjk',
+          [
+            'classDiagram',
+            '  accTitle: 订单模型（核心），版本：2；',
+            '  accDescr {',
+            '    包含中文（括号）、逗号，以及分号；',
+            '  }',
+            '  class Order',
+          ].join('\n'),
+        ],
+        [
+          'V10-click-link-callback-style-semicolon',
+          [
+            'classDiagram',
+            '  class A',
+            '  class B',
+            '  click A call onClick(1, "x") "提示（主）"',
+            '  click B href "https://example.com" "打开" _blank',
+            '  link A "https://example.com" "链接" _self',
+            '  callback B "cbFn" "回调"',
+            '  cssClass "A" someClass',
+            '  style A fill:#f9f,stroke:#333,stroke-width:4px',
+            '  style B fill:#efe;',
+          ].join('\n'),
+        ],
+        [
+          'V11-capitalized-note-class',
+          ['classDiagram', '  Note --> Author : written by', '  Note : +String body'].join('\n'),
+        ],
+        [
+          'V12-cjk-namespace-and-comments',
+          [
+            'classDiagram',
+            '  %% 注释：中文（括号），分号；',
+            '  namespace 系统.订单 {',
+            '    class 订单服务 {',
+            '      +创建订单(参数) 结果',
+            '    }',
+            '  }',
+          ].join('\n'),
+        ],
+        [
+          'V13-java-ts-members-inside-class-body',
+          [
+            'classDiagram',
+            '  class Service {',
+            '    public void foo()',
+            '    +List<Order> orders',
+            '    +int x;',
+            '  }',
+          ].join('\n'),
+        ],
+      ];
+
+      for (const [id, src] of validDiagrams) {
+        // 1. Valid parse
+        const parsed = await mermaidAPI.parse(src);
+        expect(parsed, `${id} must parse cleanly`).toBeTruthy();
+
+        const decoyLine = src.split('\n').length + 1;
+
+        // 2. Known decoy error at bottom — must NOT be hijacked by any earlier valid line
+        const decoyA = `${src}\n  Z -> Y`;
+        const errA = await captureParseError(decoyA);
+        const diagA = assertValidDiagnostic(errA.diagnostic, decoyA, `${id}-decoyA`);
+        expect(diagA.line, `${id} decoyA hijacked earlier line`).toBe(decoyLine);
+        expect(diagA.code, `${id} decoyA unexpected code`).toBe('CLASS_SINGLE_DASH_ARROW');
+
+        // 3. Unrecognized decoy at bottom — forces Step 8 whole-body full-width scan!
+        const decoyB = `${src}\n  Animal ::: broken`;
+        const errB = await captureParseError(decoyB);
+        const diagB = assertValidDiagnostic(errB.diagnostic, decoyB, `${id}-decoyB`);
+        expect(diagB.line, `${id} decoyB hijacked earlier line`).toBe(decoyLine);
+        expect(diagB.code, `${id} decoyB must not emit false positive`).toBeUndefined();
+      }
+    });
+
+    it('12. runs new PR #2F-2 detectors in <100ms on 50KB adversarial inputs', () => {
+      const probes: readonly {
+        name: string;
+        raw: string;
+        errorLine: number;
+        expectedCode?: string;
+      }[] = [
+        {
+          name: '50kb-dotted-arrow',
+          raw: `classDiagram\n  ${'A'.repeat(49_950)} -.-> B`,
+          errorLine: 2,
+          expectedCode: 'CLASS_INVALID_ARROW',
+        },
+        {
+          name: '50kb-triple-dash',
+          raw: `classDiagram\n  A ${'-'.repeat(50_000)}> B`,
+          errorLine: 2,
+          expectedCode: 'CLASS_INVALID_ARROW',
+        },
+        {
+          name: '50kb-unquoted-label',
+          raw: `classDiagram\n  class A[${'x'.repeat(50_000)}]`,
+          errorLine: 2,
+          expectedCode: 'CLASS_UNQUOTED_LABEL',
+        },
+        {
+          name: '50kb-trailing-semicolons',
+          raw: `classDiagram\n  ${'A'.repeat(49_950)} --> B;`,
+          errorLine: 2,
+          expectedCode: 'CLASS_TRAILING_SEMICOLON',
+        },
+        {
+          name: '50kb-extra-close-braces',
+          raw: `classDiagram\n  class A\n  ${'}'.repeat(50_000)}`,
+          errorLine: 3,
+          expectedCode: 'CLASS_EXTRA_CLOSE_BRACE',
+        },
+      ];
+      for (const probe of probes) {
+        const started = performance.now();
+        const diag = buildErrorDiagnostic(
+          new Error(`Parse error on line ${probe.errorLine}:`),
+          probe.raw,
+          { diagramType: 'classDiagram' }
+        );
+        const elapsedMs = performance.now() - started;
+        if (probe.expectedCode) {
+          expect(diag.code, probe.name).toBe(probe.expectedCode);
+        }
+        expect((diag.hint ?? '').length, probe.name).toBeLessThanOrEqual(500);
+        expect((diag.suggestion ?? '').length, probe.name).toBeLessThanOrEqual(160);
+        expect(elapsedMs, `${probe.name} exceeded 100ms`).toBeLessThan(100);
+      }
+    });
+
+    it('13. passes Round-1 audit regressions: zero ReDoS on 16KB-50KB payloads, valid quoted cardinality zero-FP, zero TRY_FAIL & inline OOP keywords', async () => {
+      // A. Zero ReDoS across all 9 audited regex payloads (must each stay well under 50ms)
+      const redosPayloads: readonly [string, string][] = [
+        ['redos-multiTopAnn', `classDiagram\n  <<${' '.repeat(4000)}a${' '.repeat(4000)}>>`],
+        [
+          'redos-multiInlineAnn',
+          `classDiagram\n  class A <<${' '.repeat(4000)}a${' '.repeat(4000)}`,
+        ],
+        ['redos-standaloneAnn', `classDiagram\n  <<${' '.repeat(8000)}a${' '.repeat(8000)}`],
+        ['redos-inlineArrow', `classDiagram\n  A${' '.repeat(4000)}--${' '.repeat(4000)}`],
+        ['redos-pipeArrow', `classDiagram\n  A${' '.repeat(4000)}-->${' '.repeat(4000)}|a|`],
+        ['redos-emptyColon', `classDiagram\n  A${' '.repeat(16_000)}`],
+        ['redos-trailingArrow', `classDiagram\n  A${' '.repeat(16_000)}x`],
+        ['redos-clickCall', `classDiagram\n  click A call fn${' '.repeat(16_000)}!`],
+        ['redos-clickBare', `classDiagram\n  click A fn${' '.repeat(16_000)}!`],
+      ];
+      for (const [name, raw] of redosPayloads) {
+        const started = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 2:'), raw, {
+          diagramType: 'classDiagram',
+        });
+        const elapsedMs = performance.now() - started;
+        expect(diag.line, name).toBeGreaterThanOrEqual(1);
+        expect(elapsedMs, `${name} exceeded 50ms`).toBeLessThan(50);
+      }
+
+      // B. Valid quoted cardinality containing `-- ... -->` must NEVER hijack as CLASS_INVALID_ARROW
+      const quotedCard = ['classDiagram', '  A "x -- y --> z" --> B', '  Animal ::: broken'].join(
+        '\n'
+      );
+      const eCard = await captureParseError(quotedCard);
+      const dCard = assertValidDiagnostic(eCard.diagnostic, quotedCard, 'quoted-card-zero-fp');
+      expect(dCard.line).toBe(3);
+      expect(dCard.code).toBeUndefined();
+
+      // C. Extended full-width arrow collapses (`A---》B`, `A...》B`) emit verified TRY_OK
+      for (const [id, body, expectedSugg] of [
+        ['fw-triple-dash-arrow', '  A---》B', 'A-->B'],
+        ['fw-triple-dot-arrow', '  A...》B', 'A..>B'],
+      ] as const) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.suggestion).toBe(expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, id);
+      }
+
+      // D. Multi-defect & ambiguous inputs must NEVER emit a TRY_FAIL suggestion
+      const noBrokenTryInputs: readonly [string, string][] = [
+        ['fw-cjk-name-and-arrow', '  用户（主） ——> 订单（从）'],
+        ['fw-dangling-arrow', '  A ——> '],
+        ['fw-arrow-and-fw-semi', '  A ——> B；'],
+        ['pipe-label-with-semi', '  A -->|a; b| B'],
+        ['inline-label-with-semi', '  A -- a; b --> B'],
+        ['chained-fat-arrows', '  A ==> B ==> C'],
+        ['chained-dotted-arrows', '  A -.-> B -.-> C'],
+        ['dotted-arrow-and-semi', '  A -.-> B;'],
+        ['dotted-arrow-and-empty-colon', '  A -.-> B :'],
+        ['single-dash-and-semi', '  A -> B;'],
+        ['single-dash-and-empty-colon', '  A -> B :'],
+        ['unclosed-quote-in-rel-1', '  A "1 --> B'],
+        ['unclosed-quote-in-rel-2', '  A "1 --> "2" B'],
+        ['class-colon-double-colon', '  class Foo : +x: int'],
+        ['class-colon-and-semi', '  class Foo : +int x;'],
+        ['class-label-and-semi', '  class Foo[Label];'],
+        ['class-paren-and-semi', '  class Foo(Label);'],
+        ['click-bare-and-semi', '  click A myCb;'],
+        ['cssclass-unquoted-and-semi', '  cssClass A hot;'],
+        ['unquoted-card-and-semi', '  A 1 --> * B;'],
+        ['generic-and-dotted-arrow', '  List<T> -.-> B'],
+        ['multiword-ann-and-semi', '  class Shape <<my service>> ;'],
+        ['cjk-class-name-and-semi', '  class 用户（主）;'],
+      ];
+      for (const [id, body] of noBrokenTryInputs) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code, `${id} should still emit a diagnostic code`).toBeDefined();
+        if (diag.suggestion !== undefined) {
+          await applySuggestionAndVerify(input, diag.line, diag.suggestion, id);
+        }
+      }
+
+      // E. Inline OOP keywords with nested method braces report CLASS_UNSUPPORTED_TYPE_KEYWORD (not CLASS_EXTRA_CLOSE_BRACE)
+      for (const [id, body] of [
+        ['inline-interface-nested', '  interface Flyable { +fly() { return; } }'],
+        ['inline-abstract-nested', '  abstract class Animal { +foo() { return 1; } }'],
+      ] as const) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code, id).toBe('CLASS_UNSUPPORTED_TYPE_KEYWORD');
+        expect(diag.suggestion, id).toBeUndefined();
+      }
+    });
+
+    it('14. passes Round-2 audit regressions: valid colon-label trailing arrows zero-FP & all 11 TRY_FAIL guards', async () => {
+      // A. Valid lines ending with arrow-like tokens inside `: label` or `Class : member` must NEVER hijack as CLASS_DANGLING_RELATION
+      const validColonTrailingArrows: readonly [string, string][] = [
+        ['colon-label-single-arrow', '  A --> B : arrow ->'],
+        ['colon-label-dots', '  A --> B : range ..'],
+        ['colon-label-solid-arrow', '  A --> B : uses -->'],
+        ['colon-label-double-dash', '  A --> B : dash --'],
+        ['colon-member-single-arrow', '  A : +foo() ->'],
+        ['colon-member-double-dash', '  A : +x = --'],
+      ];
+      for (const [id, validLine] of validColonTrailingArrows) {
+        const validOnly = ['classDiagram', validLine].join('\n');
+        expect(await mermaidAPI.parse(validOnly), `${id} must parse cleanly`).toBeTruthy();
+
+        const withDecoy = ['classDiagram', validLine, '  Animal ::: broken'].join('\n');
+        const err = await captureParseError(withDecoy);
+        const diag = assertValidDiagnostic(err.diagnostic, withDecoy, `${id}-zero-fp`);
+        expect(diag.line, `${id} hijacked line 3 decoy`).toBe(3);
+        expect(diag.code, `${id} must not emit false positive`).toBeUndefined();
+      }
+
+      // B. Symmetric left full-width extended arrows (`A《---B`, `A《...B`) emit verified TRY_OK
+      for (const [id, body, expectedSugg] of [
+        ['fw-left-triple-dash', '  A《---B', 'A<--B'],
+        ['fw-left-triple-dot', '  A《...B', 'A<..B'],
+      ] as const) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.suggestion).toBe(expectedSugg);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion, id);
+      }
+
+      // C. Remaining 9 TRY_FAIL cases (semicolons before colon/style/reversed-ann & nested inline braces) must omit broken Try
+      const round2NoTryFail: readonly [string, string][] = [
+        ['pipe-with-semi', '  A -->|uses| B;'],
+        ['inline-solid-with-semi', '  A -- uses --> B;'],
+        ['inline-fat-with-semi', '  A == uses ==> B;'],
+        ['inline-dotted-with-semi', '  A -. uses .-> B;'],
+        ['reversed-ann-with-semi', '  <<interface>> class Shape;'],
+        ['style-quoted-with-semi', '  style "A" fill:#f9f;'],
+        ['multiword-ann-nested-brace', '  class Shape <<my service>> { +foo() { return 1; } }'],
+        ['unquoted-label-nested-brace', '  class A[My Label] { +foo() { return 1; } }'],
+        ['paren-label-nested-brace', '  class A(My Label) { +foo() { return 1; } }'],
+      ];
+      for (const [id, body] of round2NoTryFail) {
+        const input = ['classDiagram', body].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, id);
+        expect(diag.code, `${id} should emit a diagnostic code`).toBeDefined();
+        if (diag.suggestion !== undefined) {
+          await applySuggestionAndVerify(input, diag.line, diag.suggestion, id);
+        }
       }
     });
   });

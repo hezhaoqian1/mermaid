@@ -49,6 +49,8 @@ export interface ClassDiagramLineContext {
 }
 
 export interface ClassDiagramStructure {
+  /** 0-based raw line index of the `classDiagram` header */
+  headerIdx?: number;
   /** Unclosed `class` / `namespace` blocks remaining on the stack at EOF */
   unclosedBlocks: ClassDiagramBlockEntry[];
   /** First nested `{` found inside an already-open `class { ... }` body (e.g. method body) */
@@ -59,6 +61,20 @@ export interface ClassDiagramStructure {
     className?: string;
     rawLine: string;
   };
+  /** Extra closing `}` braces with no matching open `class` or `namespace` block */
+  extraCloseBraces?: {
+    line: number;
+    col: number;
+    rawLine: string;
+  }[];
+  /** Empty `namespace { }` blocks (illegal in `classDiagram.jison`) */
+  emptyNamespaces?: {
+    openLine: number;
+    closeLine: number;
+    col: number;
+    name?: string;
+    rawLine: string;
+  }[];
   /** Context at the start of each raw line, indexed by 0-based raw line index. */
   lineContexts: ClassDiagramLineContext[];
 }
@@ -2075,6 +2091,33 @@ const normalizeSequenceHeaderRest = (headerRest: string | undefined): string | u
   return undefined;
 };
 
+const CLASS_HEADER_ALIAS_TOKEN_RE = /^(?:class[_-](?:diagram|chart)s?(?:-v2)?|classchart)$/i;
+
+const normalizeClassHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  const suffixMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td|up|down)|lr|tb|bt|td|rl|up|down|diagram|chart)(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；](?:[\t ]*(%%(?!{).*))?$/.exec(trimmed);
+  if (suffixMatch) {
+    const comment = suffixMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
 const SEQ_HEADER_ALIAS_TOKEN_RE = /^(?:sequence(?:[_-]?(?:diagram|chart)s?)?|seq[_-]?diagram)s?$/i;
 
 const FLOW_VALID_DIR_RE = /^(?:td|tb|bt|rl|lr|br|[<>^v])$/i;
@@ -2382,6 +2425,22 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced `class diagram` / `class chart` checked BEFORE generic handling
+  if (lowerToken === 'class' && headerRest !== undefined) {
+    const spacedClass = /^[\t ]+(?:diagram|chart)s?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedClass) {
+      const afterClass = headerRest.slice(spacedClass[0].length);
+      const normalizedRest = normalizeClassHeaderRest(afterClass);
+      return {
+        code: 'CLASS_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: "Invalid Class diagram header. Start the diagram with 'classDiagram' on its own line.",
+        suggestion: normalizedRest !== undefined ? `classDiagram${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -2424,7 +2483,10 @@ const detectUnknownDiagramHeader = (
                                   ? normalizeSequenceHeaderRest(headerRest)
                                   : canonical === 'flowchart' || canonical === 'graph'
                                     ? normalizeFlowchartHeaderRest(headerRest)
-                                    : headerRest;
+                                    : canonical === 'classDiagram' ||
+                                        canonical === 'classDiagram-v2'
+                                      ? normalizeClassHeaderRest(headerRest)
+                                      : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2525,6 +2587,22 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Class diagram aliases checked BEFORE fuzzy Levenshtein (`class-diagram`, `class_diagram`, `classChart`)
+  if (
+    lowerToken !== 'classdiagram' &&
+    lowerToken !== 'classdiagram-v2' &&
+    CLASS_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeClassHeaderRest(headerRest);
+    return {
+      code: 'CLASS_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Class diagram header '${displayToken}'. Start the diagram with 'classDiagram' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `classDiagram${normalizedRest}` : undefined,
+    };
+  }
+
   // Explicit Flowchart aliases checked BEFORE fuzzy Levenshtein (`flow TD`, `flow-chart`, `flowDiagram`, etc.)
   if (lowerToken !== 'flowchart' && FLOW_HEADER_ALIAS_TOKEN_RE.test(lowerToken)) {
     const normalizedRest = normalizeFlowchartHeaderRest(headerRest);
@@ -2593,7 +2671,10 @@ const detectUnknownDiagramHeader = (
                                   ? normalizeSequenceHeaderRest(headerRest)
                                   : bestKeyword === 'flowchart' || bestKeyword === 'graph'
                                     ? normalizeFlowchartHeaderRest(headerRest)
-                                    : headerRest;
+                                    : bestKeyword === 'classDiagram' ||
+                                        bestKeyword === 'classDiagram-v2'
+                                      ? normalizeClassHeaderRest(headerRest)
+                                      : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -2693,7 +2774,7 @@ export function isClassDiagram(diagramType?: string, headerLine?: string): boole
     return true;
   }
   if (dt.length === 0 && headerLine !== undefined) {
-    return /^classdiagram(?:-v2)?(?:td|tb|bt|rl|lr)?(?=[\s;]|$)/i.test(headerLine.trimStart());
+    return /^classdiagram(?:-v2)?(?:td|tb|bt|rl|lr)?(?=[\s:;：；]|$)/i.test(headerLine.trimStart());
   }
   return false;
 }
@@ -3123,6 +3204,7 @@ interface FullwidthScanOptions {
   architectureRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
+  classStructure?: ClassDiagramStructure;
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -3969,6 +4051,17 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isFlowchart) {
+    return undefined;
+  }
+  if (options.isClass && options.classStructure) {
+    return scanClassLineForFullwidth(
+      line,
+      lineNumber,
+      options.classStructure.headerIdx ?? 0,
+      options.classStructure
+    );
+  }
+  if (options.isClass) {
     return undefined;
   }
   if (
@@ -9012,6 +9105,7 @@ const detectSequenceSyntaxMistakes = (
 interface ClassBlockStackFrame {
   entry: ClassDiagramBlockEntry;
   extraBraceDepth: number;
+  hasBodyStatement: boolean;
 }
 
 const matchAccDirectiveAt = (
@@ -9152,6 +9246,8 @@ export function scanClassDiagramStructure(
   const blockStack: ClassBlockStackFrame[] = [];
   let namespaceDepth = 0;
   let nestedBraceInClass: ClassDiagramStructure['nestedBraceInClass'];
+  const extraCloseBraces: NonNullable<ClassDiagramStructure['extraCloseBraces']> = [];
+  const emptyNamespaces: NonNullable<ClassDiagramStructure['emptyNamespaces']> = [];
   let inAccDescr = false;
   let inDirective = false;
 
@@ -9226,6 +9322,9 @@ export function scanClassDiagramStructure(
       }
 
       if (ch === '"') {
+        if (blockStack.at(-1)?.entry.kind === 'namespace') {
+          blockStack.at(-1)!.hasBodyStatement = true;
+        }
         if (atStatementStart) {
           pendingHeader = undefined;
           atStatementStart = false;
@@ -9236,6 +9335,9 @@ export function scanClassDiagramStructure(
       }
 
       if (ch === '`') {
+        if (blockStack.at(-1)?.entry.kind === 'namespace') {
+          blockStack.at(-1)!.hasBodyStatement = true;
+        }
         if (atStatementStart) {
           pendingHeader = undefined;
           atStatementStart = false;
@@ -9264,14 +9366,20 @@ export function scanClassDiagramStructure(
           };
           topFrame.extraBraceDepth++;
         } else if (pendingHeader) {
+          if (topFrame?.entry.kind === 'namespace') {
+            topFrame.hasBodyStatement = true;
+          }
           const openedKind = pendingHeader.kind;
-          blockStack.push({ entry: pendingHeader, extraBraceDepth: 0 });
+          blockStack.push({ entry: pendingHeader, extraBraceDepth: 0, hasBodyStatement: false });
           if (openedKind === 'namespace') {
             namespaceDepth++;
           }
           pendingHeader = undefined;
           atStatementStart = openedKind === 'namespace';
         } else if (topFrame) {
+          if (topFrame.entry.kind === 'namespace') {
+            topFrame.hasBodyStatement = true;
+          }
           topFrame.extraBraceDepth++;
           atStatementStart = false;
         } else {
@@ -9290,8 +9398,23 @@ export function scanClassDiagramStructure(
             const popped = blockStack.pop();
             if (popped?.entry.kind === 'namespace') {
               namespaceDepth--;
+              if (!popped.hasBodyStatement && emptyNamespaces.length < 50) {
+                emptyNamespaces.push({
+                  openLine: popped.entry.line,
+                  closeLine: i + 1,
+                  col: popped.entry.col,
+                  ...(popped.entry.name !== undefined ? { name: popped.entry.name } : {}),
+                  rawLine: popped.entry.rawLine,
+                });
+              }
             }
           }
+        } else if (extraCloseBraces.length < 50) {
+          extraCloseBraces.push({
+            line: i + 1,
+            col: pos + 1,
+            rawLine: line,
+          });
         }
         atStatementStart = blockStack.at(-1)?.entry.kind !== 'class';
         pos++;
@@ -9299,6 +9422,9 @@ export function scanClassDiagramStructure(
       }
 
       if (ch === ':') {
+        if (topFrame?.entry.kind === 'namespace') {
+          topFrame.hasBodyStatement = true;
+        }
         if (!inClassBody) {
           if (line[pos + 1] === ':' && line[pos + 2] === ':') {
             pos += 3;
@@ -9317,6 +9443,9 @@ export function scanClassDiagramStructure(
       }
 
       if (atStatementStart && !inClassBody) {
+        if (topFrame?.entry.kind === 'namespace') {
+          topFrame.hasBodyStatement = true;
+        }
         const accMatch = matchAccDirectiveAt(line, pos);
         if (accMatch) {
           pendingHeader = undefined;
@@ -9367,8 +9496,11 @@ export function scanClassDiagramStructure(
 
   const unclosedBlocks = blockStack.map((frame) => frame.entry);
   return {
+    headerIdx: safeStart,
     unclosedBlocks,
     ...(nestedBraceInClass ? { nestedBraceInClass } : {}),
+    ...(extraCloseBraces.length > 0 ? { extraCloseBraces } : {}),
+    ...(emptyNamespaces.length > 0 ? { emptyNamespaces } : {}),
     lineContexts,
   };
 }
@@ -12559,17 +12691,27 @@ const detectErSyntaxMistakes = (
 };
 
 const CLASS_HEADER_DIRECTION_RE =
-  /^(\s*)(classdiagram(?:-v2)?)(?:(\s+)(?:direction\s+)?)?(td|tb|bt|rl|lr)(?=[\s;]|%%|$)/i;
+  /^(\s*)(classdiagram(?:-v2)?)(?:(\s+)(?:direction\s+)?)?(td|tb|bt|rl|lr)(?=[\s:;：；]|%%|$)/i;
+const CLASS_HEADER_INVALID_DIR_RE =
+  /^(\s*)(classdiagram(?:-v2)?)(\s+)(?:direction\s+)?(up|down|top|bottom|left|right)(?=[\s:;：；]|%%|$)/i;
+const CLASS_DIR_ALIAS_MAP = new Map<string, string>([
+  ['up', 'BT'],
+  ['down', 'TB'],
+  ['top', 'TB'],
+  ['bottom', 'BT'],
+  ['left', 'RL'],
+  ['right', 'LR'],
+]);
 const CLASS_FORGOTTEN_BRACE_NEXT_BLOCK_RE = /^\s*(?:class|namespace)(?=[\s`{]|$)/;
 const CLASS_NON_RELATION_LINE_RE =
   /^\s*(?:class|namespace|note|style|classDef|click|callback|link|cssClass|direction|accTitle|accDescr)(?=[\s:`{]|$)/;
 const CLASS_GENERIC_EXEMPT_LINE_RE =
   /^\s*(?:style|classDef|direction|accTitle|accDescr|click|callback|link|cssClass)(?=[\s:]|$)/;
 const CLASS_NOTE_POS_RE =
-  /^(\s*)(note)\s+((?:right|left)\s+of|over)\s+(`[^`]+`(?:~[^~]*~)?|[^\s",:~]+(?:~[^~]*~)?)(.*)$/i;
+  /^(\s*)(note)\s+((?:right|left)\s+of|over)\s+(`[^`]+`(?:~[^~]*~)?|[^\s",:~：]+(?:~[^~]*~)?)(.*)$/i;
 const CLASS_NOTE_FOR_RE =
-  /^(\s*)(note)(\s+)(for)\s+(`[^`]+`(?:~[^~]*~)?|[^\s":~]+(?:~[^~]*~)?)(.*)$/i;
-const CLASS_NOTE_STANDALONE_RE = /^(\s*)(note)(\s*:\s*|\s+)(.*)$/i;
+  /^(\s*)(note)(\s+)(for)\s+(`[^`]+`(?:~[^~]*~)?|[^\s":~：]+(?:~[^~]*~)?)(.*)$/i;
+const CLASS_NOTE_STANDALONE_RE = /^(\s*)(note)(\s*[:：]\s*|\s+)(.*)$/i;
 const CLASS_RELATION_START_RE =
   /^(?:<\|--|--\|>|<\|\.\.|\.\.\|>|<-->|<\.\.>|-->|<--|\.\.>|<\.\.|\*--|--\*|o--|--o|\(\)--|--\(\)|--|\.\.)/;
 const QUOTED_NOTE_TEXT_RE = /^\s*"[^"]*"\s*$/;
@@ -12700,26 +12842,94 @@ const findClassHeaderDirection = (
 
   const candidate = offset > 0 ? headerLine.slice(offset) : headerLine;
   const match = CLASS_HEADER_DIRECTION_RE.exec(candidate);
-  if (!match) {
-    return undefined;
+  if (match) {
+    const headerKeyword = match[2];
+    const rawDirection = match[4].toUpperCase();
+    const canonicalDirection = rawDirection === 'TD' ? 'TB' : rawDirection;
+    const column = offset + match[1].length + headerKeyword.length + (match[3]?.length ?? 0) + 1;
+    const hint =
+      rawDirection === 'TD'
+        ? `Class diagrams do not accept a direction on the header line (and use 'TB' instead of 'TD'). Put 'direction TB' on the next line after '${headerKeyword}'.`
+        : `Class diagrams do not accept a direction on the header line. Put 'direction ${canonicalDirection}' on the next line after '${headerKeyword}'.`;
+
+    return {
+      code: 'CLASS_HEADER_DIRECTION',
+      line: headerLineNumber,
+      column,
+      hint,
+      suggestion: `direction ${canonicalDirection}`,
+    };
   }
 
-  const headerKeyword = match[2];
-  const rawDirection = match[4].toUpperCase();
-  const canonicalDirection = rawDirection === 'TD' ? 'TB' : rawDirection;
-  const column = offset + match[1].length + headerKeyword.length + (match[3]?.length ?? 0) + 1;
-  const hint =
-    rawDirection === 'TD'
-      ? `Class diagrams do not accept a direction on the header line (and use 'TB' instead of 'TD'). Put 'direction TB' on the next line after '${headerKeyword}'.`
-      : `Class diagrams do not accept a direction on the header line. Put 'direction ${canonicalDirection}' on the next line after '${headerKeyword}'.`;
+  const invalidDirMatch = CLASS_HEADER_INVALID_DIR_RE.exec(candidate);
+  if (invalidDirMatch) {
+    const headerKeyword = invalidDirMatch[2];
+    const rawDirection = invalidDirMatch[4];
+    const canonicalDirection = CLASS_DIR_ALIAS_MAP.get(rawDirection.toLowerCase()) ?? 'TB';
+    const column =
+      offset + invalidDirMatch[1].length + headerKeyword.length + invalidDirMatch[3].length + 1;
+    return {
+      code: 'CLASS_HEADER_DIRECTION',
+      line: headerLineNumber,
+      column,
+      hint: `Class diagrams do not accept '${rawDirection}' on the header line (valid directions are 'TB', 'BT', 'LR', and 'RL'). Put 'direction ${canonicalDirection}' on the next line after '${headerKeyword}'.`,
+      suggestion: `direction ${canonicalDirection}`,
+    };
+  }
 
-  return {
-    code: 'CLASS_HEADER_DIRECTION',
-    line: headerLineNumber,
-    column,
-    hint,
-    suggestion: `direction ${canonicalDirection}`,
-  };
+  const headerPunctuationMatch = /^(\s*)(classdiagram(?:-v2)?)(\s*)([:;：；])(\s*)(.*)$/i.exec(
+    stripClassTrailingComment(candidate)
+  );
+  if (headerPunctuationMatch) {
+    const headerKeyword = headerPunctuationMatch[2];
+    const punctuation = headerPunctuationMatch[4];
+    const restAfter = headerPunctuationMatch[6].trim();
+    const column =
+      offset +
+      headerPunctuationMatch[1].length +
+      headerKeyword.length +
+      headerPunctuationMatch[3].length +
+      1;
+    return {
+      code: 'CLASS_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Class diagram headers cannot end with '${punctuation}'. Put '${headerKeyword}' on its own line.`,
+      suggestion: restAfter.length === 0 ? headerKeyword : undefined,
+    };
+  }
+
+  return undefined;
+};
+
+const doesNestedBraceCloseOnSameLine = (line: string, openCol: number): boolean => {
+  let depth = 0;
+  let inDoubleQuote = false;
+  for (let i = openCol - 1; i < line.length; i++) {
+    const ch = line[i];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      break;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 };
 
 const buildClassNestedBraceFromStructure = (
@@ -12749,7 +12959,11 @@ const buildClassNestedBraceFromStructure = (
   }
 
   let suggestion: string | undefined;
-  if (nested.line !== nested.classLine && nested.rawLine.length <= MAX_SUGGESTION_LENGTH) {
+  if (
+    nested.line !== nested.classLine &&
+    nested.rawLine.length <= MAX_SUGGESTION_LENGTH &&
+    doesNestedBraceCloseOnSameLine(nested.rawLine, nested.col)
+  ) {
     const stripped = nested.rawLine.slice(0, nested.col - 1).trim();
     if (stripped.length > 0) {
       suggestion = stripped;
@@ -12844,7 +13058,7 @@ const matchSingleDashArrowAt = (
     return undefined;
   }
 
-  if (ch === '-' && prev !== '-') {
+  if (ch === '-' && prev !== '-' && prev !== '.') {
     if (line.startsWith('-|>', i)) {
       return { found: '-|>', replacement: '--|>' };
     }
@@ -13177,6 +13391,29 @@ const findClassNamespaceRelation = (
 
         arrowRange = { start: arrowStart, end: arrowEnd };
         i = arrowEnd - 1;
+      } else if (
+        (ch === '-' && (line.startsWith('-.->', i) || line.startsWith('-.-', i))) ||
+        (ch === '<' && (line.startsWith('<-.->', i) || line.startsWith('<-.-', i)))
+      ) {
+        const len = line.startsWith('<-.->', i)
+          ? 5
+          : line.startsWith('-.->', i) || line.startsWith('<-.-', i)
+            ? 4
+            : 3;
+        arrowRange = { start: i, end: i + len };
+        i += len - 1;
+      } else if (
+        (ch === '=' && (line.startsWith('==>', i) || line.startsWith('=>', i))) ||
+        (ch === '<' &&
+          (line.startsWith('<==>', i) || line.startsWith('<=>', i) || line.startsWith('<==', i)))
+      ) {
+        const len = line.startsWith('<==>', i)
+          ? 4
+          : line.startsWith('==>', i) || line.startsWith('<=>', i) || line.startsWith('<==', i)
+            ? 3
+            : 2;
+        arrowRange = { start: i, end: i + len };
+        i += len - 1;
       } else {
         const singleMatch = matchSingleDashArrowAt(line, i);
         if (singleMatch) {
@@ -13519,9 +13756,9 @@ const findClassUnquotedNote = (
     const afterTarget = posMatch[5];
     const trimmedAfter = afterTarget.trimStart();
 
-    // Ensure a valid delimiter separates target from what follows (empty, `,`, `:`, or whitespace).
+    // Ensure a valid delimiter separates target from what follows (empty, `,`, `:`, `：`, or whitespace).
     const startsWithComma = trimmedAfter.startsWith(',');
-    const startsWithColon = trimmedAfter.startsWith(':');
+    const startsWithColon = trimmedAfter.startsWith(':') || trimmedAfter.startsWith('：');
     const startsWithWhitespace = afterTarget.startsWith(' ') || afterTarget.startsWith('\t');
     if (afterTarget.length > 0 && !startsWithComma && !startsWithColon && !startsWithWhitespace) {
       return undefined;
@@ -13609,8 +13846,8 @@ const findClassUnquotedNote = (
       };
     }
 
-    if (trimmedRest.startsWith(':')) {
-      const colonOffset = rest.indexOf(':');
+    if (trimmedRest.startsWith(':') || trimmedRest.startsWith('：')) {
+      const colonOffset = rest.includes(':') ? rest.indexOf(':') : rest.indexOf('：');
       const cleanText = unwrapNoteText(rest.slice(colonOffset + 1));
       const noteText = cleanText.length > 0 ? cleanText : 'Note text';
       const displayText = truncateDisplay(noteText, 40);
@@ -13668,7 +13905,7 @@ const findClassUnquotedNote = (
     const delimiter = standaloneMatch[3];
     const rawRest = standaloneMatch[4];
     const rest = rawRest.trim();
-    const hasColon = delimiter.includes(':');
+    const hasColon = delimiter.includes(':') || delimiter.includes('：');
     const isExactQuoted = EXACT_QUOTED_NOTE_TEXT_RE.test(rest);
 
     if (keyword === 'note' && !hasColon && isExactQuoted) {
@@ -13695,7 +13932,8 @@ const findClassUnquotedNote = (
       column = standaloneMatch[1].length + 1;
       hint = `Class diagram note keywords are case-sensitive ('note'). Did you mean 'note "${displayText}"'?`;
     } else if (hasColon) {
-      column = standaloneMatch[1].length + keyword.length + delimiter.indexOf(':') + 1;
+      const colonPos = delimiter.includes(':') ? delimiter.indexOf(':') : delimiter.indexOf('：');
+      column = standaloneMatch[1].length + keyword.length + colonPos + 1;
       hint = `Class diagram notes do not use ':' and require double-quoted text. Did you mean 'note "${displayText}"'?`;
     } else {
       const leadingRestSpaces = rawRest.length - rawRest.trimStart().length;
@@ -13716,6 +13954,2734 @@ const findClassUnquotedNote = (
   return undefined;
 };
 
+const CLASS_FULLWIDTH_RULES: readonly FullwidthRule[] = [
+  { token: '<——>', ascii: '<-->' },
+  { token: '<－－>', ascii: '<-->' },
+  { token: '——>', ascii: '-->' },
+  { token: '——》', ascii: '-->' },
+  { token: '——＞', ascii: '-->' },
+  { token: '－－>', ascii: '-->' },
+  { token: '－－》', ascii: '-->' },
+  { token: '－－＞', ascii: '-->' },
+  { token: '<——', ascii: '<--' },
+  { token: '<－－', ascii: '<--' },
+  { token: '《--', ascii: '<--' },
+  { token: '＜--', ascii: '<--' },
+  { token: '《..', ascii: '<..' },
+  { token: '＜..', ascii: '<..' },
+  { token: '《-', ascii: '<--' },
+  { token: '＜-', ascii: '<--' },
+  { token: '--》', ascii: '-->' },
+  { token: '--＞', ascii: '-->' },
+  { token: '..》', ascii: '..>' },
+  { token: '..＞', ascii: '..>' },
+  { token: '。。>', ascii: '..>' },
+  { token: '。。》', ascii: '..>' },
+  { token: '。。＞', ascii: '..>' },
+  { token: '－>', ascii: '-->' },
+  { token: '－》', ascii: '-->' },
+  { token: '－＞', ascii: '-->' },
+  { token: '-》', ascii: '-->' },
+  { token: '-＞', ascii: '-->' },
+  { token: '<－', ascii: '<--' },
+  { token: '｛', ascii: '{' },
+  { token: '｝', ascii: '}' },
+  { token: '【', ascii: '[' },
+  { token: '】', ascii: ']' },
+  { token: '（', ascii: '(' },
+  { token: '）', ascii: ')' },
+  { token: '＜', ascii: '<' },
+  { token: '＞', ascii: '>' },
+  { token: '：', ascii: ':' },
+  { token: '，', ascii: ',' },
+  { token: '；', ascii: ';' },
+  { token: '“', ascii: '"' },
+  { token: '”', ascii: '"' },
+];
+
+const CLASS_ASCII_REL_ARROW_RE =
+  /<\|--|--\|>|<\|\.\.|\.\.\|>|<-->|<\.\.>|-->|<--|\.\.>|<\.\.|\*--|--\*|o--|--o|\(\)--|--\(\)|--|(?<![\d.])\.\.(?![\d.])/;
+
+const CLASS_FULLWIDTH_REL_ARROW_RE =
+  /——[>》＞]|－－[>》＞]|<——|<－－|[《＜](?:--?|\.\.)|--[》＞]|\.\.[》＞]|。。[>》＞]|－[>》＞]|-[》＞]|<－/;
+
+const scanClassLineForFullwidth = (
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: ClassDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // Let header detector handle `classDiagram：` / `classDiagram；` cleanly (zero TRY_FAIL hijack).
+  if (lineNumber === headerIdx + 1) {
+    return undefined;
+  }
+  if (isCommentRawLine(line)) {
+    return undefined;
+  }
+  const context = structure.lineContexts[lineNumber - 1];
+  if (context?.inClassBody || context?.inAccDescr) {
+    return undefined;
+  }
+  if (/^\s*acc(?:title|descr)\s*:/i.test(line)) {
+    return undefined;
+  }
+
+  // Unquoted `note ...` lines without full-width smart quotes should route to `CLASS_UNQUOTED_NOTE`
+  // so valid CJK parens inside note text (`note for A 用户（备注）`) are quoted rather than converted.
+  if (
+    !line.includes('“') &&
+    !line.includes('”') &&
+    findClassUnquotedNote(line, lineNumber, Boolean(context?.inNamespaceBody)) !== undefined
+  ) {
+    return undefined;
+  }
+
+  const isStyleLine = /^\s*(?:style|classDef)(?=\s|$)/.test(line);
+  const isClickLine = /^\s*click(?=\s|$)/.test(line);
+  const isClassOrNsDecl = /^\s*(?:class|namespace)(?=\s|$)/.test(line);
+  const hasRelationArrow =
+    !isClassOrNsDecl &&
+    !isStyleLine &&
+    !isClickLine &&
+    (CLASS_ASCII_REL_ARROW_RE.test(line) || CLASS_FULLWIDTH_REL_ARROW_RE.test(line));
+  const stopAtSingleColon = !isStyleLine;
+
+  const lastBacktick = line.lastIndexOf('`');
+  const lastTilde = line.lastIndexOf('~');
+  const lastClickParenClose = isClickLine ? line.lastIndexOf(')') : -1;
+  const lastSqe = isClassOrNsDecl ? line.lastIndexOf(']') : -1;
+  const lastSmartClose = line.lastIndexOf('”');
+
+  let inDoubleQuote = false;
+  let inSmartQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  let inClassSqLabel = false;
+  let pendingClassOrAccDescr = false;
+  let seenClickCall = false;
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  const buildCorrected = line.length <= MAX_SUGGESTION_LENGTH;
+  let corrected = '';
+  let copiedFrom = 0;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
+      continue;
+    }
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inSmartQuote) {
+      if (ch === '”') {
+        inSmartQuote = false;
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: '”', ascii: '"' });
+        }
+        if (buildCorrected) {
+          corrected += `${line.slice(copiedFrom, i)}"`;
+          copiedFrom = i + 1;
+        }
+      }
+      continue;
+    }
+    if (inClassSqLabel) {
+      if (ch === ']') {
+        inClassSqLabel = false;
+      } else if (ch === '"') {
+        inDoubleQuote = true;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '~' && lastTilde > i) {
+      inTilde = true;
+      continue;
+    }
+    if (isClassOrNsDecl && ch === '[' && lastSqe > i) {
+      inClassSqLabel = true;
+      continue;
+    }
+    if (isClickLine) {
+      if (
+        !seenClickCall &&
+        ch === 'c' &&
+        (i === 0 || !isIdentifierCharCode(line.charCodeAt(i - 1))) &&
+        line.startsWith('call', i) &&
+        (line[i + 4] === ' ' || line[i + 4] === '\t')
+      ) {
+        seenClickCall = true;
+        i += 3;
+        continue;
+      }
+      if (seenClickCall && ch === '(') {
+        seenClickCall = false;
+        if (lastClickParenClose > i) {
+          const closeParen = line.indexOf(')', i + 1);
+          if (closeParen !== -1) {
+            i = closeParen;
+            continue;
+          }
+        }
+      }
+    }
+    if (ch === '{') {
+      if (pendingClassOrAccDescr) {
+        break;
+      }
+      pendingClassOrAccDescr = false;
+      continue;
+    }
+    if (ch === '}') {
+      pendingClassOrAccDescr = false;
+      continue;
+    }
+    if (i === 0 || !isIdentifierCharCode(line.charCodeAt(i - 1))) {
+      if (ch === 'c' && line.startsWith('class', i) && isClassKeywordDelimiter(line[i + 5])) {
+        pendingClassOrAccDescr = true;
+        i += 4;
+        continue;
+      }
+      if (
+        (ch === 'a' || ch === 'A') &&
+        line.slice(i, i + 8).toLowerCase() === 'accdescr' &&
+        (i + 8 >= line.length || !isIdentifierCharCode(line.charCodeAt(i + 8)))
+      ) {
+        pendingClassOrAccDescr = true;
+        i += 7;
+        continue;
+      }
+      if (ch === 'n' && line.startsWith('namespace', i) && isClassKeywordDelimiter(line[i + 9])) {
+        pendingClassOrAccDescr = false;
+        i += 8;
+        continue;
+      }
+    }
+    if (ch === '%' && line[i + 1] === '%') {
+      if (line[i + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', i + 3);
+        if (directiveEnd !== -1) {
+          i = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (stopAtSingleColon && ch === ':') {
+      if (line[i + 1] === ':') {
+        i += line[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+
+    // O(1) ASCII fast-path: only non-ASCII (>= 0x2013) or `-`/`<`/`.` can start a rule.
+    const code = line.charCodeAt(i);
+    if (code < 0x2013 && ch !== '-' && ch !== '<' && ch !== '.') {
+      continue;
+    }
+
+    if (ch === '“') {
+      totalIssues++;
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push({ column: i + 1, token: '“', ascii: '"' });
+      }
+      if (buildCorrected) {
+        corrected += `${line.slice(copiedFrom, i)}"`;
+        copiedFrom = i + 1;
+      }
+      if (lastSmartClose > i) {
+        inSmartQuote = true;
+      }
+      continue;
+    }
+
+    // Skip `；` on non-style lines so `CLASS_TRAILING_SEMICOLON` removes it cleanly instead of
+    // suggesting invalid ASCII `;`.
+    if (ch === '；' && !isStyleLine) {
+      continue;
+    }
+
+    // Skip `（`/`）` inside `class <Name>` declarations and relation endpoints so Step 7 wraps the
+    // identifier in backticks (``class `用户（主）` ``) instead of suggesting invalid ASCII `()`.
+    if ((ch === '（' || ch === '）') && (isClassOrNsDecl || hasRelationArrow)) {
+      continue;
+    }
+
+    // Collapse extended ASCII dash/dot runs immediately following left full-width arrowheads
+    // (e.g. `A《---B` -> `A<--B`, `A《...B` -> `A<..B`) in strictly O(L) time.
+    if (ch === '《' || ch === '＜') {
+      if (line[i + 1] === '-' && line[i + 2] === '-' && line[i + 3] === '-') {
+        let end = i + 4;
+        while (end < line.length && line[end] === '-') {
+          end++;
+        }
+        const rawTok = line.slice(i, end);
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: truncateDisplay(rawTok, 16), ascii: '<--' });
+        }
+        if (buildCorrected) {
+          corrected += `${line.slice(copiedFrom, i)}<--`;
+          copiedFrom = end;
+        }
+        i = end - 1;
+        continue;
+      }
+      if (line[i + 1] === '.' && line[i + 2] === '.' && line[i + 3] === '.') {
+        let end = i + 4;
+        while (end < line.length && line[end] === '.') {
+          end++;
+        }
+        const rawTok = line.slice(i, end);
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: truncateDisplay(rawTok, 16), ascii: '<..' });
+        }
+        if (buildCorrected) {
+          corrected += `${line.slice(copiedFrom, i)}<..`;
+          copiedFrom = end;
+        }
+        i = end - 1;
+        continue;
+      }
+    }
+
+    // Collapse extended ASCII dash/dot runs immediately preceding full-width arrowheads
+    // (e.g. `A---》B` -> `A-->B`, `A...》B` -> `A..>B`) so the Try suggestion never has 3+ dashes/dots.
+    // Always advance `i` to the end of the run to guarantee strictly O(L) time on 50KB dash/dot chains.
+    if (ch === '-' && line[i + 1] === '-' && line[i + 2] === '-') {
+      let end = i + 3;
+      while (end < line.length && line[end] === '-') {
+        end++;
+      }
+      if (line[end] === '》' || line[end] === '＞') {
+        const rawTok = line.slice(i, end + 1);
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: truncateDisplay(rawTok, 16), ascii: '-->' });
+        }
+        if (buildCorrected) {
+          corrected += `${line.slice(copiedFrom, i)}-->`;
+          copiedFrom = end + 1;
+        }
+        i = end;
+        continue;
+      }
+      i = end - 1;
+      continue;
+    }
+    if (ch === '.' && line[i + 1] === '.' && line[i + 2] === '.') {
+      let end = i + 3;
+      while (end < line.length && line[end] === '.') {
+        end++;
+      }
+      if (line[end] === '》' || line[end] === '＞') {
+        const rawTok = line.slice(i, end + 1);
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: truncateDisplay(rawTok, 16), ascii: '..>' });
+        }
+        if (buildCorrected) {
+          corrected += `${line.slice(copiedFrom, i)}..>`;
+          copiedFrom = end + 1;
+        }
+        i = end;
+        continue;
+      }
+      i = end - 1;
+      continue;
+    }
+
+    let stopScanningAfterColon = false;
+    for (const rule of CLASS_FULLWIDTH_RULES) {
+      if (line.startsWith(rule.token, i)) {
+        totalIssues++;
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({ column: i + 1, token: rule.token, ascii: rule.ascii });
+        }
+        if (buildCorrected) {
+          corrected += line.slice(copiedFrom, i) + rule.ascii;
+          copiedFrom = i + rule.token.length;
+        }
+        i += rule.token.length - 1;
+        if (stopAtSingleColon && rule.ascii === ':') {
+          const isColonRun =
+            line[i + 1] === ':' ||
+            line[i + 1] === '：' ||
+            (i > 0 && (line[i - 1] === ':' || line[i - 1] === '：'));
+          if (!isColonRun) {
+            stopScanningAfterColon = true;
+          }
+        }
+        break;
+      }
+    }
+    if (stopScanningAfterColon) {
+      break;
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  const rawSuggestion = buildCorrected ? corrected + line.slice(copiedFrom) : undefined;
+  const suggestion =
+    rawSuggestion !== undefined &&
+    isCleanClassSuggestion(rawSuggestion, Boolean(context?.inNamespaceBody))
+      ? rawSuggestion
+      : undefined;
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const CLASS_UNDECLARED_ANN_ERR_RE =
+  /reading 'annotations'|cannot read propert[^\n]*annotations|undefined[^\n]*annotations/i;
+const CLASS_TOPLEVEL_ANNOTATION_RE =
+  /^(\s*)(<<\s*([^\s>]+)\s*>>)(\s+)(`[^`]+`|[^\s[{]+(?:~[^~]*~)?)\s*$/;
+
+const detectClassDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  hasExplicitPosition: boolean,
+  structure: ClassDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!CLASS_UNDECLARED_ANN_ERR_RE.test(message)) {
+    return undefined;
+  }
+
+  let targetLineNum = mappedLine;
+  let matched: RegExpExecArray | null = null;
+  if (hasExplicitPosition && mappedLine >= 1 && mappedLine <= rawLines.length) {
+    const candidate = stripClassTrailingComment(rawLines[mappedLine - 1] ?? '');
+    matched = CLASS_TOPLEVEL_ANNOTATION_RE.exec(candidate);
+  }
+  if (!matched) {
+    const scanLimit = Math.min(rawLines.length, headerIdx + 200);
+    for (let i = headerIdx + 1; i < scanLimit; i++) {
+      const ctx = structure.lineContexts[i];
+      if (ctx?.inClassBody || ctx?.inAccDescr) {
+        continue;
+      }
+      const candidate = stripClassTrailingComment(rawLines[i] ?? '');
+      const m = CLASS_TOPLEVEL_ANNOTATION_RE.exec(candidate);
+      if (m) {
+        matched = m;
+        targetLineNum = i + 1;
+        break;
+      }
+    }
+  }
+
+  if (matched) {
+    const annotation = matched[3];
+    const targetClass = matched[5];
+    const displayTarget = truncateDisplay(targetClass, 40);
+    const displayAnn = truncateDisplay(annotation, 32);
+    const col = matched[1].length + 1;
+    const suggestion =
+      (rawLines[targetLineNum - 1] ?? '').length <= MAX_SUGGESTION_LENGTH
+        ? `class ${targetClass} <<${annotation}>>`
+        : undefined;
+    return {
+      code: 'CLASS_ANNOTATION_UNDECLARED_CLASS',
+      line: targetLineNum,
+      column: col,
+      hint: `Annotation '<<${displayAnn}>> ${displayTarget}' references class '${displayTarget}' before it is declared. Declare 'class ${displayTarget}' earlier, or write 'class ${displayTarget} <<${displayAnn}>>'.`,
+      suggestion,
+    };
+  }
+
+  return {
+    code: 'CLASS_ANNOTATION_UNDECLARED_CLASS',
+    line: mappedLine,
+    column: baseColumn,
+    hint: "Standalone annotation '<<annotation>> ClassName' requires the target class to be declared first (or use 'class ClassName <<annotation>>').",
+  };
+};
+
+const CLASS_OOP_KEYWORD_STEREO_MAP = new Map<string, string>([
+  ['interface', 'interface'],
+  ['enum', 'enumeration'],
+  ['struct', 'struct'],
+  ['record', 'record'],
+  ['trait', 'trait'],
+  ['protocol', 'protocol'],
+]);
+
+const CLASS_MULTI_WORD_ANN_HEAD_RE =
+  /^(abstract|interface|service|enumeration|entity|struct|record|mixin|trait)\s+(?:class|type)$/i;
+
+const findClassNamespaceForbiddenStatement = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+  const trimmed = code.trim();
+  if (trimmed.length === 0 || trimmed === '}' || trimmed === '{') {
+    return undefined;
+  }
+  const leading = code.length - code.trimStart().length;
+  // Allowed statements inside `<namespace-body>`: `class`, `namespace`, `note` (and capitalized `Note` -> unquoted note).
+  if (/^(?:class|namespace)(?=[\s`{]|$)/.test(trimmed) || /^note(?=[\s":：]|$)/i.test(trimmed)) {
+    return undefined;
+  }
+
+  if (/^direction(?=\s|$)/i.test(trimmed)) {
+    return {
+      code: 'CLASS_NAMESPACE_SYNTAX',
+      line: lineNumber,
+      column: leading + 1,
+      hint: `'direction' cannot be declared inside a 'namespace' block. Move '${truncateDisplay(trimmed, 40)}' to the top level of the class diagram.`,
+    };
+  }
+
+  const annMatch = /^<<\s*([^\s>]+)\s*>>\s+(`[^`]+`|[^\s[{]+(?:~[^~]*~)?)\s*$/.exec(trimmed);
+  if (annMatch) {
+    const ann = truncateDisplay(annMatch[1], 32);
+    const cls = truncateDisplay(annMatch[2], 40);
+    return {
+      code: 'CLASS_NAMESPACE_SYNTAX',
+      line: lineNumber,
+      column: leading + 1,
+      hint: `Standalone annotation '<<${ann}>> ${cls}' cannot be placed directly inside a 'namespace' block. Use 'class ${cls} <<${ann}>>' or move it outside the namespace.`,
+      suggestion:
+        code.length <= MAX_SUGGESTION_LENGTH
+          ? `class ${annMatch[2]} <<${annMatch[1]}>>`
+          : undefined,
+    };
+  }
+
+  const styleKwMatch = /^(style|classDef|cssClass|click|link|callback)(?=\s|$)/.exec(trimmed);
+  if (styleKwMatch) {
+    return {
+      code: 'CLASS_NAMESPACE_SYNTAX',
+      line: lineNumber,
+      column: leading + 1,
+      hint: `'${styleKwMatch[1]}' statements cannot be declared inside a 'namespace' block. Move this line outside the closing '}' of the namespace.`,
+    };
+  }
+
+  const colonMemberMatch = /^(`[^`]+`|[^\s:[{]+(?:~[^~]*~)?)\s*:(?!:)(\s*\S.*)$/.exec(trimmed);
+  if (colonMemberMatch) {
+    const cls = colonMemberMatch[1];
+    const member = colonMemberMatch[2].trim();
+    const displayCls = truncateDisplay(cls, 40);
+    return {
+      code: 'CLASS_NAMESPACE_SYNTAX',
+      line: lineNumber,
+      column: leading + 1,
+      hint: `Colon member syntax ('${displayCls} : ...') is not allowed inside a 'namespace' block. Use 'class ${displayCls} { ${truncateDisplay(member, 30)} }' or move it outside the namespace.`,
+      suggestion:
+        code.length <= MAX_SUGGESTION_LENGTH && !member.includes('{') && !member.includes('}')
+          ? `class ${cls} { ${member} }`
+          : undefined,
+    };
+  }
+
+  return undefined;
+};
+
+const findClassUnsupportedTypeKeyword = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+  const absMatch =
+    /^(\s*)(abstract\s+class)\s+(`[^`]+`|[^\s:<[{]+)(?:<([^\n>]+)>)?(\s*)({.*)?$/i.exec(code);
+  if (absMatch) {
+    const rawName = absMatch[3];
+    const rawGeneric = absMatch[4];
+    const tail = (absMatch[6] ?? '').trim();
+    const normGeneric =
+      rawGeneric !== undefined ? normalizeInnerGenericTildes(rawGeneric.trim()) : undefined;
+    const fixedName =
+      rawGeneric !== undefined
+        ? normGeneric !== undefined
+          ? `${rawName}~${normGeneric}~`
+          : undefined
+        : rawName;
+    const hasNestedBrace = tail.startsWith('{') && tail.includes('{', 1);
+    const suggestion =
+      fixedName !== undefined &&
+      !hasNestedBrace &&
+      code.length <= MAX_SUGGESTION_LENGTH &&
+      (tail.length === 0 || tail.startsWith('{'))
+        ? `class ${fixedName} <<abstract>>${tail ? ` ${tail}` : ''}`
+        : undefined;
+    return {
+      code: 'CLASS_UNSUPPORTED_TYPE_KEYWORD',
+      line: lineNumber,
+      column: absMatch[1].length + 1,
+      hint: `Mermaid class diagrams do not support 'abstract class'. Declare it with 'class ${truncateDisplay(fixedName ?? rawName, 40)} <<abstract>>' (or place '<<abstract>>' inside the class body).`,
+      suggestion,
+    };
+  }
+
+  // Only flag `interface`/`enum`/`struct`/`record`/`trait`/`protocol` when `{` is present on the
+  // line (without `{`, `classDiagram.jison` silently parses two tokens as one concatenated class ID).
+  const kwMatch =
+    /^(\s*)(interface|enum|struct|record|trait|protocol)\s+(`[^`]+`|[^\s:<[{]+)(?:<([^\n>]+)>)?(\s*)({.*)$/i.exec(
+      code
+    );
+  if (kwMatch) {
+    const kw = kwMatch[2];
+    const stereo = CLASS_OOP_KEYWORD_STEREO_MAP.get(kw.toLowerCase()) ?? kw.toLowerCase();
+    const rawName = kwMatch[3];
+    const rawGeneric = kwMatch[4];
+    const tail = kwMatch[6].trim();
+    const normGeneric =
+      rawGeneric !== undefined ? normalizeInnerGenericTildes(rawGeneric.trim()) : undefined;
+    const fixedName =
+      rawGeneric !== undefined
+        ? normGeneric !== undefined
+          ? `${rawName}~${normGeneric}~`
+          : undefined
+        : rawName;
+    const hasNestedBrace = tail.includes('{', 1);
+    const suggestion =
+      fixedName !== undefined && !hasNestedBrace && code.length <= MAX_SUGGESTION_LENGTH
+        ? `class ${fixedName} <<${stereo}>> ${tail}`
+        : undefined;
+    return {
+      code: 'CLASS_UNSUPPORTED_TYPE_KEYWORD',
+      line: lineNumber,
+      column: kwMatch[1].length + 1,
+      hint: `Mermaid class diagrams do not have a '${kw}' keyword. Use 'class ${truncateDisplay(fixedName ?? rawName, 40)} <<${stereo}>> { ... }' instead.`,
+      suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+const findClassBracelessNamespace = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+  const trimmedStart = code.trimStart();
+  if (!trimmedStart.startsWith('namespace') || !/^\s/.test(trimmedStart.slice(9, 10))) {
+    return undefined;
+  }
+  const leadingLen = code.length - trimmedStart.length;
+  const rest = trimmedStart.slice(9).trim();
+  if (rest.length === 0 || rest.includes('{') || rest.includes('｛')) {
+    return undefined;
+  }
+  // Leave unquoted display label `namespace Core[核心]` to `CLASS_UNQUOTED_LABEL`.
+  if (rest.endsWith(']') && rest.includes('[')) {
+    const openSq = rest.lastIndexOf('[');
+    const inside = rest.slice(openSq + 1, -1).trim();
+    if (inside.length > 0 && !inside.startsWith('"')) {
+      return undefined;
+    }
+  }
+  return {
+    code: 'CLASS_NAMESPACE_SYNTAX',
+    line: lineNumber,
+    column: leadingLen + 1,
+    hint: `'namespace ${truncateDisplay(rest, 40)}' requires a '{ ... }' block starting on the same line (for example, 'namespace ${truncateDisplay(rest, 32)} {').`,
+  };
+};
+
+const findClassUnclosedQuote = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+  if (!code.includes('"')) {
+    return undefined;
+  }
+  const isStyle = /^\s*(?:style|classDef)(?=\s|$)/.test(code);
+  let inQuote = false;
+  let inBacktick = false;
+  let openIdx = -1;
+  const lastBacktick = code.lastIndexOf('`');
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (!inQuote && ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (!inQuote && !isStyle && ch === ':') {
+      if (code[i + 1] === ':') {
+        i += code[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    if (ch === '"') {
+      if (inQuote) {
+        inQuote = false;
+        openIdx = -1;
+      } else {
+        inQuote = true;
+        openIdx = i;
+      }
+    }
+  }
+
+  if (!inQuote || openIdx === -1) {
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  if (code.length <= MAX_SUGGESTION_LENGTH) {
+    const trimmedRight = code.trimEnd();
+    if (openIdx > 0 && code[openIdx - 1] === '[') {
+      const closeBracket = trimmedRight.indexOf(']', openIdx + 1);
+      if (closeBracket !== -1) {
+        suggestion = `${trimmedRight.slice(0, closeBracket)}"${trimmedRight.slice(closeBracket)}`;
+      } else {
+        suggestion = `${trimmedRight}"]`;
+      }
+    } else if (/^\s*(?:note|click|link|callback)(?=\s|$)/i.test(trimmedRight)) {
+      suggestion = `${trimmedRight}"`;
+    }
+  }
+
+  return {
+    code: 'CLASS_UNCLOSED_QUOTE',
+    line: lineNumber,
+    column: openIdx + 1,
+    hint: `Unclosed double quote '"' on line ${lineNumber}. Close the quoted string with '"'.`,
+    suggestion,
+  };
+};
+
+const findClassDeclarationMistakes = (
+  line: string,
+  lineNumber: number,
+  inNamespaceBody: boolean
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+
+  // 1. Flowchart v11 `class A@{ ... }` node metadata syntax
+  const nodeMetaMatch = /^(\s*)class\s+(`[^`]+`|[^\s:@[{]+(?:~[^~]*~)?)\s*(@{.*)$/.exec(code);
+  if (nodeMetaMatch) {
+    const name = truncateDisplay(nodeMetaMatch[2], 40);
+    const atIdx = code.indexOf('@{');
+    return {
+      code: 'CLASS_UNSUPPORTED_NODE_METADATA',
+      line: lineNumber,
+      column: atIdx !== -1 ? atIdx + 1 : nodeMetaMatch[1].length + 1,
+      hint: `Node metadata syntax '@{ ... }' is only supported in flowcharts, not class diagrams. Use 'class ${name} { ... }' for members or 'class ${name}["Label"]' for a display label.`,
+    };
+  }
+
+  // 2. Unquoted class/namespace display label: `class Foo[My Label]` or `class A[用户（主）]`
+  const sqLabelMatch =
+    /^(\s*)(class|namespace)(\s+)(`[^`]+`|[^\s:[{]+(?:~[^~]*~)?)(\s*)\[([^\]]+)](.*)$/.exec(code);
+  if (sqLabelMatch) {
+    const kw = sqLabelMatch[2];
+    const name = sqLabelMatch[4];
+    const inner = sqLabelMatch[6];
+    const trimmedInner = inner.trim();
+    const rest = sqLabelMatch[7];
+    const isAlreadyQuoted =
+      trimmedInner.length >= 2 &&
+      trimmedInner.startsWith('"') &&
+      trimmedInner.endsWith('"') &&
+      !trimmedInner.slice(1, -1).includes('"');
+    const isUnclosedQuote = trimmedInner.startsWith('"') && !trimmedInner.slice(1).includes('"');
+    if (!isAlreadyQuoted && !isUnclosedQuote && trimmedInner.length > 0) {
+      const unwrapped =
+        trimmedInner.length >= 2 && trimmedInner.startsWith("'") && trimmedInner.endsWith("'")
+          ? trimmedInner.slice(1, -1).trim()
+          : trimmedInner;
+      const bracketIdx =
+        sqLabelMatch[1].length +
+        kw.length +
+        sqLabelMatch[3].length +
+        name.length +
+        sqLabelMatch[5].length;
+      const suggestion =
+        code.length <= MAX_SUGGESTION_LENGTH && !unwrapped.includes('"')
+          ? `${kw} ${name}["${unwrapped}"]${rest}`
+          : undefined;
+      return {
+        code: 'CLASS_UNQUOTED_LABEL',
+        line: lineNumber,
+        column: bracketIdx + 1,
+        hint: `Class diagram display labels inside '[...]' must be wrapped in double quotes. Did you mean '${kw} ${truncateDisplay(name, 32)}["${truncateDisplay(unwrapped, 32)}"]'?`,
+        suggestion,
+      };
+    }
+  }
+
+  // 3. Flowchart rounded-node shape on class declaration: `class Foo("My Label")` / `class Foo(My Label)`
+  const parenLabelMatch =
+    /^(\s*)(class)(\s+)(`[^`]+`|[^\s(:[{]+(?:~[^~]*~)?)(\s*)\(([^\n)]+)\)(.*)$/.exec(code);
+  if (parenLabelMatch) {
+    const name = parenLabelMatch[4];
+    const inner = parenLabelMatch[6].trim();
+    const rest = parenLabelMatch[7];
+    const unwrapped = unwrapNoteText(inner);
+    if (unwrapped.length > 0) {
+      const parenIdx =
+        parenLabelMatch[1].length +
+        parenLabelMatch[2].length +
+        parenLabelMatch[3].length +
+        name.length +
+        parenLabelMatch[5].length;
+      const suggestion =
+        code.length <= MAX_SUGGESTION_LENGTH && !unwrapped.includes('"')
+          ? `class ${name}["${unwrapped}"]${rest}`
+          : undefined;
+      return {
+        code: 'CLASS_UNQUOTED_LABEL',
+        line: lineNumber,
+        column: parenIdx + 1,
+        hint: `Class diagrams use 'class ${truncateDisplay(name, 32)}["${truncateDisplay(unwrapped, 32)}"]' for display labels instead of flowchart '(...)' shapes.`,
+        suggestion,
+      };
+    }
+  }
+
+  // 4. `class Foo : +int x` (combining `class` keyword with colon member syntax)
+  const colonDeclMatch = /^(\s*)class(\s+)(`[^`]+`|[^\s:[{]+(?:~[^~]*~)?)(\s*):(?!:)(\s*.*)$/.exec(
+    code
+  );
+  if (colonDeclMatch) {
+    const name = colonDeclMatch[3];
+    const member = colonDeclMatch[5].trim();
+    const colonCol =
+      colonDeclMatch[1].length +
+      5 +
+      colonDeclMatch[2].length +
+      name.length +
+      colonDeclMatch[4].length +
+      1;
+    const displayName = truncateDisplay(name, 36);
+    let suggestion: string | undefined;
+    if (member.length > 0 && code.length <= MAX_SUGGESTION_LENGTH) {
+      suggestion = inNamespaceBody
+        ? !member.includes('{') && !member.includes('}')
+          ? `class ${name} { ${member} }`
+          : undefined
+        : !member.includes(':') && !member.includes(';')
+          ? `${name} : ${member}`
+          : undefined;
+    }
+    return {
+      code: 'CLASS_COLON_MEMBER_WITH_KEYWORD',
+      line: lineNumber,
+      column: colonCol,
+      hint: `Do not combine the 'class' keyword with colon member syntax (':'). Either write '${displayName} : ...' without 'class' or use a block 'class ${displayName} { ... }'.`,
+      suggestion,
+    };
+  }
+
+  // 5. Comma-separated declarations: `class A, B`
+  const multiDeclMatch = /^(\s*)class(\s+)([^\s",:[`{]+(?:\s*,\s*[^\s",:[`{]+)+)\s*$/.exec(code);
+  if (multiDeclMatch) {
+    const commaIdx = code.indexOf(',');
+    const listText = multiDeclMatch[3];
+    const firstClass = listText.split(',')[0].trim();
+    return {
+      code: 'CLASS_MULTIPLE_DECLARATION',
+      line: lineNumber,
+      column: commaIdx !== -1 ? commaIdx + 1 : multiDeclMatch[1].length + 1,
+      hint: `Declare one class per line instead of comma-separated '${truncateDisplay(listText, 40)}' (for example, 'class ${truncateDisplay(firstClass, 30)}' on its own line).`,
+    };
+  }
+
+  // 6. Full-width parens in bare class/namespace identifier: `class 用户（主）`
+  const fwNameMatch = /^(\s*)(class|namespace)(\s+)([^\s":;[`{；]+)(.*)$/.exec(code);
+  if (fwNameMatch) {
+    const kw = fwNameMatch[2];
+    const rawName = fwNameMatch[4];
+    const rest = fwNameMatch[5];
+    const badParenIdx = rawName.search(/[（）]/);
+    if (badParenIdx !== -1) {
+      const col = fwNameMatch[1].length + kw.length + fwNameMatch[3].length + badParenIdx + 1;
+      const suggestion =
+        code.length <= MAX_SUGGESTION_LENGTH && !rawName.includes('`')
+          ? `${kw} \`${rawName}\`${rest}`
+          : undefined;
+      return {
+        code: 'CLASS_INVALID_NAME_CHARS',
+        line: lineNumber,
+        column: col,
+        hint: `Class name '${truncateDisplay(rawName, 40)}' contains '${rawName[badParenIdx]}' which requires backticks in Mermaid class diagrams. Wrap the name in backticks: '${kw} \`${truncateDisplay(rawName, 36)}\`'.`,
+        suggestion,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const CLASS_SINGLE_TARGET_RE = /^(?:`[^`]+`|[^\s;[{；]+(?:~[^~]*~)?)$/;
+
+const findClassAnnotationMistakes = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+  const trimmed = code.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const leadingLen = code.length - code.trimStart().length;
+
+  // Linear O(L) `<<...>>` detection (zero overlapping-whitespace ReDoS).
+  const openIdx = code.indexOf('<<');
+  const closeIdx = openIdx !== -1 ? code.indexOf('>>', openIdx + 2) : -1;
+  if (openIdx !== -1 && closeIdx !== -1) {
+    // Skip `<<...>>` if it is inside quotes or backticks.
+    let inQ = false;
+    let inB = false;
+    for (let i = 0; i < openIdx; i++) {
+      const ch = code[i];
+      if (ch === '"' && !inB) {
+        inQ = !inQ;
+      } else if (ch === '`' && !inQ) {
+        inB = !inB;
+      }
+    }
+    if (!inQ && !inB) {
+      const before = code.slice(0, openIdx).trim();
+      const inner = code.slice(openIdx + 2, closeIdx).trim();
+      const after = code.slice(closeIdx + 2).trim();
+
+      // 1. Reversed order: `<<interface>> class Shape`
+      if (before.length === 0 && inner.length > 0 && !/\s/.test(inner)) {
+        const reversedAfter = /^class\s+(`[^`]+`|[^\s;[{；]+(?:~[^~]*~)?)(.*)$/.exec(after);
+        if (reversedAfter) {
+          const name = reversedAfter[1];
+          const cleanRest = reversedAfter[2].trim();
+          const suggestion =
+            code.length <= MAX_SUGGESTION_LENGTH &&
+            (cleanRest.length === 0 || cleanRest.startsWith('{'))
+              ? `class ${name} <<${inner}>>${cleanRest ? ` ${cleanRest}` : ''}`
+              : undefined;
+          return {
+            code: 'CLASS_INVALID_ANNOTATION',
+            line: lineNumber,
+            column: openIdx + 1,
+            hint: `Place the annotation after the class name ('class ${truncateDisplay(name, 36)} <<${truncateDisplay(inner, 24)}>>') instead of before 'class'.`,
+            suggestion,
+          };
+        }
+      }
+
+      // 2. Multi-word top-level or inline annotation: `<<abstract class>> Shape` or `class Shape <<abstract class>>`
+      if (inner.length > 0 && /\s/.test(inner)) {
+        let target: string | undefined;
+        let rest = '';
+        if (before.length === 0 && CLASS_SINGLE_TARGET_RE.test(after)) {
+          target = after;
+        } else if (before.startsWith('class')) {
+          const beforeClassMatch = /^class\s+(`[^`]+`|[^\s[{]+(?:~[^~]*~)?)$/.exec(before);
+          if (beforeClassMatch) {
+            target = beforeClassMatch[1];
+            rest = code.slice(closeIdx + 2);
+          }
+        }
+        if (target !== undefined) {
+          const headMatch = CLASS_MULTI_WORD_ANN_HEAD_RE.exec(inner);
+          const compactAnn = headMatch
+            ? headMatch[1].toLowerCase()
+            : /^[A-Z_a-z][\s\w]*$/.test(inner)
+              ? inner.replace(/\s+/g, '_')
+              : undefined;
+          const suggestion =
+            compactAnn && code.length <= MAX_SUGGESTION_LENGTH
+              ? `class ${target} <<${compactAnn}>>${rest}`
+              : undefined;
+          return {
+            code: 'CLASS_INVALID_ANNOTATION',
+            line: lineNumber,
+            column: openIdx + 1,
+            hint: `Top-level annotations ('<<...>>') must be a single word without spaces. Use '${compactAnn ? `<<${truncateDisplay(compactAnn, 32)}>>` : 'a single-word stereotype'}' or place '<<${truncateDisplay(inner, 32)}>>' inside 'class ${truncateDisplay(target, 32)} { ... }'.`,
+            suggestion,
+          };
+        }
+      }
+
+      // 3. Standalone annotation with no target class: `<<interface>>`
+      if (before.length === 0 && after.length === 0 && inner.length > 0) {
+        const ann = truncateDisplay(inner, 32);
+        return {
+          code: 'CLASS_INVALID_ANNOTATION',
+          line: lineNumber,
+          column: openIdx + 1,
+          hint: `Standalone annotation '<<${ann}>>' is missing a target class. Write 'class ClassName <<${ann}>>' or place '<<${ann}>>' inside a 'class ClassName { ... }' block.`,
+        };
+      }
+    }
+  }
+
+  // 4. Single-angle annotation: `<interface> Shape`
+  if (trimmed.startsWith('<') && !trimmed.startsWith('<<')) {
+    const gtIdx = trimmed.indexOf('>', 1);
+    if (gtIdx > 1) {
+      const ann = trimmed.slice(1, gtIdx);
+      const target = trimmed.slice(gtIdx + 1).trim();
+      if (/^[A-Z_a-z]\w*$/.test(ann) && target.length > 0 && CLASS_SINGLE_TARGET_RE.test(target)) {
+        const displayAnn = truncateDisplay(ann, 32);
+        const suggestion =
+          code.length <= MAX_SUGGESTION_LENGTH ? `class ${target} <<${ann}>>` : undefined;
+        return {
+          code: 'CLASS_INVALID_ANNOTATION',
+          line: lineNumber,
+          column: leadingLen + 1,
+          hint: `Class annotations use double angle brackets ('<<${displayAnn}>>'), not '<${displayAnn}>'. Did you mean 'class ${truncateDisplay(target, 36)} <<${displayAnn}>>'?`,
+          suggestion,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const findClassStyleAndClickMistakes = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  const code = stripClassTrailingComment(line);
+
+  // 1. `cssClass A hot` (missing double quotes around class ID) or missing args
+  const cssClassUnquoted = /^(\s*cssClass)(\s+)([^\s"]+)(\s+)(\S+)\s*$/.exec(code);
+  if (cssClassUnquoted) {
+    const id = cssClassUnquoted[3];
+    const cls = cssClassUnquoted[5];
+    const col = cssClassUnquoted[1].length + cssClassUnquoted[2].length + 1;
+    return {
+      code: 'CLASS_STYLE_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `'cssClass' requires double quotes around the target class name(s). Did you mean 'cssClass "${truncateDisplay(id, 32)}" ${truncateDisplay(cls, 24)}'?`,
+      suggestion: code.length <= MAX_SUGGESTION_LENGTH ? `cssClass "${id}" ${cls}` : undefined,
+    };
+  }
+  const cssClassIncomplete = /^(\s*)cssClass(?:\s+("[^"]*"|\S+))?\s*$/.exec(code);
+  if (cssClassIncomplete) {
+    return {
+      code: 'CLASS_STYLE_SYNTAX',
+      line: lineNumber,
+      column: cssClassIncomplete[1].length + 1,
+      hint: "'cssClass' requires both a double-quoted class name and a style class name (for example, 'cssClass \"ClassName\" highlight').",
+    };
+  }
+
+  // 2. `style "A" fill:#f9f` (quoted class ID) or `style A` / `classDef hot` missing CSS properties
+  const styleQuotedId = /^(\s*style)(\s+)"([^"]+)"(\s+\S.*)$/.exec(code);
+  if (styleQuotedId) {
+    const id = styleQuotedId[3];
+    const styles = styleQuotedId[4].trim();
+    const col = styleQuotedId[1].length + styleQuotedId[2].length + 1;
+    return {
+      code: 'CLASS_STYLE_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `'style' takes an unquoted class ID in class diagrams. Did you mean 'style ${truncateDisplay(id, 32)} ${truncateDisplay(styles, 32)}'?`,
+      suggestion:
+        code.length <= MAX_SUGGESTION_LENGTH && !/\s/.test(id)
+          ? `style ${id} ${styles}`
+          : undefined,
+    };
+  }
+  const emptyStyleMatch = /^(\s*)(style|classDef)\s+([^\s,]+(?:\s*,\s*[^\s,]+)*)\s*$/.exec(code);
+  if (emptyStyleMatch) {
+    const kw = emptyStyleMatch[2];
+    const target = truncateDisplay(emptyStyleMatch[3], 32);
+    return {
+      code: 'CLASS_STYLE_SYNTAX',
+      line: lineNumber,
+      column: emptyStyleMatch[1].length + 1,
+      hint: `'${kw} ${target}' is missing CSS style properties (for example, '${kw} ${target} fill:#f9f,stroke:#333').`,
+    };
+  }
+
+  // 3. `click A href https://...` (unquoted URL)
+  const clickHrefUnquoted = /^(\s*click\s+(?:`[^`]+`|\S+)\s+href)(\s+)([^\s"]\S*)(.*)$/.exec(code);
+  if (clickHrefUnquoted) {
+    const prefix = clickHrefUnquoted[1].trim();
+    const url = clickHrefUnquoted[3];
+    const rest = clickHrefUnquoted[4];
+    const col = clickHrefUnquoted[1].length + clickHrefUnquoted[2].length + 1;
+    return {
+      code: 'CLASS_CLICK_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `'click ... href' requires double quotes around the URL. Did you mean '${truncateDisplay(prefix, 32)} "${truncateDisplay(url, 36)}"'?`,
+      suggestion:
+        code.length <= MAX_SUGGESTION_LENGTH && !url.includes('"')
+          ? `${prefix} "${url}"${rest}`
+          : undefined,
+    };
+  }
+
+  // 4. `click A "https://..."` (missing `href` keyword)
+  const clickMissingHref = /^(\s*click\s+(?:`[^`]+`|\S+))(\s+)("[^"]+".*)$/.exec(code);
+  if (clickMissingHref) {
+    const prefix = clickMissingHref[1].trim();
+    const rest = clickMissingHref[3].trim();
+    const col = clickMissingHref[1].length + clickMissingHref[2].length + 1;
+    return {
+      code: 'CLASS_CLICK_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `Class diagram 'click' links require the 'href' keyword before the URL. Did you mean '${truncateDisplay(prefix, 24)} href ${truncateDisplay(rest, 36)}'?`,
+      suggestion: code.length <= MAX_SUGGESTION_LENGTH ? `${prefix} href ${rest}` : undefined,
+    };
+  }
+
+  // 5. `click A call myCb` (missing `()` after callback name)
+  const clickCallNoParens =
+    /^(\s*click\s+(?:`[^`]+`|\S+)\s+call)(\s+)([$A-Z_a-z][\w$]*)(\s+"[^"]*"\s*|\s*)$/.exec(code);
+  if (clickCallNoParens) {
+    const prefix = clickCallNoParens[1].trim();
+    const fn = clickCallNoParens[3];
+    const rest = clickCallNoParens[4].trim();
+    const col = clickCallNoParens[1].length + clickCallNoParens[2].length + 1;
+    return {
+      code: 'CLASS_CLICK_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `'click ... call' requires parentheses after the callback name. Did you mean '${truncateDisplay(prefix, 28)} ${truncateDisplay(fn, 32)}()'?`,
+      suggestion:
+        code.length <= MAX_SUGGESTION_LENGTH
+          ? `${prefix} ${fn}()${rest ? ` ${rest}` : ''}`
+          : undefined,
+    };
+  }
+
+  // 6. `click A myCb` (missing `call ...()`)
+  const clickBareCb =
+    /^(\s*click\s+(?:`[^`]+`|\S+))(\s+)([$A-Z_a-z][\w$]*)(\(\))?(\s+"[^"]*"\s*|\s*)$/.exec(code);
+  if (clickBareCb) {
+    const fn = clickBareCb[3];
+    if (fn !== 'call' && fn !== 'href') {
+      const prefix = clickBareCb[1].trim();
+      const rest = clickBareCb[5].trim();
+      const col = clickBareCb[1].length + clickBareCb[2].length + 1;
+      return {
+        code: 'CLASS_CLICK_SYNTAX',
+        line: lineNumber,
+        column: col,
+        hint: `Class diagram 'click' requires 'call <fn>()' for callbacks or 'href "<url>"' for links. Did you mean '${truncateDisplay(prefix, 24)} call ${truncateDisplay(fn, 32)}()'?`,
+        suggestion:
+          code.length <= MAX_SUGGESTION_LENGTH
+            ? `${prefix} call ${fn}()${rest ? ` ${rest}` : ''}`
+            : undefined,
+      };
+    }
+  }
+
+  // 7. `link A https://...` or `callback A myFn` (unquoted URL / callback name)
+  const linkOrCbUnquoted = /^(\s*(link|callback)\s+(?:`[^`]+`|\S+))(\s+)([^\s"]\S*)(.*)$/.exec(
+    code
+  );
+  if (linkOrCbUnquoted) {
+    const prefix = linkOrCbUnquoted[1].trim();
+    const kw = linkOrCbUnquoted[2];
+    const arg = linkOrCbUnquoted[4];
+    const rest = linkOrCbUnquoted[5];
+    const col = linkOrCbUnquoted[1].length + linkOrCbUnquoted[3].length + 1;
+    const argDesc = kw === 'link' ? 'URL' : 'callback function name';
+    return {
+      code: 'CLASS_CLICK_SYNTAX',
+      line: lineNumber,
+      column: col,
+      hint: `'${kw}' requires double quotes around the ${argDesc}. Did you mean '${truncateDisplay(prefix, 28)} "${truncateDisplay(arg, 36)}"'?`,
+      suggestion:
+        code.length <= MAX_SUGGESTION_LENGTH && !arg.includes('"')
+          ? `${prefix} "${arg}"${rest}`
+          : undefined,
+    };
+  }
+
+  return undefined;
+};
+
+const findClassStyleShorthandOnRelation = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+  const code = stripClassTrailingComment(line);
+  const tripleIdx = code.indexOf(':::');
+  if (tripleIdx === -1) {
+    return undefined;
+  }
+  if (!CLASS_ASCII_REL_ARROW_RE.test(code)) {
+    return undefined;
+  }
+  // Ensure `:::` is outside quotes/backticks and before single `:` label.
+  let inQuote = false;
+  let inBacktick = false;
+  let foundIdx = -1;
+  const lastBacktick = code.lastIndexOf('`');
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (inQuote) {
+      if (ch === '"') {
+        inQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      continue;
+    }
+    if (ch === '`' && lastBacktick > i) {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === ':') {
+      if (code[i + 1] === ':' && code[i + 2] === ':') {
+        foundIdx = i;
+        break;
+      }
+      if (code[i + 1] === ':') {
+        i++;
+        continue;
+      }
+      break;
+    }
+  }
+  if (foundIdx === -1) {
+    return undefined;
+  }
+  const clsMatch = /^:::(\S+)/.exec(code.slice(foundIdx));
+  const styleCls = clsMatch ? clsMatch[1] : 'styleClass';
+  const nodeMatch = /(`[^`]+`|\S+)\s*$/.exec(code.slice(0, foundIdx));
+  const nodeName = nodeMatch ? nodeMatch[1] : 'ClassName';
+  return {
+    code: 'CLASS_STYLE_SHORTHAND_ON_RELATION',
+    line: lineNumber,
+    column: foundIdx + 1,
+    hint: `Inline ':::${truncateDisplay(styleCls, 24)}' styling cannot be attached inside a relationship statement. Apply it on 'class ${truncateDisplay(nodeName, 32)}:::${truncateDisplay(styleCls, 24)}' or via 'cssClass "${truncateDisplay(nodeName, 32)}" ${truncateDisplay(styleCls, 24)}'.`,
+  };
+};
+
+const normalizeClassArrowForPipe = (rawArrow: string): string | undefined => {
+  switch (rawArrow) {
+    case '-->':
+    case '==>':
+    case '=>':
+    case '->':
+    case '--->':
+      return '-->';
+    case '<--':
+    case '<==':
+    case '<-':
+    case '<---':
+      return '<--';
+    case '<-->':
+    case '<==>':
+    case '<=>':
+    case '<->':
+    case '<--->':
+      return '<-->';
+    case '..>':
+    case '-.->':
+    case '.>':
+    case '...>':
+      return '..>';
+    case '<..':
+    case '<-.-':
+    case '<.':
+    case '<...':
+      return '<..';
+    case '<..>':
+    case '<-.->':
+    case '<.>':
+    case '<...>':
+      return '<..>';
+    case '--':
+    case '---':
+    case '===':
+    case '==':
+      return '--';
+    case '..':
+    case '-.-':
+    case '...':
+      return '..';
+    case '<|--':
+    case '<|---':
+    case '<|-':
+      return '<|--';
+    case '--|>':
+    case '---|>':
+    case '-|>':
+      return '--|>';
+    case '<|..':
+    case '<|...':
+    case '<|.':
+      return '<|..';
+    case '..|>':
+    case '...|>':
+    case '.|>':
+      return '..|>';
+    case '*--':
+    case '*---':
+    case '*-':
+      return '*--';
+    case '--*':
+    case '---*':
+    case '-*':
+      return '--*';
+    case 'o--':
+    case 'o---':
+    case 'o-':
+      return 'o--';
+    case '--o':
+    case '---o':
+    case '-o':
+      return '--o';
+    default:
+      return undefined;
+  }
+};
+
+const findClassInvalidArrow = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+  const code = stripClassTrailingComment(line);
+
+  // Split off any trailing `: label` outside quotes/backticks/tildes/annotations.
+  let codeEnd = code.length;
+  {
+    let inQ = false;
+    let inB = false;
+    let inT = false;
+    const lb = code.lastIndexOf('`');
+    const lt = code.lastIndexOf('~');
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (inQ) {
+        if (ch === '"') {
+          inQ = false;
+        }
+        continue;
+      }
+      if (inB) {
+        if (ch === '`') {
+          inB = false;
+        }
+        continue;
+      }
+      if (inT) {
+        if (ch === '~') {
+          inT = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQ = true;
+        continue;
+      }
+      if (ch === '`' && lb > i) {
+        inB = true;
+        continue;
+      }
+      if (ch === '~' && lt > i) {
+        inT = true;
+        continue;
+      }
+      if (ch === '{') {
+        codeEnd = i;
+        break;
+      }
+      if (ch === ':') {
+        if (code[i + 1] === ':') {
+          i += code[i + 2] === ':' ? 2 : 1;
+          continue;
+        }
+        codeEnd = i;
+        break;
+      }
+    }
+  }
+  const relPart = code.slice(0, codeEnd);
+  const labelSuffix = code.slice(codeEnd);
+  const hasExistingLabel = labelSuffix.trimStart().startsWith(':');
+
+  // 1 & 2. Linear O(L) quote/backtick/tilde/annotation-aware scan for:
+  //    - Flowchart pipe-labeled arrows (`A -->|uses| B`, `A -.->|uses| B`, `A ==>|uses| B`)
+  //    - Flowchart inline-labeled arrows (`A -- uses --> B`, `A == uses ==> B`, `A -. uses .-> B`)
+  {
+    let inQ = false;
+    let inB = false;
+    let inT = false;
+    let inAnn = false;
+    const lb = relPart.lastIndexOf('`');
+    const lt = relPart.lastIndexOf('~');
+    const la = relPart.lastIndexOf('>>');
+
+    let inlineOpen: { idx: number; end: number; tok: '--' | '==' | '-.' } | undefined;
+
+    for (let i = 0; i < relPart.length; i++) {
+      const ch = relPart[i];
+      if (inQ) {
+        if (ch === '"') {
+          inQ = false;
+        }
+        continue;
+      }
+      if (inB) {
+        if (ch === '`') {
+          inB = false;
+        }
+        continue;
+      }
+      if (inT) {
+        if (ch === '~') {
+          inT = false;
+        }
+        continue;
+      }
+      if (inAnn) {
+        if (ch === '>' && relPart[i + 1] === '>') {
+          inAnn = false;
+          i++;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQ = true;
+        continue;
+      }
+      if (ch === '`' && lb > i) {
+        inB = true;
+        continue;
+      }
+      if (ch === '~' && lt > i) {
+        inT = true;
+        continue;
+      }
+      if (ch === '<' && relPart[i + 1] === '<' && la > i + 1) {
+        inAnn = true;
+        i++;
+        continue;
+      }
+
+      // A. Pipe-labeled arrow: `arrow |label|` outside quotes/backticks/tildes
+      if (ch === '|' && relPart[i - 1] !== '<' && relPart[i + 1] !== '>') {
+        const closePipe = relPart.indexOf('|', i + 1);
+        if (closePipe !== -1) {
+          let arrowEnd = i;
+          while (
+            arrowEnd > 0 &&
+            (relPart[arrowEnd - 1] === ' ' || relPart[arrowEnd - 1] === '\t')
+          ) {
+            arrowEnd--;
+          }
+          // Extract candidate arrow token ending at `arrowEnd` (at most 5 chars long)
+          let matchedArrow: { start: number; raw: string; canonical: string } | undefined;
+          const maxLen = Math.min(5, arrowEnd);
+          for (let len = maxLen; len >= 2; len--) {
+            const rawArrow = relPart.slice(arrowEnd - len, arrowEnd);
+            const canonical = normalizeClassArrowForPipe(rawArrow);
+            if (canonical !== undefined) {
+              matchedArrow = { start: arrowEnd - len, raw: rawArrow, canonical };
+              break;
+            }
+          }
+          if (matchedArrow) {
+            const lhs = relPart.slice(0, matchedArrow.start).trim();
+            const pipeLabel = relPart.slice(i + 1, closePipe).trim();
+            const rhs = relPart.slice(closePipe + 1).trim();
+            if (lhs.length > 0 && pipeLabel.length > 0 && rhs.length > 0) {
+              const suggestion =
+                !hasExistingLabel &&
+                !pipeLabel.includes(';') &&
+                !pipeLabel.includes(':') &&
+                code.length <= MAX_SUGGESTION_LENGTH
+                  ? `${lhs} ${matchedArrow.canonical} ${rhs} : ${pipeLabel}`
+                  : undefined;
+              return {
+                code: 'CLASS_INVALID_ARROW',
+                line: lineNumber,
+                column: matchedArrow.start + 1,
+                hint: `Class diagrams place relationship labels after ':' at the end of the line instead of flowchart '|label|' syntax. Did you mean '${truncateDisplay(`${lhs} ${matchedArrow.canonical} ${rhs} : ${pipeLabel}`, 60)}'?`,
+                suggestion,
+              };
+            }
+          }
+          i = closePipe;
+          continue;
+        }
+      }
+
+      // B. Inline-labeled arrow opener (` -- `, ` == `, ` -. `) and matching closer
+      const prevIsSpace = i > 0 && (relPart[i - 1] === ' ' || relPart[i - 1] === '\t');
+      if (prevIsSpace) {
+        if (!inlineOpen) {
+          if (
+            (ch === '-' &&
+              relPart[i + 1] === '-' &&
+              (relPart[i + 2] === ' ' || relPart[i + 2] === '\t')) ||
+            (ch === '=' &&
+              relPart[i + 1] === '=' &&
+              (relPart[i + 2] === ' ' || relPart[i + 2] === '\t')) ||
+            (ch === '-' &&
+              relPart[i + 1] === '.' &&
+              (relPart[i + 2] === ' ' || relPart[i + 2] === '\t'))
+          ) {
+            const tok = relPart.slice(i, i + 2) as '--' | '==' | '-.';
+            if (relPart.slice(0, i).trim().length > 0) {
+              inlineOpen = { idx: i, end: i + 2, tok };
+            }
+            i += 1;
+            continue;
+          }
+        } else {
+          let closeLen = 0;
+          let canonical: string | undefined;
+          if (inlineOpen.tok === '--') {
+            if (
+              relPart.startsWith('-->', i) &&
+              (relPart[i + 3] === ' ' || relPart[i + 3] === '\t')
+            ) {
+              closeLen = 3;
+              canonical = '-->';
+            } else if (
+              relPart.startsWith('---', i) &&
+              (relPart[i + 3] === ' ' || relPart[i + 3] === '\t')
+            ) {
+              closeLen = 3;
+              canonical = '--';
+            }
+          } else if (inlineOpen.tok === '==') {
+            if (
+              relPart.startsWith('===>', i) &&
+              (relPart[i + 4] === ' ' || relPart[i + 4] === '\t')
+            ) {
+              closeLen = 4;
+              canonical = '-->';
+            } else if (
+              relPart.startsWith('==>', i) &&
+              (relPart[i + 3] === ' ' || relPart[i + 3] === '\t')
+            ) {
+              closeLen = 3;
+              canonical = '-->';
+            } else if (
+              relPart.startsWith('===', i) &&
+              (relPart[i + 3] === ' ' || relPart[i + 3] === '\t')
+            ) {
+              closeLen = 3;
+              canonical = '--';
+            }
+          } else if (inlineOpen.tok === '-.') {
+            if (
+              relPart.startsWith('.->', i) &&
+              (relPart[i + 3] === ' ' || relPart[i + 3] === '\t')
+            ) {
+              closeLen = 3;
+              canonical = '..>';
+            } else if (
+              relPart.startsWith('-.-', i) &&
+              (relPart[i + 3] === ' ' || relPart[i + 3] === '\t')
+            ) {
+              closeLen = 3;
+              canonical = '..';
+            }
+          }
+          if (closeLen > 0 && canonical !== undefined) {
+            const lhs = relPart.slice(0, inlineOpen.idx).trim();
+            const inlineLabel = relPart.slice(inlineOpen.end, i).trim();
+            const rhs = relPart.slice(i + closeLen).trim();
+            if (
+              lhs.length > 0 &&
+              inlineLabel.length > 0 &&
+              rhs.length > 0 &&
+              !/[:<=>|]/.test(inlineLabel)
+            ) {
+              const suggestion =
+                !hasExistingLabel &&
+                !inlineLabel.includes(';') &&
+                !inlineLabel.includes(':') &&
+                code.length <= MAX_SUGGESTION_LENGTH
+                  ? `${lhs} ${canonical} ${rhs} : ${inlineLabel}`
+                  : undefined;
+              return {
+                code: 'CLASS_INVALID_ARROW',
+                line: lineNumber,
+                column: inlineOpen.idx + 1,
+                hint: `Class diagrams place relationship labels after ':' at the end of the line instead of flowchart inline arrow text. Did you mean '${truncateDisplay(`${lhs} ${canonical} ${rhs} : ${inlineLabel}`, 60)}'?`,
+                suggestion,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Scan `relPart` outside quotes/backticks/tildes/annotations for:
+  //    - Flowchart dotted arrows (`<-.->`, `-.->`, `<-.-`, `-.-`)
+  //    - Fat / equals arrows (`<==>`, `==>`, `<==`, `<=>`, `=>`, `===`, `==`)
+  //    - 3+ dash or 3+ dot arrows (`--->`, `<|---`, `...>`, etc.)
+  let inQ = false;
+  let inB = false;
+  let inT = false;
+  let inAnn = false;
+  const lb = relPart.lastIndexOf('`');
+  const lt = relPart.lastIndexOf('~');
+  const la = relPart.lastIndexOf('>>');
+
+  let found: { index: number; raw: string; replacement: string; reason: string } | undefined;
+
+  for (let i = 0; i < relPart.length; i++) {
+    const ch = relPart[i];
+    if (inQ) {
+      if (ch === '"') {
+        inQ = false;
+      }
+      continue;
+    }
+    if (inB) {
+      if (ch === '`') {
+        inB = false;
+      }
+      continue;
+    }
+    if (inT) {
+      if (ch === '~') {
+        inT = false;
+      }
+      continue;
+    }
+    if (inAnn) {
+      if (ch === '>' && relPart[i + 1] === '>') {
+        inAnn = false;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQ = true;
+      continue;
+    }
+    if (ch === '`' && lb > i) {
+      inB = true;
+      continue;
+    }
+    if (ch === '~' && lt > i) {
+      inT = true;
+      continue;
+    }
+    if (ch === '<' && relPart[i + 1] === '<' && la > i + 1) {
+      inAnn = true;
+      i++;
+      continue;
+    }
+
+    // Flowchart dotted arrows
+    if (ch === '<' && relPart.startsWith('<-.->', i)) {
+      found = {
+        index: i,
+        raw: '<-.->',
+        replacement: '<..>',
+        reason: "Class diagrams use '..' (not '-.->') for dashed relationships",
+      };
+      break;
+    }
+    if (ch === '<' && relPart.startsWith('<-.-', i)) {
+      found = {
+        index: i,
+        raw: '<-.-',
+        replacement: '<..',
+        reason: "Class diagrams use '..' (not '<-.-') for dashed relationships",
+      };
+      break;
+    }
+    if (ch === '-' && relPart.startsWith('-.->', i)) {
+      found = {
+        index: i,
+        raw: '-.->',
+        replacement: '..>',
+        reason: "Class diagrams use '..>' instead of flowchart '-.->' for dashed dependencies",
+      };
+      break;
+    }
+
+    // Fat / equals arrows
+    if (ch === '<' && relPart.startsWith('<==>', i)) {
+      found = {
+        index: i,
+        raw: '<==>',
+        replacement: '<-->',
+        reason: "Class diagrams use '<-->' instead of '<==>'",
+      };
+      break;
+    }
+    if (ch === '<' && relPart.startsWith('<=>', i)) {
+      found = {
+        index: i,
+        raw: '<=>',
+        replacement: '<-->',
+        reason: "Class diagrams use '<-->' instead of '<=>'",
+      };
+      break;
+    }
+    if (ch === '<' && relPart.startsWith('<==', i)) {
+      found = {
+        index: i,
+        raw: '<==',
+        replacement: '<--',
+        reason: "Class diagrams use '<--' instead of '<=='",
+      };
+      break;
+    }
+    if (ch === '=' && relPart.startsWith('==>', i)) {
+      let end = i + 2;
+      while (relPart[end] === '=') {
+        end++;
+      }
+      if (relPart[end] === '>') {
+        found = {
+          index: i,
+          raw: relPart.slice(i, end + 1),
+          replacement: '-->',
+          reason: "Class diagrams do not support flowchart thick '==>' arrows",
+        };
+        break;
+      }
+    }
+    if (ch === '=' && relPart.startsWith('=>', i) && (i === 0 || relPart[i - 1] !== '=')) {
+      found = {
+        index: i,
+        raw: '=>',
+        replacement: '-->',
+        reason: "Class diagrams use '-->' instead of '=>'",
+      };
+      break;
+    }
+    if (ch === '=' && relPart[i + 1] === '=') {
+      let end = i + 2;
+      while (relPart[end] === '=') {
+        end++;
+      }
+      const rawEq = relPart.slice(i, end);
+      found = {
+        index: i,
+        raw: rawEq,
+        replacement: '--',
+        reason: `Class diagrams do not support '${truncateDisplay(rawEq, 16)}' thick links`,
+      };
+      break;
+    }
+
+    // 3+ dash or 3+ dot UML arrows (`--->`, `<|---`, `...>`, etc.)
+    if (
+      (ch === '-' && relPart[i + 1] === '-' && relPart[i + 2] === '-') ||
+      (ch === '.' && relPart[i + 1] === '.' && relPart[i + 2] === '.')
+    ) {
+      let start = i;
+      let end = i + 3;
+      while (end < relPart.length && relPart[end] === ch) {
+        end++;
+      }
+      let leftPrefix = '';
+      if (start >= 2 && relPart[start - 2] === '<' && relPart[start - 1] === '|') {
+        leftPrefix = '<|';
+        start -= 2;
+      } else if (start >= 2 && relPart[start - 2] === '(' && relPart[start - 1] === ')') {
+        leftPrefix = '()';
+        start -= 2;
+      } else if (start >= 1 && (relPart[start - 1] === '<' || relPart[start - 1] === '*')) {
+        leftPrefix = relPart[start - 1];
+        start -= 1;
+      } else if (
+        start >= 1 &&
+        relPart[start - 1] === 'o' &&
+        isArrowBoundary(start >= 2 ? relPart[start - 2] : undefined)
+      ) {
+        leftPrefix = 'o';
+        start -= 1;
+      }
+
+      let rightSuffix = '';
+      if (relPart.startsWith('|>', end)) {
+        rightSuffix = '|>';
+        end += 2;
+      } else if (relPart.startsWith('()', end)) {
+        rightSuffix = '()';
+        end += 2;
+      } else if (relPart[end] === '>' || relPart[end] === '*') {
+        rightSuffix = relPart[end];
+        end += 1;
+      } else if (relPart[end] === 'o' && isArrowBoundary(relPart[end + 1])) {
+        rightSuffix = 'o';
+        end += 1;
+      }
+
+      const raw = relPart.slice(start, end);
+      const replacement = `${leftPrefix}${ch}${ch}${rightSuffix}`;
+      found = {
+        index: start,
+        raw,
+        replacement,
+        reason: `Class diagram relationships require exactly two '${ch}' characters ('${ch}${ch}')`,
+      };
+      break;
+    }
+  }
+
+  if (!found) {
+    return undefined;
+  }
+
+  const before = relPart.slice(0, found.index).trim();
+  const after = relPart.slice(found.index + found.raw.length).trim();
+  if (before.length === 0 || after.length === 0) {
+    return undefined;
+  }
+
+  const suggestion =
+    code.length <= MAX_SUGGESTION_LENGTH
+      ? `${relPart.slice(0, found.index)}${found.replacement}${relPart.slice(found.index + found.raw.length)}${labelSuffix}`
+      : undefined;
+
+  return {
+    code: 'CLASS_INVALID_ARROW',
+    line: lineNumber,
+    column: found.index + 1,
+    hint: `${found.reason}. Did you mean '${found.replacement}' instead of '${truncateDisplay(found.raw, 24)}'?`,
+    suggestion,
+  };
+};
+
+const CLASS_CARDINALITY_TOKEN_RE = /^(?:\*|\d+\.\.(?:\*|\d+|[mn])|\d+)$/;
+
+const tokenizeClassEndpoint = (text: string): { text: string; start: number; end: number }[] => {
+  const tokens: { text: string; start: number; end: number }[] = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+      i++;
+    }
+    if (i >= text.length) {
+      break;
+    }
+    const start = i;
+    if (text[i] === '"' || text[i] === '`') {
+      const q = text[i];
+      i++;
+      while (i < text.length && text[i] !== q) {
+        i++;
+      }
+      if (i < text.length) {
+        i++;
+      }
+    } else {
+      let inTilde = false;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === '~') {
+          inTilde = !inTilde;
+          i++;
+          continue;
+        }
+        if (!inTilde && (ch === ' ' || ch === '\t')) {
+          break;
+        }
+        i++;
+      }
+    }
+    tokens.push({ text: text.slice(start, i), start, end: i });
+  }
+  return tokens;
+};
+
+const findClassUnquotedCardinality = (
+  line: string,
+  lineNumber: number,
+  isPrimaryLine: boolean,
+  jisonToken: string | undefined
+): DiagnosticMistakeMatch | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+  const code = stripClassTrailingComment(line);
+  // Find primary relation arrow outside quotes/backticks/tildes/before single `:`.
+  let codeEnd = code.length;
+  let arrowStart = -1;
+  let arrowEnd = -1;
+  {
+    let inQ = false;
+    let inB = false;
+    let inT = false;
+    const lb = code.lastIndexOf('`');
+    const lt = code.lastIndexOf('~');
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (inQ) {
+        if (ch === '"') {
+          inQ = false;
+        }
+        continue;
+      }
+      if (inB) {
+        if (ch === '`') {
+          inB = false;
+        }
+        continue;
+      }
+      if (inT) {
+        if (ch === '~') {
+          inT = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQ = true;
+        continue;
+      }
+      if (ch === '`' && lb > i) {
+        inB = true;
+        continue;
+      }
+      if (ch === '~' && lt > i) {
+        inT = true;
+        continue;
+      }
+      if (ch === '{') {
+        codeEnd = i;
+        break;
+      }
+      if (ch === ':') {
+        if (code[i + 1] === ':') {
+          i += code[i + 2] === ':' ? 2 : 1;
+          continue;
+        }
+        codeEnd = i;
+        break;
+      }
+      if (
+        arrowStart === -1 &&
+        ((ch === '-' && code[i + 1] === '-') ||
+          (ch === '.' &&
+            code[i + 1] === '.' &&
+            // Skip `1..*` / `0..1` range dots when looking for the relation arrow!
+            !(i > 0 && /\d/.test(code[i - 1]) && /[\d*mn]/.test(code[i + 2] ?? ''))))
+      ) {
+        let s = i;
+        let e = i + 2;
+        if (s >= 2 && code[s - 2] === '<' && code[s - 1] === '|') {
+          s -= 2;
+        } else if (s >= 2 && code[s - 2] === '(' && code[s - 1] === ')') {
+          s -= 2;
+        } else if (s >= 1 && (code[s - 1] === '<' || code[s - 1] === '*')) {
+          s -= 1;
+        } else if (
+          s >= 1 &&
+          code[s - 1] === 'o' &&
+          isArrowBoundary(s >= 2 ? code[s - 2] : undefined)
+        ) {
+          s -= 1;
+        }
+        if (code.startsWith('|>', e)) {
+          e += 2;
+        } else if (code.startsWith('()', e)) {
+          e += 2;
+        } else if (code[e] === '>' || code[e] === '*') {
+          e += 1;
+        } else if (code[e] === 'o' && isArrowBoundary(code[e + 1])) {
+          e += 1;
+        }
+        arrowStart = s;
+        arrowEnd = e;
+        i = e - 1;
+      }
+    }
+  }
+  if (arrowStart === -1 || arrowEnd === -1) {
+    return undefined;
+  }
+
+  const leftTokens = tokenizeClassEndpoint(code.slice(0, arrowStart));
+  const rightTokens = tokenizeClassEndpoint(code.slice(arrowEnd, codeEnd));
+  if (leftTokens.length === 0 || rightTokens.length === 0) {
+    return undefined;
+  }
+
+  const leftCard =
+    leftTokens.length >= 2 && CLASS_CARDINALITY_TOKEN_RE.test(leftTokens.at(-1)!.text)
+      ? leftTokens.at(-1)!
+      : undefined;
+  const rightCard =
+    rightTokens.length >= 2 && CLASS_CARDINALITY_TOKEN_RE.test(rightTokens[0].text)
+      ? rightTokens[0]
+      : undefined;
+
+  if (!leftCard && !rightCard) {
+    return undefined;
+  }
+
+  // Zero-FP guard: plain numeric tokens like `A 1 --> B` parse silently in `classDiagram.jison`
+  // (`A1`), so require `*` or `..` in at least one cardinality token OR explicit parser token on
+  // the primary error line.
+  const hasInvalidTokenShape =
+    (leftCard !== undefined && (leftCard.text.includes('*') || leftCard.text.includes('..'))) ||
+    (rightCard !== undefined && (rightCard.text.includes('*') || rightCard.text.includes('..')));
+  const parserConfirms =
+    isPrimaryLine && (jisonToken === 'COMPOSITION' || jisonToken === 'DOTTED_LINE');
+  if (!hasInvalidTokenShape && !parserConfirms) {
+    return undefined;
+  }
+
+  const firstCardCol = leftCard ? leftCard.start + 1 : arrowEnd + rightCard!.start + 1;
+  let suggestion: string | undefined;
+  if (code.length <= MAX_SUGGESTION_LENGTH) {
+    const leftText = leftCard
+      ? `${code.slice(0, leftCard.start)}"${leftCard.text}"${code.slice(leftCard.end, arrowStart)}`
+      : code.slice(0, arrowStart);
+    const arrowText = code.slice(arrowStart, arrowEnd);
+    const rightSlice = code.slice(arrowEnd, codeEnd);
+    const rightText = rightCard
+      ? `${rightSlice.slice(0, rightCard.start)}"${rightCard.text}"${rightSlice.slice(rightCard.end)}`
+      : rightSlice;
+    suggestion = `${leftText}${arrowText}${rightText}${code.slice(codeEnd)}`;
+  }
+
+  return {
+    code: 'CLASS_UNQUOTED_CARDINALITY',
+    line: lineNumber,
+    column: firstCardCol,
+    hint: `Relationship cardinality/multiplicity labels must be wrapped in double quotes (for example, 'A "1" --> "*" B' or 'A "1..*" --> "0..1" B').`,
+    suggestion,
+  };
+};
+
+const findClassInvalidRelationNameChars = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+  const code = stripClassTrailingComment(line);
+  if (!code.includes('（') && !code.includes('）')) {
+    return undefined;
+  }
+  if (!CLASS_ASCII_REL_ARROW_RE.test(code)) {
+    return undefined;
+  }
+
+  // Stop before single `:` label.
+  let codeEnd = code.length;
+  {
+    let inQ = false;
+    let inB = false;
+    const lb = code.lastIndexOf('`');
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (inQ) {
+        if (ch === '"') {
+          inQ = false;
+        }
+        continue;
+      }
+      if (inB) {
+        if (ch === '`') {
+          inB = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQ = true;
+        continue;
+      }
+      if (ch === '`' && lb > i) {
+        inB = true;
+        continue;
+      }
+      if (ch === ':') {
+        if (code[i + 1] === ':') {
+          i += code[i + 2] === ':' ? 2 : 1;
+          continue;
+        }
+        codeEnd = i;
+        break;
+      }
+    }
+  }
+
+  const relPart = code.slice(0, codeEnd);
+  const tokens = tokenizeClassEndpoint(relPart);
+  let firstBadCol = -1;
+  let firstBadTok = '';
+  let rebuilt = '';
+  let cursor = 0;
+
+  for (const tok of tokens) {
+    if (
+      !tok.text.startsWith('`') &&
+      !tok.text.startsWith('"') &&
+      /[（）]/.test(tok.text) &&
+      !tok.text.includes('`')
+    ) {
+      if (firstBadCol === -1) {
+        firstBadCol = tok.start + tok.text.search(/[（）]/) + 1;
+        firstBadTok = tok.text;
+      }
+      rebuilt += `${relPart.slice(cursor, tok.start)}\`${tok.text}\``;
+      cursor = tok.end;
+    }
+  }
+  if (firstBadCol === -1) {
+    return undefined;
+  }
+  rebuilt += relPart.slice(cursor) + code.slice(codeEnd);
+
+  return {
+    code: 'CLASS_INVALID_NAME_CHARS',
+    line: lineNumber,
+    column: firstBadCol,
+    hint: `Class name '${truncateDisplay(firstBadTok, 40)}' contains full-width parentheses that require backticks. Wrap the class name in backticks: '\`${truncateDisplay(firstBadTok, 36)}\`'.`,
+    suggestion: code.length <= MAX_SUGGESTION_LENGTH ? rebuilt : undefined,
+  };
+};
+
+const CLASS_DANGLING_ARROWS_SET = new Set<string>([
+  '<|--',
+  '--|>',
+  '<|..',
+  '..|>',
+  '<-->',
+  '<..>',
+  '<-.->',
+  '<-.-',
+  '<==>',
+  '==>',
+  '===',
+  '<==',
+  '=>',
+  '-.->',
+  '-->',
+  '<--',
+  '..>',
+  '<..',
+  '*--',
+  '--*',
+  'o--',
+  '--o',
+  '()--',
+  '--()',
+  '--',
+  '..',
+  '->',
+  '<-',
+]);
+
+const findClassDanglingOrEmptyLabel = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (CLASS_NON_RELATION_LINE_RE.test(line)) {
+    return undefined;
+  }
+  const code = stripClassTrailingComment(line);
+  const trimmedRight = code.trimEnd();
+  const trimmed = trimmedRight.trimStart();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const leadingLen = trimmedRight.length - trimmed.length;
+
+  // 1. Trailing empty colon label: `A --> B :` or bare `A :` (strictly O(L))
+  if (trimmedRight.endsWith(':') && !trimmedRight.endsWith('::')) {
+    const beforeColon = trimmedRight.slice(0, -1).trim();
+    if (beforeColon.length > 0 && !beforeColon.endsWith(':')) {
+      // Ensure the trailing `:` is outside quotes/backticks.
+      let inQ = false;
+      let inB = false;
+      for (let i = 0; i < trimmedRight.length - 1; i++) {
+        const ch = trimmedRight[i];
+        if (ch === '"' && !inB) {
+          inQ = !inQ;
+        } else if (ch === '`' && !inQ) {
+          inB = !inB;
+        }
+      }
+      if (!inQ && !inB) {
+        const colonCol = trimmedRight.length;
+        const isRel = CLASS_ASCII_REL_ARROW_RE.test(beforeColon);
+        return {
+          code: 'CLASS_EMPTY_RELATION_LABEL',
+          line: lineNumber,
+          column: colonCol,
+          hint: isRel
+            ? `Trailing ':' is missing a relationship label. Add a label after ':' (for example, '${truncateDisplay(beforeColon, 36)} : uses') or remove the trailing ':'.`
+            : `Trailing ':' on '${truncateDisplay(beforeColon, 36)}' is missing a member declaration (for example, '${truncateDisplay(beforeColon, 28)} : +String field').`,
+          suggestion: isRel && code.length <= MAX_SUGGESTION_LENGTH ? beforeColon : undefined,
+        };
+      }
+    }
+  }
+
+  // 2. Dangling arrow missing target or source class (strictly O(L) token check)
+  // Skip the trailing-token check if the line already entered a free-text `: label` / `Class : member`
+  // span (outside quotes/backticks/tildes and ignoring `::`/`:::`), where trailing `->`/`..`/`--` are valid text.
+  let hasSingleColonPrefix = false;
+  {
+    let inQ = false;
+    let inB = false;
+    let inT = false;
+    const lb = trimmedRight.lastIndexOf('`');
+    const lt = trimmedRight.lastIndexOf('~');
+    for (let i = 0; i < trimmedRight.length; i++) {
+      const ch = trimmedRight[i];
+      if (inQ) {
+        if (ch === '"') {
+          inQ = false;
+        }
+        continue;
+      }
+      if (inB) {
+        if (ch === '`') {
+          inB = false;
+        }
+        continue;
+      }
+      if (inT) {
+        if (ch === '~') {
+          inT = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQ = true;
+        continue;
+      }
+      if (ch === '`' && lb > i) {
+        inB = true;
+        continue;
+      }
+      if (ch === '~' && lt > i) {
+        inT = true;
+        continue;
+      }
+      if (ch === ':') {
+        if (trimmedRight[i + 1] === ':') {
+          i += trimmedRight[i + 2] === ':' ? 2 : 1;
+          continue;
+        }
+        hasSingleColonPrefix = true;
+        break;
+      }
+    }
+  }
+
+  let lastSpace = trimmedRight.length - 1;
+  while (lastSpace >= 0 && trimmedRight[lastSpace] !== ' ' && trimmedRight[lastSpace] !== '\t') {
+    lastSpace--;
+  }
+  if (!hasSingleColonPrefix && lastSpace > leadingLen) {
+    const lastTok = trimmedRight.slice(lastSpace + 1);
+    if (CLASS_DANGLING_ARROWS_SET.has(lastTok)) {
+      const lhs = trimmedRight.slice(0, lastSpace).trim();
+      if (lhs.length > 0) {
+        return {
+          code: 'CLASS_DANGLING_RELATION',
+          line: lineNumber,
+          column: lastSpace + 2,
+          hint: `Incomplete relationship '${lastTok}' after '${truncateDisplay(lhs, 32)}' is missing a target class (for example, '${truncateDisplay(lhs, 24)} --> TargetClass').`,
+        };
+      }
+    }
+  }
+
+  let firstSpace = 0;
+  while (
+    firstSpace < trimmed.length &&
+    trimmed[firstSpace] !== ' ' &&
+    trimmed[firstSpace] !== '\t'
+  ) {
+    firstSpace++;
+  }
+  if (firstSpace < trimmed.length) {
+    const firstTok = trimmed.slice(0, firstSpace);
+    if (CLASS_DANGLING_ARROWS_SET.has(firstTok)) {
+      const rhs = trimmed.slice(firstSpace).trim();
+      if (rhs.length > 0) {
+        return {
+          code: 'CLASS_DANGLING_RELATION',
+          line: lineNumber,
+          column: leadingLen + 1,
+          hint: `Incomplete relationship '${firstTok}' before '${truncateDisplay(rhs, 32)}' is missing a source class (for example, 'SourceClass --> ${truncateDisplay(rhs, 24)}').`,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const findClassTrailingSemicolon = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (/^\s*(?:style|classdef|acctitle|accdescr)(?=[\s:]|$)/i.test(line)) {
+    return undefined;
+  }
+  const code = stripClassTrailingComment(line);
+  const trimmedRight = code.trimEnd();
+  const lastCh = trimmedRight.at(-1);
+  if (lastCh !== ';' && lastCh !== '；') {
+    return undefined;
+  }
+
+  // Ensure quotes/backticks/tildes are balanced before the trailing semicolon.
+  let inQ = false;
+  let inB = false;
+  let inT = false;
+  for (let i = 0; i < trimmedRight.length - 1; i++) {
+    const ch = trimmedRight[i];
+    if (inQ) {
+      if (ch === '"') {
+        inQ = false;
+      }
+      continue;
+    }
+    if (inB) {
+      if (ch === '`') {
+        inB = false;
+      }
+      continue;
+    }
+    if (inT) {
+      if (ch === '~') {
+        inT = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQ = true;
+    } else if (ch === '`') {
+      inB = true;
+    } else if (ch === '~') {
+      inT = true;
+    }
+  }
+  if (inQ || inB || inT) {
+    return undefined;
+  }
+
+  let cutEnd = trimmedRight.length;
+  while (cutEnd > 0 && (trimmedRight[cutEnd - 1] === ';' || trimmedRight[cutEnd - 1] === '；')) {
+    cutEnd--;
+  }
+  const cleaned = trimmedRight.slice(0, cutEnd).trim();
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  return {
+    code: 'CLASS_TRAILING_SEMICOLON',
+    line: lineNumber,
+    column: cutEnd + 1,
+    hint: `Mermaid class diagram statements are newline-delimited and do not use trailing semicolons ('${lastCh}'). Remove the trailing '${lastCh}'.`,
+    suggestion: code.length <= MAX_SUGGESTION_LENGTH ? cleaned : undefined,
+  };
+};
+
+const countClassArrowsOutsideQuotes = (code: string): number => {
+  let count = 0;
+  let inQ = false;
+  let inB = false;
+  let inT = false;
+  let inAnn = false;
+  const lb = code.lastIndexOf('`');
+  const lt = code.lastIndexOf('~');
+  const la = code.lastIndexOf('>>');
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (inQ) {
+      if (ch === '"') {
+        inQ = false;
+      }
+      continue;
+    }
+    if (inB) {
+      if (ch === '`') {
+        inB = false;
+      }
+      continue;
+    }
+    if (inT) {
+      if (ch === '~') {
+        inT = false;
+      }
+      continue;
+    }
+    if (inAnn) {
+      if (ch === '>' && code[i + 1] === '>') {
+        inAnn = false;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQ = true;
+      continue;
+    }
+    if (ch === '`' && lb > i) {
+      inB = true;
+      continue;
+    }
+    if (ch === '~' && lt > i) {
+      inT = true;
+      continue;
+    }
+    if (ch === '<' && code[i + 1] === '<' && la > i + 1) {
+      inAnn = true;
+      i++;
+      continue;
+    }
+    if (ch === '%' && code[i + 1] === '%') {
+      break;
+    }
+    if (ch === '{') {
+      break;
+    }
+    if (ch === ':') {
+      if (code[i + 1] === ':') {
+        i += code[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    if (ch === '-' && code[i + 1] === '-') {
+      count++;
+      while (i + 1 < code.length && code[i + 1] === '-') {
+        i++;
+      }
+      continue;
+    }
+    if (
+      ch === '.' &&
+      code[i + 1] === '.' &&
+      !(i > 0 && /\d/.test(code[i - 1]) && /[\d*mn]/.test(code[i + 2] ?? ''))
+    ) {
+      count++;
+      while (i + 1 < code.length && code[i + 1] === '.') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '=' && (code[i + 1] === '=' || code[i + 1] === '>')) {
+      count++;
+      while (i + 1 < code.length && code[i + 1] === '=') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '-' && code.startsWith('-.->', i)) {
+      count++;
+      i += 3;
+    }
+  }
+  return count;
+};
+
+const hasInvalidClassLabelText = (code: string): boolean => {
+  if (
+    /^\s*(?:style|classdef|acctitle|accdescr|click|link|callback|cssclass|note)(?=[\s:]|$)/i.test(
+      code
+    )
+  ) {
+    return false;
+  }
+  let inQ = false;
+  let inB = false;
+  let inT = false;
+  const lb = code.lastIndexOf('`');
+  const lt = code.lastIndexOf('~');
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (inQ) {
+      if (ch === '"') {
+        inQ = false;
+      }
+      continue;
+    }
+    if (inB) {
+      if (ch === '`') {
+        inB = false;
+      }
+      continue;
+    }
+    if (inT) {
+      if (ch === '~') {
+        inT = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQ = true;
+      continue;
+    }
+    if (ch === '`' && lb > i) {
+      inB = true;
+      continue;
+    }
+    if (ch === '~' && lt > i) {
+      inT = true;
+      continue;
+    }
+    if (ch === '{' || (ch === '%' && code[i + 1] === '%')) {
+      return false;
+    }
+    if (ch === ':') {
+      if (code[i + 1] === ':') {
+        i += code[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      const afterColon = stripClassTrailingComment(code.slice(i + 1));
+      return afterColon.includes(':') || afterColon.includes(';');
+    }
+  }
+  return false;
+};
+
+const CLASS_FORBIDDEN_SUGGESTION_FW_RE = /[《》【】（）；＜＞｛｝]/;
+
+const hasForbiddenClassSuggestionStructure = (code: string): boolean => {
+  if (/^\s*acc(?:title|descr)(?=[\s:{]|$)/i.test(code)) {
+    return false;
+  }
+  const isStyleLine = /^\s*(?:style|classdef)(?=\s|$)/i.test(code);
+  const isClickLine = /^\s*click(?=\s|$)/.test(code);
+  const lb = code.lastIndexOf('`');
+  const lt = code.lastIndexOf('~');
+  const lastClickParenClose = isClickLine ? code.lastIndexOf(')') : -1;
+
+  let inQ = false;
+  let inB = false;
+  let inT = false;
+  let inColonLabel = false;
+  let seenClickCall = false;
+  let braceDepth = 0;
+  let openBraceCount = 0;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (inQ) {
+      if (ch === '"') {
+        inQ = false;
+      }
+      continue;
+    }
+    if (inB) {
+      if (ch === '`') {
+        inB = false;
+      }
+      continue;
+    }
+    if (inT) {
+      if (ch === '~') {
+        inT = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQ = true;
+      continue;
+    }
+    if (ch === '`' && lb > i) {
+      inB = true;
+      continue;
+    }
+    if (ch === '~' && lt > i) {
+      inT = true;
+      continue;
+    }
+    if (ch === '%' && code[i + 1] === '%') {
+      if (code[i + 2] === '{') {
+        const directiveEnd = code.indexOf('}%%', i + 3);
+        if (directiveEnd !== -1) {
+          i = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (isClickLine && !inColonLabel && braceDepth === 0) {
+      if (
+        !seenClickCall &&
+        ch === 'c' &&
+        (i === 0 || !isIdentifierCharCode(code.charCodeAt(i - 1))) &&
+        code.startsWith('call', i) &&
+        (code[i + 4] === ' ' || code[i + 4] === '\t')
+      ) {
+        seenClickCall = true;
+        i += 3;
+        continue;
+      }
+      if (seenClickCall && ch === '(' && lastClickParenClose > i) {
+        seenClickCall = false;
+        const closeParen = code.indexOf(')', i + 1);
+        if (closeParen !== -1) {
+          i = closeParen;
+          continue;
+        }
+      }
+    }
+    if (!inColonLabel) {
+      if (ch === '{') {
+        openBraceCount++;
+        if (openBraceCount > 1) {
+          return true;
+        }
+        braceDepth++;
+        continue;
+      }
+      if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+        continue;
+      }
+    }
+    if (braceDepth > 0) {
+      continue;
+    }
+    if (!inColonLabel && !isStyleLine && ch === ':') {
+      if (code[i + 1] === ':') {
+        i += code[i + 2] === ':' ? 2 : 1;
+        continue;
+      }
+      inColonLabel = true;
+      continue;
+    }
+    // Semicolons are not valid tokens in `classDiagram.jison` outside quotes/backticks/tildes/class-body/callback-args/acc.
+    if (ch === ';' || ch === '；') {
+      return true;
+    }
+    if (
+      !inColonLabel &&
+      code.charCodeAt(i) >= 0x3000 &&
+      CLASS_FORBIDDEN_SUGGESTION_FW_RE.test(ch)
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isCleanClassSuggestion = (
+  candidate: string,
+  inNamespaceBody: boolean,
+  allowLegacySingleDashChain = false
+): boolean => {
+  if (candidate.length === 0 || candidate.length > MAX_SUGGESTION_LENGTH) {
+    return false;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (trimmed === '}') {
+    return true;
+  }
+  if (hasForbiddenClassSuggestionStructure(trimmed)) {
+    return false;
+  }
+  if (
+    findClassTrailingSemicolon(trimmed, 1) !== undefined ||
+    findClassUnclosedQuote(trimmed, 1) !== undefined ||
+    findClassGenericAngleBrackets(trimmed, 1) !== undefined ||
+    findClassUnquotedNote(trimmed, 1, inNamespaceBody) !== undefined ||
+    findClassAnnotationMistakes(trimmed, 1) !== undefined ||
+    findClassStyleAndClickMistakes(trimmed, 1) !== undefined ||
+    findClassUnsupportedTypeKeyword(trimmed, 1) !== undefined ||
+    findClassDeclarationMistakes(trimmed, 1, inNamespaceBody) !== undefined
+  ) {
+    return false;
+  }
+  if (!inNamespaceBody) {
+    if (
+      findClassStyleShorthandOnRelation(trimmed, 1) !== undefined ||
+      findClassInvalidArrow(trimmed, 1) !== undefined ||
+      findClassSingleDashArrow(trimmed, 1) !== undefined ||
+      findClassUnquotedCardinality(trimmed, 1, false, undefined) !== undefined ||
+      findClassInvalidRelationNameChars(trimmed, 1) !== undefined ||
+      findClassDanglingOrEmptyLabel(trimmed, 1) !== undefined
+    ) {
+      return false;
+    }
+    if (
+      !allowLegacySingleDashChain &&
+      !CLASS_NON_RELATION_LINE_RE.test(trimmed) &&
+      countClassArrowsOutsideQuotes(trimmed) > 1
+    ) {
+      return false;
+    }
+    if (hasInvalidClassLabelText(trimmed)) {
+      return false;
+    }
+  }
+  return true;
+};
+
 const detectClassSyntaxMistakes = (
   error: unknown,
   message: string,
@@ -13732,7 +16698,7 @@ const detectClassSyntaxMistakes = (
   const isEofInStruct = jisonToken === 'EOF_IN_STRUCT' || /got 'eof_in_struct'/i.test(message);
   const isOpenInStruct = jisonToken === 'OPEN_IN_STRUCT' || /got 'open_in_struct'/i.test(message);
 
-  // Priority 1: Direction placed on the `classDiagram` header line
+  // Priority 1: Direction or stray punctuation placed on the `classDiagram` header line
   const headerDirection = findClassHeaderDirection(rawLines[headerIdx] ?? '', headerIdx + 1);
   if (headerDirection) {
     return headerDirection;
@@ -13751,24 +16717,124 @@ const detectClassSyntaxMistakes = (
     }
   }
 
-  // Priority 3: Unclosed `class` / `namespace` block at EOF
+  // Priority 3: Unclosed `class` / `namespace` block or empty diagram at EOF
   if (isEofError || isEofInStruct) {
     const unclosedBrace = buildClassUnclosedBraceDiagnostic(structure);
     if (unclosedBrace) {
       return unclosedBrace;
     }
+    let hasBodyStmt = false;
+    for (let i = headerIdx + 1; i < rawLines.length; i++) {
+      const ln = rawLines[i] ?? '';
+      if (ln.trim().length > 0 && !isCommentRawLine(ln)) {
+        hasBodyStmt = true;
+        break;
+      }
+    }
+    if (!hasBodyStmt) {
+      const headerKeyword =
+        /classdiagram(?:-v2)?/i.exec(rawLines[headerIdx] ?? '')?.[0] ?? 'classDiagram';
+      return {
+        code: 'CLASS_EMPTY_DIAGRAM',
+        line: headerIdx + 1,
+        column: 1,
+        hint: `Class diagram '${headerKeyword}' has no statements. Add at least one class or relationship (for example, 'class Animal').`,
+      };
+    }
+  }
+
+  // Check unsupported OOP block keywords (`interface Foo { ... }`, `abstract class A { ... }`)
+  // BEFORE `extraCloseBraces` so inline closing `}` on the same line never hides the root keyword error.
+  const bodyStartIdx = headerIdx + 1;
+  if (bodyStartIdx < rawLines.length) {
+    const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+    const preCandidates = targetIdx - 1 >= bodyStartIdx ? [targetIdx, targetIdx - 1] : [targetIdx];
+    for (const idx of preCandidates) {
+      const rawLine = rawLines[idx] ?? '';
+      const ctx = structure.lineContexts[idx];
+      if (isCommentRawLine(rawLine) || ctx?.inClassBody || ctx?.inAccDescr) {
+        continue;
+      }
+      let effectivePreLine = rawLine;
+      let preDirOffset = 0;
+      if (rawLine.includes('%%{')) {
+        const split = splitLeadingInlineDirectives(rawLine);
+        if (split.prefix.includes('%%{')) {
+          effectivePreLine = split.rest;
+          preDirOffset = split.prefix.length;
+        }
+      }
+      const unsupportedKw = findClassUnsupportedTypeKeyword(effectivePreLine, idx + 1);
+      if (unsupportedKw) {
+        const cleanSuggestion =
+          unsupportedKw.suggestion !== undefined &&
+          isCleanClassSuggestion(unsupportedKw.suggestion, Boolean(ctx?.inNamespaceBody))
+            ? unsupportedKw.suggestion
+            : undefined;
+        return {
+          ...unsupportedKw,
+          column: preDirOffset > 0 ? unsupportedKw.column + preDirOffset : unsupportedKw.column,
+          suggestion: cleanSuggestion,
+        };
+      }
+    }
+  }
+
+  // Priority 3.5: Extra closing `}` or empty `namespace { }` near the error line
+  const extraClose = structure.extraCloseBraces?.find(
+    (entry) => entry.line === mappedLine || entry.line === mappedLine - 1
+  );
+  if (extraClose) {
+    return {
+      code: 'CLASS_EXTRA_CLOSE_BRACE',
+      line: extraClose.line,
+      column: extraClose.col,
+      hint: "Unexpected closing brace '}' with no matching opening 'class' or 'namespace' block. Remove this extra '}'.",
+    };
+  }
+
+  const emptyNs = structure.emptyNamespaces?.find(
+    (entry) =>
+      entry.closeLine === mappedLine ||
+      entry.openLine === mappedLine ||
+      entry.closeLine === mappedLine - 1
+  );
+  if (emptyNs) {
+    const namePart = emptyNs.name ? ` ${truncateDisplay(emptyNs.name, 40)}` : '';
+    return {
+      code: 'CLASS_NAMESPACE_SYNTAX',
+      line: emptyNs.openLine,
+      column: emptyNs.col,
+      hint: `Empty 'namespace${namePart}' block is not allowed in Mermaid class diagrams. Add at least one 'class', 'note', or nested 'namespace' inside '{ ... }'.`,
+    };
   }
 
   // Priority 4: Line-local syntax mistake detectors on error line and its predecessor
-  const bodyStartIdx = headerIdx + 1;
   if (bodyStartIdx < rawLines.length) {
     const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
     const candidateIndices =
       targetIdx - 1 >= bodyStartIdx ? [targetIdx, targetIdx - 1] : [targetIdx];
 
+    const finalizeClassMatch = (
+      match: DiagnosticMistakeMatch,
+      prefixLen: number,
+      inNs: boolean
+    ): DiagnosticMistakeMatch => {
+      const guardedSuggestion =
+        match.suggestion !== undefined &&
+        isCleanClassSuggestion(match.suggestion, inNs, match.code === 'CLASS_SINGLE_DASH_ARROW')
+          ? match.suggestion
+          : undefined;
+      return {
+        ...match,
+        column: prefixLen > 0 ? match.column + prefixLen : match.column,
+        suggestion: guardedSuggestion,
+      };
+    };
+
     for (const idx of candidateIndices) {
-      const line = rawLines[idx] ?? '';
-      if (isCommentRawLine(line)) {
+      const rawLine = rawLines[idx] ?? '';
+      if (isCommentRawLine(rawLine)) {
         continue;
       }
       const context = structure.lineContexts[idx];
@@ -13777,29 +16843,113 @@ const detectClassSyntaxMistakes = (
       }
       const lineNumber = idx + 1;
       const inNamespaceBody = Boolean(context?.inNamespaceBody);
+      const isPrimaryLine = idx === targetIdx;
+
+      // Strip leading inline `%%{...}%%` directives if present while preserving column offset.
+      let line = rawLine;
+      let dirOffset = 0;
+      if (rawLine.includes('%%{')) {
+        const split = splitLeadingInlineDirectives(rawLine);
+        if (split.prefix.includes('%%{')) {
+          line = split.rest;
+          dirOffset = split.prefix.length;
+        }
+      }
 
       if (inNamespaceBody) {
         const namespaceRelation = findClassNamespaceRelation(line, lineNumber);
         if (namespaceRelation) {
-          return namespaceRelation;
+          return finalizeClassMatch(namespaceRelation, dirOffset, inNamespaceBody);
         }
+      }
+
+      const unsupportedKw = findClassUnsupportedTypeKeyword(line, lineNumber);
+      if (unsupportedKw) {
+        return finalizeClassMatch(unsupportedKw, dirOffset, inNamespaceBody);
+      }
+
+      const bracelessNs = findClassBracelessNamespace(line, lineNumber);
+      if (bracelessNs) {
+        return finalizeClassMatch(bracelessNs, dirOffset, inNamespaceBody);
       }
 
       const genericAngle = findClassGenericAngleBrackets(line, lineNumber);
       if (genericAngle) {
-        return genericAngle;
+        return finalizeClassMatch(genericAngle, dirOffset, inNamespaceBody);
       }
 
       const unquotedNote = findClassUnquotedNote(line, lineNumber, inNamespaceBody);
       if (unquotedNote) {
-        return unquotedNote;
+        return finalizeClassMatch(unquotedNote, dirOffset, inNamespaceBody);
+      }
+
+      if (inNamespaceBody) {
+        const nsForbidden = findClassNamespaceForbiddenStatement(line, lineNumber);
+        if (nsForbidden) {
+          return finalizeClassMatch(nsForbidden, dirOffset, inNamespaceBody);
+        }
+      }
+
+      const declMistake = findClassDeclarationMistakes(line, lineNumber, inNamespaceBody);
+      if (declMistake) {
+        return finalizeClassMatch(declMistake, dirOffset, inNamespaceBody);
+      }
+
+      const unclosedQuote = findClassUnclosedQuote(line, lineNumber);
+      if (unclosedQuote) {
+        return finalizeClassMatch(unclosedQuote, dirOffset, inNamespaceBody);
+      }
+
+      const annMistake = findClassAnnotationMistakes(line, lineNumber);
+      if (annMistake) {
+        return finalizeClassMatch(annMistake, dirOffset, inNamespaceBody);
+      }
+
+      const styleOrClick = findClassStyleAndClickMistakes(line, lineNumber);
+      if (styleOrClick) {
+        return finalizeClassMatch(styleOrClick, dirOffset, inNamespaceBody);
       }
 
       if (!inNamespaceBody) {
+        const styleOnRel = findClassStyleShorthandOnRelation(line, lineNumber);
+        if (styleOnRel) {
+          return finalizeClassMatch(styleOnRel, dirOffset, inNamespaceBody);
+        }
+
+        const invalidArrow = findClassInvalidArrow(line, lineNumber);
+        if (invalidArrow) {
+          return finalizeClassMatch(invalidArrow, dirOffset, inNamespaceBody);
+        }
+
+        const unquotedCard = findClassUnquotedCardinality(
+          line,
+          lineNumber,
+          isPrimaryLine,
+          jisonToken
+        );
+        if (unquotedCard) {
+          return finalizeClassMatch(unquotedCard, dirOffset, inNamespaceBody);
+        }
+
         const singleDash = findClassSingleDashArrow(line, lineNumber);
         if (singleDash) {
-          return singleDash;
+          return finalizeClassMatch(singleDash, dirOffset, inNamespaceBody);
         }
+
+        const invalidRelName = findClassInvalidRelationNameChars(line, lineNumber);
+        if (invalidRelName) {
+          return finalizeClassMatch(invalidRelName, dirOffset, inNamespaceBody);
+        }
+
+        const danglingOrEmpty = findClassDanglingOrEmptyLabel(line, lineNumber);
+        if (danglingOrEmpty) {
+          return finalizeClassMatch(danglingOrEmpty, dirOffset, inNamespaceBody);
+        }
+      }
+
+      const trailingSemi = findClassTrailingSemicolon(line, lineNumber);
+      if (trailingSemi) {
+        return finalizeClassMatch(trailingSemi, dirOffset, inNamespaceBody);
       }
     }
   }
@@ -49478,9 +52628,10 @@ export function buildErrorDiagnostic(
     architectureRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
+    classStructure,
   };
 
-  // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
+  // 5. Domain errors (Flowchart, Sequence, Class, State, Gantt, gitGraph, mindmap, pie, timeline)
   const domainMistake =
     detectFlowchartDomainErrors(
       error,
@@ -49502,6 +52653,17 @@ export function buildErrorDiagnostic(
       parsedPos.hasExplicitPosition,
       isSequence
     ) ??
+    (isClass && classStructure
+      ? detectClassDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          parsedPos.hasExplicitPosition,
+          classStructure
+        )
+      : undefined) ??
     (isState && stateStructure
       ? detectStateDomainErrors(message, rawLines, headerIdx, stateStructure)
       : undefined) ??
