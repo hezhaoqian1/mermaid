@@ -635,6 +635,8 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
       const d1 = assertValidDiagnostic(e1.diagnostic, unclosedSq, 'flow-cjk-unclosed-sq');
       expect(d1.code).toBe('FLOW_UNCLOSED_BRACKET');
       expect(d1.line).toBe(2);
+      expect(d1.column).toBe(18);
+      expect(d1.hint).toContain('line 2, column 18');
       expect(d1.suggestion).toBe('A[用户（前端）] --> B[订单（后端）]');
       await applySuggestionAndVerify(unclosedSq, d1.line, d1.suggestion);
 
@@ -657,6 +659,8 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
       const d3 = assertValidDiagnostic(e3.diagnostic, unclosedPipe, 'flow-cjk-unclosed-pipe');
       expect(d3.code).toBe('FLOW_UNCLOSED_PIPE');
       expect(d3.line).toBe(2);
+      expect(d3.column).toBe(12);
+      expect(d3.hint).toContain('line 2, column 12');
       expect(d3.suggestion).toBe('A[登录] -->|提交（主）| B[完成]');
       await applySuggestionAndVerify(unclosedPipe, d3.line, d3.suggestion);
 

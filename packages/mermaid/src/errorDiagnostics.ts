@@ -6095,7 +6095,8 @@ const findFlowUnquotedSpecialLabel = (
 
 const findFlowUnclosedBracket = (
   line: string,
-  lineNumber: number
+  lineNumber: number,
+  columnOffset = 0
 ): DiagnosticMistakeMatch | undefined => {
   const stack: { ch: string; col: number }[] = [];
   const closerFor: Record<string, string> = { '[': ']', '(': ')', '{': '}' };
@@ -6155,7 +6156,7 @@ const findFlowUnclosedBracket = (
     code: 'FLOW_UNCLOSED_BRACKET',
     line: lineNumber,
     column: opener.col,
-    hint: `Unclosed '${opener.ch}' shape delimiter starting at line ${lineNumber}, column ${opener.col}. Did you mean to close it with '${closer}'?`,
+    hint: `Unclosed '${opener.ch}' shape delimiter starting at line ${lineNumber}, column ${opener.col + columnOffset}. Did you mean to close it with '${closer}'?`,
     suggestion,
   };
 };
@@ -6326,7 +6327,8 @@ const matchFlowArrowLenAt = (str: string, pos: number, limit: number): number =>
 
 const findFlowUnclosedPipe = (
   line: string,
-  lineNumber: number
+  lineNumber: number,
+  columnOffset = 0
 ): DiagnosticMistakeMatch | undefined => {
   if (FLOW_NON_EDGE_STMT_RE.test(line)) {
     return undefined;
@@ -6484,7 +6486,7 @@ const findFlowUnclosedPipe = (
           code: 'FLOW_UNCLOSED_PIPE',
           line: lineNumber,
           column: pipeIdx + 1,
-          hint: `Unclosed '|' edge label starting at line ${lineNumber}, column ${pipeIdx + 1}. Close the label with a matching '|' before the target node (for example, 'A -->|label| B').`,
+          hint: `Unclosed '|' edge label starting at line ${lineNumber}, column ${pipeIdx + 1 + columnOffset}. Close the label with a matching '|' before the target node (for example, 'A -->|label| B').`,
           suggestion,
         };
       }
@@ -7259,13 +7261,17 @@ const detectFlowchartSyntaxMistakes = (
     }
 
     // P4c: Unclosed `[` / `(` / `{` shape delimiter
-    const unclosedBracket = findFlowUnclosedBracket(effectiveLine, lineNum);
+    const unclosedBracket = findFlowUnclosedBracket(
+      effectiveLine,
+      lineNum,
+      leadingDirPrefix.length
+    );
     if (unclosedBracket) {
       return finalizeFlowMatch(unclosedBracket, leadingDirPrefix);
     }
 
     // P4d: Unclosed `|` edge label (`A -->|label B`)
-    const unclosedPipe = findFlowUnclosedPipe(effectiveLine, lineNum);
+    const unclosedPipe = findFlowUnclosedPipe(effectiveLine, lineNum, leadingDirPrefix.length);
     if (unclosedPipe) {
       return finalizeFlowMatch(unclosedPipe, leadingDirPrefix);
     }
