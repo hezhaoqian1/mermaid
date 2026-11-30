@@ -3712,6 +3712,15 @@ const scanLineForFullwidth = (
   if (options.isC4) {
     return undefined;
   }
+  if (options.isArchitecture && options.architectureStructure) {
+    return scanArchitectureLineForFullwidth(
+      options.architectureRawLines ?? [],
+      line,
+      lineNumber,
+      options.architectureStructure.headerIdx,
+      options.architectureStructure
+    );
+  }
   if (options.isArchitecture) {
     return undefined;
   }
@@ -41020,7 +41029,7 @@ export function scanArchitectureStructure(
         pos = curC;
         continue;
       }
-      if (curL >= lineCount) {
+      if (curL >= lineCount || (curL === lineCount - 1 && curC < (rawLines[curL]?.length ?? 0))) {
         if (quote === '"') {
           noClosingDoubleQuoteRemaining = true;
         } else {
@@ -41892,6 +41901,13 @@ const simulatePatchedArchitecture = (
   );
 };
 
+const isArchSingleLineValid = (candidate: string, isHeaderLine: boolean): boolean => {
+  const probe = isHeaderLine
+    ? scanArchitectureStructure([candidate], 0)
+    : scanArchitectureStructure(['architecture-beta', candidate], 0);
+  return probe.valid;
+};
+
 const formatArchSuggestion = (
   rawLines: readonly string[],
   headerIdx: number,
@@ -41908,6 +41924,10 @@ const formatArchSuggestion = (
   }
   const original = rawLines[lineNumber - 1] ?? '';
   if (trimmed === original.trim()) {
+    return undefined;
+  }
+  const isMultilineAccOpener = /^accdescr[\t ]*{/i.test(trimmed) && !trimmed.includes('}');
+  if (!isMultilineAccOpener && !isArchSingleLineValid(candidate, lineNumber === headerIdx + 1)) {
     return undefined;
   }
   if (!simulatePatchedArchitecture(rawLines, headerIdx, lineNumber, candidate, checkSemantics)) {
@@ -41959,7 +41979,7 @@ const buildReversedArchEdgeLine = (
   rawLine: string,
   edge: ArchitectureEdgeRecord
 ): string | undefined => {
-  if (rawLine.includes('%%{')) {
+  if (rawLine.includes('%%{') || edge.title === '[...]') {
     return undefined;
   }
   const indentLen = rawLine.length - rawLine.trimStart().length;
@@ -42432,12 +42452,1304 @@ const detectArchitectureDomainErrors = (
   return undefined;
 };
 
-const detectArchitectureSyntaxMistakes = (
+const ARCH_FW_DIRECTION_MAP = new Map<string, 'L' | 'R' | 'T' | 'B'>([
+  ['Ｌ', 'L'],
+  ['ｌ', 'L'],
+  ['Ｒ', 'R'],
+  ['ｒ', 'R'],
+  ['Ｔ', 'T'],
+  ['ｔ', 'T'],
+  ['Ｂ', 'B'],
+  ['ｂ', 'B'],
+]);
+
+const ARCH_WORD_DIRECTION_MAP = new Map<string, 'L' | 'R' | 'T' | 'B'>([
+  ['left', 'L'],
+  ['right', 'R'],
+  ['top', 'T'],
+  ['bottom', 'B'],
+  ['up', 'T'],
+  ['down', 'B'],
+  ['west', 'L'],
+  ['east', 'R'],
+  ['north', 'T'],
+  ['south', 'B'],
+  ['l', 'L'],
+  ['r', 'R'],
+  ['t', 'T'],
+  ['b', 'B'],
+]);
+
+const ARCH_OPPOSITE_DIR_MAP = new Map<'L' | 'R' | 'T' | 'B', 'L' | 'R' | 'T' | 'B'>([
+  ['L', 'R'],
+  ['R', 'L'],
+  ['T', 'B'],
+  ['B', 'T'],
+]);
+
+const ARCH_RESERVED_KEYWORDS = new Set<string>([
+  'architecture-beta',
+  'group',
+  'service',
+  'junction',
+  'in',
+  'align',
+  'row',
+  'column',
+]);
+
+const ARCH_STATEMENT_KEYWORD_BY_LOWER = new Map<string, string>([
+  ['group', 'group'],
+  ['service', 'service'],
+  ['junction', 'junction'],
+  ['align', 'align'],
+  ['title', 'title'],
+  ['acctitle', 'accTitle'],
+  ['accdescr', 'accDescr'],
+]);
+
+const ARCH_ALIGN_DIR_ALIAS_MAP = new Map<string, 'row' | 'column'>([
+  ['row', 'row'],
+  ['rows', 'row'],
+  ['horizontal', 'row'],
+  ['horiz', 'row'],
+  ['h', 'row'],
+  ['x', 'row'],
+  ['column', 'column'],
+  ['columns', 'column'],
+  ['col', 'column'],
+  ['cols', 'column'],
+  ['vertical', 'column'],
+  ['vert', 'column'],
+  ['v', 'column'],
+  ['y', 'column'],
+]);
+
+const isArchDirectionPrefixId = (ident: string): boolean => {
+  if (ident.length === 0) {
+    return false;
+  }
+  const c0 = ident.charAt(0);
+  return c0 === 'L' || c0 === 'R' || c0 === 'T' || c0 === 'B';
+};
+
+const makeSafeLowerArchId = (ident: string): string => {
+  const lowered = ident.charAt(0).toLowerCase() + ident.slice(1);
+  if (ARCH_RESERVED_KEYWORDS.has(lowered) || lowered.startsWith('title')) {
+    return `_${ident}`;
+  }
+  return lowered;
+};
+
+/**
+ * Zero-FP CJK / full-width punctuation scanner for `architecture-beta` lines.
+ * Preserves all valid CJK/fullwidth content inside ASCII `[...]` titles, `"..."`/`'...'`
+ * `iconText` strings, `title ...`, `accTitle: ...`, `accDescr: ...`, `accDescr { ... }`,
+ * comments, directives, and YAML blocks, while repairing structural fullwidth delimiters,
+ * ports, symmetric labeled-edge dashes, `align` commas, and trailing `；`.
+ */
+const scanArchitectureLineForFullwidth = (
   rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
   headerIdx: number,
   structure: ArchitectureDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
-  // Foundation header checks (handles lowercase `architecture*` routed by `architectureDetector.ts`
+  if (structure.validStatementLines.has(lineNumber)) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inYamlBlock || ctx?.inAccDescr || ctx?.inString) {
+    return undefined;
+  }
+  if (isCommentRawLine(line)) {
+    return undefined;
+  }
+  // Header line with invalid keyword is handled in Step 4 / Step 7 header diagnostics
+  let scanStart = 0;
+  if (lineNumber === headerIdx + 1) {
+    if (!structure.headerValid) {
+      return undefined;
+    }
+    const hdrPos = line.indexOf('architecture-beta');
+    if (hdrPos === -1) {
+      return undefined;
+    }
+    scanStart = hdrPos + 'architecture-beta'.length;
+    const afterHdr = line.slice(scanStart).trimStart();
+    if (afterHdr.startsWith('：') || afterHdr.startsWith('；')) {
+      // Defer trailing full-width header punctuation (`architecture-beta：`) to Step 7 header normalizer
+      return undefined;
+    }
+  }
+
+  const lineTail = line.slice(scanStart);
+  const tailTrim = lineTail.trimStart();
+  const tailOffset = scanStart + (lineTail.length - tailTrim.length);
+
+  // Valid free-text title / accTitle / accDescr lines: all CJK inside is 100% legal
+  if (
+    /^title(?:$|[\t ])/.test(tailTrim) ||
+    /^accTitle[\t ]*:/.test(tailTrim) ||
+    /^accDescr(?:[\t ]*:|\s*{)/.test(tailTrim)
+  ) {
+    return undefined;
+  }
+
+  // `title：...` (fullwidth colon right after `title` -> space!)
+  const fwTitleColon = /^(title)([\t ]*)(：)/.exec(tailTrim);
+  if (fwTitleColon) {
+    const colonIdx = tailOffset + fwTitleColon[1].length + fwTitleColon[2].length;
+    const replacement = fwTitleColon[2].length > 0 ? ':' : ' ';
+    const candidate = `${line.slice(0, colonIdx)}${replacement}${line.slice(colonIdx + 1)}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: colonIdx + 1,
+      hint:
+        replacement === ' '
+          ? "Full-width '：' cannot follow 'title' in an Architecture diagram. Separate 'title' from its text with a space."
+          : "Full-width '：' detected after 'title'. Use ASCII ':' or remove the colon.",
+      suggestion: formatArchSuggestion(rawLines, headerIdx, lineNumber, candidate, false),
+    };
+  }
+
+  // `accTitle：...` / `accDescr：...` (stop scanning right after `：` so trailing CJK stays untouched)
+  const fwAccColon = /^(accTitle|accDescr)([\t ]*)(：)/.exec(tailTrim);
+  if (fwAccColon) {
+    const colonIdx = tailOffset + fwAccColon[1].length + fwAccColon[2].length;
+    const candidate = `${line.slice(0, colonIdx)}:${line.slice(colonIdx + 1)}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: colonIdx + 1,
+      hint: `Full-width '：' detected after '${fwAccColon[1]}'. Use ASCII ':' instead.`,
+      suggestion: formatArchSuggestion(rawLines, headerIdx, lineNumber, candidate, false),
+    };
+  }
+
+  // `accDescr ｛...` (replace `｛` -> `{`, and matching `｝` -> `}` if on the same line)
+  const fwAccBrace = /^(accDescr)([\t ]*)(｛)/.exec(tailTrim);
+  if (fwAccBrace) {
+    const braceIdx = tailOffset + fwAccBrace[1].length + fwAccBrace[2].length;
+    const closeFwIdx = line.indexOf('｝', braceIdx + 1);
+    const candidate =
+      closeFwIdx !== -1
+        ? `${line.slice(0, braceIdx)}{${line.slice(braceIdx + 1, closeFwIdx)}}${line.slice(closeFwIdx + 1)}`
+        : `${line.slice(0, braceIdx)}{${line.slice(braceIdx + 1)}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: braceIdx + 1,
+      hint: "Full-width '｛' detected in 'accDescr' block. Use ASCII '{' (and '}') instead.",
+      suggestion: formatArchSuggestion(rawLines, headerIdx, lineNumber, candidate, false),
+    };
+  }
+
+  const isAlignLine = /^align[\t \u3000]+/i.test(tailTrim);
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  let corrected = line.slice(0, scanStart);
+  let copiedFrom = scanStart;
+  const buildCorrected = line.length <= MAX_SUGGESTION_LENGTH;
+
+  const recordReplacement = (idx: number, spanLen: number, token: string, ascii: string): void => {
+    totalIssues++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += line.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + spanLen;
+    }
+  };
+
+  let inAsciiIcon = false;
+  let inFwIcon = false;
+  let lastClosedBracketEnd = -1;
+  // One-shot EOF guards so unclosed fullwidth delimiters stay strictly O(L)
+  let noClosingFwBracket = false;
+  let noClosingCurlyDouble = false;
+  let noClosingCurlySingle = false;
+
+  for (let i = scanStart; i < line.length; i++) {
+    const ch = line.charAt(i);
+    const code = line.charCodeAt(i);
+
+    // Inline `%%{...}%%` directive: skip verbatim
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const endDir = line.indexOf('}%%', i + 3);
+        if (endDir !== -1) {
+          i = endDir + 2;
+          continue;
+        }
+      }
+      // Trailing `%%` comment outside `[...]` / quotes: stop scanning
+      break;
+    }
+
+    // ASCII quoted string (`"..."` or `'...'`): skip interior verbatim (100% zero-FP!)
+    if ((ch === '"' || ch === "'") && !inAsciiIcon && !inFwIcon) {
+      let j = i + 1;
+      let closed = false;
+      while (j < line.length) {
+        const c = line.charAt(j);
+        if (c === '\\' && j + 1 < line.length) {
+          j += 2;
+          continue;
+        }
+        if (c === ch) {
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    // ASCII `[...]` `ARCH_TITLE`: skip interior if closed by ASCII `]`; if only closed by fullwidth `】`/`］`, fix the closer!
+    if (ch === '[' && !inAsciiIcon && !inFwIcon) {
+      const nextCh = line.charAt(i + 1);
+      let closeIdx = -1;
+      if (nextCh === '"' || nextCh === "'") {
+        let j = i + 2;
+        while (j < line.length) {
+          const c = line.charAt(j);
+          if (c === '\\' && j + 1 < line.length) {
+            j += 2;
+            continue;
+          }
+          if (c === nextCh) {
+            if (line.charAt(j + 1) === ']') {
+              closeIdx = j + 1;
+            }
+            break;
+          }
+          j++;
+        }
+      }
+      if (closeIdx === -1) {
+        closeIdx = line.indexOf(']', i + 1);
+      }
+      if (closeIdx !== -1) {
+        lastClosedBracketEnd = closeIdx;
+        i = closeIdx;
+        continue;
+      }
+      // No ASCII `]` on the line -> check if closed by an unmatched outer fullwidth `】` or `］`
+      // (preserve balanced `【...】` inside unclosed ASCII `[...]` so `[【核心】` goes to ARCH_TITLE_SYNTAX!)
+      let fwClose = -1;
+      let fwDepth = 0;
+      for (let j = i + 1; j < line.length; j++) {
+        const c = line.charAt(j);
+        if (c === '【' || c === '［') {
+          fwDepth++;
+        } else if (c === '】' || c === '］') {
+          if (fwDepth > 0) {
+            fwDepth--;
+          } else {
+            const after = line.slice(j + 1).trimStart();
+            if (
+              after.length === 0 ||
+              after.startsWith('%%') ||
+              after.startsWith('；') ||
+              /^in[\t ]/.test(after) ||
+              /^-[>-]/.test(after) ||
+              /^[–—－]/.test(after)
+            ) {
+              fwClose = j;
+            }
+            break;
+          }
+        }
+      }
+      if (fwClose !== -1) {
+        recordReplacement(fwClose, 1, line.charAt(fwClose), ']');
+        lastClosedBracketEnd = fwClose;
+        i = fwClose;
+        continue;
+      }
+      break;
+    }
+
+    // Fullwidth opening title bracket `【` or `［`: replace opener & closer, skip interior CJK!
+    if ((ch === '【' || ch === '［') && !inAsciiIcon && !inFwIcon) {
+      recordReplacement(i, 1, ch, '[');
+      if (!noClosingFwBracket) {
+        let closeIdx = -1;
+        for (let j = i + 1; j < line.length; j++) {
+          const c = line.charAt(j);
+          if (c === '】' || c === '］' || c === ']') {
+            closeIdx = j;
+            break;
+          }
+        }
+        if (closeIdx !== -1) {
+          const closeCh = line.charAt(closeIdx);
+          if (closeCh !== ']') {
+            recordReplacement(closeIdx, 1, closeCh, ']');
+          }
+          lastClosedBracketEnd = closeIdx;
+          i = closeIdx;
+        } else {
+          noClosingFwBracket = true;
+        }
+      }
+      continue;
+    }
+
+    // Fullwidth curly quotes `“`...`”` or `‘`...`’` (outside `[...]` and icons): replace delimiters, skip interior!
+    if ((ch === '“' || ch === '‘') && !inAsciiIcon && !inFwIcon) {
+      const isDouble = ch === '“';
+      const asciiQuote = isDouble ? '"' : "'";
+      const closeTarget = isDouble ? '”' : '’';
+      const noClosing = isDouble ? noClosingCurlyDouble : noClosingCurlySingle;
+      recordReplacement(i, 1, ch, asciiQuote);
+      if (!noClosing) {
+        let closeIdx = -1;
+        for (let j = i + 1; j < line.length; j++) {
+          const c = line.charAt(j);
+          if (c === closeTarget || c === asciiQuote) {
+            closeIdx = j;
+            break;
+          }
+        }
+        if (closeIdx !== -1) {
+          const closeCh = line.charAt(closeIdx);
+          if (closeCh !== asciiQuote) {
+            recordReplacement(closeIdx, 1, closeCh, asciiQuote);
+          }
+          i = closeIdx;
+        } else if (isDouble) {
+          noClosingCurlyDouble = true;
+        } else {
+          noClosingCurlySingle = true;
+        }
+      }
+      continue;
+    }
+
+    // Track ASCII `(...)` and fullwidth `（...）` icon slots
+    if (ch === '(' && !inAsciiIcon && !inFwIcon) {
+      inAsciiIcon = true;
+      continue;
+    }
+    if (ch === ')' && inAsciiIcon) {
+      inAsciiIcon = false;
+      continue;
+    }
+    if (ch === '（' && !inAsciiIcon && !inFwIcon) {
+      inFwIcon = true;
+      recordReplacement(i, 1, '（', '(');
+      continue;
+    }
+    if (ch === '）' && (inFwIcon || inAsciiIcon)) {
+      inFwIcon = false;
+      inAsciiIcon = false;
+      recordReplacement(i, 1, '）', ')');
+      continue;
+    }
+
+    // Inside icon slot: normalize fullwidth `：`, dashes, and fullwidth ASCII word chars
+    if (inAsciiIcon || inFwIcon) {
+      if (ch === '：') {
+        recordReplacement(i, 1, '：', ':');
+      } else if (ch === '－' || ch === '—' || ch === '–') {
+        recordReplacement(i, 1, ch, '-');
+      } else if (code >= 0xff01 && code <= 0xff5e) {
+        recordReplacement(i, 1, ch, String.fromCharCode(code - 0xfee0));
+      } else if (ch === '\u3000') {
+        recordReplacement(i, 1, '\u3000', ' ');
+      }
+      continue;
+    }
+
+    // Ideographic space `U+3000` outside `[...]` / quotes / comments
+    if (ch === '\u3000') {
+      recordReplacement(i, 1, '\u3000', ' ');
+      continue;
+    }
+
+    // Trailing fullwidth semicolon `；` before EOL or `%%` comment -> delete
+    if (ch === '；') {
+      const rest = line.slice(i + 1).trimStart();
+      if (rest.length === 0 || rest.startsWith('%%')) {
+        recordReplacement(i, 1, '；', '');
+      } else {
+        recordReplacement(i, 1, '；', ';');
+      }
+      continue;
+    }
+
+    // Fullwidth comma `，` / enumeration comma `、` on `align` lines -> space
+    if (isAlignLine && (ch === '，' || ch === '、')) {
+      const nextCh = line.charAt(i + 1);
+      const repl = nextCh === ' ' || nextCh === '\t' ? '' : ' ';
+      recordReplacement(i, 1, ch, repl);
+      continue;
+    }
+
+    // Fullwidth braces `｛` / `｝` (e.g. `api｛group｝:R --> L:db`)
+    if (ch === '｛') {
+      recordReplacement(i, 1, '｛', '{');
+      continue;
+    }
+    if (ch === '｝') {
+      recordReplacement(i, 1, '｝', '}');
+      continue;
+    }
+
+    // Fullwidth colon `：` (e.g. `app:R -[同步数据（主从）]-> L：db`)
+    if (ch === '：') {
+      recordReplacement(i, 1, '：', ':');
+      continue;
+    }
+
+    // Fullwidth angle brackets `＜` / `＞`
+    if (ch === '＜') {
+      recordReplacement(i, 1, '＜', '<');
+      continue;
+    }
+    if (ch === '＞') {
+      recordReplacement(i, 1, '＞', '>');
+      continue;
+    }
+
+    // Fullwidth direction letters (`Ｌ`/`ｌ`, `Ｒ`/`ｒ`, `Ｔ`/`ｔ`, `Ｂ`/`ｂ`) adjacent to `:` / `：`
+    const fwDir = ARCH_FW_DIRECTION_MAP.get(ch);
+    if (fwDir !== undefined) {
+      const prev = i > scanStart ? line.charAt(i - 1) : '';
+      const next = line.charAt(i + 1);
+      if (prev === ':' || prev === '：' || next === ':' || next === '：') {
+        recordReplacement(i, 1, ch, fwDir);
+        continue;
+      }
+    }
+
+    // Fullwidth / typographic dashes (`——`, `—`, `–`, `－`) with symmetric labeled-edge single-dash rules
+    if (ch === '—' || ch === '–' || ch === '－') {
+      let runEnd = i + 1;
+      while (runEnd < line.length && line.charAt(runEnd) === ch) {
+        runEnd++;
+      }
+      const runLen = runEnd - i;
+      const runTok = line.slice(i, runEnd);
+
+      // Check if directly after a closing edge title bracket (`-[标签]——>`) -> single `-`!
+      let afterBracket = false;
+      if (lastClosedBracketEnd !== -1) {
+        let betweenWs = true;
+        for (let k = lastClosedBracketEnd + 1; k < i; k++) {
+          const c = line.charCodeAt(k);
+          if (c !== 0x20 && c !== 0x09) {
+            betweenWs = false;
+            break;
+          }
+        }
+        afterBracket = betweenWs;
+      }
+
+      // Check if directly before an opening edge title bracket (`<——[标签]-`) -> single `-`!
+      let nextNonWs = runEnd;
+      while (
+        nextNonWs < line.length &&
+        (line.charCodeAt(nextNonWs) === 0x20 || line.charCodeAt(nextNonWs) === 0x09)
+      ) {
+        nextNonWs++;
+      }
+      const nextChAfterRun = line.charAt(nextNonWs);
+      const beforeBracket =
+        nextChAfterRun === '[' || nextChAfterRun === '【' || nextChAfterRun === '［';
+
+      const prevCh = i > scanStart ? line.charAt(i - 1) : '';
+      const nextCh = line.charAt(runEnd);
+      const adjacentAsciiDash = prevCh === '-' || nextCh === '-';
+      const insideWordId =
+        runLen === 1 &&
+        ch === '－' &&
+        prevCh.length === 1 &&
+        nextCh.length === 1 &&
+        isArchWordCharCode(prevCh.charCodeAt(0)) &&
+        isArchWordCharCode(nextCh.charCodeAt(0));
+
+      const asciiDash =
+        afterBracket || beforeBracket || adjacentAsciiDash || insideWordId ? '-' : '--';
+      recordReplacement(i, runLen, runTok, asciiDash);
+      i = runEnd - 1;
+      continue;
+    }
+
+    // Stray closing fullwidth punctuation outside constructs (`）`, `】`, `］`, `”`, `’`)
+    if (ch === '）') {
+      recordReplacement(i, 1, '）', ')');
+    } else if (ch === '】' || ch === '］') {
+      recordReplacement(i, 1, ch, ']');
+    } else if (ch === '”') {
+      recordReplacement(i, 1, '”', '"');
+    } else if (ch === '’') {
+      recordReplacement(i, 1, '’', "'");
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  const finalCorrected = buildCorrected ? corrected + line.slice(copiedFrom) : undefined;
+  const suggestion = formatArchSuggestion(rawLines, headerIdx, lineNumber, finalCorrected, false);
+  const first = issues[0];
+  const issueLines = issues.map((issue) =>
+    issue.ascii === ''
+      ? `  - col ${issue.column}: remove stray full-width '${issue.token}'`
+      : `  - col ${issue.column}: replace '${issue.token}' with '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  - ...and ${totalIssues - issues.length} more full-width character(s)`);
+  }
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: first.column,
+    hint: `Full-width punctuation detected in Architecture diagram syntax:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+interface ArchParsedEdgeParts {
+  lhsRaw: string;
+  lhsStart: number;
+  arrowRaw: string;
+  arrowStart: number;
+  rhsRaw: string;
+  rhsStart: number;
+  commentSuffix: string;
+}
+
+const splitArchEdgeLine = (clean: string, indentLen: number): ArchParsedEdgeParts | undefined => {
+  // Strip trailing `%%` comment outside `[...]` and quotes in strictly O(L)
+  let codeEnd = clean.length;
+  let inBracket = false;
+  let quote = '';
+  for (let i = indentLen; i < clean.length; i++) {
+    const c = clean.charAt(i);
+    if (quote.length > 0) {
+      if (c === '\\' && i + 1 < clean.length) {
+        i++;
+        continue;
+      }
+      if (c === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (c === ']') {
+        inBracket = false;
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      }
+      continue;
+    }
+    if (c === '[') {
+      inBracket = true;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '%' && clean.charAt(i + 1) === '%') {
+      codeEnd = i;
+      break;
+    }
+  }
+  const commentSuffix = codeEnd < clean.length ? clean.slice(codeEnd) : '';
+  const body = clean.slice(indentLen, codeEnd).trimEnd();
+  if (body.length === 0) {
+    return undefined;
+  }
+  if (
+    /^(?:group|service|junction|align|title|acctitle|accdescr|subgraph|end|direction|style|classdef|class|linkstyle|click|note)\b/i.test(
+      body
+    )
+  ) {
+    return undefined;
+  }
+
+  // Find first and last horizontal whitespace outside `[...]`, `"..."`, `'...'`, and `|...|`
+  let firstWs = -1;
+  let lastWs = -1;
+  let inBr = false;
+  let inPipe = false;
+  let q = '';
+  for (let i = 0; i < body.length; i++) {
+    const c = body.charAt(i);
+    if (q.length > 0) {
+      if (c === '\\' && i + 1 < body.length) {
+        i++;
+        continue;
+      }
+      if (c === q) {
+        q = '';
+      }
+      continue;
+    }
+    if (inBr) {
+      if (c === ']') {
+        inBr = false;
+      } else if (c === '"' || c === "'") {
+        q = c;
+      }
+      continue;
+    }
+    if (inPipe) {
+      if (c === '|') {
+        inPipe = false;
+      }
+      continue;
+    }
+    if (c === '[') {
+      inBr = true;
+      continue;
+    }
+    if (c === '|') {
+      inPipe = true;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      continue;
+    }
+    if (c === ' ' || c === '\t') {
+      if (firstWs === -1) {
+        firstWs = i;
+      }
+      lastWs = i;
+    }
+  }
+
+  if (firstWs !== -1 && lastWs > firstWs) {
+    const lhsRaw = body.slice(0, firstWs);
+    const rhsRaw = body.slice(lastWs + 1);
+    let arrowRelStart = firstWs;
+    while (
+      arrowRelStart < lastWs &&
+      (body.charCodeAt(arrowRelStart) === 0x20 || body.charCodeAt(arrowRelStart) === 0x09)
+    ) {
+      arrowRelStart++;
+    }
+    const arrowRaw = body.slice(arrowRelStart, lastWs).trimEnd();
+    if (
+      lhsRaw.length > 0 &&
+      rhsRaw.length > 0 &&
+      arrowRaw.length > 0 &&
+      /^[<=-]/.test(arrowRaw) &&
+      (arrowRaw.includes('-') || arrowRaw.includes('='))
+    ) {
+      return {
+        lhsRaw,
+        lhsStart: indentLen,
+        arrowRaw,
+        arrowStart: indentLen + arrowRelStart,
+        rhsRaw,
+        rhsStart: indentLen + lastWs + 1,
+        commentSuffix,
+      };
+    }
+  }
+
+  // Tight (no-space) edge fallback (`web:R-->db:L`, `web:R->L:db`, `web:R-[HTTP]->db:L`)
+  // Strictly O(L) linear scan — zero backtracking regexes!
+  if (firstWs === -1 && body.includes(':')) {
+    let seenColon = false;
+    let aStart = -1;
+    for (let i = 1; i < body.length; i++) {
+      const c = body.charAt(i);
+      if (c === ':') {
+        seenColon = true;
+        continue;
+      }
+      if (c === '<' || c === '=') {
+        aStart = i;
+        break;
+      }
+      if (c === '-') {
+        const next = body.charAt(i + 1);
+        if (
+          seenColon ||
+          next === '-' ||
+          next === '>' ||
+          next === '[' ||
+          next === '.' ||
+          next === '|'
+        ) {
+          aStart = i;
+          break;
+        }
+      }
+    }
+    if (aStart !== -1) {
+      let aEnd = aStart;
+      if (body.charAt(aEnd) === '<') {
+        aEnd++;
+      }
+      while (aEnd < body.length) {
+        const c = body.charAt(aEnd);
+        if (c === '-' || c === '=' || c === '.') {
+          aEnd++;
+          continue;
+        }
+        if (c === '[') {
+          const closeBr = body.indexOf(']', aEnd + 1);
+          if (closeBr !== -1) {
+            aEnd = closeBr + 1;
+            continue;
+          }
+          break;
+        }
+        if (c === '|') {
+          const closePipe = body.indexOf('|', aEnd + 1);
+          if (closePipe !== -1) {
+            aEnd = closePipe + 1;
+            continue;
+          }
+          break;
+        }
+        break;
+      }
+      if (body.charAt(aEnd) === '>') {
+        aEnd++;
+      }
+      const lhsRaw = body.slice(0, aStart);
+      const arrowRaw = body.slice(aStart, aEnd);
+      const rhsRaw = body.slice(aEnd);
+      if (
+        lhsRaw.length > 0 &&
+        arrowRaw.length > 0 &&
+        rhsRaw.length > 0 &&
+        (arrowRaw.includes('-') || arrowRaw.includes('=')) &&
+        (lhsRaw.includes(':') || rhsRaw.includes(':'))
+      ) {
+        return {
+          lhsRaw,
+          lhsStart: indentLen,
+          arrowRaw,
+          arrowStart: indentLen + aStart,
+          rhsRaw,
+          rhsStart: indentLen + aEnd,
+          commentSuffix,
+        };
+      }
+    }
+  }
+  return undefined;
+};
+
+interface ArchNormalizedEndpoint {
+  valid: boolean;
+  id: string;
+  dir?: 'L' | 'R' | 'T' | 'B';
+  hasGroup: boolean;
+  issueKind?:
+    | 'swapped_port'
+    | 'invalid_dir_case'
+    | 'invalid_dir_word'
+    | 'invalid_dir_unknown'
+    | 'group_modifier'
+    | 'missing_port'
+    | 'direction_prefix_id'
+    | 'reserved_keyword_id';
+  badColOffset: number;
+  badText: string;
+  rebuilt?: string;
+}
+
+const analyzeArchEndpoint = (raw: string, side: 'left' | 'right'): ArchNormalizedEndpoint => {
+  const formatPort = (id: string, dir: 'L' | 'R' | 'T' | 'B', hasGroup: boolean): string =>
+    side === 'left'
+      ? `${id}${hasGroup ? '{group}' : ''}:${dir}`
+      : `${dir}:${id}${hasGroup ? '{group}' : ''}`;
+
+  // 1. Misplaced or misspelled `{group}` modifier:
+  //    e.g. `web:R{group}` (left), `{group}L:db` (right), `web{g}:R`, `web{GROUP}:R`, `web[group]:R`, `web(group):R`
+  if (side === 'left') {
+    const afterPortGroup = /^([\w-]+):([a-z]+){group}$/i.exec(raw);
+    if (afterPortGroup) {
+      const dir = ARCH_WORD_DIRECTION_MAP.get(afterPortGroup[2].toLowerCase());
+      return {
+        valid: false,
+        id: afterPortGroup[1],
+        dir,
+        hasGroup: true,
+        issueKind: 'group_modifier',
+        badColOffset: raw.indexOf('{'),
+        badText: '{group}',
+        rebuilt: dir ? formatPort(afterPortGroup[1], dir, true) : undefined,
+      };
+    }
+    const badGroupMod = /^([\w-]+)({[^{}]*}|\[group]|\(group\)):([a-z]+)$/i.exec(raw);
+    if (badGroupMod && badGroupMod[2] !== '{group}') {
+      const dir = ARCH_WORD_DIRECTION_MAP.get(badGroupMod[3].toLowerCase());
+      return {
+        valid: false,
+        id: badGroupMod[1],
+        dir,
+        hasGroup: true,
+        issueKind: 'group_modifier',
+        badColOffset: badGroupMod[1].length,
+        badText: badGroupMod[2],
+        rebuilt: dir ? formatPort(badGroupMod[1], dir, true) : undefined,
+      };
+    }
+  } else {
+    const beforePortGroup = /^{group}([a-z]+):([\w-]+)$/i.exec(raw);
+    if (beforePortGroup) {
+      const dir = ARCH_WORD_DIRECTION_MAP.get(beforePortGroup[1].toLowerCase());
+      return {
+        valid: false,
+        id: beforePortGroup[2],
+        dir,
+        hasGroup: true,
+        issueKind: 'group_modifier',
+        badColOffset: 0,
+        badText: '{group}',
+        rebuilt: dir ? formatPort(beforePortGroup[2], dir, true) : undefined,
+      };
+    }
+    const badGroupMod = /^([a-z]+):([\w-]+)({[^{}]*}|\[group]|\(group\))$/i.exec(raw);
+    if (badGroupMod && badGroupMod[3] !== '{group}') {
+      const dir = ARCH_WORD_DIRECTION_MAP.get(badGroupMod[1].toLowerCase());
+      return {
+        valid: false,
+        id: badGroupMod[2],
+        dir,
+        hasGroup: true,
+        issueKind: 'group_modifier',
+        badColOffset: raw.length - badGroupMod[3].length,
+        badText: badGroupMod[3],
+        rebuilt: dir ? formatPort(badGroupMod[2], dir, true) : undefined,
+      };
+    }
+  }
+
+  // 2. Check canonical orientation (`id{group}?:DIR` for left, `DIR:id{group}?` for right)
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx === -1) {
+    // Missing port completely (`web` or `web{group}`)
+    const noPortMatch = /^([\w-]+)({group})?$/.exec(raw);
+    const id = noPortMatch ? noPortMatch[1] : raw;
+    const hasGroup = Boolean(noPortMatch?.[2]);
+    return {
+      valid: false,
+      id,
+      hasGroup,
+      issueKind: 'missing_port',
+      badColOffset: 0,
+      badText: raw,
+    };
+  }
+
+  const beforeColon = raw.slice(0, colonIdx);
+  const afterColon = raw.slice(colonIdx + 1);
+
+  if (side === 'left') {
+    // Swapped LHS: `R:web` or `R:web{group}`
+    const swappedLhs = /^([BLRT]):([\w-]+)({group})?$/.exec(raw);
+    if (swappedLhs && afterColon.length > 0 && !/^[BLRT]$/.test(afterColon)) {
+      const dir = swappedLhs[1] as 'L' | 'R' | 'T' | 'B';
+      const id = swappedLhs[2];
+      const hasGroup = Boolean(swappedLhs[3]);
+      return {
+        valid: false,
+        id,
+        dir,
+        hasGroup,
+        issueKind: 'swapped_port',
+        badColOffset: 0,
+        badText: raw,
+        rebuilt: formatPort(id, dir, hasGroup),
+      };
+    }
+
+    const lhsIdPart = beforeColon.endsWith('{group}') ? beforeColon.slice(0, -7) : beforeColon;
+    const hasGroup = beforeColon.endsWith('{group}');
+
+    if (!/^[BLRT]$/.test(afterColon)) {
+      const mapped = ARCH_WORD_DIRECTION_MAP.get(afterColon.toLowerCase());
+      if (mapped !== undefined) {
+        return {
+          valid: false,
+          id: lhsIdPart,
+          dir: mapped,
+          hasGroup,
+          issueKind: afterColon.length === 1 ? 'invalid_dir_case' : 'invalid_dir_word',
+          badColOffset: colonIdx + 1,
+          badText: afterColon,
+          rebuilt: formatPort(lhsIdPart, mapped, hasGroup),
+        };
+      }
+      return {
+        valid: false,
+        id: lhsIdPart,
+        hasGroup,
+        issueKind: 'invalid_dir_unknown',
+        badColOffset: colonIdx + 1,
+        badText: afterColon,
+      };
+    }
+
+    const dir = afterColon as 'L' | 'R' | 'T' | 'B';
+    if (isArchDirectionPrefixId(lhsIdPart)) {
+      return {
+        valid: false,
+        id: lhsIdPart,
+        dir,
+        hasGroup,
+        issueKind: 'direction_prefix_id',
+        badColOffset: 0,
+        badText: lhsIdPart,
+        rebuilt: formatPort(makeSafeLowerArchId(lhsIdPart), dir, hasGroup),
+      };
+    }
+    if (ARCH_RESERVED_KEYWORDS.has(lhsIdPart) || lhsIdPart.startsWith('title')) {
+      return {
+        valid: false,
+        id: lhsIdPart,
+        dir,
+        hasGroup,
+        issueKind: 'reserved_keyword_id',
+        badColOffset: 0,
+        badText: lhsIdPart,
+      };
+    }
+    return {
+      valid: true,
+      id: lhsIdPart,
+      dir,
+      hasGroup,
+      badColOffset: 0,
+      badText: '',
+      rebuilt: raw,
+    };
+  }
+
+  // Right-hand side (`DIR:id{group}?`)
+  // Swapped RHS: `db:L` or `db{group}:L` or `db:L{group}`
+  const swappedRhs = /^([\w-]+)({group})?:([BLRT])({group})?$/.exec(raw);
+  if (swappedRhs && !/^[BLRT]$/.test(beforeColon)) {
+    const id = swappedRhs[1];
+    const dir = swappedRhs[3] as 'L' | 'R' | 'T' | 'B';
+    const hasGroup = Boolean(swappedRhs[2] || swappedRhs[4]);
+    return {
+      valid: false,
+      id,
+      dir,
+      hasGroup,
+      issueKind: 'swapped_port',
+      badColOffset: 0,
+      badText: raw,
+      rebuilt: formatPort(id, dir, hasGroup),
+    };
+  }
+  // Also catch swapped RHS with lowercase/word direction (`db:l`, `db:left`)
+  const swappedRhsWord = /^([\w-]+)({group})?:([A-Za-z]+)({group})?$/.exec(raw);
+  if (
+    swappedRhsWord &&
+    !ARCH_WORD_DIRECTION_MAP.has(beforeColon.toLowerCase()) &&
+    ARCH_WORD_DIRECTION_MAP.has(swappedRhsWord[3].toLowerCase())
+  ) {
+    const id = swappedRhsWord[1];
+    const dir = ARCH_WORD_DIRECTION_MAP.get(swappedRhsWord[3].toLowerCase())!;
+    const hasGroup = Boolean(swappedRhsWord[2] || swappedRhsWord[4]);
+    return {
+      valid: false,
+      id,
+      dir,
+      hasGroup,
+      issueKind: 'swapped_port',
+      badColOffset: 0,
+      badText: raw,
+      rebuilt: formatPort(id, dir, hasGroup),
+    };
+  }
+
+  const rhsIdPart = afterColon.endsWith('{group}') ? afterColon.slice(0, -7) : afterColon;
+  const hasGroup = afterColon.endsWith('{group}');
+
+  if (!/^[BLRT]$/.test(beforeColon)) {
+    const mapped = ARCH_WORD_DIRECTION_MAP.get(beforeColon.toLowerCase());
+    if (mapped !== undefined) {
+      return {
+        valid: false,
+        id: rhsIdPart,
+        dir: mapped,
+        hasGroup,
+        issueKind: beforeColon.length === 1 ? 'invalid_dir_case' : 'invalid_dir_word',
+        badColOffset: 0,
+        badText: beforeColon,
+        rebuilt: formatPort(rhsIdPart, mapped, hasGroup),
+      };
+    }
+    return {
+      valid: false,
+      id: rhsIdPart,
+      hasGroup,
+      issueKind: 'invalid_dir_unknown',
+      badColOffset: 0,
+      badText: beforeColon,
+    };
+  }
+
+  const dir = beforeColon as 'L' | 'R' | 'T' | 'B';
+  if (isArchDirectionPrefixId(rhsIdPart)) {
+    return {
+      valid: false,
+      id: rhsIdPart,
+      dir,
+      hasGroup,
+      issueKind: 'direction_prefix_id',
+      badColOffset: colonIdx + 1,
+      badText: rhsIdPart,
+      rebuilt: formatPort(makeSafeLowerArchId(rhsIdPart), dir, hasGroup),
+    };
+  }
+  if (ARCH_RESERVED_KEYWORDS.has(rhsIdPart) || rhsIdPart.startsWith('title')) {
+    return {
+      valid: false,
+      id: rhsIdPart,
+      dir,
+      hasGroup,
+      issueKind: 'reserved_keyword_id',
+      badColOffset: colonIdx + 1,
+      badText: rhsIdPart,
+    };
+  }
+  return { valid: true, id: rhsIdPart, dir, hasGroup, badColOffset: 0, badText: '', rebuilt: raw };
+};
+
+const normalizeArchEdgeArrow = (
+  arrowRaw: string
+): { valid: boolean; fixed?: string; reason?: string } => {
+  if (/^[<>]?(?:--|-\[[^\]]+]-)[<>]?$/.test(arrowRaw)) {
+    return { valid: true, fixed: arrowRaw };
+  }
+  // Double/multi-dash labeled edge: `--[Label]-->`, `<--[Label]-->`, `--[Label]--`
+  const dblLabel =
+    /^([<>]?)-{2,}[\t ]*(\[[^\]]+])[\t ]*-+([<>]?)$/.exec(arrowRaw) ??
+    /^([<>]?)-+[\t ]*(\[[^\]]+])[\t ]*-{2,}([<>]?)$/.exec(arrowRaw);
+  if (dblLabel) {
+    return {
+      valid: false,
+      fixed: `${dblLabel[1]}-${dblLabel[2]}-${dblLabel[3]}`,
+      reason:
+        "Labeled edges in 'architecture-beta' require a single '-' on each side of '[label]' (for example, '-[label]->' instead of '--[label]-->').",
+    };
+  }
+  // Flowchart pipe label: `-->|Label|`, `--|Label|--`
+  const pipeLabel =
+    /^([<>]?)(?:--+|==+|-\.+-*\.?)>?[\t ]*\|([^|]+)\|[\t ]*(?:--+|==+)?([<>]?)$/.exec(arrowRaw);
+  if (pipeLabel) {
+    const labelText = pipeLabel[2].trim();
+    const hasRightArrow = arrowRaw.includes('>') || pipeLabel[3] === '>';
+    const rhsArrow = hasRightArrow ? '>' : '';
+    return {
+      valid: false,
+      fixed: labelText.length > 0 ? `${pipeLabel[1]}-[${labelText}]-${rhsArrow}` : undefined,
+      reason:
+        "Flowchart pipe labels ('-->|label|') are not supported in 'architecture-beta'. Wrap edge labels in '-[label]->'.",
+    };
+  }
+  // Flowchart inline text label: `-- Label -->` or `-- "Label" -->`
+  const midTextLabel =
+    /^([<>]?)-{2,}[\t ]+(?:"([^"]+)"|'([^']+)'|([^\s:<=>-]+))[\t ]+-{2,}([<>]?)$/.exec(arrowRaw);
+  if (midTextLabel) {
+    const labelText = (midTextLabel[2] ?? midTextLabel[3] ?? midTextLabel[4] ?? '').trim();
+    return {
+      valid: false,
+      fixed:
+        labelText.length > 0 ? `${midTextLabel[1]}-[${labelText}]-${midTextLabel[5]}` : undefined,
+      reason:
+        "Place edge labels inside brackets with single dashes ('-[label]->') in 'architecture-beta'.",
+    };
+  }
+  // Single dash without label (`->`, `<-`, `<->`, `-`)
+  const singleDash = /^([<>]?)-([<>]?)$/.exec(arrowRaw);
+  if (singleDash) {
+    return {
+      valid: false,
+      fixed: `${singleDash[1]}--${singleDash[2]}`,
+      reason: `Architecture edges use double dashes ('${singleDash[1]}--${singleDash[2]}'), not a single '-'.`,
+    };
+  }
+  // Triple+ dash (`--->`, `---`, `<---`)
+  const longDash = /^([<>]?)-{3,}([<>]?)$/.exec(arrowRaw);
+  if (longDash) {
+    return {
+      valid: false,
+      fixed: `${longDash[1]}--${longDash[2]}`,
+      reason: `Architecture edges use exactly two dashes ('${longDash[1]}--${longDash[2]}').`,
+    };
+  }
+  // Dotted or thick flowchart arrows (`-.->`, `-.-`, `==>`, `===`, `<==>`)
+  const styleArrow = /^([<>]?)(?:-\.+-*\.?|==+)([<>]?)$/.exec(arrowRaw);
+  if (styleArrow) {
+    return {
+      valid: false,
+      fixed: `${styleArrow[1]}--${styleArrow[2]}`,
+      reason: `Dotted or thick flowchart arrows ('${truncateHintExcerpt(arrowRaw, 16)}') are not supported in 'architecture-beta'. Use solid '${styleArrow[1]}--${styleArrow[2]}'.`,
+    };
+  }
+  return { valid: false };
+};
+
+interface ArchDeclAfterIdScan {
+  afterIconTextOffset: number;
+  outerInClause?: {
+    kwOffset: number;
+    kw: string;
+    parentOffset: number;
+    parent: string;
+  };
+}
+
+/**
+ * Scans the portion of a `group`/`service`/`junction` declaration after `<id>` in strictly O(L)
+ * time, skipping balanced `"..."`/`'...'` `iconText`, `(...)` icons, and `[...]` titles so
+ * downstream checks never match `in`/`IN`, `(`, or `[` inside quoted text or title labels.
+ */
+const scanArchDeclAfterId = (afterIdRest: string): ArchDeclAfterIdScan => {
+  let k = 0;
+  let afterIconTextOffset = 0;
+  let checkedLeadingQuote = false;
+  let outerInClause: ArchDeclAfterIdScan['outerInClause'];
+
+  while (k < afterIdRest.length) {
+    while (
+      k < afterIdRest.length &&
+      (afterIdRest.charCodeAt(k) === 0x20 || afterIdRest.charCodeAt(k) === 0x09)
+    ) {
+      k++;
+    }
+    if (k >= afterIdRest.length) {
+      break;
+    }
+    const ch = afterIdRest.charAt(k);
+    if (ch === '"' || ch === "'") {
+      let j = k + 1;
+      let closed = false;
+      while (j < afterIdRest.length) {
+        const c = afterIdRest.charAt(j);
+        if (c === '\\' && j + 1 < afterIdRest.length) {
+          j += 2;
+          continue;
+        }
+        if (c === ch) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        break;
+      }
+      if (!checkedLeadingQuote) {
+        afterIconTextOffset = j;
+        checkedLeadingQuote = true;
+      }
+      k = j;
+      continue;
+    }
+    checkedLeadingQuote = true;
+
+    if (ch === '(') {
+      const closeParen = afterIdRest.indexOf(')', k + 1);
+      if (closeParen === -1) {
+        break;
+      }
+      k = closeParen + 1;
+      continue;
+    }
+
+    if (ch === '[') {
+      const nextCh = afterIdRest.charAt(k + 1);
+      if (nextCh === '"' || nextCh === "'") {
+        let j = k + 2;
+        let closedQ = false;
+        while (j < afterIdRest.length) {
+          const c = afterIdRest.charAt(j);
+          if (c === '\\' && j + 1 < afterIdRest.length) {
+            j += 2;
+            continue;
+          }
+          if (c === nextCh) {
+            closedQ = true;
+            j++;
+            break;
+          }
+          j++;
+        }
+        if (closedQ && afterIdRest.charAt(j) === ']') {
+          k = j + 1;
+          continue;
+        }
+      }
+      let depth = 1;
+      let j = k + 1;
+      while (j < afterIdRest.length && depth > 0) {
+        const c = afterIdRest.charAt(j);
+        if (c === '[') {
+          depth++;
+        } else if (c === ']') {
+          depth--;
+        }
+        j++;
+      }
+      if (depth > 0) {
+        // Unclosed `[` — everything remaining belongs to the unclosed title, never an `in` clause
+        break;
+      }
+      k = j;
+      continue;
+    }
+
+    // Outside quotes, parens, and brackets: check for `in` / `IN` / `In` / `iN` keyword
+    const inMatch = /^(in|IN|In|iN)([\t ]+)([^\s"'([]+)/.exec(afterIdRest.slice(k));
+    if (inMatch) {
+      outerInClause = {
+        kwOffset: k,
+        kw: inMatch[1],
+        parentOffset: k + inMatch[1].length + inMatch[2].length,
+        parent: inMatch[3],
+      };
+      break;
+    }
+
+    // Advance past one non-delimiter token
+    while (
+      k < afterIdRest.length &&
+      afterIdRest.charCodeAt(k) !== 0x20 &&
+      afterIdRest.charCodeAt(k) !== 0x09 &&
+      afterIdRest.charAt(k) !== '(' &&
+      afterIdRest.charAt(k) !== '[' &&
+      afterIdRest.charAt(k) !== '"' &&
+      afterIdRest.charAt(k) !== "'"
+    ) {
+      k++;
+    }
+  }
+
+  return { afterIconTextOffset, outerInClause };
+};
+
+const detectArchitectureSyntaxMistakes = (
+  rawLines: readonly string[],
+  baseLine: number,
+  headerIdx: number,
+  structure: ArchitectureDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // P0: Foundation header checks (handles lowercase `architecture*` routed by `architectureDetector.ts`
   // and invalid trailing text on `architecture-beta ...`)
   const headerLine = rawLines[headerIdx] ?? '';
   const headerLineNumber = headerIdx + 1;
@@ -42594,7 +43906,7 @@ const detectArchitectureSyntaxMistakes = (
     };
   }
 
-  // Foundation unclosed multi-line blocks reaching EOF
+  // P0b: Unclosed multi-line blocks reaching EOF
   if (structure.unclosedAccDescr !== undefined) {
     return {
       code: 'ARCH_UNCLOSED_BLOCK',
@@ -42603,7 +43915,14 @@ const detectArchitectureSyntaxMistakes = (
       hint: "Unclosed multi-line 'accDescr { ... }' block. Add a matching closing '}' to end the accessibility description.",
     };
   }
-
+  if (structure.unclosedYamlBlock !== undefined) {
+    return {
+      code: 'ARCH_UNCLOSED_BLOCK',
+      line: structure.unclosedYamlBlock.line,
+      column: structure.unclosedYamlBlock.col,
+      hint: "Unclosed '---' YAML block in Architecture diagram. Add a matching closing '---' line.",
+    };
+  }
   if (structure.unclosedString !== undefined) {
     return {
       code: 'ARCH_UNCLOSED_STRING',
@@ -42611,6 +43930,925 @@ const detectArchitectureSyntaxMistakes = (
       column: structure.unclosedString.col,
       hint: `Unclosed ${structure.unclosedString.quote === '"' ? 'double' : 'single'}-quoted string in Architecture diagram. Add a matching closing '${structure.unclosedString.quote}'.`,
     };
+  }
+
+  // Build deduplicated target lines (`firstError` prioritized over parser `baseLine`)
+  const targetLines: number[] = [];
+  const addTarget = (ln: number | undefined): void => {
+    if (ln === undefined || ln <= headerIdx + 1 || ln > rawLines.length) {
+      return;
+    }
+    if (!targetLines.includes(ln)) {
+      targetLines.push(ln);
+    }
+  };
+  addTarget(structure.firstError?.line);
+  addTarget(baseLine);
+  addTarget(baseLine - 1);
+  addTarget(baseLine + 1);
+
+  for (const lineNum of targetLines) {
+    if (structure.validStatementLines.has(lineNum)) {
+      continue;
+    }
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (
+      ctx?.isComment ||
+      ctx?.inDirective ||
+      ctx?.inYamlBlock ||
+      ctx?.inString ||
+      ctx?.inAccDescr
+    ) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const hasInlineDirective = rawLine.includes('%%{');
+    const { text: clean, rawIdxOf } = hasInlineDirective
+      ? stripReqInlineDirectivesWithMap(rawLine, 0)
+      : { text: rawLine, rawIdxOf: undefined };
+    const cleanTrim = clean.trim();
+    if (cleanTrim.length === 0) {
+      continue;
+    }
+    const indentLen = clean.length - clean.trimStart().length;
+    const indent = clean.slice(0, indentLen);
+    const rawColOf = (cleanIdx: number): number => {
+      if (rawIdxOf !== undefined) {
+        if (cleanIdx < rawIdxOf.length) {
+          return rawIdxOf[cleanIdx] + 1;
+        }
+        if (rawIdxOf.length > 0) {
+          return rawIdxOf[rawIdxOf.length - 1] + 2;
+        }
+        return rawLine.length + 1;
+      }
+      return Math.max(1, cleanIdx + 1);
+    };
+    const { prefix: lineDirPrefix, rest: lineDirRest } = splitLeadingInlineDirectives(rawLine);
+    const hasMidDirective = hasInlineDirective && lineDirRest.includes('%%{');
+    const linePrefix = hasInlineDirective ? lineDirPrefix.trimStart() : '';
+    const candidateBase = hasInlineDirective ? linePrefix : indent;
+    const spliceClean = (
+      startIdx: number,
+      endIdx: number,
+      replacement: string
+    ): string | undefined =>
+      !hasMidDirective
+        ? `${candidateBase}${clean.slice(indentLen, startIdx)}${replacement}${clean.slice(endIdx)}`
+        : undefined;
+
+    // P1: Comment syntax (`//`, `#`, `/* ... */`) and trailing semicolon (`;`)
+    if (/^(?:\/\/|#|\/\*)/.test(cleanTrim)) {
+      const prefixLen = cleanTrim.startsWith('//') || cleanTrim.startsWith('/*') ? 2 : 1;
+      let commentBody = cleanTrim.slice(prefixLen);
+      if (cleanTrim.startsWith('/*') && commentBody.endsWith('*/')) {
+        commentBody = commentBody.slice(0, -2);
+      }
+      const candidate = !hasMidDirective ? `${candidateBase}%%${commentBody}` : undefined;
+      return {
+        code: 'ARCH_COMMENT_SYNTAX',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "Architecture diagrams use '%%' for comments, not '//', '#', or '/* */'.",
+        suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+      };
+    }
+
+    // Trailing `;` outside quotes/brackets/comments (`service a(server)[A];`, `a:R --> L:b;`)
+    {
+      let codeEnd = clean.length;
+      let inBr = false;
+      let qt = '';
+      for (let k = indentLen; k < clean.length; k++) {
+        const c = clean.charAt(k);
+        if (qt.length > 0) {
+          if (c === '\\' && k + 1 < clean.length) {
+            k++;
+            continue;
+          }
+          if (c === qt) {
+            qt = '';
+          }
+          continue;
+        }
+        if (inBr) {
+          if (c === ']') {
+            inBr = false;
+          } else if (c === '"' || c === "'") {
+            qt = c;
+          }
+          continue;
+        }
+        if (c === '[') {
+          inBr = true;
+        } else if (c === '"' || c === "'") {
+          qt = c;
+        } else if (c === '%' && clean.charAt(k + 1) === '%') {
+          codeEnd = k;
+          break;
+        }
+      }
+      let lastNonWs = codeEnd - 1;
+      while (
+        lastNonWs >= indentLen &&
+        (clean.charCodeAt(lastNonWs) === 0x20 || clean.charCodeAt(lastNonWs) === 0x09)
+      ) {
+        lastNonWs--;
+      }
+      if (lastNonWs >= indentLen && clean.charAt(lastNonWs) === ';') {
+        const candidate = spliceClean(lastNonWs, lastNonWs + 1, '');
+        const verified = formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false);
+        if (verified !== undefined) {
+          return {
+            code: 'ARCH_TRAILING_SEMICOLON',
+            line: lineNum,
+            column: rawColOf(lastNonWs),
+            hint: "Semicolons ';' are not allowed at the end of 'architecture-beta' statements. Remove the trailing ';'.",
+            suggestion: verified,
+          };
+        }
+      }
+    }
+
+    // P2: Unsupported Mermaid/block statements (`subgraph`, `end`, `direction`, `style`, `classDef`, `class`, `linkStyle`, `click`, `note`, `{`/`}`)
+    const unsupportedMatch =
+      /^(subgraph|end|direction|style|classdef|class|linkstyle|click|note)(?=$|[\t ])/i.exec(
+        cleanTrim
+      );
+    if (unsupportedMatch) {
+      const kw = unsupportedMatch[1];
+      const lowerKw = kw.toLowerCase();
+      let hint: string;
+      if (lowerKw === 'subgraph' || lowerKw === 'end') {
+        hint = `'${kw}' is flowchart syntax and is not supported in 'architecture-beta'. Declare groups with 'group <id>(icon)[Title]' and attach children with 'in <groupId>' (no 'end' needed).`;
+      } else if (lowerKw === 'direction') {
+        hint =
+          "'direction' is not supported in 'architecture-beta'. Layout orientation is controlled by edge port directions (':L', ':R', ':T', ':B') and 'align row|column'.";
+      } else {
+        hint = `'${kw}' statements are not supported in 'architecture-beta' diagrams.`;
+      }
+      return {
+        code: 'ARCH_UNSUPPORTED_STATEMENT',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint,
+      };
+    }
+
+    // Standalone `}` or `group ... {` block syntax
+    if (cleanTrim === '}') {
+      return {
+        code: 'ARCH_UNSUPPORTED_STATEMENT',
+        line: lineNum,
+        column: rawColOf(indentLen),
+        hint: "Unexpected '}'. Architecture 'group' declarations do not use '{ ... }' blocks; attach child elements using 'in <groupId>' instead.",
+      };
+    }
+    if (/^group[\t ]+/i.test(cleanTrim) && /{[\t ]*(?:%%.*)?$/.test(cleanTrim)) {
+      const braceIdx = clean.lastIndexOf('{');
+      const candidate = !hasMidDirective
+        ? `${candidateBase}${clean.slice(indentLen, braceIdx).trimEnd()}`
+        : undefined;
+      return {
+        code: 'ARCH_UNSUPPORTED_STATEMENT',
+        line: lineNum,
+        column: rawColOf(braceIdx),
+        hint: "Architecture 'group' declarations do not open '{ ... }' blocks. Remove '{' and place child elements with 'in <groupId>'.",
+        suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+      };
+    }
+
+    // P3: Keyword case mismatch (`Service`, `Group`, `Junction`, `Align`, `Title`, `AccTitle`, `AccDescr`)
+    const leadWordMatch = /^([A-Za-z]+)([\t :]|$)/.exec(cleanTrim);
+    if (leadWordMatch) {
+      const rawLead = leadWordMatch[1];
+      const canonicalLead = ARCH_STATEMENT_KEYWORD_BY_LOWER.get(rawLead.toLowerCase());
+      if (canonicalLead !== undefined && canonicalLead !== rawLead) {
+        const candidate = !hasMidDirective
+          ? `${candidateBase}${canonicalLead}${cleanTrim.slice(rawLead.length)}`
+          : undefined;
+        return {
+          code: 'ARCH_KEYWORD_CASE',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: `Architecture keyword '${rawLead}' is case-sensitive. Use '${canonicalLead}'.`,
+          suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+        };
+      }
+    }
+
+    // P8 early check for `title:` / `accTitle` / `accDescr` missing colon or glued colon
+    const gluedTitleMatch = /^title:([\t ]*)(.*)$/.exec(cleanTrim);
+    if (gluedTitleMatch) {
+      const titleText = gluedTitleMatch[2].trim();
+      const candidate = !hasMidDirective
+        ? `${candidateBase}title${titleText.length > 0 ? ` ${titleText}` : ''}`
+        : undefined;
+      return {
+        code: 'ARCH_TITLE_ACC_SYNTAX',
+        line: lineNum,
+        column: rawColOf(indentLen + 5),
+        hint: "Do not put ':' immediately after 'title'. Use 'title My Diagram Title' with a space after 'title'.",
+        suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+      };
+    }
+    const missingAccColon = /^(accTitle|accDescr)([\t ]+)([^\s:{].*)$/.exec(cleanTrim);
+    if (missingAccColon) {
+      const candidate = !hasMidDirective
+        ? `${candidateBase}${missingAccColon[1]}: ${missingAccColon[3]}`
+        : undefined;
+      return {
+        code: 'ARCH_TITLE_ACC_SYNTAX',
+        line: lineNum,
+        column: rawColOf(indentLen + missingAccColon[1].length),
+        hint: `'${missingAccColon[1]}' requires ':' before the text (for example, '${missingAccColon[1]}: ${truncateHintExcerpt(missingAccColon[3], 24)}').`,
+        suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+      };
+    }
+
+    // P7: `align` syntax mistakes (direction case/alias, missing direction, commas, <2 members, direction-prefix member)
+    // Split off trailing `%%` comment BEFORE parsing members or replacing commas!
+    if (/^align(?=$|[\t ])/.test(cleanTrim)) {
+      const alignCommentIdx = clean.indexOf('%%', indentLen + 5);
+      const alignCodeEnd = alignCommentIdx === -1 ? clean.length : alignCommentIdx;
+      const alignCommentSuffix =
+        alignCommentIdx === -1 ? '' : ` ${clean.slice(alignCommentIdx).trimEnd()}`;
+      const alignRest = clean.slice(indentLen + 5, alignCodeEnd).trim();
+      const alignParts = alignRest.length > 0 ? alignRest.split(/[\t ]+/) : [];
+      if (alignParts.length === 0) {
+        return {
+          code: 'ARCH_ALIGN_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: "Incomplete 'align' directive. Use 'align row <id1> <id2> ...' or 'align column <id1> <id2> ...'.",
+        };
+      }
+      const rawDir = alignParts[0];
+      const mappedDir = ARCH_ALIGN_DIR_ALIAS_MAP.get(rawDir.toLowerCase());
+      if (rawDir !== 'row' && rawDir !== 'column') {
+        const dirCol = clean.indexOf(rawDir, indentLen + 5);
+        if (mappedDir !== undefined) {
+          const isCaseOnly = rawDir.toLowerCase() === mappedDir;
+          const restAfterDir = alignParts
+            .slice(1)
+            .join(' ')
+            .replaceAll(',', ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const candidate =
+            !hasMidDirective && restAfterDir.length > 0
+              ? `${candidateBase}align ${mappedDir} ${restAfterDir}${alignCommentSuffix}`
+              : undefined;
+          return {
+            code: isCaseOnly ? 'ARCH_KEYWORD_CASE' : 'ARCH_ALIGN_SYNTAX',
+            line: lineNum,
+            column: rawColOf(dirCol === -1 ? indentLen + 6 : dirCol),
+            hint: isCaseOnly
+              ? `Alignment direction '${rawDir}' is case-sensitive. Use lowercase '${mappedDir}'.`
+              : `Invalid 'align' direction '${truncateHintExcerpt(rawDir, 20)}'. Use 'row' or 'column'.`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+        return {
+          code: 'ARCH_ALIGN_SYNTAX',
+          line: lineNum,
+          column: rawColOf(dirCol === -1 ? indentLen + 6 : dirCol),
+          hint: `'align' requires 'row' or 'column' before member IDs (for example, 'align row ${truncateHintExcerpt(alignRest, 24)}').`,
+        };
+      }
+      // Commas separating members (`align row a, b, c`) — preserve trailing `%%` comment untouched!
+      if (alignRest.includes(',')) {
+        const commaIdx = clean.indexOf(',', indentLen + 5);
+        const normalizedTail = clean
+          .slice(indentLen + 5, alignCodeEnd)
+          .replace(/,[\t ]*/g, ' ')
+          .replace(/[\t ]{2,}/g, ' ')
+          .trimEnd();
+        const candidate = !hasMidDirective
+          ? `${candidateBase}align${normalizedTail}${alignCommentSuffix}`
+          : undefined;
+        return {
+          code: 'ARCH_ALIGN_SYNTAX',
+          line: lineNum,
+          column: rawColOf(commaIdx),
+          hint: "Separate 'align' member IDs with spaces, not commas (for example, 'align row a b c').",
+          suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+        };
+      }
+      const members = alignParts.slice(1);
+      if (members.length < 2) {
+        return {
+          code: 'ARCH_ALIGN_SYNTAX',
+          line: lineNum,
+          column: rawColOf(indentLen),
+          hint: `'align ${rawDir}' requires at least two service or junction IDs (for example, 'align ${rawDir} svc1 svc2').`,
+        };
+      }
+      // Check direction-prefix or reserved-keyword member IDs in `align`
+      let searchFrom = clean.indexOf(rawDir, indentLen + 5) + rawDir.length;
+      for (const member of members) {
+        const mIdx = clean.indexOf(member, searchFrom);
+        searchFrom = (mIdx === -1 ? searchFrom : mIdx) + member.length;
+        if (isArchDirectionPrefixId(member)) {
+          const safeId = makeSafeLowerArchId(member);
+          const candidate =
+            mIdx !== -1 ? spliceClean(mIdx, mIdx + member.length, safeId) : undefined;
+          return {
+            code: 'ARCH_ID_DIRECTION_PREFIX',
+            line: lineNum,
+            column: rawColOf(mIdx === -1 ? indentLen : mIdx),
+            hint: `Identifier '${truncateHintExcerpt(member, 28)}' starts with uppercase '${member.charAt(0)}', which 'architecture-beta' reserves for edge port directions ('L', 'R', 'T', 'B'). Start the ID with a lowercase letter or '_'.`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+        if (ARCH_RESERVED_KEYWORDS.has(member) || member.startsWith('title')) {
+          return {
+            code: 'ARCH_RESERVED_KEYWORD_ID',
+            line: lineNum,
+            column: rawColOf(mIdx === -1 ? indentLen : mIdx),
+            hint: `'${truncateHintExcerpt(member, 28)}' is a reserved keyword in 'architecture-beta' and cannot be used as an ID.`,
+          };
+        }
+      }
+    }
+
+    // P4 + P6: Declaration statements (`group`, `service`, `junction`)
+    const declMatch = /^(group|service|junction)(?=$|[\t "'([])/.exec(cleanTrim);
+    if (declMatch) {
+      const declKw = declMatch[1] as 'group' | 'service' | 'junction';
+      const afterKwStart = indentLen + declKw.length;
+      const afterKwRaw = clean.slice(afterKwStart);
+      const afterKwTrim = afterKwRaw.trimStart();
+      const idStart = afterKwStart + (afterKwRaw.length - afterKwTrim.length);
+
+      // Strip trailing `%%` comment outside quotes/brackets to inspect declaration body
+      let declEnd = clean.length;
+      let inBr = false;
+      let qt = '';
+      for (let k = idStart; k < clean.length; k++) {
+        const c = clean.charAt(k);
+        if (qt.length > 0) {
+          if (c === '\\' && k + 1 < clean.length) {
+            k++;
+            continue;
+          }
+          if (c === qt) {
+            qt = '';
+          }
+          continue;
+        }
+        if (inBr) {
+          if (c === ']') {
+            inBr = false;
+          } else if (c === '"' || c === "'") {
+            qt = c;
+          }
+          continue;
+        }
+        if (c === '[') {
+          inBr = true;
+        } else if (c === '"' || c === "'") {
+          qt = c;
+        } else if (c === '%' && clean.charAt(k + 1) === '%') {
+          declEnd = k;
+          break;
+        }
+      }
+      const declComment = declEnd < clean.length ? clean.slice(declEnd) : '';
+      const declBody = clean.slice(idStart, declEnd).trimEnd();
+
+      // P6a: Missing ID (`service`, `service (server)[API]`, `group [Cloud]`)
+      if (declBody.length === 0 || declBody.startsWith('(') || declBody.startsWith('[')) {
+        return {
+          code: 'ARCH_MISSING_ID',
+          line: lineNum,
+          column: rawColOf(idStart),
+          hint: `Missing identifier after '${declKw}'. Syntax: '${declKw} <id>${declKw === 'junction' ? ' [in <groupId>]' : '(icon)[Title] [in <groupId>]'}'.`,
+        };
+      }
+
+      // Quoted ID (`service "api"(server)[API]` or `group "cloud"[Cloud]`)
+      const quotedIdMatch = /^"([\w-]+)"|^'([\w-]+)'/.exec(declBody);
+      if (quotedIdMatch) {
+        const innerId = quotedIdMatch[1] ?? quotedIdMatch[2];
+        const restAfterQuoted = declBody.slice(quotedIdMatch[0].length);
+        const safeInner = isArchDirectionPrefixId(innerId) ? makeSafeLowerArchId(innerId) : innerId;
+        const candidate = !hasMidDirective
+          ? `${candidateBase}${declKw} ${safeInner}${restAfterQuoted}${declComment}`
+          : undefined;
+        return {
+          code: 'ARCH_INVALID_ID',
+          line: lineNum,
+          column: rawColOf(idStart),
+          hint: `Identifier '${truncateHintExcerpt(quotedIdMatch[0], 28)}' after '${declKw}' cannot be quoted. Write an unquoted ID (for example, '${declKw} ${safeInner}').`,
+          suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+        };
+      }
+
+      // Extract raw ID token (up to whitespace, `(`, `[`, `"`, `'`)
+      const rawIdMatch = /^([^\s"'([]+)/.exec(declBody);
+      if (rawIdMatch) {
+        const rawId = rawIdMatch[1];
+        const afterIdIdx = idStart + rawId.length;
+        const afterIdRest = clean.slice(afterIdIdx, declEnd);
+
+        // P4: Direction-prefix ID (`service Redis(database)[Redis Cache] in cloud_env` — Flagship compare-70!)
+        if (isArchDirectionPrefixId(rawId) && /^\w(?:[\w-]*\w)?$/.test(rawId)) {
+          const safeId = makeSafeLowerArchId(rawId);
+          const candidate = spliceClean(idStart, afterIdIdx, safeId);
+          return {
+            code: 'ARCH_ID_DIRECTION_PREFIX',
+            line: lineNum,
+            column: rawColOf(idStart),
+            hint: `Identifier '${truncateHintExcerpt(rawId, 28)}' starts with uppercase '${rawId.charAt(0)}', which 'architecture-beta' reserves for edge port directions ('L', 'R', 'T', 'B'). Start the ID with a lowercase letter or '_' (for example, '${safeId}').`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+
+        // P4b: Reserved keyword or `title*` hijack in ID slot
+        if (ARCH_RESERVED_KEYWORDS.has(rawId) || rawId.startsWith('title')) {
+          return {
+            code: 'ARCH_RESERVED_KEYWORD_ID',
+            line: lineNum,
+            column: rawColOf(idStart),
+            hint: rawId.startsWith('title')
+              ? `Identifier '${truncateHintExcerpt(rawId, 28)}' starts with 'title', which 'architecture-beta' lexes as the 'title' directive. Rename it (for example, 'my_${rawId}').`
+              : `'${rawId}' is a reserved keyword in 'architecture-beta' and cannot be used as a ${declKw} ID.`,
+          };
+        }
+
+        // P6e: Invalid ID characters (leading/trailing `-`, `.`, `/`, `:`)
+        if (rawId.endsWith('-') && rawId.length > 1) {
+          const trimmedId = rawId.replace(/-+$/, '');
+          const safeTrimmed = isArchDirectionPrefixId(trimmedId)
+            ? makeSafeLowerArchId(trimmedId)
+            : trimmedId;
+          const candidate =
+            safeTrimmed.length > 0 ? spliceClean(idStart, afterIdIdx, safeTrimmed) : undefined;
+          return {
+            code: 'ARCH_INVALID_ID',
+            line: lineNum,
+            column: rawColOf(idStart + rawId.length - 1),
+            hint: `Identifier '${truncateHintExcerpt(rawId, 28)}' cannot end with '-'. Remove the trailing hyphen.`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+        if (rawId.startsWith('-') && rawId.length > 1) {
+          const trimmedId = rawId.replace(/^-+/, '');
+          const safeTrimmed = isArchDirectionPrefixId(trimmedId)
+            ? makeSafeLowerArchId(trimmedId)
+            : trimmedId;
+          const candidate =
+            safeTrimmed.length > 0 ? spliceClean(idStart, afterIdIdx, safeTrimmed) : undefined;
+          return {
+            code: 'ARCH_INVALID_ID',
+            line: lineNum,
+            column: rawColOf(idStart),
+            hint: `Identifier '${truncateHintExcerpt(rawId, 28)}' cannot start with '-'. Start with a letter, digit, or '_'.`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+        if (!/^\w(?:[\w-]*\w)?$/.test(rawId)) {
+          const sanitized = rawId.replace(/[./:]+/g, '_').replace(/^-+|-+$/g, '');
+          const safeSanitized =
+            sanitized.length > 0 && isArchDirectionPrefixId(sanitized)
+              ? makeSafeLowerArchId(sanitized)
+              : sanitized;
+          const candidate =
+            safeSanitized.length > 0 && /^\w(?:[\w-]*\w)?$/.test(safeSanitized)
+              ? spliceClean(idStart, afterIdIdx, safeSanitized)
+              : undefined;
+          return {
+            code: 'ARCH_INVALID_ID',
+            line: lineNum,
+            column: rawColOf(idStart),
+            hint: `Invalid ${declKw} identifier '${truncateHintExcerpt(rawId, 28)}'. IDs may only contain ASCII letters, digits, '_', and internal '-' (not starting with uppercase 'L'/'R'/'T'/'B').`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+
+        // Scan outside balanced `"iconText"`, `(icon)`, and `[Title]` so we never match inside strings or titles!
+        const declScan = scanArchDeclAfterId(afterIdRest);
+
+        // P3b: Case-mismatched outer `IN` / `In` / `iN` (`service auth(server)[Sign In Flow] IN vpc`)
+        if (declScan.outerInClause !== undefined && declScan.outerInClause.kw !== 'in') {
+          const kwAbsIdx = afterIdIdx + declScan.outerInClause.kwOffset;
+          const candidate = spliceClean(kwAbsIdx, kwAbsIdx + 2, 'in');
+          const verified = formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false);
+          if (verified !== undefined) {
+            return {
+              code: 'ARCH_KEYWORD_CASE',
+              line: lineNum,
+              column: rawColOf(kwAbsIdx),
+              hint: `Keyword '${declScan.outerInClause.kw}' is case-sensitive. Use lowercase 'in'.`,
+              suggestion: verified,
+            };
+          }
+        }
+
+        // Check outer parent ID after `in` for direction-prefix (`service api in Region1`) or reserved keyword
+        if (declScan.outerInClause !== undefined && declScan.outerInClause.kw === 'in') {
+          const rawParent = declScan.outerInClause.parent;
+          const parentAbsIdx = afterIdIdx + declScan.outerInClause.parentOffset;
+          if (isArchDirectionPrefixId(rawParent) && /^\w(?:[\w-]*\w)?$/.test(rawParent)) {
+            const safeParent = makeSafeLowerArchId(rawParent);
+            const candidate = spliceClean(
+              parentAbsIdx,
+              parentAbsIdx + rawParent.length,
+              safeParent
+            );
+            return {
+              code: 'ARCH_ID_DIRECTION_PREFIX',
+              line: lineNum,
+              column: rawColOf(parentAbsIdx),
+              hint: `Parent group identifier '${truncateHintExcerpt(rawParent, 28)}' starts with uppercase '${rawParent.charAt(0)}', which 'architecture-beta' reserves for edge port directions ('L', 'R', 'T', 'B'). Rename the group to start with a lowercase letter or '_'.`,
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+          if (ARCH_RESERVED_KEYWORDS.has(rawParent) || rawParent.startsWith('title')) {
+            return {
+              code: 'ARCH_RESERVED_KEYWORD_ID',
+              line: lineNum,
+              column: rawColOf(parentAbsIdx),
+              hint: `'${truncateHintExcerpt(rawParent, 28)}' is a reserved keyword in 'architecture-beta' and cannot be used as a parent group ID.`,
+            };
+          }
+        }
+
+        // P6b: `junction` does not support `(icon)`, `"iconText"`, or `[Title]`
+        if (declKw === 'junction') {
+          const trimmedAfter = afterIdRest.trim();
+          if (
+            trimmedAfter.startsWith('(') ||
+            trimmedAfter.startsWith('[') ||
+            trimmedAfter.startsWith('"') ||
+            trimmedAfter.startsWith("'")
+          ) {
+            const inClause = /([\t ]+in[\t ]+[\w-]+)$/.exec(afterIdRest.trimEnd());
+            const candidate = !hasMidDirective
+              ? `${candidateBase}junction ${rawId}${inClause ? inClause[1] : ''}${declComment}`
+              : undefined;
+            return {
+              code: 'ARCH_ICON_SYNTAX',
+              line: lineNum,
+              column: rawColOf(afterIdIdx + (afterIdRest.length - afterIdRest.trimStart().length)),
+              hint: "'junction' does not accept icons or titles. Use 'junction <id>' or 'junction <id> in <groupId>'.",
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+        }
+
+        // P6d: Clause order errors (`[Title](icon)`, `in <group>` before `(icon)`/`[Title]`, both `"text"` and `(icon)`, `"text"` on `group`)
+        // 1. `"iconText"` on `group`
+        if (declKw === 'group' && /^[\t ]*(?:"[^"]*"|'[^']*')/.test(afterIdRest)) {
+          const qStart = afterIdIdx + (afterIdRest.length - afterIdRest.trimStart().length);
+          return {
+            code: 'ARCH_CLAUSE_ORDER',
+            line: lineNum,
+            column: rawColOf(qStart),
+            hint: "Quoted icon text ('\"...\"') is only supported on 'service', not 'group'. Use '(icon)' for a group icon and '[Title]' for its label.",
+          };
+        }
+        // 2. Both `"iconText"` AND `(icon)` on `service`
+        if (
+          declKw === 'service' &&
+          (/^[\t ]*(?:"[^"]*"|'[^']*')[\t ]*\([\w-:]+\)/.test(afterIdRest) ||
+            /^[\t ]*\([\w-:]+\)[\t ]*(?:"[^"]*"|'[^']*')/.test(afterIdRest))
+        ) {
+          return {
+            code: 'ARCH_CLAUSE_ORDER',
+            line: lineNum,
+            column: rawColOf(afterIdIdx),
+            hint: "A 'service' can specify either quoted icon text ('\"...\"') or an icon ('(icon)'), not both.",
+          };
+        }
+        // 3. `[Title](icon)` swapped order (also handles quoted nested brackets `["App [v2]"](server)`)
+        const swappedTitleIcon =
+          /^([\t ]*)(\[(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\]]+)])([\t ]*)(\([\w-:]+\))([\t ]*(?:in[\t ]+[\w-]+)?)[\t ]*$/.exec(
+            afterIdRest
+          );
+        if (swappedTitleIcon) {
+          const candidate = !hasMidDirective
+            ? `${candidateBase}${declKw} ${rawId}${swappedTitleIcon[4]}${swappedTitleIcon[2]}${swappedTitleIcon[5]}${declComment}`
+            : undefined;
+          return {
+            code: 'ARCH_CLAUSE_ORDER',
+            line: lineNum,
+            column: rawColOf(afterIdIdx + swappedTitleIcon[1].length),
+            hint: `Place the icon '${swappedTitleIcon[4]}' before the title '${truncateHintExcerpt(swappedTitleIcon[2], 24)}' (syntax: '${declKw} <id>(icon)[Title]').`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+        // 4. `in <group>` placed BEFORE `(icon)` / `"iconText"` / `[Title]`
+        const earlyInClause =
+          /^([\t ]+in[\t ]+[\w-]+)[\t ]+((?:(?:"[^"]*"|'[^']*'|\([\w-:]+\))[\t ]*)?(?:\[[^\]]+])?)[\t ]*$/.exec(
+            afterIdRest
+          );
+        if (earlyInClause && earlyInClause[2].trim().length > 0) {
+          const candidate = !hasMidDirective
+            ? `${candidateBase}${declKw} ${rawId}${earlyInClause[2].startsWith('(') || earlyInClause[2].startsWith('[') ? '' : ' '}${earlyInClause[2].trim()}${earlyInClause[1]}${declComment}`
+            : undefined;
+          return {
+            code: 'ARCH_CLAUSE_ORDER',
+            line: lineNum,
+            column: rawColOf(afterIdIdx + 1),
+            hint: `Place '${earlyInClause[1].trim()}' at the end of the '${declKw}' declaration, after the icon and '[Title]'.`,
+            suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+          };
+        }
+
+        // P6b: Icon syntax errors (`()`, `( cloud )`, `("cloud")`, `(aws.s3)`, `(aws/s3)`, `(服务器)`, unclosed `(`)
+        // Search strictly AFTER any leading balanced `"iconText"` string!
+        const searchStart = declScan.afterIconTextOffset;
+        const openParenIdx = afterIdRest.indexOf('(', searchStart);
+        const openBracketBeforeParen = afterIdRest.indexOf('[', searchStart);
+        if (
+          openParenIdx !== -1 &&
+          (openBracketBeforeParen === -1 || openParenIdx < openBracketBeforeParen)
+        ) {
+          const closeParenIdx = afterIdRest.indexOf(')', openParenIdx + 1);
+          const absOpenParen = afterIdIdx + openParenIdx;
+          if (closeParenIdx === -1) {
+            // Unclosed `(` (e.g. `service a(server[API]`)
+            const beforeBr =
+              openBracketBeforeParen !== -1 ? openBracketBeforeParen : afterIdRest.length;
+            const iconText = afterIdRest.slice(openParenIdx + 1, beforeBr).trim();
+            const candidate = /^[\w-:]+$/.test(iconText)
+              ? spliceClean(absOpenParen, afterIdIdx + beforeBr, `(${iconText})`)
+              : undefined;
+            return {
+              code: 'ARCH_ICON_SYNTAX',
+              line: lineNum,
+              column: rawColOf(absOpenParen),
+              hint: "Unclosed '(' in icon specification. Close the icon name with ')' (for example, '(server)').",
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+          const innerIcon = afterIdRest.slice(openParenIdx + 1, closeParenIdx);
+          if (!/^[\w-:]+$/.test(innerIcon)) {
+            if (innerIcon.length === 0) {
+              const candidate = spliceClean(absOpenParen, afterIdIdx + closeParenIdx + 1, '');
+              return {
+                code: 'ARCH_ICON_SYNTAX',
+                line: lineNum,
+                column: rawColOf(absOpenParen),
+                hint: "Icon parentheses '()' cannot be empty. Remove '()' or provide an icon name like '(server)'.",
+                suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+              };
+            }
+            const unquoted =
+              (innerIcon.startsWith('"') && innerIcon.endsWith('"')) ||
+              (innerIcon.startsWith("'") && innerIcon.endsWith("'"))
+                ? innerIcon.slice(1, -1).trim()
+                : innerIcon.trim();
+            const normalizedIcon = unquoted.replace(/[./]+/g, ':').replace(/[\t ]+/g, '-');
+            const candidate = /^[\w-:]+$/.test(normalizedIcon)
+              ? spliceClean(absOpenParen, afterIdIdx + closeParenIdx + 1, `(${normalizedIcon})`)
+              : undefined;
+            return {
+              code: 'ARCH_ICON_SYNTAX',
+              line: lineNum,
+              column: rawColOf(absOpenParen),
+              hint: `Invalid icon syntax '(${truncateHintExcerpt(innerIcon, 24)})'. Icon names may only contain ASCII letters, digits, '_', '-', and ':' with no quotes or spaces (for example, '(server)' or '(logos:aws-s3)').`,
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+        }
+
+        // P6c: Title syntax errors (`[]`, nested `[App [v2]]`, unclosed `[Title`)
+        // Search strictly AFTER any leading balanced `"iconText"` string!
+        const openBrIdx = afterIdRest.indexOf('[', searchStart);
+        if (openBrIdx !== -1) {
+          const absOpenBr = afterIdIdx + openBrIdx;
+          const afterOpenBr = afterIdRest.slice(openBrIdx + 1);
+          if (afterOpenBr.startsWith(']')) {
+            const candidate = spliceClean(absOpenBr, absOpenBr + 2, '');
+            return {
+              code: 'ARCH_TITLE_SYNTAX',
+              line: lineNum,
+              column: rawColOf(absOpenBr),
+              hint: "Title brackets '[]' cannot be empty. Remove '[]' or provide a label like '[My Service]'.",
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+          const lastCloseBr = afterOpenBr.lastIndexOf(']');
+          if (lastCloseBr === -1) {
+            // Unclosed `[` (only split before trailing `in <group>` if `<group>` is a declared group!)
+            const inTail = /([\t ]+in[\t ]+([\w-]+))[\t ]*$/.exec(afterOpenBr);
+            const insertAt =
+              inTail !== null && structure.declaredGroups.has(inTail[2])
+                ? inTail.index
+                : afterOpenBr.trimEnd().length;
+            const candidate = !hasMidDirective
+              ? `${candidateBase}${clean.slice(indentLen, absOpenBr + 1)}${afterOpenBr.slice(0, insertAt)}]${afterOpenBr.slice(insertAt)}${declComment}`
+              : undefined;
+            return {
+              code: 'ARCH_TITLE_SYNTAX',
+              line: lineNum,
+              column: rawColOf(absOpenBr),
+              hint: "Unclosed '[' in title label. Add a matching closing ']'.",
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+          const innerTitle = afterOpenBr.slice(0, lastCloseBr);
+          if (
+            (innerTitle.includes('[') || innerTitle.includes(']')) &&
+            !(innerTitle.startsWith('"') && innerTitle.endsWith('"')) &&
+            !innerTitle.includes('"')
+          ) {
+            const candidate = spliceClean(
+              absOpenBr,
+              absOpenBr + 1 + lastCloseBr + 1,
+              `["${innerTitle}"]`
+            );
+            return {
+              code: 'ARCH_TITLE_SYNTAX',
+              line: lineNum,
+              column: rawColOf(absOpenBr),
+              hint: `Nested brackets inside '[${truncateHintExcerpt(innerTitle, 28)}]' require double quotes inside '[...]' (for example, '["${truncateHintExcerpt(innerTitle, 24)}"]').`,
+              suggestion: formatArchSuggestion(rawLines, headerIdx, lineNum, candidate, false),
+            };
+          }
+        }
+      }
+    }
+
+    // P5: Edge syntax mistakes (`web:R --> db:L`, `web:r --> l:db`, `web:R -> L:db`, `web:R --[HTTP]--> L:db`,
+    // `web{g}:R --> L:db`, `web --> db`, `Redis:R --> L:db`, etc.)
+    const edgeParts = splitArchEdgeLine(clean, indentLen);
+    if (edgeParts !== undefined) {
+      const lhs = analyzeArchEndpoint(edgeParts.lhsRaw, 'left');
+      const rhs = analyzeArchEndpoint(edgeParts.rhsRaw, 'right');
+      const arrow = normalizeArchEdgeArrow(edgeParts.arrowRaw);
+
+      // Fill opposite port when exactly one side is missing a port (`web:R --> db` -> `L:db`, or bare `web --> db` -> `:R`/`L:`)
+      const fillLhs =
+        lhs.rebuilt ??
+        (lhs.issueKind === 'missing_port' && /^\w(?:[\w-]*\w)?$/.test(lhs.id)
+          ? `${isArchDirectionPrefixId(lhs.id) ? makeSafeLowerArchId(lhs.id) : lhs.id}${lhs.hasGroup ? '{group}' : ''}:${rhs.dir ? (ARCH_OPPOSITE_DIR_MAP.get(rhs.dir) ?? 'R') : 'R'}`
+          : undefined);
+      const fillRhs =
+        rhs.rebuilt ??
+        (rhs.issueKind === 'missing_port' && /^\w(?:[\w-]*\w)?$/.test(rhs.id)
+          ? `${lhs.dir ? (ARCH_OPPOSITE_DIR_MAP.get(lhs.dir) ?? 'L') : 'L'}:${isArchDirectionPrefixId(rhs.id) ? makeSafeLowerArchId(rhs.id) : rhs.id}${rhs.hasGroup ? '{group}' : ''}`
+          : undefined);
+      const fillArrow = arrow.fixed;
+      const buildEdgeCandidate = (): string | undefined => {
+        if (hasMidDirective || !fillLhs || !fillArrow || !fillRhs) {
+          return undefined;
+        }
+        return `${candidateBase}${fillLhs} ${fillArrow} ${fillRhs}${edgeParts.commentSuffix}`;
+      };
+
+      // Priority 1: Direction-prefix or reserved-keyword ID on edge endpoint (`Redis:R --> L:db`)
+      for (const [ep, start] of [
+        [lhs, edgeParts.lhsStart],
+        [rhs, edgeParts.rhsStart],
+      ] as const) {
+        if (ep.issueKind === 'direction_prefix_id') {
+          const safeId = makeSafeLowerArchId(ep.id);
+          return {
+            code: 'ARCH_ID_DIRECTION_PREFIX',
+            line: lineNum,
+            column: rawColOf(start + ep.badColOffset),
+            hint: `Edge endpoint '${truncateHintExcerpt(ep.id, 28)}' starts with uppercase '${ep.id.charAt(0)}', which 'architecture-beta' reserves for port directions ('L', 'R', 'T', 'B'). Rename the node ID to start with a lowercase letter or '_' (for example, '${safeId}').`,
+            suggestion: formatArchSuggestion(
+              rawLines,
+              headerIdx,
+              lineNum,
+              buildEdgeCandidate(),
+              false
+            ),
+          };
+        }
+        if (ep.issueKind === 'reserved_keyword_id') {
+          return {
+            code: 'ARCH_RESERVED_KEYWORD_ID',
+            line: lineNum,
+            column: rawColOf(start + ep.badColOffset),
+            hint: `'${truncateHintExcerpt(ep.id, 28)}' is a reserved keyword in 'architecture-beta' and cannot be used as an edge endpoint ID.`,
+          };
+        }
+      }
+
+      // Priority 2: Swapped port order (`web:R --> db:L` — Flagship compare-71! or `R:web --> L:db`)
+      if (lhs.issueKind === 'swapped_port' || rhs.issueKind === 'swapped_port') {
+        const isRhsSwapped = rhs.issueKind === 'swapped_port';
+        const isLhsSwapped = lhs.issueKind === 'swapped_port';
+        const colIdx = isLhsSwapped
+          ? edgeParts.lhsStart + lhs.badColOffset
+          : edgeParts.rhsStart + rhs.badColOffset;
+        const hint =
+          isLhsSwapped && isRhsSwapped
+            ? `Edge ports are swapped on both sides. Place the port direction after ':' on the left ('${lhs.rebuilt}') and before ':' on the right ('${rhs.rebuilt}').`
+            : isRhsSwapped
+              ? `Right-hand edge port '${truncateHintExcerpt(rhs.badText, 24)}' is reversed. Put the direction before ':' on the right-hand side ('${rhs.rebuilt}', not '${truncateHintExcerpt(rhs.badText, 24)}').`
+              : `Left-hand edge port '${truncateHintExcerpt(lhs.badText, 24)}' is reversed. Put the direction after ':' on the left-hand side ('${lhs.rebuilt}', not '${truncateHintExcerpt(lhs.badText, 24)}').`;
+        return {
+          code: 'ARCH_EDGE_SWAPPED_PORT',
+          line: lineNum,
+          column: rawColOf(colIdx),
+          hint,
+          suggestion: formatArchSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            buildEdgeCandidate(),
+            false
+          ),
+        };
+      }
+
+      // Priority 3: `{group}` modifier syntax (`web:R{group}`, `{group}L:db`, `web{g}:R`, `web[group]:R`)
+      for (const [ep, start] of [
+        [lhs, edgeParts.lhsStart],
+        [rhs, edgeParts.rhsStart],
+      ] as const) {
+        if (ep.issueKind === 'group_modifier') {
+          return {
+            code: 'ARCH_GROUP_MODIFIER_SYNTAX',
+            line: lineNum,
+            column: rawColOf(start + ep.badColOffset),
+            hint: `Invalid group boundary modifier '${truncateHintExcerpt(ep.badText, 20)}'. Attach exact lowercase '{group}' directly after the node ID ('id{group}:R' on the left, 'L:id{group}' on the right).`,
+            suggestion: formatArchSuggestion(
+              rawLines,
+              headerIdx,
+              lineNum,
+              buildEdgeCandidate(),
+              false
+            ),
+          };
+        }
+      }
+
+      // Priority 4: Invalid port direction (`web:r --> l:db`, `web:right --> left:db`, `web:X --> L:db`)
+      for (const [ep, start] of [
+        [lhs, edgeParts.lhsStart],
+        [rhs, edgeParts.rhsStart],
+      ] as const) {
+        if (
+          ep.issueKind === 'invalid_dir_case' ||
+          ep.issueKind === 'invalid_dir_word' ||
+          ep.issueKind === 'invalid_dir_unknown'
+        ) {
+          return {
+            code: 'ARCH_EDGE_INVALID_DIRECTION',
+            line: lineNum,
+            column: rawColOf(start + ep.badColOffset),
+            hint:
+              ep.issueKind === 'invalid_dir_case'
+                ? `Edge port direction '${ep.badText}' must be uppercase '${ep.dir}' (allowed directions: 'L', 'R', 'T', 'B').`
+                : ep.issueKind === 'invalid_dir_word'
+                  ? `Use single-letter uppercase port direction '${ep.dir}' instead of '${truncateHintExcerpt(ep.badText, 16)}' (allowed: 'L', 'R', 'T', 'B').`
+                  : `Invalid edge port direction '${truncateHintExcerpt(ep.badText, 16)}'. Expected one of 'L' (left), 'R' (right), 'T' (top), or 'B' (bottom).`,
+            suggestion: formatArchSuggestion(
+              rawLines,
+              headerIdx,
+              lineNum,
+              buildEdgeCandidate(),
+              false
+            ),
+          };
+        }
+      }
+
+      // Priority 5: Arrow syntax (`->`, `--->`, `--[lbl]-->`, `-->|lbl|`, `-.->`, `==>`)
+      if (!arrow.valid) {
+        return {
+          code: 'ARCH_EDGE_ARROW_SYNTAX',
+          line: lineNum,
+          column: rawColOf(edgeParts.arrowStart),
+          hint:
+            arrow.reason ??
+            `Invalid edge arrow '${truncateHintExcerpt(edgeParts.arrowRaw, 24)}'. Use '--', '-->', '<--', '<-->', or '-[label]->'.`,
+          suggestion: formatArchSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            buildEdgeCandidate(),
+            false
+          ),
+        };
+      }
+
+      // Priority 6: Missing port (`web --> db`, `web:R --> db`, `web --> L:db`)
+      if (lhs.issueKind === 'missing_port' || rhs.issueKind === 'missing_port') {
+        const colIdx = lhs.issueKind === 'missing_port' ? edgeParts.lhsStart : edgeParts.rhsStart;
+        return {
+          code: 'ARCH_EDGE_MISSING_PORT',
+          line: lineNum,
+          column: rawColOf(colIdx),
+          hint: "Architecture edges require port directions (':L', ':R', ':T', or ':B') on both endpoints (for example, 'web:R --> L:db').",
+          suggestion: formatArchSuggestion(
+            rawLines,
+            headerIdx,
+            lineNum,
+            buildEdgeCandidate(),
+            false
+          ),
+        };
+      }
+    }
   }
 
   return undefined;
@@ -43163,7 +45401,12 @@ export function buildErrorDiagnostic(
       c4Structure
     );
   } else if (isArchitecture && architectureStructure) {
-    syntaxMistake = detectArchitectureSyntaxMistakes(rawLines, headerIdx, architectureStructure);
+    syntaxMistake = detectArchitectureSyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      architectureStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

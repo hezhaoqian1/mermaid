@@ -796,3 +796,635 @@ describe('PR #2U-1: Architecture Diagram Diagnostics Foundation', () => {
     });
   });
 });
+
+describe('PR #2U-2: Architecture Common Syntax Mistakes & Zero-FP CJK Full-Width', () => {
+  describe('ARROW_DIRECTION prefix & reserved keyword ID traps (#7022 / #7303)', () => {
+    it('Flagship #70: catches uppercase L/R/T/B ID prefix on service/group/junction/parent/edge/align', async () => {
+      // Exact Flagship #70 case
+      const flagship70 = [
+        'architecture-beta',
+        '  group cloud_env(cloud)[Cloud Environment]',
+        '  service api(server)[API Gateway] in cloud_env',
+        '  %% Uppercase R in Redis collides with ARROW_DIRECTION token',
+        '  service Redis(database)[Redis Cache] in cloud_env',
+      ].join('\n');
+      const res70 = await parseAndCaptureError(flagship70);
+      expect(res70.diagnostic.code).toBe('ARCH_ID_DIRECTION_PREFIX');
+      expect(res70.diagnostic.line).toBe(5);
+      expect(res70.diagnostic.column).toBe(11);
+      expect(res70.diagnostic.suggestion).toBe('service redis(database)[Redis Cache] in cloud_env');
+      await applySuggestionAndVerifyParse(
+        flagship70,
+        res70.diagnostic.line,
+        res70.diagnostic.suggestion
+      );
+
+      // Group, junction, reserved lowercased `Row` -> `_Row`, parent `in Region1`, edge & align
+      const cases: [string, string, number, string][] = [
+        ['group Backend(cloud)[Backend]', 'group backend(cloud)[Backend]', 2, 'group Backend'],
+        ['junction LoadBalancer', 'junction loadBalancer', 2, 'junction LoadBalancer'],
+        ['service Row(server)[Row]', 'service _Row(server)[Row]', 2, 'Row fallback _Row'],
+      ];
+      for (const [line, expectedTry, expectedLine, label] of cases) {
+        const code = `architecture-beta\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, label).toBe('ARCH_ID_DIRECTION_PREFIX');
+        expect(diagnostic.line, label).toBe(expectedLine);
+        expect(diagnostic.suggestion, label).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Parent after `in`
+      const parentPrefix = [
+        'architecture-beta',
+        '  group region1(cloud)[Region]',
+        '  service api(server)[API] in Region1',
+      ].join('\n');
+      const resParent = await parseAndCaptureError(parentPrefix);
+      expect(resParent.diagnostic.code).toBe('ARCH_ID_DIRECTION_PREFIX');
+      expect(resParent.diagnostic.line).toBe(3);
+      expect(resParent.diagnostic.suggestion).toBe('service api(server)[API] in region1');
+      await applySuggestionAndVerifyParse(
+        parentPrefix,
+        resParent.diagnostic.line,
+        resParent.diagnostic.suggestion
+      );
+
+      // Edge endpoint
+      const edgePrefix = [
+        'architecture-beta',
+        '  service redis(database)[Redis]',
+        '  service api(server)[API]',
+        '  api:R --> L:Redis',
+      ].join('\n');
+      const resEdge = await parseAndCaptureError(edgePrefix);
+      expect(resEdge.diagnostic.code).toBe('ARCH_ID_DIRECTION_PREFIX');
+      expect(resEdge.diagnostic.line).toBe(4);
+      expect(resEdge.diagnostic.suggestion).toBe('api:R --> L:redis');
+      await applySuggestionAndVerifyParse(
+        edgePrefix,
+        resEdge.diagnostic.line,
+        resEdge.diagnostic.suggestion
+      );
+
+      // Align member
+      const alignPrefix = [
+        'architecture-beta',
+        '  service api',
+        '  service task',
+        '  align row api Task',
+      ].join('\n');
+      const resAlign = await parseAndCaptureError(alignPrefix);
+      expect(resAlign.diagnostic.code).toBe('ARCH_ID_DIRECTION_PREFIX');
+      expect(resAlign.diagnostic.line).toBe(4);
+      expect(resAlign.diagnostic.suggestion).toBe('align row api task');
+      await applySuggestionAndVerifyParse(
+        alignPrefix,
+        resAlign.diagnostic.line,
+        resAlign.diagnostic.suggestion
+      );
+    });
+
+    it('catches reserved keywords and title* prefix hijack in ID slots (ARCH_RESERVED_KEYWORD_ID)', async () => {
+      for (const line of [
+        'service title_svc(server)[Title]',
+        'service group(server)[Group]',
+        'group in(cloud)[In]',
+      ]) {
+        const code = `architecture-beta\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_RESERVED_KEYWORD_ID');
+        expect(diagnostic.line, line).toBe(2);
+      }
+    });
+  });
+
+  describe('Edge syntax mistakes (swapped ports, directions, arrows, {group}, missing ports)', () => {
+    it('Flagship #71: catches swapped edge ports (db:L, R:web, both) with valid Try:', async () => {
+      const flagship71 = [
+        'architecture-beta',
+        '  service web(server)[Web App]',
+        '  service db(database)[Database]',
+        '  %% Right-hand port must be L:db, not db:L',
+        '  web:R --> db:L',
+      ].join('\n');
+      const res71 = await parseAndCaptureError(flagship71);
+      expect(res71.diagnostic.code).toBe('ARCH_EDGE_SWAPPED_PORT');
+      expect(res71.diagnostic.line).toBe(5);
+      expect(res71.diagnostic.column).toBe(13);
+      expect(res71.diagnostic.suggestion).toBe('web:R --> L:db');
+      await applySuggestionAndVerifyParse(
+        flagship71,
+        res71.diagnostic.line,
+        res71.diagnostic.suggestion
+      );
+
+      for (const [edgeLine, expectedTry] of [
+        ['R:web --> L:db', 'web:R --> L:db'],
+        ['R:web --> db:L', 'web:R --> L:db'],
+        ['web:R -[SQL]-> db:L', 'web:R -[SQL]-> L:db'],
+        ['web:R --> db{group}:L', 'web:R --> L:db{group}'],
+      ] as const) {
+        const code = `architecture-beta\n  group g1\n  group g2\n  service web in g1\n  service db in g2\n  ${edgeLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, edgeLine).toBe('ARCH_EDGE_SWAPPED_PORT');
+        expect(diagnostic.suggestion, edgeLine).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('catches invalid port directions (lowercase, full words, unknown letter)', async () => {
+      for (const [edgeLine, expectedTry] of [
+        ['web:r --> l:db', 'web:R --> L:db'],
+        ['web:right --> left:db', 'web:R --> L:db'],
+        ['web:bottom --> top:db', 'web:B --> T:db'],
+      ] as const) {
+        const code = `architecture-beta\n  service web\n  service db\n  ${edgeLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, edgeLine).toBe('ARCH_EDGE_INVALID_DIRECTION');
+        expect(diagnostic.suggestion, edgeLine).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const unknownDir = 'architecture-beta\n  service web\n  service db\n  web:X --> L:db';
+      const resUnk = await parseAndCaptureError(unknownDir);
+      expect(resUnk.diagnostic.code).toBe('ARCH_EDGE_INVALID_DIRECTION');
+      expect(resUnk.diagnostic.suggestion).toBeUndefined();
+    });
+
+    it('catches {group} modifier misplacement and spelling errors (ARCH_GROUP_MODIFIER_SYNTAX)', async () => {
+      for (const [edgeLine, expectedTry] of [
+        ['web:R{group} --> L:db', 'web{group}:R --> L:db'],
+        ['web:R --> {group}L:db', 'web:R --> L:db{group}'],
+        ['web{GROUP}:R --> L:db', 'web{group}:R --> L:db'],
+        ['web[group]:R --> L:db', 'web{group}:R --> L:db'],
+      ] as const) {
+        const code = `architecture-beta\n  group g1\n  group g2\n  service web in g1\n  service db in g2\n  ${edgeLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, edgeLine).toBe('ARCH_GROUP_MODIFIER_SYNTAX');
+        expect(diagnostic.suggestion, edgeLine).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('catches edge arrow syntax mistakes (single/triple dash, double-dash label, pipe label, dotted/thick)', async () => {
+      for (const [edgeLine, expectedTry] of [
+        ['web:R -> L:db', 'web:R --> L:db'],
+        ['web:R ---> L:db', 'web:R --> L:db'],
+        ['web:R --[HTTP]--> L:db', 'web:R -[HTTP]-> L:db'],
+        ['web:R <--[Sync]--> L:db', 'web:R <-[Sync]-> L:db'],
+        ['web:R -->|HTTP| L:db', 'web:R -[HTTP]-> L:db'],
+        ['web:R -- "HTTP" --> L:db', 'web:R -[HTTP]-> L:db'],
+        ['web:R -.-> L:db', 'web:R --> L:db'],
+        ['web:R ==> L:db', 'web:R --> L:db'],
+      ] as const) {
+        const code = `architecture-beta\n  service web\n  service db\n  ${edgeLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, edgeLine).toBe('ARCH_EDGE_ARROW_SYNTAX');
+        expect(diagnostic.suggestion, edgeLine).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('catches missing edge ports (flowchart-style edges) with opposite-port Try:', async () => {
+      for (const [edgeLine, expectedTry] of [
+        ['web --> db', 'web:R --> L:db'],
+        ['web:B --> db', 'web:B --> T:db'],
+        ['web --> T:db', 'web:B --> T:db'],
+      ] as const) {
+        const code = `architecture-beta\n  service web\n  service db\n  ${edgeLine}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, edgeLine).toBe('ARCH_EDGE_MISSING_PORT');
+        expect(diagnostic.suggestion, edgeLine).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+  });
+
+  describe('Declaration, keyword, comment, align & title/acc syntax mistakes', () => {
+    it('catches // / # comments (ARCH_COMMENT_SYNTAX) and trailing ; (ARCH_TRAILING_SEMICOLON)', async () => {
+      const slashComment = 'architecture-beta\n  // API layer\n  service api(server)[API]';
+      const resCmt = await parseAndCaptureError(slashComment);
+      expect(resCmt.diagnostic.code).toBe('ARCH_COMMENT_SYNTAX');
+      expect(resCmt.diagnostic.suggestion).toBe('%% API layer');
+      await applySuggestionAndVerifyParse(
+        slashComment,
+        resCmt.diagnostic.line,
+        resCmt.diagnostic.suggestion
+      );
+
+      const trailingSemi = 'architecture-beta\n  service api(server)[API];';
+      const resSemi = await parseAndCaptureError(trailingSemi);
+      expect(resSemi.diagnostic.code).toBe('ARCH_TRAILING_SEMICOLON');
+      expect(resSemi.diagnostic.suggestion).toBe('service api(server)[API]');
+      await applySuggestionAndVerifyParse(
+        trailingSemi,
+        resSemi.diagnostic.line,
+        resSemi.diagnostic.suggestion
+      );
+    });
+
+    it('catches unsupported Mermaid/block syntax (subgraph, end, direction, style, group {)', async () => {
+      for (const line of [
+        'subgraph vpc',
+        'direction LR',
+        'style api fill:#f00',
+        'classDef red fill:#f00',
+        '}',
+      ]) {
+        const code = `architecture-beta\n  service api\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_UNSUPPORTED_STATEMENT');
+      }
+
+      const groupBrace = 'architecture-beta\n  group vpc(cloud)[VPC] {';
+      const resBrace = await parseAndCaptureError(groupBrace);
+      expect(resBrace.diagnostic.code).toBe('ARCH_UNSUPPORTED_STATEMENT');
+      expect(resBrace.diagnostic.suggestion).toBe('group vpc(cloud)[VPC]');
+      await applySuggestionAndVerifyParse(
+        groupBrace,
+        resBrace.diagnostic.line,
+        resBrace.diagnostic.suggestion
+      );
+    });
+
+    it('catches case-mismatched keywords (Service, Group, Junction, IN, align ROW)', async () => {
+      for (const [line, expectedTry] of [
+        ['Service api(server)[API]', 'service api(server)[API]'],
+        ['GROUP vpc(cloud)[VPC]', 'group vpc(cloud)[VPC]'],
+        ['Junction j1', 'junction j1'],
+        ['service api(server)[API] IN vpc', 'service api(server)[API] in vpc'],
+        ['align ROW api db', 'align row api db'],
+      ] as const) {
+        const code = `architecture-beta\n  group vpc(cloud)[VPC]\n  service db\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_KEYWORD_CASE');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        if (!line.startsWith('GROUP') && !line.startsWith('align')) {
+          await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+        }
+      }
+    });
+
+    it('catches missing ID, icon syntax, title syntax, clause order & invalid ID', async () => {
+      // Missing ID
+      const resMissing = await parseAndCaptureError('architecture-beta\n  service (server)[API]');
+      expect(resMissing.diagnostic.code).toBe('ARCH_MISSING_ID');
+
+      // Icon syntax
+      for (const [line, expectedTry] of [
+        ['service api()[API]', 'service api[API]'],
+        ['service api( cloud )[API]', 'service api(cloud)[API]'],
+        ['service api("server")[API]', 'service api(server)[API]'],
+        ['service api(aws.s3)[API]', 'service api(aws:s3)[API]'],
+        ['service api(server[API]', 'service api(server)[API]'],
+        ['junction j1(server)', 'junction j1'],
+      ] as const) {
+        const code = `architecture-beta\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_ICON_SYNTAX');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Non-ASCII icon -> hint-only
+      const cjkIcon = await parseAndCaptureError('architecture-beta\n  service api(服务器)[API]');
+      expect(cjkIcon.diagnostic.code).toBe('ARCH_ICON_SYNTAX');
+      expect(cjkIcon.diagnostic.suggestion).toBeUndefined();
+
+      // Title syntax
+      for (const [line, expectedTry] of [
+        ['service api(server)[]', 'service api(server)'],
+        ['service api(server)[App [v2]]', 'service api(server)["App [v2]"]'],
+        ['service api(server)[My API', 'service api(server)[My API]'],
+      ] as const) {
+        const code = `architecture-beta\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_TITLE_SYNTAX');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Clause order
+      for (const [line, expectedTry] of [
+        ['service api[API](server)', 'service api(server)[API]'],
+        ['service api in vpc (server)[API]', 'service api(server)[API] in vpc'],
+      ] as const) {
+        const code = `architecture-beta\n  group vpc\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_CLAUSE_ORDER');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+      const groupIconText = await parseAndCaptureError('architecture-beta\n  group g "Cloud"[G]');
+      expect(groupIconText.diagnostic.code).toBe('ARCH_CLAUSE_ORDER');
+
+      // Invalid ID
+      for (const [line, expectedTry] of [
+        ['service api-(server)[API]', 'service api(server)[API]'],
+        ['service -api(server)[API]', 'service api(server)[API]'],
+        ['service api.v1(server)[API]', 'service api_v1(server)[API]'],
+        ['service "api"(server)[API]', 'service api(server)[API]'],
+      ] as const) {
+        const code = `architecture-beta\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_INVALID_ID');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('catches align syntax & title/accTitle/accDescr syntax mistakes', async () => {
+      for (const [line, expectedTry] of [
+        ['align horizontal a b', 'align row a b'],
+        ['align vertical a b', 'align column a b'],
+        ['align row a, b', 'align row a b'],
+      ] as const) {
+        const code = `architecture-beta\n  service a\n  service b\n  ${line}`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_ALIGN_SYNTAX');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const alignOne = await parseAndCaptureError('architecture-beta\n  service a\n  align row a');
+      expect(alignOne.diagnostic.code).toBe('ARCH_ALIGN_SYNTAX');
+
+      for (const [line, expectedTry] of [
+        ['title: My Architecture', 'title My Architecture'],
+        ['accTitle Cloud Architecture', 'accTitle: Cloud Architecture'],
+        ['accDescr Core services diagram', 'accDescr: Core services diagram'],
+      ] as const) {
+        const code = `architecture-beta\n  ${line}\n  service a`;
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, line).toBe('ARCH_TITLE_ACC_SYNTAX');
+        expect(diagnostic.suggestion, line).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+  });
+
+  describe('Zero-FP CJK / Full-Width Punctuation Diagnostics', () => {
+    it('Flagship #72: catches full-width colon after L with exact visualColumn (+8 CJK shift) & valid Try:', async () => {
+      const flagship72 = [
+        'architecture-beta',
+        '  service app(server)[应用服务]',
+        '  service db(database)[数据库]',
+        '  %% Full-width colon breaks right port syntax',
+        '  app:R -[同步数据（主从）]-> L：db',
+      ].join('\n');
+
+      const { diagnostic } = await parseAndCaptureError(flagship72);
+      expect(diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagnostic.line).toBe(5);
+      expect(diagnostic.column).toBe(24);
+      expect(diagnostic.visualColumn).toBe(32);
+      expect(diagnostic.suggestion).toBe('app:R -[同步数据（主从）]-> L:db');
+      await applySuggestionAndVerifyParse(flagship72, diagnostic.line, diagnostic.suggestion);
+    });
+
+    it('repairs all fullwidth architecture syntax forms with 100% live-parse-verified Try:', async () => {
+      const fwCases: [string, string, string][] = [
+        [
+          'fullwidth parens & brackets & trailing semicolon',
+          'architecture-beta\n  service app（logos：aws-s3）【核心服务（主）】；',
+          'service app(logos:aws-s3)[核心服务（主）]',
+        ],
+        [
+          'fullwidth curly quotes iconText',
+          'architecture-beta\n  service app “网关（入口）”[应用服务]',
+          'service app "网关（入口）"[应用服务]',
+        ],
+        [
+          'fullwidth braces {group} and fullwidth direction letters',
+          'architecture-beta\n  group g1\n  group g2\n  service a in g1\n  service b in g2\n  a｛group｝:ｒ ——> ｌ：b',
+          'a{group}:R --> L:b',
+        ],
+        [
+          'symmetric labeled-edge single-dash rule (-[标签]——>)',
+          'architecture-beta\n  service a\n  service b\n  a:R -[同步数据（主从）]——> L:b',
+          'a:R -[同步数据（主从）]-> L:b',
+        ],
+        [
+          'symmetric labeled-edge single-dash rule (<——[标签]-)',
+          'architecture-beta\n  service a\n  service b\n  a:R <——[同步数据]- L:b',
+          'a:R <-[同步数据]- L:b',
+        ],
+        [
+          'fullwidth title： -> space',
+          'architecture-beta\n  title：核心架构图（生产）\n  service a',
+          'title 核心架构图（生产）',
+        ],
+        [
+          'fullwidth accTitle： stops after colon',
+          'architecture-beta\n  accTitle：系统架构（一）：生产\n  service a',
+          'accTitle:系统架构（一）：生产',
+        ],
+        [
+          'fullwidth accDescr ｛...｝',
+          'architecture-beta\n  accDescr ｛核心服务说明（主）｝\n  service a',
+          'accDescr {核心服务说明（主）}',
+        ],
+        [
+          'fullwidth comma in align',
+          'architecture-beta\n  service a\n  service b\n  align row a，b',
+          'align row a b',
+        ],
+        [
+          'ideographic space U+3000',
+          'architecture-beta\n  service\u3000app(server)[应用]',
+          'service app(server)[应用]',
+        ],
+        [
+          'ASCII [ closed by fullwidth 】',
+          'architecture-beta\n  service app(server)[应用服务】',
+          'service app(server)[应用服务]',
+        ],
+      ];
+
+      for (const [label, code, expectedTry] of fwCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, label).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagnostic.suggestion, label).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('maintains 100% zero false positives on valid CJK across all allowlisted contexts', async () => {
+      // Valid CJK brackets inside ASCII `[...]` (`[【核心】服务]`) must NOT trigger FULLWIDTH_PUNCTUATION
+      // when another syntax error exists on the same line (e.g. direction-prefix ID `Redis`)!
+      const codeSameLine = [
+        'architecture-beta',
+        '  service Redis(database)[【核心】缓存（主）：v2]',
+      ].join('\n');
+      const resSame = await parseAndCaptureError(codeSameLine);
+      expect(resSame.diagnostic.code).toBe('ARCH_ID_DIRECTION_PREFIX');
+      expect(resSame.diagnostic.suggestion).toBe('service redis(database)[【核心】缓存（主）：v2]');
+      await applySuggestionAndVerifyParse(
+        codeSameLine,
+        resSame.diagnostic.line,
+        resSame.diagnostic.suggestion
+      );
+
+      // Valid CJK on earlier lines must never mask a syntax error on a later line via Step 8 body fallback
+      const codeBodyFallback = [
+        'architecture-beta',
+        '  title 核心架构：生产（主）',
+        '  accTitle: 架构图：核心（主）',
+        '  accDescr {',
+        '    说明：主从架构（高可用），全角标点；',
+        '  }',
+        '  service app "网关（入口）：v1"[核心服务（主）]',
+        '  service db(database)[数据库：主库]',
+        '  app:R --> db:L',
+      ].join('\n');
+      const resBody = await parseAndCaptureError(codeBodyFallback);
+      expect(resBody.diagnostic.code).toBe('ARCH_EDGE_SWAPPED_PORT');
+      expect(resBody.diagnostic.line).toBe(9);
+      expect(resBody.diagnostic.suggestion).toBe('app:R --> L:db');
+      await applySuggestionAndVerifyParse(
+        codeBodyFallback,
+        resBody.diagnostic.line,
+        resBody.diagnostic.suggestion
+      );
+    });
+
+    it('keeps diagnostic latency strictly O(N) (< 50ms) on a 30KB architecture diagram with a late syntax error', () => {
+      const lines = ['architecture-beta', '  group root(cloud)[Root]'];
+      for (let i = 0; i < 750; i++) {
+        lines.push(`  service svc_${i}(server)[服务（${i}）] in root`);
+      }
+      lines.push('  svc_0:R --> svc_749:L');
+      const payload = lines.join('\n');
+      expect(payload.length).toBeGreaterThan(30_000);
+
+      const t0 = performance.now();
+      const diag = buildErrorDiagnostic(new Error('Parse error on line 753, column 15'), payload, {
+        diagramType: 'architecture',
+      });
+      const elapsed = performance.now() - t0;
+      expect(diag.code).toBe('ARCH_EDGE_SWAPPED_PORT');
+      expect(diag.line).toBe(753);
+      expect(diag.suggestion).toBe('svc_0:R --> L:svc_749');
+      expect(elapsed).toBeLessThan(50);
+    });
+
+    it('fixes all PR #2U-2 audit regressions (P1 #1-#4 + P2 #1-#2) and stays < 50ms on 20KB stress payloads', async () => {
+      // P1 #1: 20KB ReDoS / O(L^2) stress payloads must stay strictly linear (< 50ms)
+      for (const payload of [
+        `architecture-beta\n  a:R${'-'.repeat(20_000)}=`,
+        `architecture-beta\n  service a ${'【'.repeat(20_000)}`,
+        `architecture-beta\n  service a ${'“'.repeat(20_000)}`,
+      ]) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 2, column 3'), payload, {
+          diagramType: 'architecture',
+        });
+        const elapsed = performance.now() - t0;
+        expect(diag).toBeDefined();
+        expect(elapsed).toBeLessThan(50);
+      }
+
+      // P1 #2: balanced 【...】 inside unclosed ASCII [...] must go to ARCH_TITLE_SYNTAX, never corrupt 【...】
+      for (const [code, expectedTry] of [
+        ['architecture-beta\n  service a(server)[【核心】', 'service a(server)[【核心】]'],
+        ['architecture-beta\n  service a(server)[【核心】服务', 'service a(server)[【核心】服务]'],
+      ] as const) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('ARCH_TITLE_SYNTAX');
+        expect(diagnostic.suggestion, code).toBe(expectedTry);
+        await applySuggestionAndVerifyParse(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // P1 #3: declaration checks must never match inside "iconText" or [Title] strings
+      const signInTitle =
+        'architecture-beta\n  group vpc\n  service auth(server)[Sign In Flow] IN vpc';
+      const resSignIn1 = await parseAndCaptureError(signInTitle);
+      expect(resSignIn1.diagnostic.code).toBe('ARCH_KEYWORD_CASE');
+      expect(resSignIn1.diagnostic.suggestion).toBe('service auth(server)[Sign In Flow] in vpc');
+      await applySuggestionAndVerifyParse(
+        signInTitle,
+        resSignIn1.diagnostic.line,
+        resSignIn1.diagnostic.suggestion
+      );
+
+      const signInQuote = 'architecture-beta\n  group vpc\n  service auth "Sign In Flow" IN vpc';
+      const resSignIn2 = await parseAndCaptureError(signInQuote);
+      expect(resSignIn2.diagnostic.code).toBe('ARCH_KEYWORD_CASE');
+      expect(resSignIn2.diagnostic.suggestion).toBe('service auth "Sign In Flow" in vpc');
+      await applySuggestionAndVerifyParse(
+        signInQuote,
+        resSignIn2.diagnostic.line,
+        resSignIn2.diagnostic.suggestion
+      );
+
+      const unclosedInRedis = 'architecture-beta\n  service api(server)[Stored in Redis';
+      const resUnclosed = await parseAndCaptureError(unclosedInRedis);
+      expect(resUnclosed.diagnostic.code).toBe('ARCH_TITLE_SYNTAX');
+      expect(resUnclosed.diagnostic.suggestion).toBe('service api(server)[Stored in Redis]');
+      await applySuggestionAndVerifyParse(
+        unclosedInRedis,
+        resUnclosed.diagnostic.line,
+        resUnclosed.diagnostic.suggestion
+      );
+
+      const iconTextParens = 'architecture-beta\n  service api "Gateway (主)"[App [v2]]';
+      const resIconParens = await parseAndCaptureError(iconTextParens);
+      expect(resIconParens.diagnostic.code).toBe('ARCH_TITLE_SYNTAX');
+      expect(resIconParens.diagnostic.suggestion).toBe('service api "Gateway (主)"["App [v2]"]');
+      await applySuggestionAndVerifyParse(
+        iconTextParens,
+        resIconParens.diagnostic.line,
+        resIconParens.diagnostic.suggestion
+      );
+
+      const iconTextBrackets = 'architecture-beta\n  service api "Gateway [v2]"[App [v3]]';
+      const resIconBrackets = await parseAndCaptureError(iconTextBrackets);
+      expect(resIconBrackets.diagnostic.code).toBe('ARCH_TITLE_SYNTAX');
+      expect(resIconBrackets.diagnostic.suggestion).toBe('service api "Gateway [v2]"["App [v3]"]');
+      await applySuggestionAndVerifyParse(
+        iconTextBrackets,
+        resIconBrackets.diagnostic.line,
+        resIconBrackets.diagnostic.suggestion
+      );
+
+      // P1 #4: align comment handling (1-member + comment, comma preservation inside comment)
+      const alignOneComment = 'architecture-beta\n  service a\n  align row a %% note';
+      const resAlign1 = await parseAndCaptureError(alignOneComment);
+      expect(resAlign1.diagnostic.code).toBe('ARCH_ALIGN_SYNTAX');
+
+      const alignCommaComment =
+        'architecture-beta\n  service a\n  service b\n  align row a, b %% a, b';
+      const resAlign2 = await parseAndCaptureError(alignCommaComment);
+      expect(resAlign2.diagnostic.code).toBe('ARCH_ALIGN_SYNTAX');
+      expect(resAlign2.diagnostic.suggestion).toBe('align row a b %% a, b');
+      await applySuggestionAndVerifyParse(
+        alignCommaComment,
+        resAlign2.diagnostic.line,
+        resAlign2.diagnostic.suggestion
+      );
+
+      // P2 #1: no duplicate space after leading %%{init:{}}%% directive in Step 7 Try:
+      const leadingDir = 'architecture-beta\n  %%{init:{}}%% service Redis(database)[Redis]';
+      const resDir = await parseAndCaptureError(leadingDir);
+      expect(resDir.diagnostic.code).toBe('ARCH_ID_DIRECTION_PREFIX');
+      expect(resDir.diagnostic.suggestion).toBe('%%{init:{}}%% service redis(database)[Redis]');
+      await applySuggestionAndVerifyParse(
+        leadingDir,
+        resDir.diagnostic.line,
+        resDir.diagnostic.suggestion
+      );
+
+      // P2 #2: swapped [Title](icon) with quoted nested brackets
+      const swappedQuoted = 'architecture-beta\n  service a["App [v2]"](server)';
+      const resSwapped = await parseAndCaptureError(swappedQuoted);
+      expect(resSwapped.diagnostic.code).toBe('ARCH_CLAUSE_ORDER');
+      expect(resSwapped.diagnostic.suggestion).toBe('service a(server)["App [v2]"]');
+      await applySuggestionAndVerifyParse(
+        swappedQuoted,
+        resSwapped.diagnostic.line,
+        resSwapped.diagnostic.suggestion
+      );
+    });
+  });
+});
