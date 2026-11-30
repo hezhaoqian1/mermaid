@@ -405,17 +405,17 @@ shapeData:
 // `spaceList` rules below; an optional empty `spaceList` conflicts.
 withShape
     : node shapeData
-        { $$ = { nodes: $node, shapeData: $shapeData }; }
+        { $$ = { nodes: $node, shapeData: $shapeData, shapeDataLoc: @shapeData }; }
     | node SPACE shapeData
-        { $$ = { nodes: $node, shapeData: $shapeData }; }
+        { $$ = { nodes: $node, shapeData: $shapeData, shapeDataLoc: @shapeData }; }
     ;
 
 vertexStatement: vertexStatement link withShape
-        { /* console.warn('vs shapeData',$vertexStatement.stmt,$withShape.nodes, $withShape.shapeData);*/ yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData); yy.addLink($vertexStatement.stmt,$withShape.nodes,$link); $$ = { stmt: $withShape.nodes, nodes: $withShape.nodes.concat($vertexStatement.nodes) } }
+        { /* console.warn('vs shapeData',$vertexStatement.stmt,$withShape.nodes, $withShape.shapeData);*/ yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData, $withShape.shapeDataLoc); yy.addLink($vertexStatement.stmt,$withShape.nodes,$link); $$ = { stmt: $withShape.nodes, nodes: $withShape.nodes.concat($vertexStatement.nodes) } }
     // Same action as the rule above: `spaceList` cannot be empty (spaceList: SPACE spaceList | SPACE),
     // so making the trailing spaces optional in a single rule would introduce a grammar conflict.
     | vertexStatement link withShape spaceList
-        { /* console.warn('vs shapeData',$vertexStatement.stmt,$withShape.nodes, $withShape.shapeData);*/ yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData); yy.addLink($vertexStatement.stmt,$withShape.nodes,$link); $$ = { stmt: $withShape.nodes, nodes: $withShape.nodes.concat($vertexStatement.nodes) } }
+        { /* console.warn('vs shapeData',$vertexStatement.stmt,$withShape.nodes, $withShape.shapeData);*/ yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData, $withShape.shapeDataLoc); yy.addLink($vertexStatement.stmt,$withShape.nodes,$link); $$ = { stmt: $withShape.nodes, nodes: $withShape.nodes.concat($vertexStatement.nodes) } }
     | vertexStatement link node
         { /*console.warn('vs',$vertexStatement.stmt,$node);*/ yy.addLink($vertexStatement.stmt,$node,$link); $$ = { stmt: $node, nodes: $node.concat($vertexStatement.nodes) } }
     |  vertexStatement link node spaceList
@@ -423,14 +423,14 @@ vertexStatement: vertexStatement link withShape
     |node spaceList { /*console.warn('vertexStatement: node spaceList', $node);*/ $$ = {stmt: $node, nodes:$node }}
     |withShape {
         /*console.warn('vertexStatement: node shapeData', $withShape.nodes[0], $withShape.shapeData);*/
-        yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData);
+        yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData, $withShape.shapeDataLoc);
         $$ = {stmt: $withShape.nodes, nodes:$withShape.nodes, shapeData: $withShape.shapeData}
     }
     // Same action as `withShape`: `spaceList` cannot be empty (spaceList: SPACE spaceList | SPACE),
     // so making the trailing spaces optional in a single rule would introduce a grammar conflict.
     |withShape spaceList {
         /*console.warn('vertexStatement: node shapeData', $withShape.nodes[0], $withShape.shapeData);*/
-        yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData);
+        yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData, $withShape.shapeDataLoc);
         $$ = {stmt: $withShape.nodes, nodes:$withShape.nodes, shapeData: $withShape.shapeData}
     }
     |node { /* console.warn('vertexStatement: single node', $node); */ $$ = {stmt: $node, nodes:$node }}
@@ -439,7 +439,7 @@ vertexStatement: vertexStatement link withShape
 node: styledVertex
         { /*console.warn('nod', $styledVertex);*/ $$ = [$styledVertex];}
     | withShape spaceList AMP spaceList styledVertex
-        {  yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData); $$ = $withShape.nodes.concat($styledVertex); /*console.warn('pip2', $withShape.nodes[0], $styledVertex, $$);*/  }
+        {  yy.addVertex($withShape.nodes[$withShape.nodes.length-1],undefined,undefined,undefined, undefined,undefined, undefined,$withShape.shapeData, $withShape.shapeDataLoc); $$ = $withShape.nodes.concat($styledVertex); /*console.warn('pip2', $withShape.nodes[0], $styledVertex, $$);*/  }
     | node spaceList AMP spaceList styledVertex
         { $$ = $node.concat($styledVertex); /*console.warn('pip', $node[0], $styledVertex, $$);*/  }
     ;

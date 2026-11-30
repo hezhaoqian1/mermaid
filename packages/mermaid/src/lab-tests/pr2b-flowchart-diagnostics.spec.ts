@@ -1,4 +1,4 @@
-// cspell:ignore classdef endnode fullwidth getuser lbracket linkstyle lparen lquote mygroup rbracket rparen rquote
+// cspell:ignore classdef endnode fullwidth getuser hexagonish lbracket linkstyle lparen lquote mygroup rbracket rparen rquote subproc
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import type { DiagnosticError, MermaidErrorDiagnostic } from '../errorDiagnostics.js';
@@ -607,6 +607,513 @@ describe('PR #2B Flowchart Common Mistakes & Chinese Full-Width Diagnostics', ()
         expect((probeDiag.hint ?? '').length).toBeLessThanOrEqual(500);
         expect((probeDiag.suggestion ?? '').length).toBeLessThanOrEqual(200);
         expect(probeElapsedMs).toBeLessThan(100);
+      }
+    });
+  });
+
+  describe('4. PR #2B-2 Deep Hardening: Zero-FP CJK, v11 @{...} YAML/Shapes, Arrows, Pipes, Extra End & Headers', () => {
+    async function applySuggestionAndVerify(
+      input: string,
+      lineNumber: number,
+      suggestion: string | undefined
+    ): Promise<void> {
+      expect(suggestion, `Expected copy-pastable Try: suggestion for:\n${input}`).toBeDefined();
+      const lines = input.replace(/\r\n?/g, '\n').split('\n');
+      lines[lineNumber - 1] = suggestion!;
+      const patched = lines.join('\n');
+      await expect(mermaidAPI.parse(patched)).resolves.toBeTruthy();
+    }
+
+    it('never hijacks valid CJK parens inside unclosed shapes, unclosed pipes, or inline edge labels', async () => {
+      // Unclosed `[` containing valid CJK parens -> FLOW_UNCLOSED_BRACKET (NOT FULLWIDTH_PUNCTUATION!)
+      const unclosedSq = [
+        'flowchart TD',
+        '  A[用户（前端）] --> B[订单（后端）',
+        '  B --> C[完成]',
+      ].join('\n');
+      const e1 = await captureParseError(unclosedSq);
+      const d1 = assertValidDiagnostic(e1.diagnostic, unclosedSq, 'flow-cjk-unclosed-sq');
+      expect(d1.code).toBe('FLOW_UNCLOSED_BRACKET');
+      expect(d1.line).toBe(2);
+      expect(d1.suggestion).toBe('A[用户（前端）] --> B[订单（后端）]');
+      await applySuggestionAndVerify(unclosedSq, d1.line, d1.suggestion);
+
+      // Unclosed `(` containing valid CJK parens -> FLOW_UNCLOSED_BRACKET
+      const unclosedPar = [
+        'flowchart TD',
+        '  A[用户（前端）] --> B(订单（后端）',
+        '  B --> C',
+      ].join('\n');
+      const e2 = await captureParseError(unclosedPar);
+      const d2 = assertValidDiagnostic(e2.diagnostic, unclosedPar, 'flow-cjk-unclosed-par');
+      expect(d2.code).toBe('FLOW_UNCLOSED_BRACKET');
+      expect(d2.line).toBe(2);
+      expect(d2.suggestion).toBe('A[用户（前端）] --> B(订单（后端）)');
+      await applySuggestionAndVerify(unclosedPar, d2.line, d2.suggestion);
+
+      // Unclosed `|` containing valid CJK parens -> FLOW_UNCLOSED_PIPE
+      const unclosedPipe = ['flowchart TD', '  A[登录] -->|提交（主） B[完成]'].join('\n');
+      const e3 = await captureParseError(unclosedPipe);
+      const d3 = assertValidDiagnostic(e3.diagnostic, unclosedPipe, 'flow-cjk-unclosed-pipe');
+      expect(d3.code).toBe('FLOW_UNCLOSED_PIPE');
+      expect(d3.line).toBe(2);
+      expect(d3.suggestion).toBe('A[登录] -->|提交（主）| B[完成]');
+      await applySuggestionAndVerify(unclosedPipe, d3.line, d3.suggestion);
+
+      // Valid inline edge label `A -- 标签（主） --> B` MUST NOT hijack next-line arrow error
+      const inlineCjk = ['flowchart TD', '  A -- 标签（主） --> B', '  B -> C'].join('\n');
+      const e4 = await captureParseError(inlineCjk);
+      const d4 = assertValidDiagnostic(e4.diagnostic, inlineCjk, 'flow-cjk-inline-edge-no-hijack');
+      expect(d4.code).toBe('FLOW_SINGLE_DASH_ARROW');
+      expect(d4.line).toBe(3);
+      expect(d4.suggestion).toBe('B --> C');
+      await applySuggestionAndVerify(inlineCjk, d4.line, d4.suggestion);
+
+      const inlineCjkEq = ['flowchart TD', '  A -- 标签（主） --> B', '  B => C'].join('\n');
+      const e5 = await captureParseError(inlineCjkEq);
+      const d5 = assertValidDiagnostic(e5.diagnostic, inlineCjkEq, 'flow-cjk-inline-edge-eq');
+      expect(d5.code).toBe('FLOW_INVALID_ARROW');
+      expect(d5.line).toBe(3);
+      expect(d5.suggestion).toBe('B ==> C');
+      await applySuggestionAndVerify(inlineCjkEq, d5.line, d5.suggestion);
+    });
+
+    it('catches full-width/mixed arrows, subgraph titles, header full-width colons, and @｛...｝ with live-verified Try:', async () => {
+      const arrowCases: readonly [string, string][] = [
+        ['  A[登录] －－> B[首页]', 'A[登录] --> B[首页]'],
+        ['  A[登录] -》 B[首页]', 'A[登录] --> B[首页]'],
+        ['  A[登录] --＞ B[首页]', 'A[登录] --> B[首页]'],
+        ['  A[登录] ＝＝> B[首页]', 'A[登录] ==> B[首页]'],
+      ];
+      for (const [badLine, expectedTry] of arrowCases) {
+        const input = `flowchart TD\n${badLine}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(
+          err.diagnostic,
+          input,
+          `flow-fw-arrow-${badLine.trim()}`
+        );
+        expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(expectedTry);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion);
+      }
+
+      // Bare `subgraph 用户（组）` must suggest quoted `subgraph "用户（组）"` (NOT invalid `subgraph 用户(组)`)
+      const sgFw = ['flowchart TD', '  subgraph 用户（组）', '    A --> B', '  end'].join('\n');
+      const sgErr = await captureParseError(sgFw);
+      const sgDiag = assertValidDiagnostic(sgErr.diagnostic, sgFw, 'flow-fw-subgraph-title');
+      expect(sgDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(sgDiag.line).toBe(2);
+      expect(sgDiag.suggestion).toBe('subgraph "用户（组）"');
+      await applySuggestionAndVerify(sgFw, sgDiag.line, sgDiag.suggestion);
+
+      // Header trailing full-width colon `flowchart TD：` -> `Try: flowchart TD` (NOT invalid `flowchart TD:`)
+      const hdrFw = ['flowchart TD：', '  A --> B'].join('\n');
+      const hdrErr = await captureParseError(hdrFw);
+      const hdrDiag = assertValidDiagnostic(hdrErr.diagnostic, hdrFw, 'flow-fw-header-colon');
+      expect(hdrDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(hdrDiag.line).toBe(1);
+      expect(hdrDiag.suggestion).toBe('flowchart TD');
+      await applySuggestionAndVerify(hdrFw, hdrDiag.line, hdrDiag.suggestion);
+
+      // Outer full-width braces `A@｛ ... ｝`
+      const fwBraces = ['flowchart TD', '  A@｛ shape: rect， label: "订单（主）" ｝'].join('\n');
+      const fbErr = await captureParseError(fwBraces);
+      const fbDiag = assertValidDiagnostic(fbErr.diagnostic, fwBraces, 'flow-fw-node-braces');
+      expect(fbDiag.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(fbDiag.line).toBe(2);
+      expect(fbDiag.suggestion).toBe('A@{ shape: rect, label: "订单（主）" }');
+      await applySuggestionAndVerify(fwBraces, fbDiag.line, fbDiag.suggestion);
+    });
+
+    it('diagnoses v11 A@{...} YAML metadata and unknown shape errors without FRONTMATTER_INVALID_YAML hijack', async () => {
+      const fwComma = ['flowchart TD', '  A@{ shape: rect， label: "订单" }'].join('\n');
+      const e1 = await captureParseError(fwComma);
+      const d1 = assertValidDiagnostic(e1.diagnostic, fwComma, 'flow-yaml-fw-comma');
+      expect(d1.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d1.code).not.toBe('FRONTMATTER_INVALID_YAML');
+      expect(d1.line).toBe(2);
+      expect(d1.suggestion).toBe('A@{ shape: rect, label: "订单" }');
+      await applySuggestionAndVerify(fwComma, d1.line, d1.suggestion);
+
+      const fmFwComma = [
+        '---',
+        'title: Flow',
+        '---',
+        'flowchart TD',
+        '  A@{ shape: rect， label: "订单" }',
+      ].join('\n');
+      const eFm = await captureParseError(fmFwComma);
+      const dFm = assertValidDiagnostic(eFm.diagnostic, fmFwComma, 'flow-yaml-fm-fw-comma');
+      expect(dFm.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(dFm.code).not.toBe('FRONTMATTER_INVALID_YAML');
+      expect(dFm.line).toBe(5);
+      expect(dFm.suggestion).toBe('A@{ shape: rect, label: "订单" }');
+      await applySuggestionAndVerify(fmFwComma, dFm.line, dFm.suggestion);
+
+      const missingComma = ['flowchart TD', '  A@{ shape: rect label: "订单" }'].join('\n');
+      const e2 = await captureParseError(missingComma);
+      const d2 = assertValidDiagnostic(e2.diagnostic, missingComma, 'flow-yaml-missing-comma');
+      expect(d2.code).toBe('FLOW_INVALID_NODE_CONFIG');
+      expect(d2.line).toBe(2);
+      expect(d2.suggestion).toBe('A@{ shape: rect, label: "订单" }');
+      await applySuggestionAndVerify(missingComma, d2.line, d2.suggestion);
+
+      // Multiline A@{ ... } YAML error lands on exact line
+      const multiYaml = [
+        'flowchart TD',
+        '  A@{',
+        '    shape: rect',
+        '    label: : bad',
+        '  }',
+      ].join('\n');
+      const eMulti = await captureParseError(multiYaml);
+      const dMulti = assertValidDiagnostic(eMulti.diagnostic, multiYaml, 'flow-yaml-multiline');
+      expect(dMulti.code).toBe('FLOW_INVALID_NODE_CONFIG');
+      expect(dMulti.line).toBe(4);
+
+      // Unknown shape (uppercase `Rect` -> `rect`, typo `hexagonish` -> exact line)
+      const upperShape = ['flowchart TD', '  A@{ shape: Rect, label: "订单" }'].join('\n');
+      const e3 = await captureParseError(upperShape);
+      const d3 = assertValidDiagnostic(e3.diagnostic, upperShape, 'flow-unknown-shape-case');
+      expect(d3.code).toBe('FLOW_UNKNOWN_SHAPE');
+      expect(d3.line).toBe(2);
+      expect(d3.suggestion).toBe('A@{ shape: rect, label: "订单" }');
+      await applySuggestionAndVerify(upperShape, d3.line, d3.suggestion);
+
+      const badShape = ['flowchart TD', '  B@{ shape: hexagonish, label: "订单" }'].join('\n');
+      const e4 = await captureParseError(badShape);
+      const d4 = assertValidDiagnostic(e4.diagnostic, badShape, 'flow-unknown-shape-other');
+      expect(d4.code).toBe('FLOW_UNKNOWN_SHAPE');
+      expect(d4.line).toBe(2);
+
+      // Real invalid YAML frontmatter on a flowchart MUST still report FRONTMATTER_INVALID_YAML
+      const badFm = ['---', 'title: [unclosed', '---', 'flowchart TD', '  A --> B'].join('\n');
+      const badFmErr = await captureParseError(badFm);
+      expect(badFmErr.diagnostic?.code).toBe('FRONTMATTER_INVALID_YAML');
+      expect(badFmErr.diagnostic?.line).toBe(3);
+
+      // Direct buildErrorDiagnostic with diagramType: 'flowchart-v2' must ALSO keep FRONTMATTER_INVALID_YAML
+      const directFmDiag = buildErrorDiagnostic(
+        Object.assign(new Error('unexpected end of the stream within a flow collection'), {
+          name: 'YAMLException',
+          mark: { line: 1, column: 16 },
+        }),
+        badFm,
+        { diagramType: 'flowchart-v2' }
+      );
+      expect(directFmDiag.code).toBe('FRONTMATTER_INVALID_YAML');
+    });
+
+    it('diagnoses header/direction, invalid/dangling arrows, unclosed pipes, extra end, subgraph titles, reserved keywords & style/click', async () => {
+      // Header aliases, trailing colons, and invalid directions
+      const headerFixes: readonly [string, string, string][] = [
+        ['flow TD\n  A --> B', 'FLOW_HEADER_SYNTAX', 'flowchart TD'],
+        ['flow chart LR\n  A --> B', 'FLOW_HEADER_SYNTAX', 'flowchart LR'],
+        ['flowchart LR:\n  A --> B', 'FLOW_HEADER_SYNTAX', 'flowchart LR'],
+        ['flowchart TD: A --> B', 'FLOW_HEADER_SYNTAX', 'flowchart TD; A --> B'],
+        ['flowchart UP\n  A --> B', 'FLOW_INVALID_DIRECTION', 'flowchart BT'],
+        ['graph UP\n  A --> B', 'FLOW_INVALID_DIRECTION', 'graph BT'],
+      ];
+      for (const [input, expectedCode, expectedTry] of headerFixes) {
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `flow-hdr-${expectedCode}`);
+        expect(diag.code).toBe(expectedCode);
+        expect(diag.line).toBe(1);
+        expect(diag.suggestion).toBe(expectedTry);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion);
+      }
+
+      // Arrow & pipe mistakes with verified Try:
+      const arrowAndPipeFixes: readonly [string, string, string][] = [
+        ['flowchart TD\n  A => B', 'FLOW_INVALID_ARROW', 'A ==> B'],
+        ['flowchart TD\n  A == B', 'FLOW_INVALID_ARROW', 'A ==> B'],
+        ['flowchart TD\n  A -- B', 'FLOW_INVALID_ARROW', 'A --> B'],
+        ['flowchart TD\n  o-->B', 'FLOW_INVALID_ARROW', 'o --> B'],
+        ['flowchart TD\n  x-->B', 'FLOW_INVALID_ARROW', 'x --> B'],
+        ['flowchart TD\n  A -->|label B', 'FLOW_UNCLOSED_PIPE', 'A -->|label| B'],
+        ['flowchart TD\n  end --> end', 'FLOW_RESERVED_END_KEYWORD', 'End --> End'],
+        [
+          'flowchart TD\n  A --> subgraph',
+          'FLOW_RESERVED_KEYWORD',
+          'A --> subgraphNode["subgraph"]',
+        ],
+        ['flowchart TD\n  class --> B', 'FLOW_RESERVED_KEYWORD', 'classNode["class"] --> B'],
+        ['flowchart TD\n  style --> B', 'FLOW_RESERVED_KEYWORD', 'styleNode["style"] --> B'],
+      ];
+      for (const [input, expectedCode, expectedTry] of arrowAndPipeFixes) {
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `flow-fix-${expectedCode}`);
+        expect(diag.code).toBe(expectedCode);
+        expect(diag.line).toBe(2);
+        expect(diag.suggestion).toBe(expectedTry);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion);
+      }
+
+      // Dangling arrows missing target node
+      for (const dangling of [
+        'flowchart TD\n  A -.->',
+        'flowchart TD\n  A -- label -->',
+        'flowchart TD\n  A---o',
+      ]) {
+        const err = await captureParseError(dangling);
+        const diag = assertValidDiagnostic(err.diagnostic, dangling, `flow-dangling-${dangling}`);
+        expect(diag.code).toBe('FLOW_MISSING_EDGE_TARGET');
+        expect(diag.line).toBe(2);
+      }
+
+      // Extra unmatched `end` (must pinpoint exact L5, NOT L4's valid `end`!)
+      const extraEndTop = ['flowchart TD', '  A --> B', '  end'].join('\n');
+      const eTop = await captureParseError(extraEndTop);
+      const dTop = assertValidDiagnostic(eTop.diagnostic, extraEndTop, 'flow-extra-end-top');
+      expect(dTop.code).toBe('FLOW_EXTRA_END');
+      expect(dTop.line).toBe(3);
+
+      const extraEndAfterSg = [
+        'flowchart TD',
+        '  subgraph Foo',
+        '    A --> B',
+        '  end',
+        '  end',
+      ].join('\n');
+      const eSg = await captureParseError(extraEndAfterSg);
+      const dSg = assertValidDiagnostic(eSg.diagnostic, extraEndAfterSg, 'flow-extra-end-after-sg');
+      expect(dSg.code).toBe('FLOW_EXTRA_END');
+      expect(dSg.line).toBe(5);
+
+      // `subgraph id [Title with (parens)]` with space before `[`
+      const sgSpacedParens = [
+        'flowchart TD',
+        '  subgraph id [Title with (parens)]',
+        '    A --> B',
+        '  end',
+      ].join('\n');
+      const eSgP = await captureParseError(sgSpacedParens);
+      const dSgP = assertValidDiagnostic(eSgP.diagnostic, sgSpacedParens, 'flow-sg-spaced-parens');
+      expect(dSgP.code).toBe('FLOW_UNQUOTED_SPECIAL_LABEL');
+      expect(dSgP.line).toBe(2);
+      expect(dSgP.suggestion).toBe('subgraph id ["Title with (parens)"]');
+      await applySuggestionAndVerify(sgSpacedParens, dSgP.line, dSgP.suggestion);
+
+      // `direction UP` inside subgraph & top-level
+      const badDirSub = [
+        'flowchart TD',
+        '  subgraph G',
+        '    direction UP',
+        '    A --> B',
+        '  end',
+      ].join('\n');
+      const eDir = await captureParseError(badDirSub);
+      const dDir = assertValidDiagnostic(eDir.diagnostic, badDirSub, 'flow-bad-direction-sub');
+      expect(dDir.code).toBe('FLOW_INVALID_DIRECTION');
+      expect(dDir.line).toBe(3);
+      expect(dDir.suggestion).toBe('direction BT');
+      await applySuggestionAndVerify(badDirSub, dDir.line, dDir.suggestion);
+
+      // Incomplete `style` / `classDef` / `click`
+      const incompleteStmts: readonly [string, string][] = [
+        ['flowchart TD\n  A --> B\n  style A', 'FLOW_STYLE_SYNTAX'],
+        ['flowchart TD\n  A --> B\n  classDef foo', 'FLOW_STYLE_SYNTAX'],
+        ['flowchart TD\n  A --> B\n  click A', 'FLOW_CLICK_SYNTAX'],
+      ];
+      for (const [input, expectedCode] of incompleteStmts) {
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `flow-stmt-${expectedCode}`);
+        expect(diag.code).toBe(expectedCode);
+        expect(diag.line).toBe(3);
+      }
+    });
+
+    it('handles audit P1/P2 regressions: @｛ in labels, no-space inline edges, dual @{...} on one line, shape validation, Subgraph case, multi-defect Try guards & directives', async () => {
+      // P1 #1a: `@｛` inside quotes or `[...]` labels must NEVER hijack later errors
+      const atInQuotes = ['flowchart TD', '  A["示例@｛说明｝"] --> B', '  C -> D'].join('\n');
+      const e1a = await captureParseError(atInQuotes);
+      const d1a = assertValidDiagnostic(e1a.diagnostic, atInQuotes, 'flow-p1-at-in-quotes');
+      expect(d1a.code).toBe('FLOW_SINGLE_DASH_ARROW');
+      expect(d1a.line).toBe(3);
+
+      const atInBracket = ['flowchart TD', '  A[示例@｛说明｝] --> B', '  C -> D'].join('\n');
+      const e1a2 = await captureParseError(atInBracket);
+      const d1a2 = assertValidDiagnostic(e1a2.diagnostic, atInBracket, 'flow-p1-at-in-bracket');
+      expect(d1a2.code).toBe('FLOW_SINGLE_DASH_ARROW');
+      expect(d1a2.line).toBe(3);
+
+      // P1 #1b: Valid no-space inline edges `A--标签（主）-->B` / `==` / `-.` must NEVER hijack Step 8
+      for (const validEdge of [
+        '  A--标签（主）-->B',
+        '  A==标签（主）==>B',
+        '  A-.标签（主）.->B',
+      ]) {
+        const input = `flowchart TD\n${validEdge}\n  @@@bad`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(
+          err.diagnostic,
+          input,
+          `flow-p1-nospace-${validEdge.trim()}`
+        );
+        expect(diag.code).not.toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line).toBe(3);
+      }
+
+      // P1 #1c: Incomplete `A -- 标签（主）` / `A == 标签（主）` must report FLOW_INVALID_ARROW (not FULLWIDTH_PUNCTUATION)
+      for (const inc of ['flowchart TD\n  A -- 标签（主）', 'flowchart TD\n  A == 标签（主）']) {
+        const err = await captureParseError(inc);
+        const diag = assertValidDiagnostic(err.diagnostic, inc, `flow-p1-incomplete-${inc}`);
+        expect(diag.code).toBe('FLOW_INVALID_ARROW');
+        expect(diag.line).toBe(2);
+      }
+
+      // P1 #2: Two `@{ ... }` blocks on one line — 2nd block's error must target 2nd block cleanly
+      const dualFw = [
+        'flowchart TD',
+        '  A@{ shape: rect } --> B@{ shape: rect， label: "订单" }',
+      ].join('\n');
+      const e2a = await captureParseError(dualFw);
+      const d2a = assertValidDiagnostic(e2a.diagnostic, dualFw, 'flow-p1-dual-yaml-fw');
+      expect(d2a.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(d2a.line).toBe(2);
+      expect(d2a.suggestion).toBe('A@{ shape: rect } --> B@{ shape: rect, label: "订单" }');
+      await applySuggestionAndVerify(dualFw, d2a.line, d2a.suggestion);
+
+      const dualNoComma = [
+        'flowchart TD',
+        '  A@{ shape: rect } --> B@{ shape: rect label: "订单" }',
+      ].join('\n');
+      const e2b = await captureParseError(dualNoComma);
+      const d2b = assertValidDiagnostic(e2b.diagnostic, dualNoComma, 'flow-p1-dual-yaml-nocomma');
+      expect(d2b.code).toBe('FLOW_INVALID_NODE_CONFIG');
+      expect(d2b.line).toBe(2);
+      expect(d2b.suggestion).toBe('A@{ shape: rect } --> B@{ shape: rect, label: "订单" }');
+      await applySuggestionAndVerify(dualNoComma, d2b.line, d2b.suggestion);
+
+      // P1 #3a: `Image` must NEVER suggest invalid shape `image`
+      const imgShape = 'flowchart TD\n  A@{ shape: Image }';
+      const e3a = await captureParseError(imgShape);
+      const d3a = assertValidDiagnostic(e3a.diagnostic, imgShape, 'flow-p1-no-image-shape');
+      expect(d3a.code).toBe('FLOW_UNKNOWN_SHAPE');
+      expect(d3a.suggestion).toBeUndefined();
+
+      // P1 #3b: Indented multiline `shape: Rect` omits unindented Try: (never breaks YAML indentation)
+      const multiShape = [
+        'flowchart TD',
+        '  A@{',
+        '    label: "订单"',
+        '    shape: Rect',
+        '  }',
+      ].join('\n');
+      const e3b = await captureParseError(multiShape);
+      const d3b = assertValidDiagnostic(e3b.diagnostic, multiShape, 'flow-p1-multiline-shape');
+      expect(d3b.code).toBe('FLOW_UNKNOWN_SHAPE');
+      expect(d3b.line).toBe(4);
+      expect(d3b.suggestion).toBeUndefined();
+
+      // P1 #3c: `shape: "shape"` pins the value column, not the key column
+      const shapeValSelf = 'flowchart TD\n  A@{ shape: "shape", label: "订单" }';
+      const e3c = await captureParseError(shapeValSelf);
+      const d3c = assertValidDiagnostic(e3c.diagnostic, shapeValSelf, 'flow-p1-shape-self-col');
+      expect(d3c.code).toBe('FLOW_UNKNOWN_SHAPE');
+      expect(d3c.column).toBeGreaterThan(12);
+
+      // P2 #1: Unknown shape with spaces (`shape: "foo bar"`)
+      const spacedShape = 'flowchart TD\n  A@{ shape: "foo bar" }';
+      const ep2a = await captureParseError(spacedShape);
+      const dp2a = assertValidDiagnostic(ep2a.diagnostic, spacedShape, 'flow-p2-spaced-shape');
+      expect(dp2a.code).toBe('FLOW_UNKNOWN_SHAPE');
+
+      // P1 #4: Capitalized valid `Subgraph --> B` followed by extra `end` -> FLOW_EXTRA_END on L3
+      const capSubgraph = ['flowchart TD', '  Subgraph --> B', '  end'].join('\n');
+      const e4 = await captureParseError(capSubgraph);
+      const d4 = assertValidDiagnostic(e4.diagnostic, capSubgraph, 'flow-p1-cap-subgraph-end');
+      expect(d4.code).toBe('FLOW_EXTRA_END');
+      expect(d4.line).toBe(3);
+
+      // P1 #5: Fixable chained/semicolon cases emit live-verified Try:; multi-defect cases omit Try:
+      const fixableP5: readonly [string, string, string][] = [
+        [
+          'flowchart TD\n  subgraph 用户（组）; A --> B; end',
+          'FULLWIDTH_PUNCTUATION',
+          'subgraph "用户（组）"; A --> B; end',
+        ],
+        ['flowchart TD\n  A => B => C', 'FLOW_INVALID_ARROW', 'A ==> B ==> C'],
+        ['flowchart TD\n  A -> B -> C', 'FLOW_SINGLE_DASH_ARROW', 'A --> B --> C'],
+        ['flowchart TD\n  A---》B', 'FULLWIDTH_PUNCTUATION', 'A--->B'],
+      ];
+      for (const [input, expectedCode, expectedTry] of fixableP5) {
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `flow-p1-fix5-${expectedCode}`);
+        expect(diag.code).toBe(expectedCode);
+        expect(diag.suggestion).toBe(expectedTry);
+        await applySuggestionAndVerify(input, diag.line, diag.suggestion);
+      }
+
+      const omitTryCases: readonly [string, string][] = [
+        ['flowchart TD\n  A@｛ shape: Rect ｝', 'FULLWIDTH_PUNCTUATION'],
+        ['flowchart TD\n  A[登录] -》 B[首页', 'FULLWIDTH_PUNCTUATION'],
+        ['flowchart TD\n  A[登录] －－>', 'FULLWIDTH_PUNCTUATION'],
+        ['flowchart TD\n  A -->|label end', 'FLOW_UNCLOSED_PIPE'],
+        ['flowchart TD\n  A == B => C', 'FLOW_INVALID_ARROW'],
+        ['flowchart TD\n  A -- B -- C', 'FLOW_INVALID_ARROW'],
+        ['flowchart TD\n  A == B == C', 'FLOW_INVALID_ARROW'],
+        ['flowchart TD\n  o-->B -> C', 'FLOW_SINGLE_DASH_ARROW'],
+        ['flowchart TD\n  A --> class -> B', 'FLOW_SINGLE_DASH_ARROW'],
+        ['flowchart TD: A -> B', 'FLOW_HEADER_SYNTAX'],
+      ];
+      for (const [input, expectedCode] of omitTryCases) {
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(
+          err.diagnostic,
+          input,
+          `flow-p1-omit-try-${expectedCode}`
+        );
+        expect(diag.code).toBe(expectedCode);
+        expect(diag.suggestion, `Must omit invalid Try: for:\n${input}`).toBeUndefined();
+      }
+
+      // P2 #2: `o-->C` right after `subgraph ... end` lands on L5
+      const oAfterEnd = ['flowchart TD', '  subgraph Foo', '    A --> B', '  end', '  o-->C'].join(
+        '\n'
+      );
+      const ep2b = await captureParseError(oAfterEnd);
+      const dp2b = assertValidDiagnostic(ep2b.diagnostic, oAfterEnd, 'flow-p2-o-after-end');
+      expect(dp2b.code).toBe('FLOW_INVALID_ARROW');
+      expect(dp2b.line).toBe(5);
+      expect(dp2b.suggestion).toBe('o --> C');
+      await applySuggestionAndVerify(oAfterEnd, dp2b.line, dp2b.suggestion);
+
+      // P2 #3: Leading inline directives on P4 lines (`%%{init: {}}%% ...`)
+      const dirArrow = 'flowchart TD\n  %%{init: {}}%% A => B';
+      const ep2c = await captureParseError(dirArrow);
+      const dp2c = assertValidDiagnostic(ep2c.diagnostic, dirArrow, 'flow-p2-inline-dir-arrow');
+      expect(dp2c.code).toBe('FLOW_INVALID_ARROW');
+      expect(dp2c.suggestion).toBe('%%{init: {}}%% A ==> B');
+      await applySuggestionAndVerify(dirArrow, dp2c.line, dp2c.suggestion);
+
+      const dirStyle = 'flowchart TD\n  %%{init: {}}%% style A';
+      const ep2d = await captureParseError(dirStyle);
+      const dp2d = assertValidDiagnostic(ep2d.diagnostic, dirStyle, 'flow-p2-inline-dir-style');
+      expect(dp2d.code).toBe('FLOW_STYLE_SYNTAX');
+    });
+
+    it('stays strictly O(N) (<100ms) on 48KB adversarial flowchart inline edges, pipes, and @{...} blocks', () => {
+      // Warm up JIT once
+      buildErrorDiagnostic(new Error('Parse error on line 2:'), 'flowchart TD\n  A -- B', {
+        diagramType: 'flowchart-v2',
+      });
+      const probes = [
+        `flowchart TD\n  A ${'-- '.repeat(15_000)} B`,
+        `flowchart TD\n  A ${'== '.repeat(15_000)} B`,
+        `flowchart TD\n  A -->|${'x '.repeat(22_000)} B`,
+        `flowchart TD\n${'  A -- 标签（主） --> B\n'.repeat(2_000)}  C => D`,
+      ];
+      for (const probe of probes) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Parse error on line 2:'), probe, {
+          diagramType: 'flowchart-v2',
+        });
+        const elapsed = performance.now() - t0;
+        expect(diag.line).toBeGreaterThanOrEqual(1);
+        expect(elapsed).toBeLessThan(100);
       }
     });
   });

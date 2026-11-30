@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bytea cherrypick chevrotain classdef classdiagram clob datetime descr designconstraint docrefs erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement quadrantchart requirementdiagram sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram timestamptz tinyint treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban langium leftright levenshtein linkstyle mindmap multiword nvarchar performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -2077,6 +2077,64 @@ const normalizeSequenceHeaderRest = (headerRest: string | undefined): string | u
 
 const SEQ_HEADER_ALIAS_TOKEN_RE = /^(?:sequence(?:[_-]?(?:diagram|chart)s?)?|seq[_-]?diagram)s?$/i;
 
+const FLOW_VALID_DIR_RE = /^(?:td|tb|bt|rl|lr|br|[<>^v])$/i;
+const FLOW_DIR_ALIAS_MAP = new Map<string, string>([
+  ['up', 'BT'],
+  ['down', 'TD'],
+  ['left', 'RL'],
+  ['right', 'LR'],
+  ['top-down', 'TD'],
+  ['topdown', 'TD'],
+  ['top-bottom', 'TB'],
+  ['topbottom', 'TB'],
+  ['bottom-top', 'BT'],
+  ['bottomtop', 'BT'],
+  ['left-right', 'LR'],
+  ['leftright', 'LR'],
+  ['right-left', 'RL'],
+  ['rightleft', 'RL'],
+]);
+const FLOW_HEADER_ALIAS_TOKEN_RE = /^(?:flow[_-]?(?:chart|diagram|graph)s?|flow)$/i;
+
+const normalizeFlowchartHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  if (/^[:;：；](?:[\t ]*(%%(?!{).*))?$/.test(trimmed)) {
+    const comment = /^[:;：；][\t ]*(%%(?!{).*)$/.exec(trimmed)?.[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  const dirMatch =
+    /^([\t ]*)(td|tb|bt|rl|lr|br|[<>^v])(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
+      headerRest
+    );
+  if (dirMatch) {
+    const dir = dirMatch[2].length === 1 ? dirMatch[2] : dirMatch[2].toUpperCase();
+    const comment = dirMatch[3]?.trim();
+    return comment ? ` ${dir} ${comment}` : ` ${dir}`;
+  }
+  const aliasDirMatch =
+    /^([\t ]*)(up|down|left|right|top-?down|top-?bottom|bottom-?top|left-?right|right-?left)(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
+      headerRest
+    );
+  if (aliasDirMatch) {
+    const mapped = FLOW_DIR_ALIAS_MAP.get(aliasDirMatch[2].toLowerCase()) ?? 'TD';
+    const comment = aliasDirMatch[3]?.trim();
+    return comment ? ` ${mapped} ${comment}` : ` ${mapped}`;
+  }
+  return undefined;
+};
+
 const resolveC4HeaderAlias = (lowerToken: string): C4CanonicalHeader | undefined => {
   if (C4_CANONICAL_BY_LOWER.has(lowerToken)) {
     return undefined;
@@ -2292,6 +2350,22 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced `flow chart` / `flow diagram` checked BEFORE generic handling
+  if (lowerToken === 'flow' && headerRest !== undefined) {
+    const spacedFlow = /^[\t ]+(?:chart|diagram|graph)s?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedFlow) {
+      const afterFlow = headerRest.slice(spacedFlow[0].length);
+      const normalizedRest = normalizeFlowchartHeaderRest(afterFlow);
+      return {
+        code: 'FLOW_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: "Invalid Flowchart header. Start the diagram with 'flowchart TD' (or 'flowchart LR').",
+        suggestion: normalizedRest !== undefined ? `flowchart${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Spaced `sequence diagram` / `sequence chart` checked BEFORE generic handling
   if (lowerToken === 'sequence' && headerRest !== undefined) {
     const spacedSeq = /^[\t ]+(?:diagram|chart)s?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
@@ -2348,7 +2422,9 @@ const detectUnknownDiagramHeader = (
                                 ? normalizeArchitectureHeaderRest(headerRest)
                                 : canonical === 'sequenceDiagram'
                                   ? normalizeSequenceHeaderRest(headerRest)
-                                  : headerRest;
+                                  : canonical === 'flowchart' || canonical === 'graph'
+                                    ? normalizeFlowchartHeaderRest(headerRest)
+                                    : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2449,6 +2525,21 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Flowchart aliases checked BEFORE fuzzy Levenshtein (`flow TD`, `flow-chart`, `flowDiagram`, etc.)
+  if (lowerToken !== 'flowchart' && FLOW_HEADER_ALIAS_TOKEN_RE.test(lowerToken)) {
+    const normalizedRest = normalizeFlowchartHeaderRest(headerRest);
+    if (lowerToken !== 'flow' || normalizedRest !== undefined) {
+      return {
+        code: 'FLOW_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Flowchart header '${displayToken}'. Start the diagram with 'flowchart TD' (or 'flowchart LR').`,
+        suggestion:
+          normalizedRest !== undefined ? `flowchart${normalizedRest || ' TD'}` : undefined,
+      };
+    }
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -2500,7 +2591,9 @@ const detectUnknownDiagramHeader = (
                                 ? normalizeArchitectureHeaderRest(headerRest)
                                 : bestKeyword === 'sequenceDiagram'
                                   ? normalizeSequenceHeaderRest(headerRest)
-                                  : headerRest;
+                                  : bestKeyword === 'flowchart' || bestKeyword === 'graph'
+                                    ? normalizeFlowchartHeaderRest(headerRest)
+                                    : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -3029,6 +3122,7 @@ interface FullwidthScanOptions {
   architectureStructure?: ArchitectureDiagramStructure;
   architectureRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
+  flowchartStructure?: FlowchartDiagramStructure;
 }
 
 const ER_FULLWIDTH_SKIP_LINE_RE =
@@ -3866,6 +3960,17 @@ const scanLineForFullwidth = (
   if (options.isSequence) {
     return undefined;
   }
+  if (options.isFlowchart && options.flowchartStructure) {
+    return scanFlowchartLineForFullwidth(
+      line,
+      lineNumber,
+      options.flowchartStructure.headerIdx,
+      options.flowchartStructure
+    );
+  }
+  if (options.isFlowchart) {
+    return undefined;
+  }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
   ) {
@@ -4343,10 +4448,1067 @@ const findIndexTokenOffset = (text: string, token: string): number => {
   return -1;
 };
 
+export interface FlowchartLineContext {
+  isHeaderLine: boolean;
+  isComment: boolean;
+  inDirective: boolean;
+  inAccDescr: boolean;
+  inConfigBlock: boolean;
+}
+
+export interface FlowchartDiagramStructure {
+  headerIdx: number;
+  lineContexts: FlowchartLineContext[];
+  subgraphStack: { line: number; col: number }[];
+  firstExtraEnd?: { line: number; col: number };
+}
+
+const FLOW_KNOWN_SHAPES_LIST: readonly string[] = [
+  'rect',
+  'proc',
+  'process',
+  'rectangle',
+  'rounded',
+  'event',
+  'stadium',
+  'terminal',
+  'pill',
+  'fr-rect',
+  'subprocess',
+  'subproc',
+  'framed-rectangle',
+  'subroutine',
+  'cyl',
+  'db',
+  'database',
+  'cylinder',
+  'datastore',
+  'data-store',
+  'folder',
+  'directory',
+  'bucket',
+  'console',
+  'browser',
+  'person',
+  'circle',
+  'circ',
+  'bang',
+  'cloud',
+  'diam',
+  'decision',
+  'diamond',
+  'question',
+  'hex',
+  'hexagon',
+  'prepare',
+  'lean-r',
+  'lean-right',
+  'in-out',
+  'lean-l',
+  'lean-left',
+  'out-in',
+  'trap-b',
+  'priority',
+  'trapezoid-bottom',
+  'trapezoid',
+  'trap-t',
+  'manual',
+  'trapezoid-top',
+  'inv-trapezoid',
+  'dbl-circ',
+  'double-circle',
+  'doublecircle',
+  'text',
+  'notch-rect',
+  'card',
+  'notched-rectangle',
+  'lin-rect',
+  'lined-rectangle',
+  'lined-process',
+  'lin-proc',
+  'shaded-process',
+  'sm-circ',
+  'start',
+  'small-circle',
+  'fr-circ',
+  'stop',
+  'framed-circle',
+  'fork',
+  'join',
+  'hourglass',
+  'collate',
+  'brace',
+  'comment',
+  'brace-l',
+  'brace-r',
+  'braces',
+  'bolt',
+  'com-link',
+  'lightning-bolt',
+  'doc',
+  'document',
+  'delay',
+  'half-rounded-rectangle',
+  'h-cyl',
+  'das',
+  'horizontal-cylinder',
+  'lin-cyl',
+  'disk',
+  'lined-cylinder',
+  'curv-trap',
+  'curved-trapezoid',
+  'display',
+  'div-rect',
+  'div-proc',
+  'divided-rectangle',
+  'divided-process',
+  'tri',
+  'extract',
+  'triangle',
+  'win-pane',
+  'internal-storage',
+  'window-pane',
+  'f-circ',
+  'junction',
+  'filled-circle',
+  'notch-pent',
+  'loop-limit',
+  'notched-pentagon',
+  'flip-tri',
+  'manual-file',
+  'flipped-triangle',
+  'sl-rect',
+  'manual-input',
+  'sloped-rectangle',
+  'docs',
+  'documents',
+  'st-doc',
+  'stacked-document',
+  'st-rect',
+  'procs',
+  'processes',
+  'stacked-rectangle',
+  'bow-rect',
+  'stored-data',
+  'bow-tie-rectangle',
+  'cross-circ',
+  'summary',
+  'crossed-circle',
+  'tag-doc',
+  'tagged-document',
+  'tag-rect',
+  'tagged-rectangle',
+  'tag-proc',
+  'tagged-process',
+  'flag',
+  'paper-tape',
+  'odd',
+  'lin-doc',
+  'lined-document',
+  'icon',
+];
+const FLOW_KNOWN_SHAPES_SET = new Set<string>(FLOW_KNOWN_SHAPES_LIST);
+
+const FLOW_FULLWIDTH_RULES: readonly { token: string; ascii: string }[] = [
+  { token: '---》', ascii: '--->' },
+  { token: '---＞', ascii: '--->' },
+  { token: '——》', ascii: '-->' },
+  { token: '－－》', ascii: '-->' },
+  { token: '——＞', ascii: '-->' },
+  { token: '－－＞', ascii: '-->' },
+  { token: '——>', ascii: '-->' },
+  { token: '－－>', ascii: '-->' },
+  { token: '--》', ascii: '-->' },
+  { token: '--＞', ascii: '-->' },
+  { token: '—》', ascii: '-->' },
+  { token: '－》', ascii: '-->' },
+  { token: '—＞', ascii: '-->' },
+  { token: '－＞', ascii: '-->' },
+  { token: '—>', ascii: '-->' },
+  { token: '－>', ascii: '-->' },
+  { token: '-》', ascii: '-->' },
+  { token: '-＞', ascii: '-->' },
+  { token: '＝＝》', ascii: '==>' },
+  { token: '＝＝＞', ascii: '==>' },
+  { token: '＝＝>', ascii: '==>' },
+  { token: '==》', ascii: '==>' },
+  { token: '==＞', ascii: '==>' },
+  { token: '＝》', ascii: '==>' },
+  { token: '＝＞', ascii: '==>' },
+  { token: '＝>', ascii: '==>' },
+  { token: '=》', ascii: '==>' },
+  { token: '=＞', ascii: '==>' },
+  { token: '（', ascii: '(' },
+  { token: '）', ascii: ')' },
+  { token: '【', ascii: '[' },
+  { token: '】', ascii: ']' },
+  { token: '｛', ascii: '{' },
+  { token: '｝', ascii: '}' },
+  { token: '：', ascii: ':' },
+  { token: '；', ascii: ';' },
+  { token: '，', ascii: ',' },
+  { token: '“', ascii: '"' },
+  { token: '”', ascii: '"' },
+];
+
+const FLOW_CONFIG_FULLWIDTH_MAP = new Map<string, string>([
+  ['，', ','],
+  ['；', ','],
+  ['：', ':'],
+  ['｛', '{'],
+  ['｝', '}'],
+]);
+
+const isValidFlowchartNodeYaml = (configBody: string): boolean => {
+  const yamlData = configBody.includes('\n') ? `${configBody}\n` : `{\n${configBody}\n}`;
+  try {
+    const parsed = yaml.load(yamlData, { schema: yaml.JSON_SCHEMA });
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return false;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (Object.keys(obj).some((k) => k === '' || k === 'null')) {
+      return false;
+    }
+    if (typeof obj.shape === 'string') {
+      const sh = obj.shape;
+      if (sh !== sh.toLowerCase() || sh.includes('_') || !FLOW_KNOWN_SHAPES_SET.has(sh)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Finds the end of the non-comment code portion of a flowchart line (stopping at `%%` outside
+ * quotes and inline `%%{...}%%` directives) in strictly O(L).
+ */
+const findFlowCodeEnd = (line: string): number => {
+  let inDoubleQuote = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (ch === '\\' && inDoubleQuote) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      continue;
+    }
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      return i;
+    }
+  }
+  return line.length;
+};
+
+/**
+ * Finds inline edge-text spans (`-- text -->`, `A--text-->B`, `== text ==>`, `-. text .->`,
+ * plus unclosed trailing `-- text` / `== text` so incomplete links aren't hijacked as fullwidth)
+ * on a single flowchart line in strictly O(L) with zero backtracking.
+ */
+const computeFlowInlineEdgeTextSpans = (
+  line: string,
+  codeEnd: number
+): { start: number; end: number }[] => {
+  const spans: { start: number; end: number }[] = [];
+  let inDoubleQuote = false;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inPipeLabel = false;
+  let pendingKind: 'dash' | 'thick' | 'dotted' | undefined;
+  let pendingStart = -1;
+  let pendingHadSpace = false;
+
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = line.charAt(i);
+    if (ch === '\\' && inDoubleQuote) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      continue;
+    }
+    if (pendingKind === undefined) {
+      if (ch === '[') {
+        bracketDepth++;
+        continue;
+      }
+      if (ch === ']' && bracketDepth > 0) {
+        bracketDepth--;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+        continue;
+      }
+      if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+        continue;
+      }
+      if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+        continue;
+      }
+      if (ch === '|') {
+        inPipeLabel = !inPipeLabel;
+        continue;
+      }
+      if (bracketDepth > 0 || parenDepth > 0 || braceDepth > 0 || inPipeLabel) {
+        continue;
+      }
+      if (ch === '-' && line.charAt(i + 1) === '-') {
+        const next2 = line.charAt(i + 2);
+        if (
+          next2 !== '' &&
+          next2 !== '-' &&
+          next2 !== '>' &&
+          next2 !== 'o' &&
+          next2 !== 'x' &&
+          next2 !== ';' &&
+          next2 !== '》' &&
+          next2 !== '＞'
+        ) {
+          pendingKind = 'dash';
+          pendingStart = i + 2;
+          pendingHadSpace = next2 === ' ' || next2 === '\t';
+          i += 1;
+          continue;
+        }
+        while (i + 1 < codeEnd && line.charAt(i + 1) === '-') {
+          i++;
+        }
+        continue;
+      }
+      if (ch === '=' && line.charAt(i + 1) === '=') {
+        const next2 = line.charAt(i + 2);
+        if (
+          next2 !== '' &&
+          next2 !== '=' &&
+          next2 !== '>' &&
+          next2 !== ';' &&
+          next2 !== '》' &&
+          next2 !== '＞'
+        ) {
+          pendingKind = 'thick';
+          pendingStart = i + 2;
+          pendingHadSpace = next2 === ' ' || next2 === '\t';
+          i += 1;
+          continue;
+        }
+        while (i + 1 < codeEnd && line.charAt(i + 1) === '=') {
+          i++;
+        }
+        continue;
+      }
+      if (ch === '-' && line.charAt(i + 1) === '.') {
+        const next2 = line.charAt(i + 2);
+        if (next2 !== '' && next2 !== '-' && next2 !== '.' && next2 !== ';') {
+          pendingKind = 'dotted';
+          pendingStart = i + 2;
+          pendingHadSpace = next2 === ' ' || next2 === '\t';
+          i += 1;
+          continue;
+        }
+        continue;
+      }
+    } else if (pendingKind === 'dash') {
+      if (
+        ch === '-' &&
+        line.charAt(i + 1) === '-' &&
+        (line.charAt(i + 2) === '>' ||
+          line.charAt(i + 2) === '-' ||
+          line.charAt(i + 2) === 'o' ||
+          line.charAt(i + 2) === 'x')
+      ) {
+        spans.push({ start: pendingStart, end: i });
+        pendingKind = undefined;
+        while (i + 1 < codeEnd && line.charAt(i + 1) === '-') {
+          i++;
+        }
+        if (
+          i + 1 < codeEnd &&
+          (line.charAt(i + 1) === '>' || line.charAt(i + 1) === 'o' || line.charAt(i + 1) === 'x')
+        ) {
+          i++;
+        }
+      }
+    } else if (pendingKind === 'thick') {
+      if (
+        ch === '=' &&
+        line.charAt(i + 1) === '=' &&
+        (line.charAt(i + 2) === '>' || line.charAt(i + 2) === '=')
+      ) {
+        spans.push({ start: pendingStart, end: i });
+        pendingKind = undefined;
+        while (i + 1 < codeEnd && line.charAt(i + 1) === '=') {
+          i++;
+        }
+        if (i + 1 < codeEnd && line.charAt(i + 1) === '>') {
+          i++;
+        }
+      }
+    } else if (pendingKind === 'dotted' && ch === '.' && line.charAt(i + 1) === '-') {
+      spans.push({ start: pendingStart, end: i });
+      pendingKind = undefined;
+      i++;
+      if (i + 1 < codeEnd && line.charAt(i + 1) === '>') {
+        i++;
+      }
+    }
+  }
+  if (
+    pendingKind !== undefined &&
+    pendingHadSpace &&
+    (pendingKind === 'dash' || pendingKind === 'thick')
+  ) {
+    spans.push({ start: pendingStart, end: codeEnd });
+  }
+  return spans;
+};
+
+/**
+ * Splits a flowchart line on top-level `;` statement separators (outside quotes/brackets) in O(L).
+ */
+const splitFlowSemicolonSegments = (
+  line: string,
+  codeEnd: number
+): { text: string; start: number }[] => {
+  const segments: { text: string; start: number }[] = [];
+  let inDoubleQuote = false;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let segStart = 0;
+
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = line.charAt(i);
+    if (ch === '\\' && inDoubleQuote) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === '{') {
+      braceDepth++;
+    } else if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+    } else if (ch === ';' && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+      segments.push({ text: line.slice(segStart, i), start: segStart });
+      segStart = i + 1;
+    }
+  }
+  segments.push({ text: line.slice(segStart, codeEnd), start: segStart });
+  return segments;
+};
+
+/**
+ * Single-pass O(N) structural scanner for `flowchart` / `graph` tracking `subgraph` / `end`
+ * nesting, extra unmatched `end`, `%%{...}%%` directives, multiline `accDescr { ... }`, and
+ * v11 `A@{ ... }` metadata blocks.
+ */
+export function scanFlowchartStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): FlowchartDiagramStructure {
+  const lineContexts: FlowchartLineContext[] = Array.from({ length: rawLines.length }, () => ({
+    isHeaderLine: false,
+    isComment: false,
+    inDirective: false,
+    inAccDescr: false,
+    inConfigBlock: false,
+  }));
+  const subgraphStack: { line: number; col: number }[] = [];
+  let firstExtraEnd: { line: number; col: number } | undefined;
+
+  let inDirective = false;
+  let inAccDescr = false;
+  let inConfigBlock = false;
+  const safeStart = Math.max(0, Math.min(headerIdx, rawLines.length));
+
+  for (let i = safeStart; i < rawLines.length; i++) {
+    const lineNum = i + 1;
+    const rawLine = rawLines[i] ?? '';
+    const ctx = lineContexts[i];
+
+    if (i === headerIdx) {
+      ctx.isHeaderLine = true;
+      continue;
+    }
+
+    if (inDirective) {
+      ctx.inDirective = true;
+      const closeDir = rawLine.indexOf('}%%');
+      if (closeDir === -1) {
+        continue;
+      }
+      inDirective = false;
+      if (rawLine.slice(closeDir + 3).trim().length === 0) {
+        continue;
+      }
+      ctx.inDirective = false;
+    }
+
+    if (inAccDescr) {
+      ctx.inAccDescr = true;
+      if (rawLine.includes('}')) {
+        inAccDescr = false;
+      }
+      continue;
+    }
+
+    if (inConfigBlock) {
+      ctx.inConfigBlock = true;
+      let inStr = false;
+      for (let k = 0; k < rawLine.length; k++) {
+        const c = rawLine.charAt(k);
+        if (c === '\\' && inStr) {
+          k++;
+          continue;
+        }
+        if (c === '"') {
+          inStr = !inStr;
+          continue;
+        }
+        if (!inStr && c === '}') {
+          inConfigBlock = false;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(rawLine);
+    const trimmed = effectiveLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (effectiveLine.includes('%%{') && !effectiveLine.includes('}%%')) {
+      inDirective = true;
+      ctx.inDirective = true;
+      continue;
+    }
+    if (isCommentRawLine(effectiveLine)) {
+      ctx.isComment = true;
+      continue;
+    }
+
+    const accDescrBrace = /^[\t ]*accdescr[\t ]*{/i.exec(effectiveLine);
+    if (accDescrBrace) {
+      ctx.inAccDescr = true;
+      if (!effectiveLine.includes('}', accDescrBrace[0].length)) {
+        inAccDescr = true;
+      }
+      continue;
+    }
+
+    // Track multiline `@{ ... }` node/edge metadata blocks (single-line `@{...}` closes on same line)
+    const codeEnd = findFlowCodeEnd(effectiveLine);
+    const atBraceIdx = effectiveLine.indexOf('@{');
+    if (atBraceIdx !== -1 && atBraceIdx < codeEnd) {
+      let inStr = false;
+      let closedOnLine = false;
+      for (let k = atBraceIdx + 2; k < codeEnd; k++) {
+        const c = effectiveLine.charAt(k);
+        if (c === '\\' && inStr) {
+          k++;
+          continue;
+        }
+        if (c === '"') {
+          inStr = !inStr;
+          continue;
+        }
+        if (!inStr && c === '}') {
+          closedOnLine = true;
+          break;
+        }
+      }
+      if (!closedOnLine) {
+        ctx.inConfigBlock = true;
+        inConfigBlock = true;
+        continue;
+      }
+    }
+
+    const segments = splitFlowSemicolonSegments(effectiveLine, codeEnd);
+    for (const seg of segments) {
+      const sgMatch = /^([\t ]*)subgraph(?=$|[\s[\]])/.exec(seg.text);
+      if (sgMatch) {
+        let afterSg = sgMatch[0].length;
+        while (
+          afterSg < seg.text.length &&
+          (seg.text.charCodeAt(afterSg) === 0x20 || seg.text.charCodeAt(afterSg) === 0x09)
+        ) {
+          afterSg++;
+        }
+        if (matchFlowArrowLenAt(seg.text, afterSg, seg.text.length) === 0) {
+          subgraphStack.push({
+            line: lineNum,
+            col: leadingDirPrefix.length + seg.start + sgMatch[1].length + 1,
+          });
+        }
+        continue;
+      }
+      const endMatch = /^([\t ]*)end[\t ]*$/.exec(seg.text);
+      if (endMatch) {
+        if (subgraphStack.length > 0) {
+          subgraphStack.pop();
+        } else {
+          firstExtraEnd ??= {
+            line: lineNum,
+            col: leadingDirPrefix.length + seg.start + endMatch[1].length + 1,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    headerIdx,
+    lineContexts,
+    subgraphStack,
+    firstExtraEnd,
+  };
+}
+
+/**
+ * Dedicated strictly-O(L) zero-FP CJK full-width scanner for `flowchart` / `graph`.
+ * Preserves valid CJK punctuation inside `[...]`, `(...)`, `{...}`, `|...|` (including unclosed
+ * shape/pipe tails!), inline `-- ... -->` / `== ... ==>` / `-. ... .->` edge text, quoted strings,
+ * and `accTitle`/`accDescr` blocks; flags only genuine structural full-width mistakes.
+ */
+const scanFlowchartLineForFullwidth = (
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: FlowchartDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+    return undefined;
+  }
+  const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(line);
+  const trimmed = effectiveLine.trim();
+  if (trimmed.length === 0 || isCommentRawLine(effectiveLine)) {
+    return undefined;
+  }
+  if (/^[\t ]*(?:acctitle[\t ]*:|accdescr[\t ]*[:{])/i.test(effectiveLine)) {
+    return undefined;
+  }
+
+  // Case 1: Header line trailing full-width punctuation (`flowchart TD：`, `graph LR；`)
+  if (lineNumber === headerIdx + 1) {
+    const hdrFw =
+      /^([\t ]*)(flowchart(?:-elk)?|graph)([\t ]+(?:td|tb|bt|rl|lr|br|[<>^v]))?([\t ]*)([，：；])[\t ]*(?:%%.*)?$/i.exec(
+        effectiveLine
+      );
+    if (hdrFw) {
+      const badChar = hdrFw[5];
+      const badCol =
+        leadingDirPrefix.length +
+        hdrFw[1].length +
+        hdrFw[2].length +
+        (hdrFw[3]?.length ?? 0) +
+        hdrFw[4].length +
+        1;
+      const dirPart = hdrFw[3] ? ` ${hdrFw[3].trim()}` : '';
+      const suggestion =
+        line.length <= MAX_SUGGESTION_LENGTH
+          ? `${leadingDirPrefix}${hdrFw[2]}${dirPart}`.trimStart()
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: badCol,
+        hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${badCol}: full-width '${badChar}' -> remove '${badChar}'`,
+        suggestion,
+      };
+    }
+    return undefined;
+  }
+
+  const codeEnd = findFlowCodeEnd(effectiveLine);
+
+  // Case 2: Outer full-width `@｛ ... ｝` on v11 node metadata (only OUTSIDE quotes/brackets/pipes!)
+  let fwAtBraceIdx = -1;
+  {
+    let inDq = false;
+    let brk = 0;
+    let par = 0;
+    let brc = 0;
+    let inPipe = false;
+    for (let i = 0; i < codeEnd - 1; i++) {
+      const c = effectiveLine.charAt(i);
+      if (c === '\\' && inDq) {
+        i++;
+        continue;
+      }
+      if (c === '"') {
+        inDq = !inDq;
+        continue;
+      }
+      if (inDq) {
+        continue;
+      }
+      if (c === '[') {
+        brk++;
+      } else if (c === ']' && brk > 0) {
+        brk--;
+      } else if (c === '(') {
+        par++;
+      } else if (c === ')' && par > 0) {
+        par--;
+      } else if (c === '{') {
+        brc++;
+      } else if (c === '}' && brc > 0) {
+        brc--;
+      } else if (c === '|') {
+        inPipe = !inPipe;
+      } else if (
+        brk === 0 &&
+        par === 0 &&
+        brc === 0 &&
+        !inPipe &&
+        c === '@' &&
+        effectiveLine.charAt(i + 1) === '｛'
+      ) {
+        fwAtBraceIdx = i;
+        break;
+      }
+    }
+  }
+  if (fwAtBraceIdx !== -1 && fwAtBraceIdx < codeEnd) {
+    const fwIssues: { column: number; token: string; ascii: string }[] = [];
+    const replacements: { idx: number; ascii: string }[] = [];
+    let totalFw = 0;
+    let inDq = false;
+    let inSq = false;
+    let endBraceIdx = -1;
+    for (let i = fwAtBraceIdx + 1; i < codeEnd; i++) {
+      const ch = effectiveLine.charAt(i);
+      if (ch === '\\' && inDq) {
+        i++;
+        continue;
+      }
+      if (ch === '"' && !inSq) {
+        inDq = !inDq;
+        continue;
+      }
+      if (ch === "'" && !inDq) {
+        inSq = !inSq;
+        continue;
+      }
+      if (inDq || inSq) {
+        continue;
+      }
+      const mapped = FLOW_CONFIG_FULLWIDTH_MAP.get(ch);
+      if (mapped !== undefined) {
+        totalFw++;
+        if (fwIssues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          fwIssues.push({ column: leadingDirPrefix.length + i + 1, token: ch, ascii: mapped });
+        }
+        if (line.length <= MAX_SUGGESTION_LENGTH) {
+          replacements.push({ idx: i, ascii: mapped });
+        }
+        if (ch === '｝') {
+          endBraceIdx = i;
+          break;
+        }
+        continue;
+      }
+      if (ch === '}') {
+        endBraceIdx = i;
+        break;
+      }
+    }
+    if (fwIssues.length > 0) {
+      let suggestion: string | undefined;
+      if (endBraceIdx !== -1 && line.length <= MAX_SUGGESTION_LENGTH) {
+        let rebuilt = '';
+        let copiedFrom = 0;
+        for (const r of replacements) {
+          rebuilt += effectiveLine.slice(copiedFrom, r.idx) + r.ascii;
+          copiedFrom = r.idx + 1;
+        }
+        rebuilt += effectiveLine.slice(copiedFrom);
+        const rebuiltAt = rebuilt.indexOf('@{', fwAtBraceIdx);
+        const rebuiltClose = rebuiltAt !== -1 ? rebuilt.indexOf('}', rebuiltAt + 2) : -1;
+        if (
+          rebuiltAt !== -1 &&
+          rebuiltClose !== -1 &&
+          isValidFlowchartNodeYaml(rebuilt.slice(rebuiltAt + 2, rebuiltClose).trim())
+        ) {
+          suggestion = `${leadingDirPrefix}${rebuilt}`.trimStart();
+        }
+      }
+      const issueLines = fwIssues.map(
+        (issue) =>
+          `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+      );
+      if (totalFw > fwIssues.length) {
+        issueLines.push(`  ... and ${totalFw - fwIssues.length} more on line ${lineNumber}`);
+      }
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: fwIssues[0].column,
+        hint: `Full-width punctuation detected inside node '@{ ... }' metadata:\n${issueLines.join('\n')}`,
+        suggestion,
+      };
+    }
+  }
+
+  // Case 3: Bare `subgraph` title with unquoted full-width punctuation (`subgraph 用户（组）`)
+  // Split at top-level `;` so `subgraph 用户（组）; A --> B; end` quotes ONLY the title segment!
+  const sgSegments = splitFlowSemicolonSegments(effectiveLine, codeEnd);
+  const firstSgSeg = sgSegments[0]?.text ?? '';
+  const sgLineMatch = /^([\t ]*subgraph[\t ]+)(.+)$/.exec(firstSgSeg);
+  if (sgLineMatch) {
+    const sgTitleRaw = sgLineMatch[2].trim();
+    if (
+      sgTitleRaw.length > 0 &&
+      !sgTitleRaw.startsWith('"') &&
+      !sgTitleRaw.includes('[') &&
+      !sgTitleRaw.includes(']')
+    ) {
+      const firstFwInSg = /[“”【】（），：；｛｝]/.exec(sgLineMatch[2]);
+      if (firstFwInSg) {
+        const badCol = leadingDirPrefix.length + sgLineMatch[1].length + firstFwInSg.index + 1;
+        const badChar = firstFwInSg[0];
+        const restAfterFirstSeg = effectiveLine.slice(firstSgSeg.length);
+        let suggestion: string | undefined;
+        if (line.length <= MAX_SUGGESTION_LENGTH && !sgTitleRaw.includes('"')) {
+          const candidate =
+            `${leadingDirPrefix}subgraph "${sgTitleRaw}"${restAfterFirstSeg}`.trimStart();
+          if (
+            restAfterFirstSeg.trim().length === 0 ||
+            isCleanFlowchartSuggestion(restAfterFirstSeg.replace(/^;[\t ]*/, ''))
+          ) {
+            suggestion = candidate;
+          }
+        }
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: badCol,
+          hint: `Unquoted full-width '${badChar}' in 'subgraph' title conflicts with flowchart syntax. Wrap the title in quotes (for example, 'subgraph "${truncateHintExcerpt(sgTitleRaw, 32)}"').`,
+          suggestion,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  // Case 4: General Flowchart body line — skip quotes, `[...]`, `(...)`, `{...}`, `|...|`
+  // (including unclosed shape/pipe tails!) AND inline `-- ... -->` / `== ... ==>` / `-. ... .->` labels.
+  const inlineEdgeSpans = computeFlowInlineEdgeTextSpans(effectiveLine, codeEnd);
+  let spanIdx = 0;
+
+  let inDoubleQuote = false;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inPipeLabel = false;
+
+  const issues: { column: number; token: string; ascii: string }[] = [];
+  let totalIssues = 0;
+  let replacedFullwidthArrow = false;
+  const buildCorrected = line.length <= MAX_SUGGESTION_LENGTH;
+  let corrected = '';
+  let copiedFrom = 0;
+
+  for (let i = 0; i < codeEnd; i++) {
+    while (spanIdx < inlineEdgeSpans.length && i >= inlineEdgeSpans[spanIdx].end) {
+      spanIdx++;
+    }
+    if (spanIdx < inlineEdgeSpans.length && i >= inlineEdgeSpans[spanIdx].start) {
+      i = inlineEdgeSpans[spanIdx].end - 1;
+      continue;
+    }
+    const ch = effectiveLine.charAt(i);
+    if (ch === '\\' && inDoubleQuote) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      continue;
+    }
+    if (ch === '%' && effectiveLine.charAt(i + 1) === '%' && effectiveLine.charAt(i + 2) === '{') {
+      const closeDir = effectiveLine.indexOf('}%%', i + 3);
+      if (closeDir !== -1 && closeDir < codeEnd) {
+        i = closeDir + 2;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      continue;
+    }
+    if (ch === '|') {
+      inPipeLabel = !inPipeLabel;
+      continue;
+    }
+    if (bracketDepth > 0 || parenDepth > 0 || braceDepth > 0 || inPipeLabel) {
+      continue;
+    }
+    const chCode = effectiveLine.charCodeAt(i);
+    if (chCode < 0x2013) {
+      if (chCode !== 0x2d && chCode !== 0x3d) {
+        continue;
+      }
+      const next1 = i + 1 < codeEnd ? effectiveLine.charCodeAt(i + 1) : 0;
+      const next2 = i + 2 < codeEnd ? effectiveLine.charCodeAt(i + 2) : 0;
+      if (next1 < 0x2013 && next2 < 0x2013) {
+        continue;
+      }
+    }
+    for (const rule of FLOW_FULLWIDTH_RULES) {
+      if (i + rule.token.length <= codeEnd && effectiveLine.startsWith(rule.token, i)) {
+        totalIssues++;
+        if (rule.ascii.length > 1) {
+          replacedFullwidthArrow = true;
+        }
+        if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          issues.push({
+            column: leadingDirPrefix.length + i + 1,
+            token: rule.token,
+            ascii: rule.ascii,
+          });
+        }
+        if (buildCorrected) {
+          corrected += effectiveLine.slice(copiedFrom, i) + rule.ascii;
+          copiedFrom = i + rule.token.length;
+        }
+        i += rule.token.length - 1;
+        break;
+      }
+    }
+  }
+
+  if (issues.length === 0) {
+    return undefined;
+  }
+
+  const issueLines = issues.map(
+    (issue) =>
+      `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+
+  let suggestion: string | undefined;
+  if (buildCorrected) {
+    const candidate =
+      `${leadingDirPrefix}${corrected}${effectiveLine.slice(copiedFrom)}`.trimStart();
+    if (!replacedFullwidthArrow || isCleanFlowchartSuggestion(candidate)) {
+      suggestion = candidate;
+    }
+  }
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `Full-width punctuation detected outside quotes:\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const findClosestFlowShape = (badShape: string): string | undefined => {
+  const lower = badShape.toLowerCase();
+  if (FLOW_KNOWN_SHAPES_SET.has(lower)) {
+    return lower;
+  }
+  const hyphenated = lower.replaceAll('_', '-');
+  if (FLOW_KNOWN_SHAPES_SET.has(hyphenated)) {
+    return hyphenated;
+  }
+  if (lower.length > 32) {
+    return undefined;
+  }
+  let bestShape: string | undefined;
+  let bestDist = 3;
+  for (const candidate of FLOW_KNOWN_SHAPES_LIST) {
+    if (Math.abs(candidate.length - lower.length) > 2) {
+      continue;
+    }
+    const dist = levenshteinDistance(lower, candidate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestShape = candidate;
+    }
+  }
+  return bestDist <= 2 ? bestShape : undefined;
+};
+
 const detectFlowchartDomainErrors = (
+  error: unknown,
   message: string,
   rawLines: readonly string[],
-  bodyStartIdx: number
+  mappedLine: number,
+  column: number,
+  bodyStartIdx: number,
+  hasExplicitPosition: boolean,
+  isFlowchart: boolean
 ): DiagnosticMistakeMatch | undefined => {
   // linkStyle applied before any edges exist
   const noEdgesMatch = /cannot apply 'linkstyle\s+([^']+)' because the diagram has no edges/i.exec(
@@ -4439,6 +5601,270 @@ const detectFlowchartDomainErrors = (
     };
   }
 
+  // v11 `A@{ shape: ... }` unknown shape name (`flowDb.ts`)
+  const noSuchShapeMatch = /no such shape:\s*([^.]+)\./i.exec(message);
+  if (isFlowchart && noSuchShapeMatch) {
+    const badShape = noSuchShapeMatch[1].trim();
+    let targetLine = mappedLine;
+    let targetCol = column;
+    if (!hasExplicitPosition) {
+      for (let i = bodyStartIdx; i < rawLines.length; i++) {
+        const shapeProp = /(?:^|[\s,{])shape[\t ]*:[\t ]*["']?/i.exec(rawLines[i]);
+        if (shapeProp) {
+          const valIdx = rawLines[i].indexOf(badShape, shapeProp.index + shapeProp[0].length);
+          if (valIdx !== -1) {
+            targetLine = i + 1;
+            targetCol = valIdx + 1;
+            break;
+          }
+        }
+      }
+    }
+    const closest = findClosestFlowShape(badShape);
+    const rawLine = rawLines[targetLine - 1] ?? '';
+    const isIndentedMultilineProp = /^[\t ]/.test(rawLine) && !rawLine.includes('@{');
+    let suggestion: string | undefined;
+    if (
+      closest !== undefined &&
+      !isIndentedMultilineProp &&
+      rawLine.length <= MAX_SUGGESTION_LENGTH
+    ) {
+      const replaceStart = Math.max(0, targetCol - 1);
+      if (rawLine.startsWith(badShape, replaceStart)) {
+        suggestion =
+          `${rawLine.slice(0, replaceStart)}${closest}${rawLine.slice(replaceStart + badShape.length)}`.trimStart();
+      } else {
+        const shapeIdx = rawLine.indexOf(badShape);
+        if (shapeIdx !== -1) {
+          suggestion =
+            `${rawLine.slice(0, shapeIdx)}${closest}${rawLine.slice(shapeIdx + badShape.length)}`.trimStart();
+        }
+      }
+    }
+    const displayBad = truncateHintExcerpt(badShape, 32);
+    const hint =
+      closest !== undefined
+        ? `Unknown flowchart shape '${displayBad}'. Shape names are lowercase — did you mean '${closest}'?`
+        : `Unknown flowchart shape '${displayBad}'. Use a lowercase built-in shape name such as 'rect', 'rounded', 'stadium', 'diam', 'cyl', 'circle', 'hex', or 'doc'.`;
+    return {
+      code: 'FLOW_UNKNOWN_SHAPE',
+      line: targetLine,
+      column: targetCol,
+      hint,
+      suggestion,
+    };
+  }
+
+  // v11 `A@{ ... }` `js-yaml` `YAMLException` (`flowDb.ts`)
+  if (isFlowchart && error instanceof Error && error.name === 'YAMLException') {
+    const safeLineIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+    let targetLineIdx = safeLineIdx;
+    let openLineIdx = -1;
+    let openAtIdx = -1;
+    // On `safeLineIdx`, handle multiple `@{ ... }` blocks on the SAME line by picking the span
+    // covering `column - 1` (or the block whose YAML actually fails), rather than always the 1st `@{`!
+    const safeLineText = rawLines[safeLineIdx] ?? '';
+    const col0 = Math.max(0, column - 1);
+    let scanPos = 0;
+    let firstAtOnSafe = -1;
+    let matchedSpanAt = -1;
+    let failingSpanAt = -1;
+    while (scanPos < safeLineText.length) {
+      const foundAt = safeLineText.indexOf('@{', scanPos);
+      if (foundAt === -1) {
+        break;
+      }
+      if (firstAtOnSafe === -1) {
+        firstAtOnSafe = foundAt;
+      }
+      const closeAt = safeLineText.indexOf('}', foundAt + 2);
+      const spanEnd = closeAt !== -1 ? closeAt : safeLineText.length;
+      if (col0 >= foundAt && col0 <= spanEnd + 1) {
+        matchedSpanAt = foundAt;
+      }
+      if (
+        failingSpanAt === -1 &&
+        closeAt !== -1 &&
+        !isValidFlowchartNodeYaml(safeLineText.slice(foundAt + 2, closeAt).trim())
+      ) {
+        failingSpanAt = foundAt;
+      }
+      scanPos = closeAt !== -1 ? closeAt + 1 : safeLineText.length;
+    }
+    if (matchedSpanAt !== -1) {
+      openLineIdx = safeLineIdx;
+      openAtIdx = matchedSpanAt;
+    } else if (failingSpanAt !== -1) {
+      openLineIdx = safeLineIdx;
+      openAtIdx = failingSpanAt;
+    } else if (firstAtOnSafe !== -1) {
+      openLineIdx = safeLineIdx;
+      openAtIdx = firstAtOnSafe;
+    } else {
+      for (let i = safeLineIdx - 1; i >= bodyStartIdx; i--) {
+        const candidateLine = rawLines[i] ?? '';
+        const idx = candidateLine.lastIndexOf('@{');
+        if (idx !== -1) {
+          if (candidateLine.includes('}', idx + 2)) {
+            continue;
+          }
+          openLineIdx = i;
+          openAtIdx = idx;
+          break;
+        }
+        if (candidateLine.includes('}')) {
+          break;
+        }
+      }
+    }
+    if (openLineIdx === -1 && !hasExplicitPosition) {
+      for (let i = bodyStartIdx; i < Math.min(rawLines.length, bodyStartIdx + 200); i++) {
+        const idx = (rawLines[i] ?? '').indexOf('@{');
+        if (idx !== -1) {
+          openLineIdx = i;
+          openAtIdx = idx;
+          targetLineIdx = i;
+          break;
+        }
+      }
+    }
+
+    const rawLine = rawLines[targetLineIdx] ?? '';
+    const targetLineNum = targetLineIdx + 1;
+    const isSingleLine =
+      openLineIdx === targetLineIdx && openAtIdx !== -1 && rawLine.includes('}', openAtIdx + 2);
+    const scanStart = openLineIdx === targetLineIdx && openAtIdx !== -1 ? openAtIdx + 2 : 0;
+    const closeBracePos = rawLine.indexOf('}', scanStart);
+    const closeBraceIdx = closeBracePos !== -1 ? closeBracePos : rawLine.length;
+
+    // 1. Check for full-width structural punctuation outside quotes inside `@{ ... }`
+    const fwIssues: { column: number; token: string; ascii: string }[] = [];
+    const replacements: { idx: number; ascii: string }[] = [];
+    let totalFw = 0;
+    let inDq = false;
+    let inSq = false;
+    for (let i = scanStart; i < closeBraceIdx; i++) {
+      const ch = rawLine.charAt(i);
+      if (ch === '\\' && inDq) {
+        i++;
+        continue;
+      }
+      if (ch === '"' && !inSq) {
+        inDq = !inDq;
+        continue;
+      }
+      if (ch === "'" && !inDq) {
+        inSq = !inSq;
+        continue;
+      }
+      if (inDq || inSq) {
+        continue;
+      }
+      const mapped = FLOW_CONFIG_FULLWIDTH_MAP.get(ch);
+      if (mapped !== undefined) {
+        totalFw++;
+        if (fwIssues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+          fwIssues.push({ column: i + 1, token: ch, ascii: mapped });
+        }
+        if (rawLine.length <= MAX_SUGGESTION_LENGTH) {
+          replacements.push({ idx: i, ascii: mapped });
+        }
+      }
+    }
+
+    if (fwIssues.length > 0) {
+      let suggestion: string | undefined;
+      if (isSingleLine && rawLine.length <= MAX_SUGGESTION_LENGTH) {
+        let rebuilt = '';
+        let copiedFrom = 0;
+        for (const r of replacements) {
+          rebuilt += rawLine.slice(copiedFrom, r.idx) + r.ascii;
+          copiedFrom = r.idx + 1;
+        }
+        rebuilt += rawLine.slice(copiedFrom);
+        const rebuiltClose = rebuilt.indexOf('}', openAtIdx + 2);
+        const rebuiltBody =
+          rebuiltClose !== -1 ? rebuilt.slice(openAtIdx + 2, rebuiltClose).trim() : '';
+        if (rebuiltBody.length > 0 && isValidFlowchartNodeYaml(rebuiltBody)) {
+          suggestion = rebuilt.trimStart();
+        }
+      }
+      const issueLines = fwIssues.map(
+        (issue) =>
+          `  line ${targetLineNum}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+      );
+      if (totalFw > fwIssues.length) {
+        issueLines.push(`  ... and ${totalFw - fwIssues.length} more on line ${targetLineNum}`);
+      }
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: targetLineNum,
+        column: fwIssues[0].column,
+        hint: `Full-width punctuation detected inside node '@{ ... }' metadata:\n${issueLines.join('\n')}`,
+        suggestion,
+      };
+    }
+
+    // 2. Structural YAML syntax error inside `A@{ ... }`
+    const mark = extractYamlMark(error);
+    let exactCol = Math.max(1, column);
+    if (isSingleLine && openAtIdx !== -1 && mark !== undefined) {
+      exactCol = Math.min(rawLine.length + 1, openAtIdx + 2 + mark.column + 1);
+    }
+
+    if (isSingleLine && /missed comma between flow collection entries/i.test(message)) {
+      let insertAt = Math.min(closeBraceIdx, Math.max(scanStart, exactCol - 1));
+      // When YAML points at `:` after an unquoted key (e.g. `shape: rect label: "订单"`),
+      // step backward past the key token so `,` is inserted after the previous value (`rect,`).
+      if (insertAt < closeBraceIdx && rawLine.charAt(insertAt) === ':') {
+        let keyEnd = insertAt;
+        while (
+          keyEnd > scanStart &&
+          (rawLine.charCodeAt(keyEnd - 1) === 0x20 || rawLine.charCodeAt(keyEnd - 1) === 0x09)
+        ) {
+          keyEnd--;
+        }
+        let keyStart = keyEnd;
+        while (keyStart > scanStart && !/[\t "',:;{}]/.test(rawLine.charAt(keyStart - 1))) {
+          keyStart--;
+        }
+        if (keyStart < keyEnd && keyStart > scanStart) {
+          insertAt = keyStart;
+        }
+      }
+      while (
+        insertAt > scanStart &&
+        (rawLine.charCodeAt(insertAt - 1) === 0x20 || rawLine.charCodeAt(insertAt - 1) === 0x09)
+      ) {
+        insertAt--;
+      }
+      let suggestion: string | undefined;
+      if (rawLine.length <= MAX_SUGGESTION_LENGTH) {
+        const candidate = `${rawLine.slice(0, insertAt)},${rawLine.slice(insertAt)}`;
+        const candidateClose = candidate.indexOf('}', openAtIdx + 2);
+        const candidateBody =
+          candidateClose !== -1 ? candidate.slice(openAtIdx + 2, candidateClose).trim() : '';
+        if (candidateBody.length > 0 && isValidFlowchartNodeYaml(candidateBody)) {
+          suggestion = candidate.trimStart();
+        }
+      }
+      return {
+        code: 'FLOW_INVALID_NODE_CONFIG',
+        line: targetLineNum,
+        column: exactCol,
+        hint: "Node '@{ ... }' metadata requires commas between entries (for example, '@{ shape: rect, label: \"Order\" }').",
+        suggestion,
+      };
+    }
+
+    return {
+      code: 'FLOW_INVALID_NODE_CONFIG',
+      line: targetLineNum,
+      column: exactCol,
+      hint: `Invalid YAML/JSON inside node '@{ ... }' metadata: ${truncateHintExcerpt(message.split('\n')[0] ?? message, 90)}. Use comma-separated key-value pairs (for example, '@{ shape: rect, label: "Order" }').`,
+    };
+  }
+
   return undefined;
 };
 
@@ -4501,48 +5927,25 @@ const findFlowSingleDashArrow = (line: string): number => {
   return -1;
 };
 
-const findUnclosedSubgraph = (
-  rawLines: readonly string[],
-  bodyStartIdx: number
-): DiagnosticMistakeMatch | undefined => {
-  const stack: { line: number; col: number }[] = [];
-  for (let i = bodyStartIdx; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    if (isCommentRawLine(line)) {
-      continue;
-    }
-    const openMatch = /^(\s*)subgraph\b/i.exec(line);
-    if (openMatch) {
-      stack.push({ line: i + 1, col: openMatch[1].length + 1 });
-      continue;
-    }
-    if (/^\s*end\s*(?:;.*)?$/.test(line) && stack.length > 0) {
-      stack.pop();
-    }
-  }
-  const opener = stack.at(-1);
-  if (!opener) {
-    return undefined;
-  }
-  return {
-    code: 'UNCLOSED_SUBGRAPH',
-    line: opener.line,
-    column: opener.col,
-    hint: `Unclosed 'subgraph' opened on line ${opener.line}. Did you mean to add a matching 'end' line?`,
-    suggestion: 'end',
-  };
-};
-
 const findUnclosedQuoteOnLines = (
   rawLines: readonly string[],
-  startIdx: number
+  startIdx: number,
+  structure?: FlowchartDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
   let inQuote = false;
   let openLine = -1;
   let openCol = -1;
   for (let i = startIdx; i < rawLines.length; i++) {
     const line = rawLines[i];
-    if (!inQuote && isCommentRawLine(line)) {
+    const ctx = structure?.lineContexts[i];
+    if (
+      !inQuote &&
+      (ctx?.isComment ||
+        ctx?.inDirective ||
+        ctx?.inAccDescr ||
+        ctx?.inConfigBlock ||
+        isCommentRawLine(line))
+    ) {
       continue;
     }
     for (let j = 0; j < line.length; j++) {
@@ -4653,10 +6056,19 @@ const findFlowUnquotedSpecialLabel = (
     while (idStart > 0 && !/[\s();[\]{}]/.test(line[idStart - 1])) {
       idStart--;
     }
-    const nodeId = line.slice(idStart, i);
+    let nodeId = line.slice(idStart, i);
     if (!nodeId) {
-      i = outerCloseIdx + 1;
-      continue;
+      // Also support `subgraph <id> [Title with (parens)]` (space between `<id>` and `[`)
+      const sgBracketPrefix =
+        i <= MAX_SUGGESTION_LENGTH
+          ? /^[\t ]*subgraph[\t ]+([^\s[\]]+)[\t ]+$/i.exec(line.slice(0, i))
+          : null;
+      if (sgBracketPrefix) {
+        nodeId = sgBracketPrefix[1];
+      } else {
+        i = outerCloseIdx + 1;
+        continue;
+      }
     }
     const inner = line.slice(i + 1, outerCloseIdx);
     const specialIdx = inner.search(/[()[\]{}]/);
@@ -4810,86 +6222,1148 @@ const findFlowReservedEndKeyword = (
     masked += bracketDepth === 0 && parenDepth === 0 && braceDepth === 0 ? ch : ' ';
   }
 
-  const endMatch = /\bend\b/.exec(masked);
-  if (!endMatch) {
+  const endMatches = [...masked.matchAll(/\bend\b/g)];
+  if (endMatches.length === 0) {
     return undefined;
   }
-  const suggestion =
-    line.length <= MAX_SUGGESTION_LENGTH
-      ? `${line.slice(0, endMatch.index)}End${line.slice(endMatch.index + 3)}`
-      : undefined;
+  const firstIdx = endMatches[0].index;
+  let suggestion: string | undefined;
+  if (line.length <= MAX_SUGGESTION_LENGTH) {
+    let rebuilt = '';
+    let copiedFrom = 0;
+    for (const m of endMatches) {
+      rebuilt += line.slice(copiedFrom, m.index) + 'End';
+      copiedFrom = m.index + 3;
+    }
+    rebuilt += line.slice(copiedFrom);
+    suggestion = rebuilt;
+  }
   return {
     code: 'FLOW_RESERVED_END_KEYWORD',
     line: lineNumber,
-    column: endMatch.index + 1,
+    column: firstIdx + 1,
     hint: "'end' is a reserved keyword in flowcharts (closes 'subgraph'). Did you mean 'End' or 'endNode[\"end\"]'?",
     suggestion,
   };
+};
+
+const FLOW_NON_EDGE_STMT_RE =
+  /^[\t ]*(?:subgraph|style|classdef|class|linkstyle|click|direction|acctitle|accdescr)(?=$|[\s:;{])/i;
+
+/**
+ * Matches a valid Flowchart link operator starting at `pos` without slicing the rest of the line
+ * (strictly O(len(arrow)) with zero allocations so scanning 48KB lines stays strictly O(L)).
+ */
+const matchFlowArrowLenAt = (str: string, pos: number, limit: number): number => {
+  const ch = str.charAt(pos);
+  if (ch === '<') {
+    if (pos + 4 <= limit && str.startsWith('<-->', pos)) {
+      return 4;
+    }
+    return 0;
+  }
+  if (ch === 'o') {
+    if (pos + 4 <= limit && str.startsWith('o--o', pos)) {
+      return 4;
+    }
+    return 0;
+  }
+  if (ch === 'x') {
+    if (pos + 4 <= limit && str.startsWith('x--x', pos)) {
+      return 4;
+    }
+    return 0;
+  }
+  if (ch === '=') {
+    let k = pos + 1;
+    while (k < limit && str.charAt(k) === '=') {
+      k++;
+    }
+    const eqCount = k - pos;
+    if (eqCount >= 2 && k < limit && str.charAt(k) === '>') {
+      return eqCount + 1;
+    }
+    if (eqCount >= 3) {
+      return eqCount;
+    }
+    return 0;
+  }
+  if (ch === '-') {
+    // Dotted arrows: `-.->`, `-..->`, `-.-`, `-..-`
+    if (pos + 1 < limit && str.charAt(pos + 1) === '.') {
+      let k = pos + 2;
+      while (k < limit && str.charAt(k) === '.') {
+        k++;
+      }
+      if (k < limit && str.charAt(k) === '-') {
+        k++;
+        if (k < limit && str.charAt(k) === '>') {
+          return k + 1 - pos;
+        }
+        return k - pos;
+      }
+      return 0;
+    }
+    // Solid arrows: `-->`, `--->`, `---`, `--o`, `---o`, `--x`, `---x`
+    let k = pos + 1;
+    while (k < limit && str.charAt(k) === '-') {
+      k++;
+    }
+    const dashCount = k - pos;
+    if (dashCount >= 2 && k < limit) {
+      const tip = str.charAt(k);
+      if (tip === '>' || tip === 'o' || tip === 'x') {
+        return dashCount + 1;
+      }
+    }
+    if (dashCount >= 3) {
+      return dashCount;
+    }
+    return 0;
+  }
+  return 0;
+};
+
+const findFlowUnclosedPipe = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (FLOW_NON_EDGE_STMT_RE.test(line)) {
+    return undefined;
+  }
+  const codeEnd = findFlowCodeEnd(line);
+  let inDoubleQuote = false;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = line.charAt(i);
+    if (ch === '\\' && inDoubleQuote) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      continue;
+    }
+    if (bracketDepth > 0 || parenDepth > 0 || braceDepth > 0) {
+      continue;
+    }
+    if (ch === '-' || ch === '=' || ch === '<' || ch === 'o' || ch === 'x') {
+      const arrowLen = matchFlowArrowLenAt(line, i, codeEnd);
+      if (arrowLen === 0) {
+        if (ch === '-' || ch === '=') {
+          while (i + 1 < codeEnd && line.charAt(i + 1) === ch) {
+            i++;
+          }
+        }
+        continue;
+      }
+      let scan = i + arrowLen;
+      while (scan < codeEnd && (line.charCodeAt(scan) === 0x20 || line.charCodeAt(scan) === 0x09)) {
+        scan++;
+      }
+      if (scan < codeEnd && line.charAt(scan) === '|') {
+        const pipeIdx = scan;
+        // Search for closing `|` before `;` or `codeEnd` (outside quotes)
+        let closePipe = -1;
+        let stmtEnd = codeEnd;
+        let innerDq = false;
+        for (let k = pipeIdx + 1; k < codeEnd; k++) {
+          const c = line.charAt(k);
+          if (c === '\\' && innerDq) {
+            k++;
+            continue;
+          }
+          if (c === '"') {
+            innerDq = !innerDq;
+            continue;
+          }
+          if (innerDq) {
+            continue;
+          }
+          if (c === '|') {
+            closePipe = k;
+            break;
+          }
+          if (c === ';') {
+            stmtEnd = k;
+            break;
+          }
+        }
+        if (closePipe !== -1) {
+          i = closePipe;
+          continue;
+        }
+        // Unclosed `|` edge label! Find last top-level whitespace gap before target node.
+        const tail = line.slice(pipeIdx + 1, stmtEnd).trimEnd();
+        let lastGapStart = -1;
+        let lastGapEnd = -1;
+        let tDq = false;
+        let tBrk = 0;
+        let tPar = 0;
+        let tBrc = 0;
+        for (let t = 0; t < tail.length; t++) {
+          const tc = tail.charAt(t);
+          if (tc === '\\' && tDq) {
+            t++;
+            continue;
+          }
+          if (tc === '"') {
+            tDq = !tDq;
+            continue;
+          }
+          if (tDq) {
+            continue;
+          }
+          if (tc === '[') {
+            tBrk++;
+          } else if (tc === ']' && tBrk > 0) {
+            tBrk--;
+          } else if (tc === '(') {
+            tPar++;
+          } else if (tc === ')' && tPar > 0) {
+            tPar--;
+          } else if (tc === '{') {
+            tBrc++;
+          } else if (tc === '}' && tBrc > 0) {
+            tBrc--;
+          } else if (tBrk === 0 && tPar === 0 && tBrc === 0 && (tc === ' ' || tc === '\t')) {
+            let gapEnd = t + 1;
+            while (
+              gapEnd < tail.length &&
+              (tail.charAt(gapEnd) === ' ' || tail.charAt(gapEnd) === '\t')
+            ) {
+              gapEnd++;
+            }
+            if (gapEnd < tail.length) {
+              lastGapStart = t;
+              lastGapEnd = gapEnd;
+            }
+            t = gapEnd - 1;
+          }
+        }
+        let suggestion: string | undefined;
+        if (lastGapStart > 0 && lastGapEnd !== -1 && line.length <= MAX_SUGGESTION_LENGTH) {
+          const labelPart = tail.slice(0, lastGapStart).trim();
+          const targetPart = tail.slice(lastGapEnd).trim();
+          if (labelPart.length > 0 && targetPart.length > 0 && !/^[<=>|-]/.test(targetPart)) {
+            const insertPos = pipeIdx + 1 + lastGapStart;
+            suggestion = `${line.slice(0, insertPos)}|${line.slice(insertPos)}`.trimStart();
+          }
+        }
+        return {
+          code: 'FLOW_UNCLOSED_PIPE',
+          line: lineNumber,
+          column: pipeIdx + 1,
+          hint: `Unclosed '|' edge label starting at line ${lineNumber}, column ${pipeIdx + 1}. Close the label with a matching '|' before the target node (for example, 'A -->|label| B').`,
+          suggestion,
+        };
+      }
+      i += arrowLen - 1;
+    }
+  }
+  return undefined;
+};
+
+const findFlowReservedKeywordNode = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (/^[\t ]*(?:acctitle|accdescr)(?=$|[\s:{])/i.test(line)) {
+    return undefined;
+  }
+  const codeEnd = findFlowCodeEnd(line);
+  const code = line.slice(0, codeEnd);
+
+  // 1. Reserved keyword as edge source (`class --> B`, `style --> B`, `subgraph --> B`)
+  const srcPrefix = /^([\t ]*)(subgraph|class|style|classDef|linkStyle)([\t ]+)/.exec(
+    code.slice(0, Math.min(codeEnd, 40))
+  );
+  if (srcPrefix && matchFlowArrowLenAt(code, srcPrefix[0].length, codeEnd) > 0) {
+    const kw = srcPrefix[2];
+    const col = srcPrefix[1].length + 1;
+    const suggestion =
+      line.length <= MAX_SUGGESTION_LENGTH
+        ? `${kw}Node["${kw}"]${code.slice(srcPrefix[1].length + kw.length)}${line.slice(codeEnd)}`.trimStart()
+        : undefined;
+    return {
+      code: 'FLOW_RESERVED_KEYWORD',
+      line: lineNumber,
+      column: col,
+      hint: `'${kw}' is a reserved flowchart keyword and cannot be used directly as a node ID. Rename it (for example, '${kw}Node["${kw}"]').`,
+      suggestion,
+    };
+  }
+
+  // 2. Reserved keyword as edge target (`A --> subgraph`, `A --> class`, `A --> style`)
+  let inDq = false;
+  let brk = 0;
+  let par = 0;
+  let brc = 0;
+  let inPipe = false;
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = code.charAt(i);
+    if (ch === '\\' && inDq) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDq = !inDq;
+      continue;
+    }
+    if (inDq) {
+      continue;
+    }
+    if (ch === '[') {
+      brk++;
+      continue;
+    }
+    if (ch === ']' && brk > 0) {
+      brk--;
+      continue;
+    }
+    if (ch === '(') {
+      par++;
+      continue;
+    }
+    if (ch === ')' && par > 0) {
+      par--;
+      continue;
+    }
+    if (ch === '{') {
+      brc++;
+      continue;
+    }
+    if (ch === '}' && brc > 0) {
+      brc--;
+      continue;
+    }
+    if (ch === '|') {
+      inPipe = !inPipe;
+      continue;
+    }
+    if (brk > 0 || par > 0 || brc > 0 || inPipe) {
+      continue;
+    }
+    if (ch === '-' || ch === '=' || ch === '<' || ch === 'o' || ch === 'x') {
+      const arrowLen = matchFlowArrowLenAt(code, i, codeEnd);
+      if (arrowLen === 0) {
+        if (ch === '-' || ch === '=') {
+          while (i + 1 < codeEnd && code.charAt(i + 1) === ch) {
+            i++;
+          }
+        }
+        continue;
+      }
+      let scan = i + arrowLen;
+      while (scan < codeEnd && (code.charCodeAt(scan) === 0x20 || code.charCodeAt(scan) === 0x09)) {
+        scan++;
+      }
+      if (scan < codeEnd && code.charAt(scan) === '|') {
+        const closeP = code.indexOf('|', scan + 1);
+        if (closeP !== -1) {
+          scan = closeP + 1;
+          while (
+            scan < codeEnd &&
+            (code.charCodeAt(scan) === 0x20 || code.charCodeAt(scan) === 0x09)
+          ) {
+            scan++;
+          }
+        }
+      }
+      const targetKw = /^(subgraph|class|style|classDef|linkStyle)(?=$|[\s;])/.exec(
+        code.slice(scan, Math.min(codeEnd, scan + 16))
+      );
+      if (targetKw) {
+        const kw = targetKw[1];
+        const suggestion =
+          line.length <= MAX_SUGGESTION_LENGTH
+            ? `${line.slice(0, scan)}${kw}Node["${kw}"]${line.slice(scan + kw.length)}`.trimStart()
+            : undefined;
+        return {
+          code: 'FLOW_RESERVED_KEYWORD',
+          line: lineNumber,
+          column: scan + 1,
+          hint: `'${kw}' is a reserved flowchart keyword and cannot be used directly as a node ID. Rename it (for example, '${kw}Node["${kw}"]').`,
+          suggestion,
+        };
+      }
+      i += arrowLen - 1;
+    }
+  }
+  return undefined;
+};
+
+const findFlowInvalidOrIncompleteArrow = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (FLOW_NON_EDGE_STMT_RE.test(line)) {
+    return undefined;
+  }
+  const codeEnd = findFlowCodeEnd(line);
+  const code = line.slice(0, codeEnd);
+
+  // 1. Leading `o` / `x` touching link without space (`o-->B`, `x-->B`)
+  const oxMatch = /^([\t ]*)([ox])((?:--+>|==+>|-\.+->|---|===|-\.-))([\t ]*)(\S.*)$/.exec(code);
+  if (oxMatch) {
+    const nodeCh = oxMatch[2];
+    const arrowPart = oxMatch[3];
+    const targetPart = oxMatch[5];
+    const col = oxMatch[1].length + 1;
+    const suggestion =
+      line.length <= MAX_SUGGESTION_LENGTH
+        ? `${nodeCh} ${arrowPart} ${targetPart}${line.slice(codeEnd)}`.trimStart()
+        : undefined;
+    return {
+      code: 'FLOW_INVALID_ARROW',
+      line: lineNumber,
+      column: col,
+      hint: `Node ID '${nodeCh}' immediately before an arrow is parsed as a ${nodeCh === 'o' ? 'circle' : 'cross'} arrow tip. Add a space after '${nodeCh}' (for example, '${nodeCh} --> B') or rename the node.`,
+      suggestion,
+    };
+  }
+
+  // Precompute rightmost valid dash/thick closers in O(L) so `-- ` / `== ` checks stay strictly O(L)
+  let lastDashCloserIdx = -1;
+  let lastThickCloserIdx = -1;
+  {
+    let dq = false;
+    let brk = 0;
+    let par = 0;
+    let brc = 0;
+    for (let i = 0; i < codeEnd; i++) {
+      const c = code.charAt(i);
+      if (c === '\\' && dq) {
+        i++;
+        continue;
+      }
+      if (c === '"') {
+        dq = !dq;
+        continue;
+      }
+      if (dq) {
+        continue;
+      }
+      if (c === '[') {
+        brk++;
+      } else if (c === ']' && brk > 0) {
+        brk--;
+      } else if (c === '(') {
+        par++;
+      } else if (c === ')' && par > 0) {
+        par--;
+      } else if (c === '{') {
+        brc++;
+      } else if (c === '}' && brc > 0) {
+        brc--;
+      } else if (brk === 0 && par === 0 && brc === 0) {
+        if (
+          c === '-' &&
+          code.charAt(i + 1) === '-' &&
+          (code.charAt(i + 2) === '>' ||
+            code.charAt(i + 2) === '-' ||
+            code.charAt(i + 2) === 'o' ||
+            code.charAt(i + 2) === 'x')
+        ) {
+          lastDashCloserIdx = i;
+        } else if (
+          c === '=' &&
+          code.charAt(i + 1) === '=' &&
+          (code.charAt(i + 2) === '>' || code.charAt(i + 2) === '=')
+        ) {
+          lastThickCloserIdx = i;
+        }
+      }
+    }
+  }
+
+  let inDq = false;
+  let brk = 0;
+  let par = 0;
+  let brc = 0;
+  let inPipe = false;
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = code.charAt(i);
+    if (ch === '\\' && inDq) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDq = !inDq;
+      continue;
+    }
+    if (inDq) {
+      continue;
+    }
+    if (ch === '[') {
+      brk++;
+      continue;
+    }
+    if (ch === ']' && brk > 0) {
+      brk--;
+      continue;
+    }
+    if (ch === '(') {
+      par++;
+      continue;
+    }
+    if (ch === ')' && par > 0) {
+      par--;
+      continue;
+    }
+    if (ch === '{') {
+      brc++;
+      continue;
+    }
+    if (ch === '}' && brc > 0) {
+      brc--;
+      continue;
+    }
+    if (ch === '|') {
+      inPipe = !inPipe;
+      continue;
+    }
+    if (brk > 0 || par > 0 || brc > 0 || inPipe) {
+      continue;
+    }
+
+    // 2. Single-equals arrow (`A => B`, including chained `A => B => C`)
+    if (ch === '=' && code.charAt(i + 1) === '>' && (i === 0 || code.charAt(i - 1) !== '=')) {
+      const left = code.slice(0, i).trim();
+      const right = code.slice(i + 2).trim();
+      if (left.length > 0 && right.length > 0) {
+        let suggestion: string | undefined;
+        if (line.length <= MAX_SUGGESTION_LENGTH) {
+          let rebuilt = '';
+          let copiedFrom = 0;
+          let rDq = false;
+          let rBrk = 0;
+          let rPar = 0;
+          let rBrc = 0;
+          let rPipe = false;
+          for (let k = 0; k < codeEnd; k++) {
+            const c = code.charAt(k);
+            if (c === '\\' && rDq) {
+              k++;
+              continue;
+            }
+            if (c === '"') {
+              rDq = !rDq;
+              continue;
+            }
+            if (rDq) {
+              continue;
+            }
+            if (c === '[') {
+              rBrk++;
+            } else if (c === ']' && rBrk > 0) {
+              rBrk--;
+            } else if (c === '(') {
+              rPar++;
+            } else if (c === ')' && rPar > 0) {
+              rPar--;
+            } else if (c === '{') {
+              rBrc++;
+            } else if (c === '}' && rBrc > 0) {
+              rBrc--;
+            } else if (c === '|') {
+              rPipe = !rPipe;
+            } else if (
+              rBrk === 0 &&
+              rPar === 0 &&
+              rBrc === 0 &&
+              !rPipe &&
+              c === '=' &&
+              code.charAt(k + 1) === '>' &&
+              (k === 0 || code.charAt(k - 1) !== '=')
+            ) {
+              rebuilt += line.slice(copiedFrom, k) + '==>';
+              copiedFrom = k + 2;
+              k++;
+            }
+          }
+          rebuilt += line.slice(copiedFrom);
+          suggestion = rebuilt.trimStart();
+        }
+        return {
+          code: 'FLOW_INVALID_ARROW',
+          line: lineNumber,
+          column: i + 1,
+          hint: "Thick flowchart arrows require two equals signs: use '==>' instead of '=>'.",
+          suggestion,
+        };
+      }
+    }
+
+    // 3. Incomplete two-equals link (`A == B` without closing `==>` / `===`)
+    if (
+      ch === '=' &&
+      code.charAt(i + 1) === '=' &&
+      (code.charAt(i + 2) === ' ' || code.charAt(i + 2) === '\t') &&
+      (i === 0 || code.charAt(i - 1) !== '=') &&
+      lastThickCloserIdx <= i
+    ) {
+      const left = code.slice(0, i).trim();
+      const right = code.slice(i + 2).trim();
+      if (left.length > 0 && right.length > 0) {
+        const suggestion =
+          line.length <= MAX_SUGGESTION_LENGTH
+            ? `${line.slice(0, i)}==>${line.slice(i + 2)}`.trimStart()
+            : undefined;
+        return {
+          code: 'FLOW_INVALID_ARROW',
+          line: lineNumber,
+          column: i + 1,
+          hint: "Incomplete thick link '=='. Use '==>' (thick arrow), '===' (thick line), or '== label ==> B' for an inline edge label.",
+          suggestion,
+        };
+      }
+    }
+
+    // 4. Incomplete two-dash link (`A -- B` without closing `-->` / `---` / `--o` / `--x`)
+    if (
+      ch === '-' &&
+      code.charAt(i + 1) === '-' &&
+      (code.charAt(i + 2) === ' ' || code.charAt(i + 2) === '\t') &&
+      (i === 0 || code.charAt(i - 1) !== '-') &&
+      lastDashCloserIdx <= i
+    ) {
+      const left = code.slice(0, i).trim();
+      const right = code.slice(i + 2).trim();
+      if (left.length > 0 && right.length > 0) {
+        const suggestion =
+          line.length <= MAX_SUGGESTION_LENGTH
+            ? `${line.slice(0, i)}-->${line.slice(i + 2)}`.trimStart()
+            : undefined;
+        return {
+          code: 'FLOW_INVALID_ARROW',
+          line: lineNumber,
+          column: i + 1,
+          hint: "Incomplete link '--'. Use '-->' (arrow), '---' (open line), or '-- label --> B' for an inline edge label.",
+          suggestion,
+        };
+      }
+    }
+  }
+  return undefined;
+};
+
+const findFlowDanglingArrow = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (FLOW_NON_EDGE_STMT_RE.test(line)) {
+    return undefined;
+  }
+  const codeEnd = findFlowCodeEnd(line);
+  let trimmedEnd = codeEnd;
+  while (
+    trimmedEnd > 0 &&
+    (line.charCodeAt(trimmedEnd - 1) === 0x20 ||
+      line.charCodeAt(trimmedEnd - 1) === 0x09 ||
+      line.charAt(trimmedEnd - 1) === ';')
+  ) {
+    trimmedEnd--;
+  }
+  if (trimmedEnd === 0) {
+    return undefined;
+  }
+  // Strip optional trailing closed `|label|` in strictly O(L)
+  let arrowEnd = trimmedEnd;
+  if (line.charAt(arrowEnd - 1) === '|') {
+    const openPipe = line.lastIndexOf('|', arrowEnd - 2);
+    if (openPipe === -1) {
+      return undefined;
+    }
+    arrowEnd = openPipe;
+    while (
+      arrowEnd > 0 &&
+      (line.charCodeAt(arrowEnd - 1) === 0x20 || line.charCodeAt(arrowEnd - 1) === 0x09)
+    ) {
+      arrowEnd--;
+    }
+  }
+  if (arrowEnd === 0) {
+    return undefined;
+  }
+  // Scan backward across the trailing arrow token in strictly O(L) (zero `.*` backtracking)
+  const tailCh = line.charAt(arrowEnd - 1);
+  if (tailCh !== '>' && tailCh !== '-' && tailCh !== '=' && tailCh !== 'o' && tailCh !== 'x') {
+    return undefined;
+  }
+  let arrowStart = arrowEnd;
+  if (tailCh === '>' || tailCh === 'o' || tailCh === 'x') {
+    arrowStart--;
+  }
+  while (arrowStart > 0) {
+    const c = line.charAt(arrowStart - 1);
+    if (c === '-' || c === '=' || c === '.') {
+      arrowStart--;
+    } else {
+      break;
+    }
+  }
+  if (
+    arrowStart > 0 &&
+    (line.charAt(arrowStart - 1) === '<' ||
+      line.charAt(arrowStart - 1) === 'o' ||
+      line.charAt(arrowStart - 1) === 'x')
+  ) {
+    const candidateLen = matchFlowArrowLenAt(line, arrowStart - 1, arrowEnd);
+    if (candidateLen === arrowEnd - (arrowStart - 1)) {
+      arrowStart--;
+    }
+  }
+  const arrowLen = matchFlowArrowLenAt(line, arrowStart, arrowEnd);
+  if (arrowLen === 0 || arrowStart + arrowLen !== arrowEnd) {
+    return undefined;
+  }
+  // Ensure there is a non-empty source before the arrow
+  let srcEnd = arrowStart;
+  while (
+    srcEnd > 0 &&
+    (line.charCodeAt(srcEnd - 1) === 0x20 || line.charCodeAt(srcEnd - 1) === 0x09)
+  ) {
+    srcEnd--;
+  }
+  if (srcEnd === 0) {
+    return undefined;
+  }
+  const arrowTok = line.slice(arrowStart, arrowEnd);
+  return {
+    code: 'FLOW_MISSING_EDGE_TARGET',
+    line: lineNumber,
+    column: arrowStart + 1,
+    hint: `Arrow '${truncateHintExcerpt(arrowTok, 16)}' is missing a target node after it (for example, 'A ${arrowTok} B').`,
+  };
+};
+
+/**
+ * Replaces all top-level single-dash `->` arrows outside quotes/brackets/parens/braces in O(L)
+ * so chained `A -> B -> C` emits a parse-clean `Try: A --> B --> C`.
+ */
+const replaceAllFlowSingleDashArrows = (line: string): string => {
+  const codeEnd = findFlowCodeEnd(line);
+  let rebuilt = '';
+  let copiedFrom = 0;
+  let inDq = false;
+  let brk = 0;
+  let par = 0;
+  let brc = 0;
+  for (let i = 0; i < codeEnd - 1; i++) {
+    const ch = line.charAt(i);
+    if (ch === '\\' && inDq) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDq = !inDq;
+      continue;
+    }
+    if (inDq) {
+      continue;
+    }
+    if (ch === '[') {
+      brk++;
+    } else if (ch === ']' && brk > 0) {
+      brk--;
+    } else if (ch === '(') {
+      par++;
+    } else if (ch === ')' && par > 0) {
+      par--;
+    } else if (ch === '{') {
+      brc++;
+    } else if (ch === '}' && brc > 0) {
+      brc--;
+    } else if (
+      brk === 0 &&
+      par === 0 &&
+      brc === 0 &&
+      ch === '-' &&
+      line.charAt(i + 1) === '>' &&
+      (i === 0 || (line.charAt(i - 1) !== '-' && line.charAt(i - 1) !== '.'))
+    ) {
+      rebuilt += line.slice(copiedFrom, i) + '-->';
+      copiedFrom = i + 2;
+      i++;
+    }
+  }
+  return rebuilt + line.slice(copiedFrom);
+};
+
+/**
+ * Verifies in strictly O(L) (only called on short `<= MAX_SUGGESTION_LENGTH` candidates) that a
+ * Flowchart `Try:` suggestion has no remaining structural syntax defect (unclosed quote/bracket/pipe,
+ * invalid/single-dash/dangling arrow, or reserved keyword node) that would fail `mermaidAPI.parse()`.
+ */
+const isCleanFlowchartSuggestion = (candidate: string): boolean => {
+  const { rest } = splitLeadingInlineDirectives(candidate);
+  const trimmed = rest.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const codeEnd = findFlowCodeEnd(rest);
+  let inDq = false;
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = rest.charAt(i);
+    if (ch === '\\' && inDq) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDq = !inDq;
+    }
+  }
+  if (inDq) {
+    return false;
+  }
+  const segments = splitFlowSemicolonSegments(rest, codeEnd);
+  for (const seg of segments) {
+    const segText = seg.text.trim();
+    if (segText.length === 0) {
+      continue;
+    }
+    if (findFlowUnclosedBracket(segText, 1) !== undefined) {
+      return false;
+    }
+    if (findFlowUnquotedSpecialLabel(segText, 1) !== undefined) {
+      return false;
+    }
+    if (findFlowSingleDashArrow(segText) !== -1) {
+      return false;
+    }
+    if (findFlowUnclosedPipe(segText, 1) !== undefined) {
+      return false;
+    }
+    if (findFlowReservedEndKeyword(segText, 1) !== undefined) {
+      return false;
+    }
+    if (findFlowReservedKeywordNode(segText, 1) !== undefined) {
+      return false;
+    }
+    if (findFlowInvalidOrIncompleteArrow(segText, 1) !== undefined) {
+      return false;
+    }
+    if (findFlowDanglingArrow(segText, 1) !== undefined) {
+      return false;
+    }
+  }
+  return true;
 };
 
 const detectFlowchartSyntaxMistakes = (
   rawLines: readonly string[],
   mappedLine: number,
   bodyStartIdx: number,
-  isEofError: boolean
+  isEofError: boolean,
+  flowJisonHash: ReturnType<typeof extractJisonHash>,
+  structure: FlowchartDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
+  // P0: Header line direction / trailing colon errors (`flowchart UP`, `graph UP`, `flowchart LR:`)
+  if (mappedLine === bodyStartIdx + 1) {
+    const hdrRaw = rawLines[bodyStartIdx] ?? '';
+    const { prefix: hdrPrefix, rest: hdrRest } = splitLeadingInlineDirectives(hdrRaw);
+    const hdrCodeEnd = findFlowCodeEnd(hdrRest);
+    const hdrCode = hdrRest.slice(0, hdrCodeEnd);
+    const hdrComment = hdrRest.slice(hdrCodeEnd);
+
+    // P0a: Trailing colon on header (`flowchart LR:`, `flowchart TD: A --> B`)
+    const colonHdr =
+      /^([\t ]*)(flowchart(?:-elk)?|graph)([\t ]+(?:td|tb|bt|rl|lr|br|[<>^v]))?([\t ]*)(:)(.*)$/i.exec(
+        hdrCode
+      );
+    if (colonHdr) {
+      const colonCol =
+        hdrPrefix.length +
+        colonHdr[1].length +
+        colonHdr[2].length +
+        (colonHdr[3]?.length ?? 0) +
+        colonHdr[4].length +
+        1;
+      const afterColon = colonHdr[6].trim();
+      const baseHdr = `${hdrPrefix}${colonHdr[2]}${colonHdr[3] ?? ''}`;
+      let suggestion: string | undefined;
+      if (hdrRaw.length <= MAX_SUGGESTION_LENGTH) {
+        if (afterColon.length === 0) {
+          suggestion = `${baseHdr}${hdrComment}`.trimStart();
+        } else if (isCleanFlowchartSuggestion(afterColon)) {
+          suggestion = `${baseHdr}; ${afterColon}${hdrComment}`.trimStart();
+        }
+      }
+      return {
+        code: 'FLOW_HEADER_SYNTAX',
+        line: bodyStartIdx + 1,
+        column: colonCol,
+        hint: "Unexpected ':' on the flowchart header line. Write the header without a colon (for example, 'flowchart TD') or separate an inline statement with ';'.",
+        suggestion,
+      };
+    }
+
+    // P0b: Invalid direction on header (`flowchart UP`, `graph DOWN`, `flowchart LEFT`)
+    const dirHdr = /^([\t ]*)(flowchart(?:-elk)?|graph)([\t ]+)([^\s#%:;]+)(.*)$/i.exec(hdrCode);
+    if (dirHdr && !FLOW_VALID_DIR_RE.test(dirHdr[4])) {
+      const badDir = dirHdr[4];
+      const dirCol = hdrPrefix.length + dirHdr[1].length + dirHdr[2].length + dirHdr[3].length + 1;
+      const mappedDir = FLOW_DIR_ALIAS_MAP.get(badDir.toLowerCase()) ?? 'TD';
+      const trailingAfterDir = dirHdr[5].trim();
+      const trailingStmt = trailingAfterDir.startsWith(';') ? trailingAfterDir.slice(1).trim() : '';
+      const canSuggest =
+        hdrRaw.length <= MAX_SUGGESTION_LENGTH &&
+        (trailingAfterDir.length === 0 ||
+          (trailingAfterDir.startsWith(';') &&
+            (trailingStmt.length === 0 || isCleanFlowchartSuggestion(trailingStmt))));
+      const suggestion = canSuggest
+        ? `${hdrPrefix}${dirHdr[2]} ${mappedDir}${dirHdr[5]}${hdrComment}`.trimStart()
+        : undefined;
+      return {
+        code: 'FLOW_INVALID_DIRECTION',
+        line: bodyStartIdx + 1,
+        column: dirCol,
+        hint: `Invalid flowchart direction '${truncateHintExcerpt(badDir, 24)}'. Valid directions are 'TD' (or 'TB'), 'BT', 'LR', and 'RL' (did you mean '${mappedDir}'?).`,
+        suggestion,
+      };
+    }
+  }
+
   const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
   const candidateIndices = [targetIdx];
   if (targetIdx - 1 >= bodyStartIdx) {
     candidateIndices.push(targetIdx - 1);
   }
 
-  const unclosedQuote = findUnclosedQuoteOnLines(rawLines, bodyStartIdx);
+  // P1: Unclosed double quote across body (skipping comments, directives, accDescr, config blocks)
+  const unclosedQuote = findUnclosedQuoteOnLines(rawLines, bodyStartIdx, structure);
   if (unclosedQuote) {
     return unclosedQuote;
   }
 
-  if (isEofError) {
-    const unclosedSubgraph = findUnclosedSubgraph(rawLines, bodyStartIdx);
-    if (unclosedSubgraph) {
-      return unclosedSubgraph;
-    }
+  // P2: Extra unmatched `end` (`FLOW_EXTRA_END` — fixes `end` off-by-one onto prior valid `end`!)
+  if (
+    structure.firstExtraEnd !== undefined &&
+    (flowJisonHash?.token === 'end' ||
+      structure.firstExtraEnd.line === mappedLine ||
+      structure.firstExtraEnd.line === mappedLine + 1)
+  ) {
+    return {
+      code: 'FLOW_EXTRA_END',
+      line: structure.firstExtraEnd.line,
+      column: structure.firstExtraEnd.col,
+      hint: "Unexpected 'end' with no matching open 'subgraph'. Remove the extra 'end'.",
+    };
   }
 
+  // P3: EOF with unclosed `subgraph`
+  if (isEofError && structure.subgraphStack.length > 0) {
+    const opener = structure.subgraphStack.at(-1)!;
+    return {
+      code: 'UNCLOSED_SUBGRAPH',
+      line: opener.line,
+      column: opener.col,
+      hint: `Unclosed 'subgraph' opened on line ${opener.line}. Did you mean to add a matching 'end' line?`,
+      suggestion: 'end',
+    };
+  }
+
+  // Re-attach leading inline directive prefix and reject any multi-defect broken `Try:`
+  const finalizeFlowMatch = (
+    match: DiagnosticMistakeMatch,
+    leadingDirPrefix: string
+  ): DiagnosticMistakeMatch => {
+    let cleanSuggestion: string | undefined;
+    if (match.suggestion !== undefined && isCleanFlowchartSuggestion(match.suggestion)) {
+      cleanSuggestion =
+        leadingDirPrefix.length > 0
+          ? `${leadingDirPrefix}${match.suggestion.trimStart()}`.trimStart()
+          : match.suggestion;
+    }
+    return {
+      ...match,
+      column: match.column + leadingDirPrefix.length,
+      suggestion: cleanSuggestion,
+    };
+  };
+
+  // P4: Line-level syntax mistake detectors
   for (const idx of candidateIndices) {
     const line = rawLines[idx] ?? '';
-    if (isCommentRawLine(line)) {
+    const ctx = structure.lineContexts[idx];
+    if (
+      ctx?.isHeaderLine ||
+      ctx?.isComment ||
+      ctx?.inDirective ||
+      ctx?.inAccDescr ||
+      ctx?.inConfigBlock ||
+      isCommentRawLine(line)
+    ) {
+      continue;
+    }
+    const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(line);
+    if (effectiveLine.trim().length === 0 || isCommentRawLine(effectiveLine)) {
       continue;
     }
     const lineNum = idx + 1;
 
-    const singleDashIdx = findFlowSingleDashArrow(line);
+    // P4a: Single-dash arrow (`A -> B`, including chained `A -> B -> C`)
+    const singleDashIdx = findFlowSingleDashArrow(effectiveLine);
     if (singleDashIdx !== -1) {
       const suggestion =
         line.length <= MAX_SUGGESTION_LENGTH
-          ? `${line.slice(0, singleDashIdx)}-->${line.slice(singleDashIdx + 2)}`
+          ? replaceAllFlowSingleDashArrows(effectiveLine)
           : undefined;
+      return finalizeFlowMatch(
+        {
+          code: 'FLOW_SINGLE_DASH_ARROW',
+          line: lineNum,
+          column: singleDashIdx + 1,
+          hint: "Flowchart arrows require at least two dashes. Did you mean '-->' (solid) or '-.->' (dotted)?",
+          suggestion,
+        },
+        leadingDirPrefix
+      );
+    }
+
+    // P4b: Unquoted special chars in `[...]` (including `subgraph id [Title with (parens)]`)
+    const specialLabel = findFlowUnquotedSpecialLabel(effectiveLine, lineNum);
+    if (specialLabel) {
+      return finalizeFlowMatch(specialLabel, leadingDirPrefix);
+    }
+
+    // P4c: Unclosed `[` / `(` / `{` shape delimiter
+    const unclosedBracket = findFlowUnclosedBracket(effectiveLine, lineNum);
+    if (unclosedBracket) {
+      return finalizeFlowMatch(unclosedBracket, leadingDirPrefix);
+    }
+
+    // P4d: Unclosed `|` edge label (`A -->|label B`)
+    const unclosedPipe = findFlowUnclosedPipe(effectiveLine, lineNum);
+    if (unclosedPipe) {
+      return finalizeFlowMatch(unclosedPipe, leadingDirPrefix);
+    }
+
+    // P4e: Reserved `end` keyword used as node ID (`start --> end`, `end --> end`)
+    const reservedEnd = findFlowReservedEndKeyword(effectiveLine, lineNum);
+    if (reservedEnd) {
+      return finalizeFlowMatch(reservedEnd, leadingDirPrefix);
+    }
+
+    // P4f: Other reserved keywords used as node ID (`A --> subgraph`, `class --> B`, `style --> B`)
+    const reservedKw = findFlowReservedKeywordNode(effectiveLine, lineNum);
+    if (reservedKw) {
+      return finalizeFlowMatch(reservedKw, leadingDirPrefix);
+    }
+
+    // P4g: Invalid/incomplete arrows (`o-->B`, `x-->B`, `A => B`, `A == B`, `A -- B`)
+    const invalidArrow = findFlowInvalidOrIncompleteArrow(effectiveLine, lineNum);
+    if (invalidArrow) {
+      return finalizeFlowMatch(invalidArrow, leadingDirPrefix);
+    }
+
+    // P4h: Dangling arrow missing target node (`A -.->`, `A -- label -->`, `A---o`)
+    const danglingArrow = findFlowDanglingArrow(effectiveLine, lineNum);
+    if (danglingArrow) {
+      return finalizeFlowMatch(danglingArrow, leadingDirPrefix);
+    }
+
+    // P4i: Invalid `direction` statement (`direction UP`, `direction LEFT`)
+    const codeEnd = findFlowCodeEnd(effectiveLine);
+    const code = effectiveLine.slice(0, codeEnd);
+    const dirStmt = /^([\t ]*)direction[\t ]+([^\s;]+)(.*)$/i.exec(code);
+    if (dirStmt && !/^(?:tb|td|bt|lr|rl)$/i.test(dirStmt[2])) {
+      const badDir = dirStmt[2];
+      const mappedDir = FLOW_DIR_ALIAS_MAP.get(badDir.toLowerCase()) ?? 'LR';
+      const trailing = dirStmt[3].trim();
+      const trailingStmt = trailing.startsWith(';') ? trailing.slice(1).trim() : '';
+      const canSuggest =
+        line.length <= MAX_SUGGESTION_LENGTH &&
+        (trailing.length === 0 ||
+          (trailing.startsWith(';') &&
+            (trailingStmt.length === 0 || isCleanFlowchartSuggestion(trailingStmt))));
       return {
-        code: 'FLOW_SINGLE_DASH_ARROW',
+        code: 'FLOW_INVALID_DIRECTION',
         line: lineNum,
-        column: singleDashIdx + 1,
-        hint: "Flowchart arrows require at least two dashes. Did you mean '-->' (solid) or '-.->' (dotted)?",
-        suggestion,
+        column: leadingDirPrefix.length + dirStmt[1].length + 'direction '.length + 1,
+        hint: `Invalid 'direction' value '${truncateHintExcerpt(badDir, 24)}'. Valid values are 'TB', 'TD', 'BT', 'LR', and 'RL' (did you mean 'direction ${mappedDir}'?).`,
+        suggestion: canSuggest
+          ? `${leadingDirPrefix}direction ${mappedDir}${dirStmt[3]}`.trim()
+          : undefined,
       };
     }
 
-    const specialLabel = findFlowUnquotedSpecialLabel(line, lineNum);
-    if (specialLabel) {
-      return specialLabel;
+    // P4j: Incomplete `style` / `classDef` / `click` statements (`style A`, `classDef foo`, `click A`)
+    const styleOnly = /^([\t ]*)style(?:[\t ]+([^\s;]+))?[\t ]*(?:;.*)?$/.exec(code);
+    if (styleOnly) {
+      const nodeId = styleOnly[2] ?? 'A';
+      return {
+        code: 'FLOW_STYLE_SYNTAX',
+        line: lineNum,
+        column: leadingDirPrefix.length + styleOnly[1].length + 1,
+        hint: `'style' requires a node ID followed by CSS properties (for example, 'style ${truncateHintExcerpt(nodeId, 20)} fill:#f9f,stroke:#333').`,
+      };
     }
-
-    const unclosedBracket = findFlowUnclosedBracket(line, lineNum);
-    if (unclosedBracket) {
-      return unclosedBracket;
+    const classDefOnly = /^([\t ]*)classDef(?:[\t ]+([^\s;]+))?[\t ]*(?:;.*)?$/.exec(code);
+    if (classDefOnly) {
+      const clsName = classDefOnly[2] ?? 'highlight';
+      return {
+        code: 'FLOW_STYLE_SYNTAX',
+        line: lineNum,
+        column: leadingDirPrefix.length + classDefOnly[1].length + 1,
+        hint: `'classDef' requires a class name followed by CSS properties (for example, 'classDef ${truncateHintExcerpt(clsName, 20)} fill:#f9f,stroke:#333').`,
+      };
     }
-
-    const reservedEnd = findFlowReservedEndKeyword(line, lineNum);
-    if (reservedEnd) {
-      return reservedEnd;
+    const clickOnly = /^([\t ]*)click(?:[\t ]+([^\s;]+))?[\t ]*(?:;.*)?$/.exec(code);
+    if (clickOnly) {
+      const nodeId = clickOnly[2] ?? 'A';
+      return {
+        code: 'FLOW_CLICK_SYNTAX',
+        line: lineNum,
+        column: leadingDirPrefix.length + clickOnly[1].length + 1,
+        hint: `'click' requires a node ID followed by a URL string or callback (for example, 'click ${truncateHintExcerpt(nodeId, 20)} "https://example.com"' or 'click ${truncateHintExcerpt(nodeId, 20)} call myFunc()').`,
+      };
     }
   }
 
-  return findUnclosedSubgraph(rawLines, bodyStartIdx);
+  // P5: Fallback unclosed `subgraph`
+  if (structure.subgraphStack.length > 0) {
+    const opener = structure.subgraphStack.at(-1)!;
+    return {
+      code: 'UNCLOSED_SUBGRAPH',
+      line: opener.line,
+      column: opener.col,
+      hint: `Unclosed 'subgraph' opened on line ${opener.line}. Did you mean to add a matching 'end' line?`,
+      suggestion: 'end',
+    };
+  }
+  return undefined;
 };
 
 export type SequenceBlockKind =
@@ -46600,14 +49074,16 @@ export function buildErrorDiagnostic(
   const rawLines = normalizedRaw.split('\n');
 
   // 1. YAML frontmatter parse error (`js-yaml` YAMLException)
-  // Guard against Sequence `participant A@{...}` YAML metadata errors so they are never hijacked as frontmatter!
+  // Guard against Sequence `participant A@{...}` and Flowchart `A@{...}` YAML metadata errors so they are never hijacked as frontmatter!
   if (error instanceof Error && error.name === 'YAMLException') {
     const fmMatch = matchFrontMatter(normalizedRaw);
     const firstNonFmHeader = rawLines[findFirstDiagramHeaderLineIndex(rawLines, 0)] ?? '';
-    const isSequenceYamlConfigError =
+    const isDiagramYamlConfigError =
       diagnosticLocations.has(error) ||
-      (!fmMatch && isSequenceDiagram(options?.diagramType, firstNonFmHeader));
-    if (!isSequenceYamlConfigError) {
+      (!fmMatch &&
+        (isSequenceDiagram(options?.diagramType, firstNonFmHeader) ||
+          isFlowchartDiagram(options?.diagramType, firstNonFmHeader)));
+    if (!isDiagramYamlConfigError) {
       const mark = extractYamlMark(error);
       if (mark && fmMatch) {
         const firstNewline = normalizedRaw.indexOf('\n');
@@ -46660,6 +49136,7 @@ export function buildErrorDiagnostic(
   // 3. Map parser position (Jison / Langium / Chevrotain) back to exact raw-source coordinates
   const headerIdx = findFirstDiagramHeaderLineIndex(rawLines, frontmatterLineOffset);
   const headerLine = rawLines[headerIdx] ?? '';
+  const isFlowchartEarly = isFlowchartDiagram(options?.diagramType, headerLine);
   const isSequence = isSequenceDiagram(options?.diagramType, headerLine);
   const isClass = isClassDiagram(options?.diagramType, headerLine);
   const isEr = isErDiagram(options?.diagramType, headerLine);
@@ -46677,6 +49154,7 @@ export function buildErrorDiagnostic(
   const isBlock = isBlockDiagram(options?.diagramType, headerLine);
   const isC4 = isC4Diagram(options?.diagramType, headerLine);
   const isArchitecture = isArchitectureDiagram(options?.diagramType, headerLine);
+  const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
@@ -46771,6 +49249,58 @@ export function buildErrorDiagnostic(
   const parsedPos = extractParserPosition(error, message, effectiveCleanedText, advanceLookahead);
   let effectiveCleanedLine = parsedPos.cleanedLine;
   let effectiveParsedColumn = parsedPos.column;
+  // In `flow.jison`, leading-newline link tokens like `\n  o-->` (`o-->B` / `x-->B`) span from
+  // the prior line (`first_line`) onto the offending line, AND after `end` (`"end"\b\s*` swallows
+  // trailing newlines), `hash.text` is `"o-->"` while `parsedPos.cleanedLine` stays on `end`.
+  if (
+    isFlowchartEarly &&
+    flowJisonHash?.token === 'LINK' &&
+    typeof flowJisonHash.text === 'string'
+  ) {
+    if (/^[\n\r]/.test(flowJisonHash.text)) {
+      let leadingNl = 0;
+      for (let k = 0; k < flowJisonHash.text.length; k++) {
+        const ch = flowJisonHash.text.charAt(k);
+        if (ch === '\n') {
+          leadingNl++;
+        } else if (ch !== '\r' && ch !== ' ' && ch !== '\t') {
+          break;
+        }
+      }
+      const targetLine = Math.max(
+        typeof flowJisonHash.loc?.last_line === 'number' ? flowJisonHash.loc.last_line : 0,
+        parsedPos.cleanedLine + leadingNl
+      );
+      if (targetLine > parsedPos.cleanedLine) {
+        effectiveCleanedLine = targetLine;
+        effectiveParsedColumn = 1;
+      }
+    } else if (/^[ox](?:--+>|==+>|-\.+->|---|===|-\.-)/.test(flowJisonHash.text)) {
+      const linkTok = flowJisonHash.text.trim();
+      const cleanedLines =
+        effectiveCleanedText !== undefined
+          ? normalizeNewlines(effectiveCleanedText).split('\n')
+          : rawLines;
+      const curLineText = cleanedLines[effectiveCleanedLine - 1] ?? '';
+      if (!curLineText.includes(linkTok)) {
+        for (
+          let k = effectiveCleanedLine;
+          k < Math.min(cleanedLines.length, effectiveCleanedLine + 10);
+          k++
+        ) {
+          const nextText = cleanedLines[k] ?? '';
+          if (nextText.trim().length === 0 || isCommentRawLine(nextText)) {
+            continue;
+          }
+          if (nextText.includes(linkTok)) {
+            effectiveCleanedLine = k + 1;
+            effectiveParsedColumn = nextText.indexOf(linkTok) + 1;
+          }
+          break;
+        }
+      }
+    }
+  }
   // In `block.jison`, tokens like `"end"\b\s*` and `\s*-->\s*` swallow trailing newlines,
   // leaving `hash.loc` on the prior statement line while `hash.line + 1` overshoots past
   // the swallowed newlines. Subtract the newlines inside `hash.text` to land on the exact token line.
@@ -46849,6 +49379,7 @@ export function buildErrorDiagnostic(
   }
 
   const isFlowchart = isFlowchartDiagram(options?.diagramType, headerLine);
+  const flowchartStructure = isFlowchart ? scanFlowchartStructure(rawLines, headerIdx) : undefined;
   const sequenceStructure = isSequence ? scanSequenceStructure(rawLines, headerIdx) : undefined;
   const classStructure = isClass ? scanClassDiagramStructure(rawLines, headerIdx) : undefined;
   const erStructure = isEr ? scanErDiagramStructure(rawLines, headerIdx) : undefined;
@@ -46940,11 +49471,21 @@ export function buildErrorDiagnostic(
     architectureStructure,
     architectureRawLines: rawLines,
     sequenceStructure,
+    flowchartStructure,
   };
 
   // 5. Domain errors (Flowchart, Sequence, State, Gantt, gitGraph, mindmap, pie, timeline)
   const domainMistake =
-    detectFlowchartDomainErrors(message, rawLines, headerIdx) ??
+    detectFlowchartDomainErrors(
+      error,
+      message,
+      rawLines,
+      baseLine,
+      baseColumn,
+      headerIdx,
+      parsedPos.hasExplicitPosition,
+      isFlowchart
+    ) ??
     detectSequenceDomainErrors(
       error,
       message,
@@ -47070,8 +49611,15 @@ export function buildErrorDiagnostic(
 
   // 7. Diagram-family syntax mistake detectors (Flowchart PR #2B, Sequence PR #2C, Class PR #2F, ER PR #2G)
   let syntaxMistake: DiagnosticMistakeMatch | undefined;
-  if (isFlowchart) {
-    syntaxMistake = detectFlowchartSyntaxMistakes(rawLines, baseLine, headerIdx, isEofError);
+  if (isFlowchart && flowchartStructure) {
+    syntaxMistake = detectFlowchartSyntaxMistakes(
+      rawLines,
+      baseLine,
+      headerIdx,
+      isEofError,
+      flowJisonHash,
+      flowchartStructure
+    );
   } else if (isSequence && sequenceStructure) {
     syntaxMistake = detectSequenceSyntaxMistakes(
       message,

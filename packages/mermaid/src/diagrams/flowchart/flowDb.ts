@@ -2,6 +2,7 @@ import { select } from 'd3';
 import * as yaml from 'js-yaml';
 import { getConfig, defaultConfig } from '../../diagram-api/diagramAPI.js';
 import type { DiagramDB } from '../../diagram-api/types.js';
+import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
 import { isValidShape, type ShapeID } from '../../rendering-util/rendering-elements/shapes.js';
 import { getStepDuration, isStepEdge } from '../../rendering-util/edgeStep.js';
@@ -32,6 +33,13 @@ import type {
   FlowVertexTypeParam,
 } from './types.js';
 import DOMPurify from 'dompurify';
+interface FlowLoc {
+  first_line?: number;
+  last_line?: number;
+  first_column?: number;
+  last_column?: number;
+}
+
 interface LinkData {
   id: string;
 }
@@ -182,6 +190,94 @@ export class FlowDB implements DiagramDB {
     return this.diagramId ? `${this.diagramId}-${id}` : id;
   }
 
+  private computeYamlConfigLocation(
+    error: unknown,
+    metadata: string,
+    shapeDataLoc?: FlowLoc
+  ): FlowLoc | undefined {
+    if (!shapeDataLoc || typeof shapeDataLoc.first_line !== 'number') {
+      return shapeDataLoc;
+    }
+    const mark =
+      error !== null && typeof error === 'object' && 'mark' in error
+        ? (error as { mark?: { line?: unknown; column?: unknown } }).mark
+        : undefined;
+    const markLine =
+      typeof mark?.line === 'number' && Number.isFinite(mark.line) && mark.line >= 0
+        ? Math.floor(mark.line)
+        : undefined;
+    const markCol =
+      typeof mark?.column === 'number' && Number.isFinite(mark.column) && mark.column >= 0
+        ? Math.floor(mark.column)
+        : 0;
+    if (markLine === undefined) {
+      return shapeDataLoc;
+    }
+    const baseLine = shapeDataLoc.first_line;
+    const contentCol =
+      typeof shapeDataLoc.first_column === 'number' ? shapeDataLoc.first_column + 2 : 0;
+    if (!metadata.includes('\n')) {
+      const col =
+        markLine === 1
+          ? contentCol + markCol
+          : markLine >= 2
+            ? contentCol + metadata.length
+            : contentCol;
+      return {
+        first_line: baseLine,
+        last_line: baseLine,
+        first_column: col,
+        last_column: col,
+      };
+    }
+    const metaLines = metadata.split('\n');
+    const maxLine = baseLine + Math.max(0, metaLines.length - 1);
+    const rawLine = baseLine + markLine;
+    const clampedLine = Math.max(baseLine, Math.min(rawLine, maxLine));
+    const col =
+      rawLine > maxLine
+        ? (metaLines.at(-1)?.length ?? 0)
+        : markLine === 0
+          ? contentCol + markCol
+          : markCol;
+    return {
+      first_line: clampedLine,
+      last_line: clampedLine,
+      first_column: col,
+      last_column: col,
+    };
+  }
+
+  private computeShapePropertyLocation(
+    metadata: string,
+    badShape: string,
+    shapeDataLoc?: FlowLoc
+  ): FlowLoc | undefined {
+    if (!shapeDataLoc || typeof shapeDataLoc.first_line !== 'number') {
+      return shapeDataLoc;
+    }
+    const baseLine = shapeDataLoc.first_line;
+    const contentCol =
+      typeof shapeDataLoc.first_column === 'number' ? shapeDataLoc.first_column + 2 : 0;
+    const metaLines = metadata.split('\n');
+    for (const [i, lineText] of metaLines.entries()) {
+      const m = /(?:^|[\s,{])shape[\t ]*:[\t ]*["']?/i.exec(lineText);
+      if (m) {
+        const valColInLine = m.index + m[0].length;
+        const exactValIdx = lineText.indexOf(badShape, valColInLine);
+        const offsetInLine = exactValIdx !== -1 ? exactValIdx : valColInLine;
+        const col = i === 0 ? contentCol + offsetInLine : offsetInLine;
+        return {
+          first_line: baseLine + i,
+          last_line: baseLine + i,
+          first_column: col,
+          last_column: col + badShape.length,
+        };
+      }
+    }
+    return shapeDataLoc;
+  }
+
   /**
    * Function called by parser when a node definition has been found
    */
@@ -193,7 +289,8 @@ export class FlowDB implements DiagramDB {
     classes: string[],
     dir: string,
     props = {},
-    metadata: any
+    metadata: any,
+    shapeDataLoc?: FlowLoc
   ) {
     if (!id || id.trim().length === 0) {
       return;
@@ -209,9 +306,19 @@ export class FlowDB implements DiagramDB {
       } else {
         yamlData = metadata + '\n';
       }
-      doc = withoutInternalKeys(
-        stripPrototypeKeys(yaml.load(yamlData, { schema: yaml.JSON_SCHEMA }) as NodeMetaData)
-      );
+      try {
+        doc = withoutInternalKeys(
+          stripPrototypeKeys(yaml.load(yamlData, { schema: yaml.JSON_SCHEMA }) as NodeMetaData)
+        );
+      } catch (err) {
+        if (err !== null && typeof err === 'object') {
+          const resolvedLoc = this.computeYamlConfigLocation(err, String(metadata), shapeDataLoc);
+          if (resolvedLoc) {
+            registerDiagnosticLocation(err, resolvedLoc);
+          }
+        }
+        throw err;
+      }
     }
 
     // Check if this is metadata for an already-declared subgraph
@@ -309,9 +416,27 @@ export class FlowDB implements DiagramDB {
 
       if (doc.shape) {
         if (doc.shape !== doc.shape.toLowerCase() || doc.shape.includes('_')) {
-          throw new Error(`No such shape: ${doc.shape}. Shape names should be lowercase.`);
+          const error = new Error(`No such shape: ${doc.shape}. Shape names should be lowercase.`);
+          const shapeLoc = this.computeShapePropertyLocation(
+            String(metadata),
+            String(doc.shape),
+            shapeDataLoc
+          );
+          if (shapeLoc) {
+            registerDiagnosticLocation(error, shapeLoc);
+          }
+          throw error;
         } else if (!isValidShape(doc.shape)) {
-          throw new Error(`No such shape: ${doc.shape}.`);
+          const error = new Error(`No such shape: ${doc.shape}.`);
+          const shapeLoc = this.computeShapePropertyLocation(
+            String(metadata),
+            String(doc.shape),
+            shapeDataLoc
+          );
+          if (shapeLoc) {
+            registerDiagnosticLocation(error, shapeLoc);
+          }
+          throw error;
         }
         vertex.type = doc?.shape;
       }
