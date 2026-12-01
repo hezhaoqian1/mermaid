@@ -440,7 +440,23 @@ async function boundMessage(_diagram, msgModel): Promise<number> {
   } else {
     totalOffset += conf.boxMargin;
     lineStartY = bounds.getVerticalPos() + totalOffset;
-    bounds.insert(startx, lineStartY - 10, stopx, lineStartY);
+    const minX = Math.min(startx, stopx);
+    const maxX = Math.max(startx, stopx);
+    let msgStartX = minX;
+    let msgStopX = maxX;
+    if (textWidth > 0) {
+      const align = conf.messageAlign;
+      if (align === 'left' || align === 'start') {
+        msgStopX = Math.max(maxX, minX + (conf.wrapPadding ?? 0) + textWidth);
+      } else if (align === 'right' || align === 'end') {
+        msgStartX = Math.min(minX, maxX - (conf.wrapPadding ?? 0) - textWidth);
+      } else {
+        const midX = (startx + stopx) / 2;
+        msgStartX = Math.min(minX, midX - textWidth / 2);
+        msgStopX = Math.max(maxX, midX + textWidth / 2);
+      }
+    }
+    bounds.insert(msgStartX, lineStartY - 10, msgStopX, lineStartY);
   }
   bounds.bumpVerticalPos(totalOffset);
   msgModel.height += totalOffset;
@@ -919,7 +935,9 @@ function adjustLoopHeightForWrap(loopWidths, msg, preMargin, postMargin, addLoop
   if (msg.id && msg.message && loopWidths[msg.id]) {
     const loopWidth = loopWidths[msg.id].width;
     const textConf = messageFont(conf);
-    msg.message = utils.wrapLabel(`[${msg.message}]`, loopWidth - 2 * conf.wrapPadding, textConf);
+    const wrapWidth = loopWidth - 2 * conf.wrapPadding;
+    msg.message =
+      wrapWidth > 0 ? utils.wrapLabel(`[${msg.message}]`, wrapWidth, textConf) : `[${msg.message}]`;
     msg.width = loopWidth;
     msg.wrap = true;
 
@@ -1016,6 +1034,7 @@ function adjustCreatedDestroyedData(
       senderAdjustment(actor, adjustment);
     }
     actor.stopy = lineStartY - actor.height / 2;
+    actor.destroyed = true;
     bounds.bumpVerticalPos(actor.height / 2);
   }
   // if it is a destroy receiver message
@@ -1028,6 +1047,7 @@ function adjustCreatedDestroyedData(
       receiverAdjustment(actor, adjustment);
     }
     actor.stopy = lineStartY - actor.height / 2;
+    actor.destroyed = true;
     bounds.bumpVerticalPos(actor.height / 2);
   }
 }
@@ -1057,421 +1077,474 @@ export const draw = async function (_text: string, id: string, _version: string,
   bounds.init();
   log.debug(diagObj.db);
 
-  const diagram =
-    securityLevel === 'sandbox' ? root.select(`[id="${id}"]`) : select(`[id="${id}"]`);
+  let renderSucceeded = false;
+  try {
+    const diagram =
+      securityLevel === 'sandbox' ? root.select(`[id="${id}"]`) : select(`[id="${id}"]`);
 
-  // Fetch data from the parsing
-  const actors = diagObj.db.getActors();
-  const createdActors = diagObj.db.getCreatedActors();
-  const destroyedActors = diagObj.db.getDestroyedActors();
-  const boxes = diagObj.db.getBoxes();
-  let actorKeys = diagObj.db.getActorKeys();
-  const messages = diagObj.db.getMessages();
-  const title = diagObj.db.getDiagramTitle();
-  const hasBoxes = diagObj.db.hasAtLeastOneBox();
-  const hasBoxTitles = diagObj.db.hasAtLeastOneBoxWithTitle();
-  const maxMessageWidthPerActor = await getMaxMessageWidthPerActor(actors, messages, diagObj);
-  conf.height = await calculateActorMargins(actors, maxMessageWidthPerActor, boxes);
+    // Fetch data from the parsing
+    const actors = diagObj.db.getActors();
+    const createdActors = diagObj.db.getCreatedActors();
+    const destroyedActors = diagObj.db.getDestroyedActors();
+    const boxes = diagObj.db.getBoxes();
+    let actorKeys = diagObj.db.getActorKeys();
+    const messages = diagObj.db.getMessages();
+    const title = diagObj.db.getDiagramTitle();
+    const hasBoxes = diagObj.db.hasAtLeastOneBox();
+    const hasBoxTitles = diagObj.db.hasAtLeastOneBoxWithTitle();
 
-  svgDraw.insertComputerIcon(diagram, id);
-  svgDraw.insertDatabaseIcon(diagram, id);
-  svgDraw.insertClockIcon(diagram, id);
-
-  if (hasBoxes) {
-    bounds.bumpVerticalPos(conf.boxMargin);
-    if (hasBoxTitles) {
-      bounds.bumpVerticalPos(boxes[0].textMaxHeight);
+    if (conf.hideUnusedParticipants === true) {
+      const newActors = new Set();
+      messages.forEach((message) => {
+        newActors.add(message.from);
+        newActors.add(message.to);
+      });
+      actorKeys = actorKeys.filter((actorKey) => newActors.has(actorKey));
     }
-  }
 
-  if (conf.hideUnusedParticipants === true) {
-    const newActors = new Set();
-    messages.forEach((message) => {
-      newActors.add(message.from);
-      newActors.add(message.to);
-    });
-    actorKeys = actorKeys.filter((actorKey) => newActors.has(actorKey));
-  }
-
-  const actorIndexMap = new Map(
-    actorKeys.map((actorKey, index) => [actors.get(actorKey)?.name ?? actorKey, index])
-  );
-
-  addActorRenderingData(diagram, actors, createdActors, actorKeys, 0, messages, false);
-  const loopWidths = await calculateLoopBounds(messages, actors, maxMessageWidthPerActor, diagObj);
-
-  // The arrow head definition is attached to the svg once
-  svgDraw.insertArrowHead(diagram, id);
-  svgDraw.insertArrowCrossHead(diagram, id);
-  svgDraw.insertArrowFilledHead(diagram, id);
-  svgDraw.insertSequenceNumber(diagram, id);
-  svgDraw.insertSolidTopArrowHead(diagram, id);
-  svgDraw.insertSolidBottomArrowHead(diagram, id);
-  svgDraw.insertStickTopArrowHead(diagram, id);
-  svgDraw.insertStickBottomArrowHead(diagram, id);
-
-  if (look === 'neo') {
-    svgDraw.insertDropShadow(diagram, conf, id);
-  }
-
-  /**
-   * @param msg - The message to draw.
-   * @param verticalPos - The vertical position of the message.
-   */
-  function activeEnd(msg: any, verticalPos: number) {
-    const activationData = bounds.endActivation(msg);
-    if (activationData.starty + 18 > verticalPos) {
-      activationData.starty = verticalPos - 6;
-      verticalPos += 12;
-    }
-    svgDraw.drawActivation(
-      diagram,
-      activationData,
-      verticalPos,
-      conf,
-      actorActivations(msg.from).length,
+    const maxMessageWidthPerActor = await getMaxMessageWidthPerActor(
+      actors,
+      messages,
       diagObj,
-      actorIndexMap
+      actorKeys
+    );
+    conf.height = await calculateActorMargins(actors, maxMessageWidthPerActor, boxes, actorKeys);
+
+    svgDraw.insertComputerIcon(diagram, id);
+    svgDraw.insertDatabaseIcon(diagram, id);
+    svgDraw.insertClockIcon(diagram, id);
+
+    if (hasBoxes) {
+      bounds.bumpVerticalPos(conf.boxMargin);
+      if (hasBoxTitles) {
+        bounds.bumpVerticalPos(boxes[0].textMaxHeight);
+      }
+    }
+
+    const actorIndexMap = new Map(
+      actorKeys.map((actorKey, index) => [actors.get(actorKey)?.name ?? actorKey, index])
     );
 
-    bounds.insert(activationData.startx, verticalPos - 10, activationData.stopx, verticalPos);
-  }
+    addActorRenderingData(diagram, actors, createdActors, actorKeys, 0, messages, false);
+    const loopWidths = await calculateLoopBounds(
+      messages,
+      actors,
+      maxMessageWidthPerActor,
+      diagObj
+    );
 
-  // Draw the messages/signals
-  let sequenceIndex = 1;
-  let sequenceIndexStep = 1;
-  const messagesToDraw = [];
-  const backgrounds = [];
-  let index = 0;
-  for (const msg of messages) {
-    let loopModel, noteModel, msgModel;
+    // The arrow head definition is attached to the svg once
+    svgDraw.insertArrowHead(diagram, id);
+    svgDraw.insertArrowCrossHead(diagram, id);
+    svgDraw.insertArrowFilledHead(diagram, id);
+    svgDraw.insertSequenceNumber(diagram, id);
+    svgDraw.insertSolidTopArrowHead(diagram, id);
+    svgDraw.insertSolidBottomArrowHead(diagram, id);
+    svgDraw.insertStickTopArrowHead(diagram, id);
+    svgDraw.insertStickBottomArrowHead(diagram, id);
 
-    switch (msg.type) {
-      case diagObj.db.LINETYPE.NOTE:
-        bounds.resetVerticalPos();
-        noteModel = msg.noteModel;
-        await drawNote(diagram, noteModel, msg.id);
-        break;
-      case diagObj.db.LINETYPE.ACTIVE_START:
-        bounds.newActivation(msg, diagram, actors);
-        break;
-      case diagObj.db.LINETYPE.CENTRAL_CONNECTION:
-        bounds.newActivation(msg, diagram, actors);
-        break;
-      case diagObj.db.LINETYPE.CENTRAL_CONNECTION_REVERSE:
-        bounds.newActivation(msg, diagram, actors);
-        break;
-      case diagObj.db.LINETYPE.ACTIVE_END:
-        activeEnd(msg, bounds.getVerticalPos());
-        break;
-      case diagObj.db.LINETYPE.LOOP_START:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin,
-          conf.boxMargin + conf.boxTextMargin,
-          (message) => bounds.newLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.LOOP_END:
-        loopModel = bounds.endLoop();
-        await svgDraw.drawLoop(diagram, loopModel, 'loop', conf, msg);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        bounds.models.addLoop(loopModel);
-        break;
-      case diagObj.db.LINETYPE.RECT_START:
-        adjustLoopHeightForWrap(loopWidths, msg, conf.boxMargin, conf.boxMargin, (message) => {
-          let fill = message.message;
-          if (!fill) {
-            // Apply a theme-aware default fill.
-            // Because the rect is rendered behind actors and text, it does not obscure them.
-            // Use theme background when no explicit color is given; the rect renders
-            // behind all content so any semi-transparent theme color is safe.
-            fill =
-              themeVariables?.rectBkgColor ||
-              themeVariables?.actorBkg ||
-              'rgba(128, 128, 128, 0.5)';
-          }
-          bounds.newLoop(undefined, fill);
+    if (look === 'neo') {
+      svgDraw.insertDropShadow(diagram, conf, id);
+    }
+
+    /**
+     * @param msg - The message to draw.
+     * @param verticalPos - The vertical position of the message.
+     */
+    function activeEnd(msg: any, verticalPos: number) {
+      const activationData = bounds.endActivation(msg);
+      if (activationData.starty + 18 > verticalPos) {
+        activationData.starty = verticalPos - 6;
+        verticalPos += 12;
+      }
+      svgDraw.drawActivation(
+        diagram,
+        activationData,
+        verticalPos,
+        conf,
+        actorActivations(msg.from).length,
+        diagObj,
+        actorIndexMap
+      );
+
+      bounds.insert(activationData.startx, verticalPos - 10, activationData.stopx, verticalPos);
+    }
+
+    const finishLoop = async (labelType: string, msgItem) => {
+      const lm = bounds.endLoop();
+      const prevStopX = lm?.stopx;
+      await svgDraw.drawLoop(diagram, lm, labelType, conf, msgItem);
+      if (lm?.stopx !== undefined && prevStopX !== undefined && lm.stopx > prevStopX) {
+        bounds.updateVal(bounds.data, 'stopx', lm.stopx, Math.max);
+        bounds.sequenceItems.forEach((item, idx) => {
+          const depth = bounds.sequenceItems.length - idx;
+          const expandedStopX = lm.stopx + depth * conf.boxMargin;
+          bounds.updateVal(item, 'stopx', expandedStopX, Math.max);
+          bounds.updateVal(bounds.data, 'stopx', expandedStopX, Math.max);
         });
-        break;
-      case diagObj.db.LINETYPE.RECT_END:
-        loopModel = bounds.endLoop();
-        backgrounds.push(loopModel);
-        bounds.models.addLoop(loopModel);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        break;
-      case diagObj.db.LINETYPE.OPT_START:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin,
-          conf.boxMargin + conf.boxTextMargin,
-          (message) => bounds.newLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.OPT_END:
-        loopModel = bounds.endLoop();
-        await svgDraw.drawLoop(diagram, loopModel, 'opt', conf, msg);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        bounds.models.addLoop(loopModel);
-        break;
-      case diagObj.db.LINETYPE.ALT_START:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin,
-          conf.boxMargin + conf.boxTextMargin,
-          (message) => bounds.newLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.ALT_ELSE:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin + conf.boxTextMargin,
-          conf.boxMargin,
-          (message) => bounds.addSectionToLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.ALT_END:
-        loopModel = bounds.endLoop();
-        await svgDraw.drawLoop(diagram, loopModel, 'alt', conf, msg);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        bounds.models.addLoop(loopModel);
-        break;
-      case diagObj.db.LINETYPE.PAR_START:
-      case diagObj.db.LINETYPE.PAR_OVER_START:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin,
-          conf.boxMargin + conf.boxTextMargin,
-          (message) => bounds.newLoop(message)
-        );
-        bounds.saveVerticalPos();
-        break;
-      case diagObj.db.LINETYPE.PAR_AND:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin + conf.boxTextMargin,
-          conf.boxMargin,
-          (message) => bounds.addSectionToLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.PAR_END:
-        loopModel = bounds.endLoop();
-        await svgDraw.drawLoop(diagram, loopModel, 'par', conf, msg);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        bounds.models.addLoop(loopModel);
-        break;
-      case diagObj.db.LINETYPE.AUTONUMBER:
-        sequenceIndex = msg.message.start || sequenceIndex;
-        sequenceIndexStep = msg.message.step || sequenceIndexStep;
-        if (msg.message.visible) {
-          diagObj.db.enableSequenceNumbers();
-        } else {
-          diagObj.db.disableSequenceNumbers();
-        }
-        break;
-      case diagObj.db.LINETYPE.CRITICAL_START:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin,
-          conf.boxMargin + conf.boxTextMargin,
-          (message) => bounds.newLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.CRITICAL_OPTION:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin + conf.boxTextMargin,
-          conf.boxMargin,
-          (message) => bounds.addSectionToLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.CRITICAL_END:
-        loopModel = bounds.endLoop();
-        await svgDraw.drawLoop(diagram, loopModel, 'critical', conf, msg);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        bounds.models.addLoop(loopModel);
-        break;
-      case diagObj.db.LINETYPE.BREAK_START:
-        adjustLoopHeightForWrap(
-          loopWidths,
-          msg,
-          conf.boxMargin,
-          conf.boxMargin + conf.boxTextMargin,
-          (message) => bounds.newLoop(message)
-        );
-        break;
-      case diagObj.db.LINETYPE.BREAK_END:
-        loopModel = bounds.endLoop();
-        await svgDraw.drawLoop(diagram, loopModel, 'break', conf, msg);
-        bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
-        bounds.models.addLoop(loopModel);
-        break;
-      default:
-        try {
-          msgModel = msg.msgModel;
-          msgModel.starty = bounds.getVerticalPos();
-          msgModel.sequenceIndex = sequenceIndex;
-          msgModel.sequenceVisible = diagObj.db.showSequenceNumbers();
-          msgModel.id = msg.id;
-          msgModel.from = msg.from;
-          msgModel.to = msg.to;
-          const lineStartY = await boundMessage(diagram, msgModel);
-          adjustCreatedDestroyedData(
+      }
+      bounds.bumpVerticalPos(lm.stopy - bounds.getVerticalPos());
+      bounds.models.addLoop(lm);
+      return lm;
+    };
+
+    // Draw the messages/signals
+    let sequenceIndex = 1;
+    let sequenceIndexStep = 1;
+    const messagesToDraw = [];
+    const backgrounds = [];
+    let index = 0;
+    for (const msg of messages) {
+      let loopModel, noteModel, msgModel;
+
+      switch (msg.type) {
+        case diagObj.db.LINETYPE.NOTE:
+          bounds.resetVerticalPos();
+          noteModel = msg.noteModel;
+          await drawNote(diagram, noteModel, msg.id);
+          break;
+        case diagObj.db.LINETYPE.ACTIVE_START:
+          bounds.newActivation(msg, diagram, actors);
+          break;
+        case diagObj.db.LINETYPE.CENTRAL_CONNECTION:
+          bounds.newActivation(msg, diagram, actors);
+          break;
+        case diagObj.db.LINETYPE.CENTRAL_CONNECTION_REVERSE:
+          bounds.newActivation(msg, diagram, actors);
+          break;
+        case diagObj.db.LINETYPE.ACTIVE_END:
+          activeEnd(msg, bounds.getVerticalPos());
+          break;
+        case diagObj.db.LINETYPE.LOOP_START:
+          adjustLoopHeightForWrap(
+            loopWidths,
             msg,
-            msgModel,
-            lineStartY,
-            index,
-            actors,
-            createdActors,
-            destroyedActors
+            conf.boxMargin,
+            conf.boxMargin + conf.boxTextMargin,
+            (message) => bounds.newLoop(message)
           );
-          messagesToDraw.push({ messageModel: msgModel, lineStartY: lineStartY, msg });
-          bounds.models.addMessage(msgModel);
-        } catch (e) {
-          log.error('error while drawing message', e);
+          break;
+        case diagObj.db.LINETYPE.LOOP_END:
+          loopModel = await finishLoop('loop', msg);
+          break;
+        case diagObj.db.LINETYPE.RECT_START:
+          adjustLoopHeightForWrap(loopWidths, msg, conf.boxMargin, conf.boxMargin, (message) => {
+            let fill = message.message;
+            if (!fill) {
+              // Apply a theme-aware default fill.
+              // Because the rect is rendered behind actors and text, it does not obscure them.
+              // Use theme background when no explicit color is given; the rect renders
+              // behind all content so any semi-transparent theme color is safe.
+              fill =
+                themeVariables?.rectBkgColor ||
+                themeVariables?.actorBkg ||
+                'rgba(128, 128, 128, 0.5)';
+            }
+            bounds.newLoop(undefined, fill);
+          });
+          break;
+        case diagObj.db.LINETYPE.RECT_END:
+          loopModel = bounds.endLoop();
+          backgrounds.push(loopModel);
+          bounds.models.addLoop(loopModel);
+          bounds.bumpVerticalPos(loopModel.stopy - bounds.getVerticalPos());
+          break;
+        case diagObj.db.LINETYPE.OPT_START:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin,
+            conf.boxMargin + conf.boxTextMargin,
+            (message) => bounds.newLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.OPT_END:
+          loopModel = await finishLoop('opt', msg);
+          break;
+        case diagObj.db.LINETYPE.ALT_START:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin,
+            conf.boxMargin + conf.boxTextMargin,
+            (message) => bounds.newLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.ALT_ELSE:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin + conf.boxTextMargin,
+            conf.boxMargin,
+            (message) => bounds.addSectionToLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.ALT_END:
+          loopModel = await finishLoop('alt', msg);
+          break;
+        case diagObj.db.LINETYPE.PAR_START:
+        case diagObj.db.LINETYPE.PAR_OVER_START:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin,
+            conf.boxMargin + conf.boxTextMargin,
+            (message) => bounds.newLoop(message)
+          );
+          bounds.saveVerticalPos();
+          break;
+        case diagObj.db.LINETYPE.PAR_AND:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin + conf.boxTextMargin,
+            conf.boxMargin,
+            (message) => bounds.addSectionToLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.PAR_END:
+          loopModel = await finishLoop('par', msg);
+          break;
+        case diagObj.db.LINETYPE.AUTONUMBER:
+          sequenceIndex = msg.message.start || sequenceIndex;
+          sequenceIndexStep = msg.message.step || sequenceIndexStep;
+          if (msg.message.visible) {
+            diagObj.db.enableSequenceNumbers();
+          } else {
+            diagObj.db.disableSequenceNumbers();
+          }
+          break;
+        case diagObj.db.LINETYPE.CRITICAL_START:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin,
+            conf.boxMargin + conf.boxTextMargin,
+            (message) => bounds.newLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.CRITICAL_OPTION:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin + conf.boxTextMargin,
+            conf.boxMargin,
+            (message) => bounds.addSectionToLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.CRITICAL_END:
+          loopModel = await finishLoop('critical', msg);
+          break;
+        case diagObj.db.LINETYPE.BREAK_START:
+          adjustLoopHeightForWrap(
+            loopWidths,
+            msg,
+            conf.boxMargin,
+            conf.boxMargin + conf.boxTextMargin,
+            (message) => bounds.newLoop(message)
+          );
+          break;
+        case diagObj.db.LINETYPE.BREAK_END:
+          loopModel = await finishLoop('break', msg);
+          break;
+        default:
+          try {
+            msgModel = msg.msgModel;
+            msgModel.starty = bounds.getVerticalPos();
+            msgModel.sequenceIndex = sequenceIndex;
+            msgModel.sequenceVisible = diagObj.db.showSequenceNumbers();
+            msgModel.id = msg.id;
+            msgModel.from = msg.from;
+            msgModel.to = msg.to;
+            const lineStartY = await boundMessage(diagram, msgModel);
+            adjustCreatedDestroyedData(
+              msg,
+              msgModel,
+              lineStartY,
+              index,
+              actors,
+              createdActors,
+              destroyedActors
+            );
+            messagesToDraw.push({ messageModel: msgModel, lineStartY: lineStartY, msg });
+            bounds.models.addMessage(msgModel);
+          } catch (e) {
+            log.error('error while drawing message', e);
+          }
+      }
+
+      // Increment sequence counter if msg.type is a line (and not another event like activation or note, etc)
+      if (
+        [
+          diagObj.db.LINETYPE.SOLID_OPEN,
+          diagObj.db.LINETYPE.DOTTED_OPEN,
+          diagObj.db.LINETYPE.SOLID,
+
+          diagObj.db.LINETYPE.SOLID_TOP,
+          diagObj.db.LINETYPE.SOLID_BOTTOM,
+          diagObj.db.LINETYPE.STICK_TOP,
+          diagObj.db.LINETYPE.STICK_BOTTOM,
+
+          diagObj.db.LINETYPE.SOLID_TOP_DOTTED,
+          diagObj.db.LINETYPE.SOLID_BOTTOM_DOTTED,
+          diagObj.db.LINETYPE.STICK_TOP_DOTTED,
+          diagObj.db.LINETYPE.STICK_BOTTOM_DOTTED,
+
+          diagObj.db.LINETYPE.SOLID_ARROW_TOP_REVERSE,
+          diagObj.db.LINETYPE.SOLID_ARROW_BOTTOM_REVERSE,
+          diagObj.db.LINETYPE.STICK_ARROW_TOP_REVERSE,
+          diagObj.db.LINETYPE.STICK_ARROW_BOTTOM_REVERSE,
+
+          diagObj.db.LINETYPE.SOLID_ARROW_TOP_REVERSE_DOTTED,
+          diagObj.db.LINETYPE.SOLID_ARROW_BOTTOM_REVERSE_DOTTED,
+          diagObj.db.LINETYPE.STICK_ARROW_TOP_REVERSE_DOTTED,
+          diagObj.db.LINETYPE.STICK_ARROW_BOTTOM_REVERSE_DOTTED,
+
+          diagObj.db.LINETYPE.DOTTED,
+          diagObj.db.LINETYPE.SOLID_CROSS,
+          diagObj.db.LINETYPE.DOTTED_CROSS,
+          diagObj.db.LINETYPE.SOLID_POINT,
+          diagObj.db.LINETYPE.DOTTED_POINT,
+          diagObj.db.LINETYPE.BIDIRECTIONAL_SOLID,
+          diagObj.db.LINETYPE.BIDIRECTIONAL_DOTTED,
+        ].includes(msg.type)
+      ) {
+        // hitting a floating point number error, so round to 2 decimal places
+        sequenceIndex = Math.round((sequenceIndex + sequenceIndexStep) * 100) / 100;
+      }
+      index++;
+    }
+
+    log.debug('createdActors', createdActors);
+    log.debug('destroyedActors', destroyedActors);
+    await drawActors(diagram, actors, actorKeys, false, id, diagObj, actorIndexMap);
+
+    for (const e of messagesToDraw) {
+      await drawMessage(diagram, e.messageModel, e.lineStartY, diagObj, e.msg, id);
+    }
+    if (conf.mirrorActors) {
+      await drawActors(diagram, actors, actorKeys, true, id, diagObj, actorIndexMap);
+    } else {
+      const bottomY = bounds.getVerticalPos();
+      for (const actorKey of actorKeys) {
+        const actor = actors.get(actorKey);
+        if (actor.stopy === undefined) {
+          actor.stopy = bottomY;
         }
+      }
+    }
+    backgrounds.forEach((e) => svgDraw.drawBackgroundRect(diagram, e));
+    fixLifeLineHeights(diagram, actors, actorKeys, conf);
+
+    for (const box of bounds.models.boxes) {
+      box.height = bounds.getVerticalPos() - box.y;
+      const boxPadding = conf.boxMargin * 2;
+      box.startx = box.x - boxPadding;
+      box.starty = box.y - boxPadding * 0.25;
+      box.stopx = box.startx + box.width + 2 * boxPadding;
+      box.stopy = box.starty + box.height + boxPadding * 0.75;
+      bounds.insert(box.x, box.y, box.x + box.width, box.stopy);
+      box.stroke = 'rgb(0,0,0, 0.5)';
+      svgDraw.drawBox(diagram, box, conf);
     }
 
-    // Increment sequence counter if msg.type is a line (and not another event like activation or note, etc)
-    if (
-      [
-        diagObj.db.LINETYPE.SOLID_OPEN,
-        diagObj.db.LINETYPE.DOTTED_OPEN,
-        diagObj.db.LINETYPE.SOLID,
-
-        diagObj.db.LINETYPE.SOLID_TOP,
-        diagObj.db.LINETYPE.SOLID_BOTTOM,
-        diagObj.db.LINETYPE.STICK_TOP,
-        diagObj.db.LINETYPE.STICK_BOTTOM,
-
-        diagObj.db.LINETYPE.SOLID_TOP_DOTTED,
-        diagObj.db.LINETYPE.SOLID_BOTTOM_DOTTED,
-        diagObj.db.LINETYPE.STICK_TOP_DOTTED,
-        diagObj.db.LINETYPE.STICK_BOTTOM_DOTTED,
-
-        diagObj.db.LINETYPE.SOLID_ARROW_TOP_REVERSE,
-        diagObj.db.LINETYPE.SOLID_ARROW_BOTTOM_REVERSE,
-        diagObj.db.LINETYPE.STICK_ARROW_TOP_REVERSE,
-        diagObj.db.LINETYPE.STICK_ARROW_BOTTOM_REVERSE,
-
-        diagObj.db.LINETYPE.SOLID_ARROW_TOP_REVERSE_DOTTED,
-        diagObj.db.LINETYPE.SOLID_ARROW_BOTTOM_REVERSE_DOTTED,
-        diagObj.db.LINETYPE.STICK_ARROW_TOP_REVERSE_DOTTED,
-        diagObj.db.LINETYPE.STICK_ARROW_BOTTOM_REVERSE_DOTTED,
-
-        diagObj.db.LINETYPE.DOTTED,
-        diagObj.db.LINETYPE.SOLID_CROSS,
-        diagObj.db.LINETYPE.DOTTED_CROSS,
-        diagObj.db.LINETYPE.SOLID_POINT,
-        diagObj.db.LINETYPE.DOTTED_POINT,
-        diagObj.db.LINETYPE.BIDIRECTIONAL_SOLID,
-        diagObj.db.LINETYPE.BIDIRECTIONAL_DOTTED,
-      ].includes(msg.type)
-    ) {
-      // hitting a floating point number error, so round to 2 decimal places
-      sequenceIndex = Math.round((sequenceIndex + sequenceIndexStep) * 100) / 100;
+    if (hasBoxes) {
+      bounds.bumpVerticalPos(conf.boxMargin);
     }
-    index++;
+
+    // only draw popups for the top row of actors.
+    const requiredBoxSize = drawActorsPopup(diagram, actors, actorKeys, doc);
+
+    const { bounds: box } = bounds.getBounds();
+
+    if (box.startx === undefined) {
+      box.startx = 0;
+    }
+    if (box.starty === undefined) {
+      box.starty = 0;
+    }
+    if (box.stopx === undefined) {
+      box.stopx = 0;
+    }
+    if (box.stopy === undefined) {
+      box.stopy = 0;
+    }
+
+    // Make sure the height of the diagram supports long menus.
+    let boxHeight = box.stopy - box.starty;
+    if (boxHeight < requiredBoxSize.maxHeight) {
+      boxHeight = requiredBoxSize.maxHeight;
+    }
+
+    let height = boxHeight + 2 * conf.diagramMarginY;
+    if (conf.mirrorActors) {
+      height = height - conf.boxMargin + conf.bottomMarginAdj;
+    }
+
+    // Make sure the width of the diagram supports wide menus.
+    let boxWidth = box.stopx - box.startx;
+    if (boxWidth < requiredBoxSize.maxWidth) {
+      boxWidth = requiredBoxSize.maxWidth;
+    }
+    const baseWidth = boxWidth + 2 * conf.diagramMarginX;
+    let viewStartX = box.startx - conf.diagramMarginX;
+    let viewStopX = viewStartX + baseWidth;
+    for (const modelBox of bounds.models.boxes) {
+      if (modelBox.startx !== undefined && modelBox.startx < viewStartX) {
+        viewStartX = modelBox.startx;
+      }
+      if (modelBox.stopx !== undefined && modelBox.stopx > viewStopX) {
+        viewStopX = modelBox.stopx;
+      }
+    }
+    const width = viewStopX - viewStartX;
+
+    if (title) {
+      diagram
+        .append('text')
+        .text(title)
+        .attr('x', (box.stopx - box.startx) / 2 - 2 * conf.diagramMarginX)
+        .attr('y', -25);
+    }
+
+    const extraVertForTitle = title ? 40 : 0;
+    const extraHeightForNeoActors = actors.size && look === 'neo' ? 30 : 0;
+    const baseViewStartY = -(conf.diagramMarginY + extraVertForTitle);
+    const baseViewHeight = height + extraVertForTitle + extraHeightForNeoActors;
+    const baseViewStopY = baseViewStartY + baseViewHeight;
+    let viewStartY = baseViewStartY;
+    let viewStopY = baseViewStopY;
+    for (const modelBox of bounds.models.boxes) {
+      if (modelBox.starty !== undefined && modelBox.starty < viewStartY) {
+        viewStartY = modelBox.starty;
+      }
+      if (modelBox.stopy !== undefined && modelBox.stopy > viewStopY) {
+        viewStopY = modelBox.stopy;
+      }
+    }
+    const viewHeight = viewStopY - viewStartY;
+    const configuredHeight = height + (baseViewStartY - viewStartY) + (viewStopY - baseViewStopY);
+
+    configureSvgSize(diagram, configuredHeight, width, conf.useMaxWidth);
+
+    diagram.attr('viewBox', `${viewStartX} ${viewStartY} ${width} ${viewHeight}`);
+
+    log.debug(`models:`, bounds.models);
+    renderSucceeded = true;
+  } finally {
+    // Release any SVG DOM handles retained in open activations (e.g. unclosed `activate`,
+    // central connections, or thrown errors) so detached SVG trees can be garbage-collected.
+    for (const activation of bounds.activations) {
+      if (activation) {
+        activation.anchored = undefined;
+      }
+    }
+    bounds.activations = [];
+    bounds.sequenceItems = [];
+    if (!renderSucceeded) {
+      bounds.models.clear();
+    }
   }
-
-  log.debug('createdActors', createdActors);
-  log.debug('destroyedActors', destroyedActors);
-  await drawActors(diagram, actors, actorKeys, false, id, diagObj, actorIndexMap);
-
-  for (const e of messagesToDraw) {
-    await drawMessage(diagram, e.messageModel, e.lineStartY, diagObj, e.msg, id);
-  }
-  if (conf.mirrorActors) {
-    await drawActors(diagram, actors, actorKeys, true, id, diagObj, actorIndexMap);
-  }
-  backgrounds.forEach((e) => svgDraw.drawBackgroundRect(diagram, e));
-  fixLifeLineHeights(diagram, actors, actorKeys, conf);
-
-  for (const box of bounds.models.boxes) {
-    box.height = bounds.getVerticalPos() - box.y;
-    bounds.insert(box.x, box.y, box.x + box.width, box.height);
-    const boxPadding = conf.boxMargin * 2;
-    box.startx = box.x - boxPadding;
-    box.starty = box.y - boxPadding * 0.25;
-    box.stopx = box.startx + box.width + 2 * boxPadding;
-    box.stopy = box.starty + box.height + boxPadding * 0.75;
-    box.stroke = 'rgb(0,0,0, 0.5)';
-    svgDraw.drawBox(diagram, box, conf);
-  }
-
-  if (hasBoxes) {
-    bounds.bumpVerticalPos(conf.boxMargin);
-  }
-
-  // only draw popups for the top row of actors.
-  const requiredBoxSize = drawActorsPopup(diagram, actors, actorKeys, doc);
-
-  const { bounds: box } = bounds.getBounds();
-
-  if (box.startx === undefined) {
-    box.startx = 0;
-  }
-  if (box.starty === undefined) {
-    box.starty = 0;
-  }
-  if (box.stopx === undefined) {
-    box.stopx = 0;
-  }
-  if (box.stopy === undefined) {
-    box.stopy = 0;
-  }
-
-  // Make sure the height of the diagram supports long menus.
-  let boxHeight = box.stopy - box.starty;
-  if (boxHeight < requiredBoxSize.maxHeight) {
-    boxHeight = requiredBoxSize.maxHeight;
-  }
-
-  let height = boxHeight + 2 * conf.diagramMarginY;
-  if (conf.mirrorActors) {
-    height = height - conf.boxMargin + conf.bottomMarginAdj;
-  }
-
-  // Make sure the width of the diagram supports wide menus.
-  let boxWidth = box.stopx - box.startx;
-  if (boxWidth < requiredBoxSize.maxWidth) {
-    boxWidth = requiredBoxSize.maxWidth;
-  }
-  const width = boxWidth + 2 * conf.diagramMarginX;
-
-  if (title) {
-    diagram
-      .append('text')
-      .text(title)
-      .attr('x', (box.stopx - box.startx) / 2 - 2 * conf.diagramMarginX)
-      .attr('y', -25);
-  }
-
-  configureSvgSize(diagram, height, width, conf.useMaxWidth);
-
-  const extraVertForTitle = title ? 40 : 0;
-  const extraHeightForNeoActors = actors.size && look === 'neo' ? 30 : 0;
-  diagram.attr(
-    'viewBox',
-    box.startx -
-      conf.diagramMarginX +
-      ' -' +
-      (conf.diagramMarginY + extraVertForTitle) +
-      ' ' +
-      width +
-      ' ' +
-      (height + extraVertForTitle + extraHeightForNeoActors)
-  );
-
-  log.debug(`models:`, bounds.models);
 };
 
 /**
@@ -1488,21 +1561,41 @@ export const draw = async function (_text: string, id: string, _version: string,
 async function getMaxMessageWidthPerActor(
   actors: Map<string, any>,
   messages: any[],
-  diagObj: Diagram
+  diagObj: Diagram,
+  activeActorKeys?: string[]
 ): Promise<Record<string, number>> {
-  const maxMessageWidthPerActor = {};
+  const maxMessageWidthPerActor: Record<string, number> = Object.create(null) as Record<
+    string,
+    number
+  >;
+  const getExistingWidth = (key: string): number => {
+    const val = maxMessageWidthPerActor[key];
+    return typeof val === 'number' ? val : 0;
+  };
+  const actorOrder = activeActorKeys ?? [...actors.keys()];
+  const actorIndex = new Map(actorOrder.map((key, idx) => [key, idx]));
+  const nonAdjacentBySpan = new Map<
+    string,
+    { leftIdx: number; rightIdx: number; messageWidth: number }
+  >();
 
   for (const msg of messages) {
     if (actors.get(msg.to) && actors.get(msg.from)) {
-      const actor = actors.get(msg.to);
+      const fromIdx = actorIndex.get(msg.from);
+      const toIdx = actorIndex.get(msg.to);
+      if (fromIdx === undefined || toIdx === undefined) {
+        continue;
+      }
+      const prevActiveActor = toIdx > 0 ? actorOrder[toIdx - 1] : undefined;
+      const nextActiveActor = toIdx + 1 < actorOrder.length ? actorOrder[toIdx + 1] : undefined;
 
       // If this is the first actor, and the message is left of it, no need to calculate the margin
-      if (msg.placement === diagObj.db.PLACEMENT.LEFTOF && !actor.prevActor) {
+      if (msg.placement === diagObj.db.PLACEMENT.LEFTOF && !prevActiveActor) {
         continue;
       }
 
       // If this is the last actor, and the message is right of it, no need to calculate the margin
-      if (msg.placement === diagObj.db.PLACEMENT.RIGHTOF && !actor.nextActor) {
+      if (msg.placement === diagObj.db.PLACEMENT.RIGHTOF && !nextActiveActor) {
         continue;
       }
 
@@ -1526,6 +1619,9 @@ async function getMaxMessageWidthPerActor(
        *     define the toActor's margin
        *   - If fromActor is on the left and toActor is on the right, we should
        *     define the fromActor's margin
+       *   - If fromActor and toActor span >= 2 active actor intervals (non-adjacent),
+       *     record it so any width deficit beyond intermediate actors/margins is
+       *     distributed evenly across the spanned intervals.
        * - There's a note, in which case fromActor == toActor
        *   - If the note is to the left of the actor, we should define the previous actor
        *     margin
@@ -1534,48 +1630,99 @@ async function getMaxMessageWidthPerActor(
        *   - If the note is on the right of the actor, we should define the current actor
        *     margin
        */
-      if (isMessage && msg.from === actor.nextActor) {
-        maxMessageWidthPerActor[msg.to] = common.getMax(
-          maxMessageWidthPerActor[msg.to] || 0,
-          messageWidth
-        );
-      } else if (isMessage && msg.from === actor.prevActor) {
+      if (isMessage && fromIdx === toIdx + 1) {
+        maxMessageWidthPerActor[msg.to] = common.getMax(getExistingWidth(msg.to), messageWidth);
+      } else if (isMessage && fromIdx === toIdx - 1) {
+        maxMessageWidthPerActor[msg.from] = common.getMax(getExistingWidth(msg.from), messageWidth);
+      } else if (isMessage && fromIdx === toIdx) {
         maxMessageWidthPerActor[msg.from] = common.getMax(
-          maxMessageWidthPerActor[msg.from] || 0,
-          messageWidth
-        );
-      } else if (isMessage && msg.from === msg.to) {
-        maxMessageWidthPerActor[msg.from] = common.getMax(
-          maxMessageWidthPerActor[msg.from] || 0,
+          getExistingWidth(msg.from),
           messageWidth / 2
         );
 
-        maxMessageWidthPerActor[msg.to] = common.getMax(
-          maxMessageWidthPerActor[msg.to] || 0,
-          messageWidth / 2
-        );
+        maxMessageWidthPerActor[msg.to] = common.getMax(getExistingWidth(msg.to), messageWidth / 2);
+      } else if (isMessage && Math.abs(toIdx - fromIdx) >= 2) {
+        const leftIdx = Math.min(fromIdx, toIdx);
+        const rightIdx = Math.max(fromIdx, toIdx);
+        const spanKey = `${leftIdx}:${rightIdx}`;
+        const existingSpan = nonAdjacentBySpan.get(spanKey);
+        if (!existingSpan || messageWidth > existingSpan.messageWidth) {
+          nonAdjacentBySpan.set(spanKey, { leftIdx, rightIdx, messageWidth });
+        }
       } else if (msg.placement === diagObj.db.PLACEMENT.RIGHTOF) {
-        maxMessageWidthPerActor[msg.from] = common.getMax(
-          maxMessageWidthPerActor[msg.from] || 0,
-          messageWidth
-        );
-      } else if (msg.placement === diagObj.db.PLACEMENT.LEFTOF) {
-        maxMessageWidthPerActor[actor.prevActor] = common.getMax(
-          maxMessageWidthPerActor[actor.prevActor] || 0,
+        maxMessageWidthPerActor[msg.from] = common.getMax(getExistingWidth(msg.from), messageWidth);
+      } else if (msg.placement === diagObj.db.PLACEMENT.LEFTOF && prevActiveActor) {
+        maxMessageWidthPerActor[prevActiveActor] = common.getMax(
+          getExistingWidth(prevActiveActor),
           messageWidth
         );
       } else if (msg.placement === diagObj.db.PLACEMENT.OVER) {
-        if (actor.prevActor) {
-          maxMessageWidthPerActor[actor.prevActor] = common.getMax(
-            maxMessageWidthPerActor[actor.prevActor] || 0,
+        if (prevActiveActor) {
+          maxMessageWidthPerActor[prevActiveActor] = common.getMax(
+            getExistingWidth(prevActiveActor),
             messageWidth / 2
           );
         }
 
-        if (actor.nextActor) {
+        if (nextActiveActor) {
           maxMessageWidthPerActor[msg.from] = common.getMax(
-            maxMessageWidthPerActor[msg.from] || 0,
+            getExistingWidth(msg.from),
             messageWidth / 2
+          );
+        }
+      }
+    }
+  }
+
+  if (nonAdjacentBySpan.size > 0) {
+    // Process tighter spans before wider spans so outer messages observe inner expansions.
+    const nonAdjacentMessages = [...nonAdjacentBySpan.values()].sort(
+      (a, b) => a.rightIdx - a.leftIdx - (b.rightIdx - b.leftIdx)
+    );
+    // Precompute estimated actor widths once in O(A) so the span loop stays synchronous.
+    const estimatedActorWidths: number[] = [];
+    for (const actorKey of actorOrder) {
+      const act = actors.get(actorKey);
+      let width = conf.width;
+      if (act && !act.wrap) {
+        const actDims = hasKatex(act.description)
+          ? await calculateMathMLDimensions(act.description, getConfig())
+          : utils.calculateTextDimensions(act.description, actorFont(conf));
+        width = common.getMax(conf.width, actDims.width + 2 * conf.wrapPadding);
+      }
+      estimatedActorWidths.push(width);
+    }
+
+    for (const { leftIdx, rightIdx, messageWidth } of nonAdjacentMessages) {
+      let currentSpan = 0;
+      const intervalSpans: number[] = [];
+      for (let j = leftIdx; j < rightIdx; j++) {
+        const leftKey = actorOrder[j];
+        const leftWidth = estimatedActorWidths[j];
+        const rightWidth = estimatedActorWidths[j + 1];
+        const existingMsgWidth = Object.hasOwn(maxMessageWidthPerActor, leftKey)
+          ? maxMessageWidthPerActor[leftKey]
+          : undefined;
+        const margin =
+          typeof existingMsgWidth === 'number'
+            ? common.getMax(
+                existingMsgWidth + conf.actorMargin - leftWidth / 2 - rightWidth / 2,
+                conf.actorMargin
+              )
+            : conf.actorMargin;
+        const intervalSpan = leftWidth / 2 + margin + rightWidth / 2;
+        intervalSpans.push(intervalSpan);
+        currentSpan += intervalSpan;
+      }
+
+      if (messageWidth > currentSpan) {
+        const extraPerInterval = (messageWidth - currentSpan) / (rightIdx - leftIdx);
+        for (let j = leftIdx; j < rightIdx; j++) {
+          const leftKey = actorOrder[j];
+          const requiredMsgWidth = intervalSpans[j - leftIdx] + extraPerInterval - conf.actorMargin;
+          maxMessageWidthPerActor[leftKey] = common.getMax(
+            getExistingWidth(leftKey),
+            requiredMsgWidth
           );
         }
       }
@@ -1614,11 +1761,17 @@ const getRequiredPopupWidth = function (actor) {
 async function calculateActorMargins(
   actors: Map<string, any>,
   actorToMessageWidth: Awaited<ReturnType<typeof getMaxMessageWidthPerActor>>,
-  boxes
+  boxes,
+  activeActorKeys?: string[]
 ) {
+  const activeOrder = activeActorKeys ?? [...actors.keys()];
+  const activeIndex = new Map(activeOrder.map((key, idx) => [key, idx]));
   let maxHeight = 0;
-  for (const prop of actors.keys()) {
+  for (const prop of activeOrder) {
     const actor = actors.get(prop);
+    if (!actor) {
+      continue;
+    }
     if (actor.wrap) {
       actor.description = utils.wrapLabel(
         actor.description,
@@ -1641,7 +1794,10 @@ async function calculateActorMargins(
       actor.actorTextHeight = actDims.height;
       actor.height = common.getMax(actorStackHeight(actDims.height), conf.height);
     } else {
-      actor.height = actor.wrap ? common.getMax(actDims.height, conf.height) : conf.height;
+      actor.height =
+        actor.wrap || common.hasBreaks(actor.description)
+          ? common.getMax(actDims.height, conf.height)
+          : conf.height;
     }
     maxHeight = common.getMax(maxHeight, actor.height);
   }
@@ -1653,7 +1809,10 @@ async function calculateActorMargins(
       continue;
     }
 
-    const nextActor = actors.get(actor.nextActor);
+    const idx = activeIndex.get(actorKey);
+    const nextActorKey =
+      idx !== undefined && idx + 1 < activeOrder.length ? activeOrder[idx + 1] : undefined;
+    const nextActor = nextActorKey !== undefined ? actors.get(nextActorKey) : undefined;
 
     // No need to space out an actor that doesn't have a next link
     if (!nextActor) {
@@ -1673,7 +1832,11 @@ async function calculateActorMargins(
   boxes.forEach((box) => {
     const textFont = messageFont(conf);
     let totalWidth = box.actorKeys.reduce((total, aKey) => {
-      return (total += actors.get(aKey).width + (actors.get(aKey).margin || 0));
+      if (!activeIndex.has(aKey)) {
+        return total;
+      }
+      const act = actors.get(aKey);
+      return (total += (act?.width ?? 0) + (act?.margin ?? 0));
     }, 0);
 
     const standardBoxPadding = conf.boxMargin * 8;
@@ -2004,11 +2167,13 @@ const buildMessageModel = function (msg, actors, diagObj) {
   const allBounds = [fromLeft, fromRight, toLeft, toRight];
   const boundedWidth = Math.abs(startx - stopx);
   if (msg.wrap && msg.message) {
-    msg.message = utils.wrapLabel(
-      msg.message,
-      common.getMax(boundedWidth + 2 * conf.wrapPadding, conf.width),
-      messageFont(conf)
-    );
+    const wrapWidth =
+      msg.from === msg.to
+        ? common.getMax(conf.width - 2 * conf.wrapPadding, 40)
+        : boundedWidth > 0
+          ? common.getMax(boundedWidth - 2 * conf.wrapPadding, 40)
+          : common.getMax(conf.width - 2 * conf.wrapPadding, 40);
+    msg.message = utils.wrapLabel(msg.message, wrapWidth, messageFont(conf));
   }
   const msgDims = utils.calculateTextDimensions(msg.message, messageFont(conf));
 
@@ -2039,9 +2204,32 @@ export const adjustValueByDirection = (msg, actors, value) => {
 };
 
 const calculateLoopBounds = async function (messages, actors, _maxWidthPerActor, diagObj) {
-  const loops = {};
+  const loops: Record<
+    string,
+    { id: string; msg: string; from: number; to: number; rawWidth: number; width: number }
+  > = Object.create(null) as Record<
+    string,
+    { id: string; msg: string; from: number; to: number; rawWidth: number; width: number }
+  >;
   const stack = [];
   let current, noteModel, msgModel;
+  const effectiveLabelBoxWidth = Math.max(conf.labelBoxWidth ?? 0, 50);
+
+  const finalizeLoopWidth = (loop) => {
+    if (!loop) {
+      return;
+    }
+    const rawSpan =
+      loop.from !== Number.MAX_SAFE_INTEGER && loop.to !== Number.MIN_SAFE_INTEGER
+        ? common.getMax(loop.rawWidth, Math.abs(loop.to - loop.from))
+        : loop.rawWidth;
+    if (rawSpan <= 0) {
+      loop.width = 0;
+      return;
+    }
+    const minInterior = Math.max(40, conf.width - effectiveLabelBoxWidth);
+    loop.width = common.getMax(minInterior, rawSpan - effectiveLabelBoxWidth);
+  };
 
   for (const msg of messages) {
     switch (msg.type) {
@@ -2057,6 +2245,7 @@ const calculateLoopBounds = async function (messages, actors, _maxWidthPerActor,
           msg: msg.message,
           from: Number.MAX_SAFE_INTEGER,
           to: Number.MIN_SAFE_INTEGER,
+          rawWidth: 0,
           width: 0,
         });
         break;
@@ -2077,6 +2266,7 @@ const calculateLoopBounds = async function (messages, actors, _maxWidthPerActor,
       case diagObj.db.LINETYPE.CRITICAL_END:
       case diagObj.db.LINETYPE.BREAK_END:
         current = stack.pop();
+        finalizeLoopWidth(current);
         loops[current.id] = current;
         break;
       case diagObj.db.LINETYPE.ACTIVE_START:
@@ -2111,38 +2301,42 @@ const calculateLoopBounds = async function (messages, actors, _maxWidthPerActor,
         current = stk;
         current.from = common.getMin(current.from, noteModel.startx);
         current.to = common.getMax(current.to, noteModel.startx + noteModel.width);
-        current.width =
-          common.getMax(current.width, Math.abs(current.from - current.to)) - conf.labelBoxWidth;
+        current.rawWidth = common.getMax(current.rawWidth, Math.abs(current.to - current.from));
       });
     } else {
       msgModel = buildMessageModel(msg, actors, diagObj);
       msg.msgModel = msgModel;
-      if (msgModel.startx && msgModel.stopx && stack.length > 0) {
+      if (msgModel.startx !== undefined && msgModel.stopx !== undefined && stack.length > 0) {
         stack.forEach((stk) => {
           current = stk;
           if (msgModel.startx === msgModel.stopx) {
             const from = actors.get(msg.from);
             const to = actors.get(msg.to);
-            current.from = common.getMin(
-              from.x - msgModel.width / 2,
-              from.x - from.width / 2,
-              current.from
-            );
-            current.to = common.getMax(
-              to.x + msgModel.width / 2,
-              to.x + from.width / 2,
-              current.to
-            );
-            current.width =
-              common.getMax(current.width, Math.abs(current.to - current.from)) -
-              conf.labelBoxWidth;
+            const fromCenter = from.x + from.width / 2;
+            const toCenter = to.x + to.width / 2;
+            current.from = common.getMin(fromCenter - msgModel.width / 2, from.x, current.from);
+            current.to = common.getMax(toCenter + msgModel.width / 2, to.x + to.width, current.to);
+            current.rawWidth = common.getMax(current.rawWidth, Math.abs(current.to - current.from));
           } else {
-            current.from = common.getMin(msgModel.startx, current.from);
-            current.to = common.getMax(msgModel.stopx, current.to);
-            current.width = common.getMax(current.width, msgModel.width) - conf.labelBoxWidth;
+            const msgMinX = Math.min(msgModel.startx, msgModel.stopx);
+            const msgMaxX = Math.max(msgModel.startx, msgModel.stopx);
+            current.from = common.getMin(msgMinX, current.from);
+            current.to = common.getMax(msgMaxX, current.to);
+            current.rawWidth = common.getMax(
+              current.rawWidth,
+              Math.abs(current.to - current.from),
+              msgModel.width
+            );
           }
         });
       }
+    }
+  }
+  while (stack.length > 0) {
+    const unclosed = stack.pop();
+    finalizeLoopWidth(unclosed);
+    if (unclosed) {
+      loops[unclosed.id] = unclosed;
     }
   }
   bounds.activations = [];

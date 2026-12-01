@@ -327,6 +327,41 @@ describe('svgDraw', function () {
       );
       expect(sectionTitleInLoopText.length).toBe(0);
     });
+
+    it('should shift wide loop titles right of the pentagon and expand loop right border to contain them', async function () {
+      const svg = MockD3WithBBox('svg');
+      const loopModel = {
+        startx: 10,
+        starty: 10,
+        stopx: 120,
+        stopy: 150,
+        title: '[A long loop header title]',
+        wrap: true,
+      };
+      const conf = {
+        boxMargin: 10,
+        boxTextMargin: 5,
+        labelBoxHeight: 20,
+        labelBoxWidth: 50,
+        messageFontFamily: 'Arial',
+        messageFontSize: 12,
+        messageFontWeight: 'normal',
+      };
+      const msg = { id: 'overlap-check' };
+
+      const g = await svgDraw.drawLoop(svg, loopModel, 'loop', conf, msg);
+      const loopTexts = findTextsByClass(g, 'loopText');
+      expect(loopTexts.length).toBeGreaterThanOrEqual(1);
+      const xCalls = loopTexts[0].attr.mock.calls.filter((c) => c[0] === 'x');
+      const finalX = xCalls[xCalls.length - 1][1];
+      // MockD3WithBBox width = 100 -> left edge is finalX - 50; must clear startx + labelBoxWidth + boxTextMargin = 65
+      expect(finalX - 50).toBeGreaterThanOrEqual(65);
+      // Right edge must remain enclosed inside loopModel.stopx (and border lines expanded to match)
+      expect(finalX + 50).toBeLessThanOrEqual(loopModel.stopx);
+      const topLine = g.__children.find((c) => c.__name === 'line');
+      const topLineX2Calls = topLine.attr.mock.calls.filter((c) => c[0] === 'x2');
+      expect(topLineX2Calls[topLineX2Calls.length - 1][1]).toBe(loopModel.stopx);
+    });
   });
   describe('drawBackgroundRect', function () {
     it('should append a rect before the previous element within a given bound', function () {
