@@ -1052,6 +1052,74 @@ export interface PacketDiagramStructure {
   valid: boolean;
 }
 
+export interface RadarLineContext {
+  inAccDescr: boolean;
+  inString: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+}
+
+export interface RadarAxisRecord {
+  name: string;
+  label: string;
+  line: number;
+  col: number;
+}
+
+export interface RadarCurveEntryRecord {
+  axisName?: string;
+  axisLine?: number;
+  axisCol?: number;
+  valueRaw: string;
+  line: number;
+  col: number;
+}
+
+export interface RadarCurveRecord {
+  name: string;
+  label: string;
+  line: number;
+  col: number;
+  endLine: number;
+  closeBraceCol?: number;
+  entryKind: 'number' | 'detailed';
+  entries: RadarCurveEntryRecord[];
+}
+
+export interface RadarOptionRecord {
+  name: 'showLegend' | 'ticks' | 'max' | 'min' | 'graticule';
+  valueRaw: string;
+  line: number;
+  col: number;
+}
+
+export interface RadarDiagramStructure {
+  headerIdx: number;
+  headerValid: boolean;
+  headerTrailingError?: { col: number; rest: string };
+  axes: RadarAxisRecord[];
+  curves: RadarCurveRecord[];
+  options: RadarOptionRecord[];
+  firstNoAxesCurve?: {
+    curve: RadarCurveRecord;
+    entry: RadarCurveEntryRecord;
+  };
+  firstMissingAxisEntry?: {
+    curve: RadarCurveRecord;
+    missingAxis: RadarAxisRecord;
+  };
+  unclosedAccDescr?: { openLine: number; openCol: number };
+  unclosedString?: { openLine: number; openCol: number; quote: '"' | "'" };
+  swallowedStringLine?: { openLine: number; openCol: number; closeLine: number; quote: '"' | "'" };
+  lineContexts: RadarLineContext[];
+  validStatementLines: Set<number>;
+  firstError?: { line: number; col: number };
+  /** True iff live `radar.langium` parses this diagram cleanly (before semantic checks) */
+  syntaxValid: boolean;
+  /** True iff live `radar.langium` + `radar/db.ts` accept this diagram cleanly */
+  valid: boolean;
+}
+
 export interface DiagnosticLocation {
   first_line?: number;
   last_line?: number;
@@ -2054,6 +2122,49 @@ const PACKET_EXCLUDED_HEADER_WORD_RE =
   /^(?:packet(?:iz(?:e[ds]?|ing|ation)|ful|er|ing)|pocket|picket|racket|jacket|bucket|socket|ticket|rocket|market|packed|packer|pack|locket|wicket|basket|gasket|casket|bracket|planet|parent|patent)s?\b/i;
 const PACKET_HEADER_ALIAS_TOKEN_RE =
   /^(?:packet[_-]?(?:beta|alpha|v\d+|diagram|chart|layout)s?|packets)$/i;
+const RADAR_EXCLUDED_HEADER_WORD_RE = /^radar(?:scope|gram|man|men)\b/i;
+const RADAR_HEADER_ALIAS_TOKEN_RE =
+  /^(?:radar(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|radars)$/i;
+
+const normalizeRadarHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  if (
+    /^title(?:$|[\t ]|(?=%%))/.test(trimmed) ||
+    /^accTitle[\t ]*:/.test(trimmed) ||
+    /^accDescr[\t ]*:/.test(trimmed)
+  ) {
+    return ` ${trimmed}`;
+  }
+  if (
+    /^(?:accDescr\s*{|axis\b|curve\b|showLegend\b|ticks\b|max\b|min\b|graticule\b)/.test(trimmed)
+  ) {
+    const probe = scanRadarStructure([`radar-beta ${trimmed}`], 0);
+    if (probe.valid) {
+      return ` ${trimmed}`;
+    }
+  }
+  const noiseMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?alpha|-?v\d+|diagram|chart)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (noiseMatch) {
+    const comment = noiseMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
 
 const normalizePacketHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2592,6 +2703,22 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
         };
       }
+      if (
+        !RADAR_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+        RADAR_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+      ) {
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizeRadarHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Radar diagram header '${displayToken}'. Use ASCII 'radar-beta'.`,
+          suggestion: normalizedRest !== undefined ? `radar-beta${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -2738,6 +2865,24 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Catch spaced Radar headers (`radar beta`, `radar diagram`, `radar chart`, `radar v2`, `radar alpha`) BEFORE case/fuzzy
+  if (lowerToken === 'radar' && headerRest !== undefined) {
+    const spacedRadar = /^[\t ]+(?:beta|diagram|chart|v\d+|alpha)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedRadar) {
+      const afterSpaced = headerRest.slice(spacedRadar[0].length);
+      const normalizedRest = normalizeRadarHeaderRest(afterSpaced);
+      return {
+        code: 'RADAR_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Radar diagram header '${displayToken}${truncateHintExcerpt(spacedRadar[0], 24)}'. Use 'radar-beta' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `radar-beta${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -2787,7 +2932,9 @@ const detectUnknownDiagramHeader = (
                                         ? normalizeKanbanHeaderRest(headerRest)
                                         : canonical === 'packet' || canonical === 'packet-beta'
                                           ? normalizePacketHeaderRest(headerRest)
-                                          : headerRest;
+                                          : canonical === 'radar-beta'
+                                            ? normalizeRadarHeaderRest(headerRest)
+                                            : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -2953,6 +3100,22 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Radar aliases checked BEFORE fuzzy Levenshtein (`radar`, `Radar`, `radar_beta`, `radarBeta`, `radarDiagram`, `radar-chart`, `radars`)
+  if (
+    !RADAR_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'radar-beta' &&
+    RADAR_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeRadarHeaderRest(headerRest);
+    return {
+      code: 'RADAR_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Radar diagram header '${displayToken}'. Radar diagrams currently require the '-beta' suffix — use 'radar-beta' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `radar-beta${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -2971,6 +3134,9 @@ const detectUnknownDiagramHeader = (
         (canonical === 'packet' || canonical === 'packet-beta') &&
         PACKET_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
       ) {
+        continue;
+      }
+      if (canonical === 'radar-beta' && RADAR_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -3022,7 +3188,9 @@ const detectUnknownDiagramHeader = (
                                         ? normalizeKanbanHeaderRest(headerRest)
                                         : bestKeyword === 'packet' || bestKeyword === 'packet-beta'
                                           ? normalizePacketHeaderRest(headerRest)
-                                          : headerRest;
+                                          : bestKeyword === 'radar-beta'
+                                            ? normalizeRadarHeaderRest(headerRest)
+                                            : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -3517,6 +3685,30 @@ export function isPacketDiagram(diagramType?: string, headerLine?: string): bool
   return dt === 'packet' || dt === 'packet-beta';
 }
 
+const RADAR_HEADER_FALLBACK_RE =
+  /^radar(?:-beta(?:$|[\s:;_：；]|(?=%%)|\w)|(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Radar diagram (`radar-beta`). Guards strictly against `diagramType === 'error'`
+ * and unrelated English compound words starting with `radar` (`radarscope`, `radarman`, etc.).
+ */
+export function isRadarDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (RADAR_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return RADAR_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'radar' || dt === 'radar-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -3607,6 +3799,9 @@ interface FullwidthScanOptions {
   isPacket?: boolean;
   packetStructure?: PacketDiagramStructure;
   packetRawLines?: readonly string[];
+  isRadar?: boolean;
+  radarStructure?: RadarDiagramStructure;
+  radarRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -4491,6 +4686,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isPacket) {
+    return undefined;
+  }
+  if (options.isRadar) {
     return undefined;
   }
   if (
@@ -58685,6 +58883,1385 @@ const detectPacketSyntaxMistakes = (
   return undefined;
 };
 
+// ============================================================================
+// #19 radar-beta (`PR #2X-1`): Live-Parity Scanner, Domain Errors & Header Infra
+// ============================================================================
+
+const RADAR_KEYWORDS_LONGER_ALT = new Set([
+  'showLegend',
+  'graticule',
+  'curve',
+  'ticks',
+  'axis',
+  'max',
+  'min',
+]);
+
+const RADAR_OPTION_NAMES = new Set(['showLegend', 'ticks', 'max', 'min', 'graticule']);
+
+const matchRadarIdLen = (src: string, start: number): number => {
+  const len = src.length;
+  if (start >= len || !isAsciiWordCharCode(src.charCodeAt(start))) {
+    return 0;
+  }
+  let i = start + 1;
+  let lastWordEnd = i;
+  while (i < len) {
+    const code = src.charCodeAt(i);
+    if (isAsciiWordCharCode(code)) {
+      i++;
+      lastWordEnd = i;
+    } else if (code === 0x2d) {
+      i++;
+    } else {
+      break;
+    }
+  }
+  return lastWordEnd - start;
+};
+
+const matchRadarNumberLen = (src: string, start: number): number => {
+  const len = src.length;
+  if (start >= len) {
+    return 0;
+  }
+  const firstCode = src.charCodeAt(start);
+  if (firstCode < 0x30 || firstCode > 0x39) {
+    return 0;
+  }
+  let dEnd = start + 1;
+  while (dEnd < len) {
+    const c = src.charCodeAt(dEnd);
+    if (c >= 0x30 && c <= 0x39) {
+      dEnd++;
+    } else {
+      break;
+    }
+  }
+  if (dEnd < len && src.charCodeAt(dEnd) === 0x2e) {
+    let fEnd = dEnd + 1;
+    while (fEnd < len) {
+      const c = src.charCodeAt(fEnd);
+      if (c >= 0x30 && c <= 0x39) {
+        fEnd++;
+      } else {
+        break;
+      }
+    }
+    if (fEnd > dEnd + 1 && (fEnd >= len || src.charCodeAt(fEnd) !== 0x2e)) {
+      return fEnd - start;
+    }
+    return 0;
+  }
+  if (firstCode === 0x30) {
+    return 1;
+  }
+  return dEnd - start;
+};
+
+const unquoteRadarString = (raw: string): string => {
+  if (raw.length < 2) {
+    return raw;
+  }
+  const inner = raw.slice(1, -1);
+  if (!inner.includes('\\')) {
+    return inner;
+  }
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner.charAt(i);
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner.charAt(++i);
+      if (next === 'n') {
+        out += '\n';
+      } else if (next === 'r') {
+        out += '\r';
+      } else if (next === 't') {
+        out += '\t';
+      } else {
+        out += next;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+};
+
+interface RadarScanToken {
+  kind:
+    | 'EOF'
+    | 'NEWLINE'
+    | 'SYMBOL'
+    | 'KW'
+    | 'GRATICULE'
+    | 'BOOLEAN'
+    | 'NUMBER'
+    | 'STRING'
+    | 'ID'
+    | 'TITLE'
+    | 'ACC_TITLE'
+    | 'ACC_DESCR'
+    | 'ERROR';
+  text: string;
+  line: number;
+  col: number;
+  endLine: number;
+  endCol: number;
+}
+
+/**
+ * Strictly O(N) live-parity scanner for Mermaid Radar diagrams (`radar.langium` +
+ * `RadarTokenBuilder` + `common.langium` + `radar/db.ts`).
+ */
+export function scanRadarStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): RadarDiagramStructure {
+  const lineContexts: RadarLineContext[] = rawLines.map(() => ({
+    inAccDescr: false,
+    inString: false,
+    inDirective: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const axes: RadarAxisRecord[] = [];
+  const curves: RadarCurveRecord[] = [];
+  const options: RadarOptionRecord[] = [];
+
+  if (headerIdx < 0 || headerIdx >= rawLines.length) {
+    return {
+      headerIdx,
+      headerValid: false,
+      axes,
+      curves,
+      options,
+      lineContexts,
+      validStatementLines,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  const src = rawLines.slice(headerIdx).join('\n');
+  const len = src.length;
+  let pos = 0;
+  let line = headerIdx + 1;
+  let col = 1;
+  let headerValid = false;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+  let firstError: { line: number; col: number } | undefined;
+  let unclosedAccDescr: RadarDiagramStructure['unclosedAccDescr'];
+  let unclosedString: RadarDiagramStructure['unclosedString'];
+  let swallowedStringLine: RadarDiagramStructure['swallowedStringLine'];
+  let lastMultilineString:
+    | { openLine: number; openCol: number; closeLine: number; quote: '"' | "'" }
+    | undefined;
+  let syntaxValid = true;
+  let semanticsValid = true;
+  let noMoreDirectiveClose = false;
+
+  const setFirstError = (errLine: number, errCol: number): void => {
+    syntaxValid = false;
+    semanticsValid = false;
+    if (firstError === undefined) {
+      firstError = { line: errLine, col: errCol };
+      if (
+        lastMultilineString !== undefined &&
+        errLine === lastMultilineString.closeLine &&
+        swallowedStringLine === undefined
+      ) {
+        swallowedStringLine = { ...lastMultilineString };
+      }
+    }
+  };
+
+  const advanceChar = (): string => {
+    const ch = src.charAt(pos++);
+    if (ch === '\n') {
+      line++;
+      col = 1;
+    } else {
+      col++;
+    }
+    return ch;
+  };
+
+  const advanceBy = (count: number): void => {
+    for (let k = 0; k < count && pos < len; k++) {
+      advanceChar();
+    }
+  };
+
+  const markLineRangeValid = (startLine: number, endLine: number): void => {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      validStatementLines.add(ln);
+    }
+  };
+
+  const skipHidden = (): void => {
+    while (pos < len) {
+      const code = src.charCodeAt(pos);
+      if (code === 0x20 || code === 0x09 || code === 0x0d) {
+        advanceChar();
+        continue;
+      }
+      if (code === 0x25 && pos + 1 < len && src.charCodeAt(pos + 1) === 0x25) {
+        if (pos + 2 < len && src.charCodeAt(pos + 2) === 0x7b && !noMoreDirectiveClose) {
+          const closeIdx = src.indexOf('}%%', pos + 3);
+          if (closeIdx !== -1) {
+            const endPos = closeIdx + 3;
+            while (pos < endPos) {
+              const ctx = lineContexts[line - 1];
+              if (ctx) {
+                ctx.inDirective = true;
+              }
+              advanceChar();
+            }
+            continue;
+          }
+          noMoreDirectiveClose = true;
+        }
+        const rawLineText = rawLines[line - 1] ?? '';
+        if (rawLineText.trimStart().startsWith('%%')) {
+          const ctx = lineContexts[line - 1];
+          if (ctx) {
+            ctx.isComment = true;
+          }
+        }
+        while (pos < len) {
+          const c = src.charCodeAt(pos);
+          if (c === 0x0a || c === 0x0d) {
+            break;
+          }
+          advanceChar();
+        }
+        continue;
+      }
+      break;
+    }
+  };
+
+  const readToken = (): RadarScanToken => {
+    skipHidden();
+    const startLine = line;
+    const startCol = col;
+    if (pos >= len) {
+      return { kind: 'EOF', text: '', line: startLine, col: startCol, endLine: line, endCol: col };
+    }
+    const ch = src.charAt(pos);
+    if (ch === '\n') {
+      advanceChar();
+      return {
+        kind: 'NEWLINE',
+        text: '\n',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+    if (ch === ',' || ch === ':' || ch === '[' || ch === ']' || ch === '{' || ch === '}') {
+      advanceChar();
+      return {
+        kind: 'SYMBOL',
+        text: ch,
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // `ACC_DESCR` (`accDescr[\t ]*:[^\n\r]*?(?=%%)` or `accDescr\s*{[^}]*}`)
+    if (src.startsWith('accDescr', pos)) {
+      let scan = pos + 8;
+      while (scan < len && (src.charCodeAt(scan) === 0x20 || src.charCodeAt(scan) === 0x09)) {
+        scan++;
+      }
+      if (scan < len && src.charCodeAt(scan) === 0x3a) {
+        const startPos = pos;
+        advanceBy(scan + 1 - pos);
+        while (pos < len) {
+          const c = src.charCodeAt(pos);
+          if (c === 0x0a || c === 0x0d) {
+            break;
+          }
+          if (c === 0x25 && pos + 1 < len && src.charCodeAt(pos + 1) === 0x25) {
+            break;
+          }
+          advanceChar();
+        }
+        return {
+          kind: 'ACC_DESCR',
+          text: src.slice(startPos, pos),
+          line: startLine,
+          col: startCol,
+          endLine: line,
+          endCol: col,
+        };
+      }
+      let braceScan = scan;
+      while (braceScan < len) {
+        const c = src.charCodeAt(braceScan);
+        if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+          braceScan++;
+        } else {
+          break;
+        }
+      }
+      if (braceScan < len && src.charCodeAt(braceScan) === 0x7b) {
+        const startPos = pos;
+        advanceBy(braceScan + 1 - pos);
+        const openLine = startLine;
+        const openCol = startCol;
+        let closed = false;
+        while (pos < len) {
+          const cur = advanceChar();
+          if (cur === '}') {
+            closed = true;
+            break;
+          }
+          if (line > openLine) {
+            const ctx = lineContexts[line - 1];
+            if (ctx) {
+              ctx.inAccDescr = true;
+            }
+          }
+        }
+        if (!closed) {
+          unclosedAccDescr = { openLine, openCol };
+          return {
+            kind: 'ERROR',
+            text: src.slice(startPos, pos),
+            line: openLine,
+            col: openCol,
+            endLine: line,
+            endCol: col,
+          };
+        }
+        return {
+          kind: 'ACC_DESCR',
+          text: src.slice(startPos, pos),
+          line: startLine,
+          col: startCol,
+          endLine: line,
+          endCol: col,
+        };
+      }
+    }
+
+    // `ACC_TITLE` (`accTitle[\t ]*:[^\n\r]*?(?=%%)`)
+    if (src.startsWith('accTitle', pos)) {
+      let scan = pos + 8;
+      while (scan < len && (src.charCodeAt(scan) === 0x20 || src.charCodeAt(scan) === 0x09)) {
+        scan++;
+      }
+      if (scan < len && src.charCodeAt(scan) === 0x3a) {
+        const startPos = pos;
+        advanceBy(scan + 1 - pos);
+        while (pos < len) {
+          const c = src.charCodeAt(pos);
+          if (c === 0x0a || c === 0x0d) {
+            break;
+          }
+          if (c === 0x25 && pos + 1 < len && src.charCodeAt(pos + 1) === 0x25) {
+            break;
+          }
+          advanceChar();
+        }
+        return {
+          kind: 'ACC_TITLE',
+          text: src.slice(startPos, pos),
+          line: startLine,
+          col: startCol,
+          endLine: line,
+          endCol: col,
+        };
+      }
+    }
+
+    // `TITLE` (`LONGER_ALT: null` — steals prefix `title_x` cleanly matching live Chevrotain!)
+    if (src.startsWith('title', pos)) {
+      const startPos = pos;
+      advanceBy(5);
+      if (pos < len && (src.charCodeAt(pos) === 0x20 || src.charCodeAt(pos) === 0x09)) {
+        while (pos < len) {
+          const c = src.charCodeAt(pos);
+          if (c === 0x0a || c === 0x0d) {
+            break;
+          }
+          if (c === 0x25 && pos + 1 < len && src.charCodeAt(pos + 1) === 0x25) {
+            break;
+          }
+          advanceChar();
+        }
+      }
+      return {
+        kind: 'TITLE',
+        text: src.slice(startPos, pos),
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // `GRATICULE` (`LONGER_ALT: null` — steals `circle_x` / `polygon1`!)
+    if (src.startsWith('circle', pos)) {
+      advanceBy(6);
+      return {
+        kind: 'GRATICULE',
+        text: 'circle',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+    if (src.startsWith('polygon', pos)) {
+      advanceBy(7);
+      return {
+        kind: 'GRATICULE',
+        text: 'polygon',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // `BOOLEAN` (`LONGER_ALT: null` — steals `true_pos` / `false_val`!)
+    if (src.startsWith('true', pos)) {
+      advanceBy(4);
+      return {
+        kind: 'BOOLEAN',
+        text: 'true',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+    if (src.startsWith('false', pos)) {
+      advanceBy(5);
+      return {
+        kind: 'BOOLEAN',
+        text: 'false',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // `NUMBER` (`FLOAT | INT` — precedes `ID`, stealing digit-leading tokens like `2024` / `1a`!)
+    const numLen = matchRadarNumberLen(src, pos);
+    if (numLen > 0) {
+      const text = src.slice(pos, pos + numLen);
+      advanceBy(numLen);
+      return {
+        kind: 'NUMBER',
+        text,
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // `STRING` (`"([^"\\]|\\.)*"` | `'([^'\\]|\\.)*'`, multiline allowed, `\\\n` invalid)
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const startPos = pos;
+      advanceChar();
+      let closed = false;
+      while (pos < len) {
+        const cur = src.charAt(pos);
+        if (cur === '\\') {
+          if (pos + 1 < len) {
+            const nextCode = src.charCodeAt(pos + 1);
+            if (nextCode === 0x0a || nextCode === 0x0d) {
+              return {
+                kind: 'ERROR',
+                text: src.slice(startPos, pos + 1),
+                line: startLine,
+                col: startCol,
+                endLine: line,
+                endCol: col,
+              };
+            }
+            advanceBy(2);
+            continue;
+          }
+          advanceChar();
+          break;
+        }
+        advanceChar();
+        if (cur === quote) {
+          closed = true;
+          break;
+        }
+        if (line > startLine) {
+          const ctx = lineContexts[line - 1];
+          if (ctx) {
+            ctx.inString = true;
+          }
+        }
+      }
+      if (!closed) {
+        unclosedString = { openLine: startLine, openCol: startCol, quote };
+        return {
+          kind: 'ERROR',
+          text: src.slice(startPos, pos),
+          line: startLine,
+          col: startCol,
+          endLine: line,
+          endCol: col,
+        };
+      }
+      if (line > startLine) {
+        lastMultilineString = { openLine: startLine, openCol: startCol, closeLine: line, quote };
+      }
+      return {
+        kind: 'STRING',
+        text: src.slice(startPos, pos),
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // `radar-beta:` and `radar-beta` keywords (`RadarTokenBuilder`: `(?:(?=%%)|(?!\S))`)
+    if (src.startsWith('radar-beta:', pos)) {
+      advanceBy(11);
+      return {
+        kind: 'KW',
+        text: 'radar-beta:',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+    const isRadarKeywordBoundaryAt = (afterPos: number): boolean => {
+      if (afterPos >= len) {
+        return true;
+      }
+      const nextCode = src.charCodeAt(afterPos);
+      return (
+        nextCode === 0x20 ||
+        (nextCode >= 0x09 && nextCode <= 0x0d) ||
+        (nextCode === 0x25 && afterPos + 1 < len && src.charCodeAt(afterPos + 1) === 0x25) ||
+        (nextCode >= 0xa0 && src.charAt(afterPos).trim().length === 0)
+      );
+    };
+    if (src.startsWith('radar-beta', pos) && isRadarKeywordBoundaryAt(pos + 10)) {
+      advanceBy(10);
+      return {
+        kind: 'KW',
+        text: 'radar-beta',
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    // Keywords (`LONGER_ALT: ['ID']`) and `ID`
+    const idLen = matchRadarIdLen(src, pos);
+    if (idLen > 0) {
+      const text = src.slice(pos, pos + idLen);
+      advanceBy(idLen);
+      return {
+        kind: RADAR_KEYWORDS_LONGER_ALT.has(text) ? 'KW' : 'ID',
+        text,
+        line: startLine,
+        col: startCol,
+        endLine: line,
+        endCol: col,
+      };
+    }
+
+    const bad = advanceChar();
+    return {
+      kind: 'ERROR',
+      text: bad,
+      line: startLine,
+      col: startCol,
+      endLine: line,
+      endCol: col,
+    };
+  };
+
+  // 1. Parse header: `NEWLINE* ('radar-beta' | 'radar-beta:' | 'radar-beta' ':') NEWLINE*`
+  skipHidden();
+  while (pos < len && src.charCodeAt(pos) === 0x0a) {
+    advanceChar();
+    skipHidden();
+  }
+  const headerStartLine = line;
+  if (src.startsWith('radar-beta:', pos)) {
+    advanceBy(11);
+    headerValid = true;
+  } else if (src.startsWith('radar-beta', pos)) {
+    const afterPos = pos + 10;
+    const nextCode = afterPos < len ? src.charCodeAt(afterPos) : -1;
+    const boundaryOk =
+      afterPos >= len ||
+      nextCode === 0x20 ||
+      (nextCode >= 0x09 && nextCode <= 0x0d) ||
+      (nextCode === 0x25 && afterPos + 1 < len && src.charCodeAt(afterPos + 1) === 0x25) ||
+      (nextCode >= 0xa0 && src.charAt(afterPos).trim().length === 0);
+    if (boundaryOk) {
+      advanceBy(10);
+      skipHidden();
+      if (pos < len && src.charCodeAt(pos) === 0x3a) {
+        advanceChar();
+      }
+      headerValid = true;
+    }
+  }
+
+  if (!headerValid) {
+    setFirstError(line, col);
+    return {
+      headerIdx,
+      headerValid: false,
+      axes,
+      curves,
+      options,
+      lineContexts,
+      validStatementLines,
+      firstError,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+  validStatementLines.add(headerStartLine);
+
+  // 2. Token-buffered exact LL(1) parser matching `radar.langium`
+  let lookahead: RadarScanToken | undefined;
+  const peek = (): RadarScanToken => {
+    lookahead ??= readToken();
+    return lookahead;
+  };
+  const next = (): RadarScanToken => {
+    const tok = peek();
+    lookahead = undefined;
+    return tok;
+  };
+
+  const failAtTok = (tok: RadarScanToken): void => {
+    if (
+      tok.line === headerIdx + 1 &&
+      headerTrailingError === undefined &&
+      axes.length === 0 &&
+      curves.length === 0 &&
+      options.length === 0
+    ) {
+      headerTrailingError = {
+        col: tok.col,
+        rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, tok.col - 1)),
+      };
+    }
+    setFirstError(tok.line, tok.col);
+  };
+
+  const parseAxisItem = (): boolean => {
+    const nameTok = peek();
+    if (nameTok.kind !== 'ID') {
+      failAtTok(nameTok);
+      return false;
+    }
+    next();
+    let label = nameTok.text;
+    let endLine = nameTok.endLine;
+    if (peek().kind === 'SYMBOL' && peek().text === '[') {
+      next();
+      const strTok = peek();
+      if (strTok.kind !== 'STRING') {
+        failAtTok(strTok);
+        return false;
+      }
+      next();
+      label = unquoteRadarString(strTok.text);
+      const closeTok = peek();
+      if (closeTok.kind !== 'SYMBOL' || closeTok.text !== ']') {
+        failAtTok(closeTok);
+        return false;
+      }
+      next();
+      endLine = closeTok.endLine;
+    }
+    axes.push({ name: nameTok.text, label, line: nameTok.line, col: nameTok.col });
+    markLineRangeValid(nameTok.line, endLine);
+    return true;
+  };
+
+  const parseCurveItem = (): boolean => {
+    const nameTok = peek();
+    if (nameTok.kind !== 'ID') {
+      failAtTok(nameTok);
+      return false;
+    }
+    next();
+    let label = nameTok.text;
+    if (peek().kind === 'SYMBOL' && peek().text === '[') {
+      next();
+      const strTok = peek();
+      if (strTok.kind !== 'STRING') {
+        failAtTok(strTok);
+        return false;
+      }
+      next();
+      label = unquoteRadarString(strTok.text);
+      const closeBracket = peek();
+      if (closeBracket.kind !== 'SYMBOL' || closeBracket.text !== ']') {
+        failAtTok(closeBracket);
+        return false;
+      }
+      next();
+    }
+    const openBrace = peek();
+    if (openBrace.kind !== 'SYMBOL' || openBrace.text !== '{') {
+      failAtTok(openBrace);
+      return false;
+    }
+    next();
+    while (peek().kind === 'NEWLINE') {
+      next();
+    }
+
+    const entries: RadarCurveEntryRecord[] = [];
+    const firstEntryTok = peek();
+    let entryKind: 'number' | 'detailed';
+    if (firstEntryTok.kind === 'NUMBER') {
+      entryKind = 'number';
+      next();
+      entries.push({
+        valueRaw: firstEntryTok.text,
+        line: firstEntryTok.line,
+        col: firstEntryTok.col,
+      });
+      while (peek().kind === 'SYMBOL' && peek().text === ',') {
+        next();
+        while (peek().kind === 'NEWLINE') {
+          next();
+        }
+        const numTok = peek();
+        if (numTok.kind !== 'NUMBER') {
+          failAtTok(numTok);
+          return false;
+        }
+        next();
+        entries.push({ valueRaw: numTok.text, line: numTok.line, col: numTok.col });
+      }
+    } else if (firstEntryTok.kind === 'ID') {
+      entryKind = 'detailed';
+      const parseDetailed = (): boolean => {
+        const axisTok = peek();
+        if (axisTok.kind !== 'ID') {
+          failAtTok(axisTok);
+          return false;
+        }
+        next();
+        if (peek().kind === 'SYMBOL' && peek().text === ':') {
+          next();
+        }
+        const valTok = peek();
+        if (valTok.kind !== 'NUMBER') {
+          failAtTok(valTok);
+          return false;
+        }
+        next();
+        entries.push({
+          axisName: axisTok.text,
+          axisLine: axisTok.line,
+          axisCol: axisTok.col,
+          valueRaw: valTok.text,
+          line: axisTok.line,
+          col: axisTok.col,
+        });
+        return true;
+      };
+      if (!parseDetailed()) {
+        return false;
+      }
+      while (peek().kind === 'SYMBOL' && peek().text === ',') {
+        next();
+        while (peek().kind === 'NEWLINE') {
+          next();
+        }
+        if (!parseDetailed()) {
+          return false;
+        }
+      }
+    } else {
+      failAtTok(firstEntryTok);
+      return false;
+    }
+
+    while (peek().kind === 'NEWLINE') {
+      next();
+    }
+    const closeBrace = peek();
+    if (closeBrace.kind !== 'SYMBOL' || closeBrace.text !== '}') {
+      failAtTok(closeBrace);
+      return false;
+    }
+    next();
+    curves.push({
+      name: nameTok.text,
+      label,
+      line: nameTok.line,
+      col: nameTok.col,
+      endLine: closeBrace.endLine,
+      closeBraceCol: closeBrace.col,
+      entryKind,
+      entries,
+    });
+    markLineRangeValid(nameTok.line, closeBrace.endLine);
+    return true;
+  };
+
+  const parseOptionItem = (): boolean => {
+    const optTok = peek();
+    if (optTok.kind !== 'KW' || !RADAR_OPTION_NAMES.has(optTok.text)) {
+      failAtTok(optTok);
+      return false;
+    }
+    const optName = optTok.text as RadarOptionRecord['name'];
+    next();
+    const valTok = peek();
+    const validVal =
+      (optName === 'showLegend' && valTok.kind === 'BOOLEAN') ||
+      (optName === 'graticule' && valTok.kind === 'GRATICULE') ||
+      ((optName === 'ticks' || optName === 'max' || optName === 'min') && valTok.kind === 'NUMBER');
+    if (!validVal) {
+      failAtTok(valTok);
+      return false;
+    }
+    next();
+    options.push({ name: optName, valueRaw: valTok.text, line: optTok.line, col: optTok.col });
+    markLineRangeValid(optTok.line, valTok.endLine);
+    return true;
+  };
+
+  while (peek().kind !== 'EOF') {
+    const tok = peek();
+    if (tok.kind === 'NEWLINE') {
+      next();
+      continue;
+    }
+    if (tok.kind === 'TITLE' || tok.kind === 'ACC_TITLE' || tok.kind === 'ACC_DESCR') {
+      next();
+      const after = peek();
+      if (after.kind !== 'NEWLINE' && after.kind !== 'EOF') {
+        failAtTok(after);
+        break;
+      }
+      markLineRangeValid(tok.line, tok.endLine);
+      continue;
+    }
+    if (tok.kind === 'KW' && tok.text === 'axis') {
+      const startLine = tok.line;
+      next();
+      if (!parseAxisItem()) {
+        break;
+      }
+      let ok = true;
+      while (peek().kind === 'SYMBOL' && peek().text === ',') {
+        next();
+        if (!parseAxisItem()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        break;
+      }
+      validStatementLines.add(startLine);
+      continue;
+    }
+    if (tok.kind === 'KW' && tok.text === 'curve') {
+      const startLine = tok.line;
+      next();
+      if (!parseCurveItem()) {
+        break;
+      }
+      let ok = true;
+      while (peek().kind === 'SYMBOL' && peek().text === ',') {
+        next();
+        if (!parseCurveItem()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        break;
+      }
+      validStatementLines.add(startLine);
+      continue;
+    }
+    if (tok.kind === 'KW' && RADAR_OPTION_NAMES.has(tok.text)) {
+      const startLine = tok.line;
+      if (!parseOptionItem()) {
+        break;
+      }
+      let ok = true;
+      while (peek().kind === 'SYMBOL' && peek().text === ',') {
+        next();
+        if (!parseOptionItem()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        break;
+      }
+      validStatementLines.add(startLine);
+      continue;
+    }
+
+    failAtTok(tok);
+    break;
+  }
+
+  if (firstError !== undefined) {
+    validStatementLines.delete(firstError.line);
+  }
+
+  // 3. Live-parity semantic validation matching `radar/db.ts` (`setAxes` runs before `setCurves`)
+  let firstNoAxesCurve: RadarDiagramStructure['firstNoAxesCurve'];
+  let firstMissingAxisEntry: RadarDiagramStructure['firstMissingAxisEntry'];
+  if (syntaxValid) {
+    for (const curve of curves) {
+      if (curve.entryKind !== 'detailed' || curve.entries.length === 0) {
+        continue;
+      }
+      if (axes.length === 0) {
+        firstNoAxesCurve = { curve, entry: curve.entries[0] };
+        semanticsValid = false;
+        break;
+      }
+      const curveKeySet = new Set<string>();
+      for (const entry of curve.entries) {
+        if (entry.axisName !== undefined) {
+          curveKeySet.add(entry.axisName);
+        }
+      }
+      for (const axis of axes) {
+        if (!curveKeySet.has(axis.name)) {
+          firstMissingAxisEntry = { curve, missingAxis: axis };
+          semanticsValid = false;
+          break;
+        }
+      }
+      if (!semanticsValid) {
+        break;
+      }
+    }
+  }
+
+  return {
+    headerIdx,
+    headerValid,
+    headerTrailingError,
+    axes,
+    curves,
+    options,
+    firstNoAxesCurve,
+    firstMissingAxisEntry,
+    unclosedAccDescr,
+    unclosedString,
+    swallowedStringLine,
+    lineContexts,
+    validStatementLines,
+    firstError,
+    syntaxValid,
+    valid: syntaxValid && semanticsValid,
+  };
+}
+
+const formatRadarSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  checkSemantics = true
+): string | undefined => {
+  if (candidateLine === undefined || candidateLine.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (candidateLine === orig) {
+    return undefined;
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = candidateLine;
+  const result = scanRadarStructure(patched, headerIdx);
+  if (checkSemantics ? !result.valid : !result.syntaxValid) {
+    return undefined;
+  }
+  return candidateLine.trim();
+};
+
+const RADAR_MISSING_AXIS_MSG_RE = /^Missing entry for axis ([\S\s]+)$/;
+
+const detectRadarDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  mappedColumn: number,
+  headerIdx: number,
+  hasExplicitPosition: boolean,
+  structure: RadarDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. Keyed reference curve entries with zero axes declared (`db.ts:82`)
+  if (message.includes('Axes must be populated before curves for reference entries')) {
+    const target = structure.firstNoAxesCurve;
+    const line = hasExplicitPosition ? mappedLine : (target?.entry.line ?? mappedLine);
+    const col = hasExplicitPosition ? mappedColumn : (target?.entry.col ?? mappedColumn);
+    const sampleKeys = [
+      ...new Set(
+        (target?.curve.entries ?? []).map((e) => e.axisName).filter((k): k is string => Boolean(k))
+      ),
+    ].slice(0, 4);
+    const exampleAxes = sampleKeys.length > 0 ? sampleKeys.join(', ') : 'A, B, C';
+    return {
+      code: 'RADAR_NO_AXES_FOR_CURVE',
+      line,
+      column: col,
+      hint: `On line ${line}, keyed curve entries require declaring axes first. Add an 'axis ${truncateHintExcerpt(exampleAxes, 40)}' line before rendering, or use positional numeric entries (e.g. '{ 1, 2, 3 }').`,
+    };
+  }
+
+  // 2. Missing entry for declared axis (`db.ts:87`) — refine typos/wrong-case/label-as-key!
+  const missingMatch = RADAR_MISSING_AXIS_MSG_RE.exec(message);
+  if (missingMatch) {
+    const missingLabel = missingMatch[1];
+    const target = structure.firstMissingAxisEntry;
+    const curve = target?.curve;
+    const missingAxis = target?.missingAxis;
+    const baseLine = hasExplicitPosition ? mappedLine : (curve?.line ?? mappedLine);
+    const baseCol = hasExplicitPosition ? mappedColumn : (curve?.col ?? mappedColumn);
+
+    if (curve && missingAxis) {
+      const axisNameSet = new Set(structure.axes.map((ax) => ax.name));
+      const unknownEntries = curve.entries.filter(
+        (e) => e.axisName !== undefined && !axisNameSet.has(e.axisName)
+      );
+      const axisDesc =
+        missingAxis.label !== missingAxis.name
+          ? `'${truncateHintExcerpt(missingAxis.name, 28)}' ("${truncateHintExcerpt(missingAxis.label, 28)}")`
+          : `'${truncateHintExcerpt(missingAxis.name, 28)}'`;
+
+      // Try to pinpoint an unknown key that looks like a case mismatch, label-as-ID, or typo for `missingAxis`
+      let matchedUnknown:
+        | {
+            entry: RadarCurveEntryRecord;
+            reason: 'case' | 'label' | 'typo';
+          }
+        | undefined;
+      const missingNameLower = missingAxis.name.toLowerCase();
+      const missingLabelLower = missingAxis.label.toLowerCase();
+      const missingLabelCompact = missingLabelLower.replace(/[\s_-]+/g, '');
+      let bestTypoDist = 3;
+      let fuzzyComparisons = 0;
+
+      for (const entry of unknownEntries) {
+        const key = entry.axisName;
+        if (!key) {
+          continue;
+        }
+        const keyLower = key.toLowerCase();
+        if (keyLower === missingNameLower) {
+          matchedUnknown = { entry, reason: 'case' };
+          break;
+        }
+        if (
+          missingAxis.label !== missingAxis.name &&
+          (keyLower === missingLabelLower ||
+            (missingLabelCompact.length > 0 &&
+              keyLower.replace(/[\s_-]+/g, '') === missingLabelCompact))
+        ) {
+          matchedUnknown = { entry, reason: 'label' };
+          break;
+        }
+        if (
+          missingNameLower.length <= 64 &&
+          keyLower.length <= 64 &&
+          fuzzyComparisons < 64 &&
+          Math.abs(keyLower.length - missingNameLower.length) <= 2
+        ) {
+          fuzzyComparisons++;
+          const dist = levenshteinDistance(keyLower, missingNameLower);
+          if (dist > 0 && dist < bestTypoDist && dist < missingNameLower.length) {
+            bestTypoDist = dist;
+            matchedUnknown = { entry, reason: 'typo' };
+          }
+        }
+      }
+
+      if (
+        matchedUnknown?.entry.axisName !== undefined &&
+        matchedUnknown.entry.axisLine !== undefined &&
+        matchedUnknown.entry.axisCol !== undefined
+      ) {
+        const badKey = matchedUnknown.entry.axisName;
+        const badLine = matchedUnknown.entry.axisLine;
+        const badCol = matchedUnknown.entry.axisCol;
+        const origLine = rawLines[badLine - 1] ?? '';
+        let candidateLine: string | undefined;
+        if (origLine.slice(badCol - 1, badCol - 1 + badKey.length) === badKey) {
+          candidateLine = `${origLine.slice(0, badCol - 1)}${missingAxis.name}${origLine.slice(badCol - 1 + badKey.length)}`;
+        }
+        const hint =
+          matchedUnknown.reason === 'label'
+            ? `On line ${badLine}, curve '${truncateHintExcerpt(curve.name, 28)}' used axis label '${truncateHintExcerpt(badKey, 28)}' instead of axis ID ${axisDesc}. Reference axes by their ID.`
+            : matchedUnknown.reason === 'case'
+              ? `On line ${badLine}, axis key '${truncateHintExcerpt(badKey, 28)}' in curve '${truncateHintExcerpt(curve.name, 28)}' has the wrong casing (axis IDs are case-sensitive). Did you mean ${axisDesc}?`
+              : `On line ${badLine}, unknown axis key '${truncateHintExcerpt(badKey, 28)}' in curve '${truncateHintExcerpt(curve.name, 28)}' — did you mean declared axis ${axisDesc}?`;
+        return {
+          code: 'RADAR_MISSING_AXIS_ENTRY',
+          line: badLine,
+          column: badCol,
+          hint,
+          suggestion: formatRadarSuggestion(rawLines, headerIdx, badLine, candidateLine, true),
+        };
+      }
+
+      // Genuinely omitted axis (no typo key found)
+      let suggestion: string | undefined;
+      if (curve.line === curve.endLine && curve.closeBraceCol !== undefined) {
+        const origLine = rawLines[curve.line - 1] ?? '';
+        const braceIdx = curve.closeBraceCol - 1;
+        if (braceIdx > 0 && origLine.charAt(braceIdx) === '}') {
+          const beforeBrace = origLine.slice(0, braceIdx);
+          const trimmedBefore = beforeBrace.trimEnd();
+          const trailingWs = beforeBrace.slice(trimmedBefore.length);
+          const candidate = `${trimmedBefore}, ${missingAxis.name}: 0${trailingWs}${origLine.slice(braceIdx)}`;
+          suggestion = formatRadarSuggestion(rawLines, headerIdx, curve.line, candidate, true);
+        }
+      }
+      return {
+        code: 'RADAR_MISSING_AXIS_ENTRY',
+        line: baseLine,
+        column: baseCol,
+        hint: `On line ${baseLine}, curve '${truncateHintExcerpt(curve.name, 28)}' is missing an entry for declared axis ${axisDesc}. Add '${truncateHintExcerpt(missingAxis.name, 28)}: <value>' inside '{ ... }'.`,
+        suggestion,
+      };
+    }
+
+    return {
+      code: 'RADAR_MISSING_AXIS_ENTRY',
+      line: baseLine,
+      column: baseCol,
+      hint: `On line ${baseLine}, curve is missing an entry for declared axis '${truncateHintExcerpt(missingLabel, 32)}'. Every keyed curve must provide a value for every declared axis.`,
+    };
+  }
+
+  return undefined;
+};
+
+const detectRadarSyntaxMistakes = (
+  rawLines: readonly string[],
+  _mappedLine: number,
+  headerIdx: number,
+  structure: RadarDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const indent = headerNoLeadingDir.slice(
+    0,
+    headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
+  );
+
+  // P0: Header syntax errors routed to radar parser by `/^\s*radar-beta/` (`radar-beta1`, `radar-beta_v2`, `radar-beta：`, `radar-beta;`)
+  if (!structure.headerValid) {
+    const tokenMatch = /^([\t ]*)(\S+)/.exec(headerNoLeadingDir);
+    if (tokenMatch) {
+      const token = tokenMatch[2];
+      const displayToken = truncateHintExcerpt(token, 40);
+      const col = leadingDirPrefix.length + tokenMatch[1].length + 1;
+      const headerRest =
+        headerLine.length <= MAX_SUGGESTION_LENGTH
+          ? headerNoLeadingDir.slice(tokenMatch[0].length)
+          : undefined;
+
+      // 1. Full-width punctuation/characters attached to `radar-beta` (e.g. `radar-beta：`, `radar-beta；`, `radar-beta–`)
+      let firstFwIdx = -1;
+      let asciiToken = '';
+      for (let i = 0; i < token.length; i++) {
+        const code = token.charCodeAt(i);
+        if (code >= 0xff01 && code <= 0xff5e) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += String.fromCharCode(code - 0xfee0);
+        } else if (code === 0x2013 || code === 0x2014) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += '-';
+        } else {
+          asciiToken += token.charAt(i);
+        }
+      }
+      if (firstFwIdx !== -1) {
+        const strippedToken = stripTrailingColonsOrSemis(asciiToken);
+        const strippedLower = strippedToken.toLowerCase();
+        if (
+          !RADAR_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+          RADAR_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+        ) {
+          const trailingPunctuation = asciiToken.slice(strippedToken.length);
+          const combinedRest =
+            headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+          const normalizedRest = normalizeRadarHeaderRest(combinedRest);
+          const candidate =
+            !hasMidLineDir && normalizedRest !== undefined
+              ? `${leadingDirPrefix}${indent}radar-beta${normalizedRest}`
+              : undefined;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: col + firstFwIdx,
+            hint: `Full-width characters detected in Radar diagram header '${displayToken}'. Use ASCII 'radar-beta'.`,
+            suggestion: formatRadarSuggestion(
+              rawLines,
+              headerIdx,
+              headerLineNumber,
+              candidate,
+              true
+            ),
+          };
+        }
+      }
+
+      // 2. Trailing semicolon on `radar-beta;`
+      if (/^radar-beta;+$/i.test(token)) {
+        const normalizedRest = normalizeRadarHeaderRest(headerRest);
+        const candidate =
+          !hasMidLineDir && normalizedRest !== undefined
+            ? `${leadingDirPrefix}${indent}radar-beta${normalizedRest}`
+            : undefined;
+        return {
+          code: 'RADAR_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col + 10,
+          hint: "Remove the trailing ';' after 'radar-beta' — use 'radar-beta' on its own line.",
+          suggestion: formatRadarSuggestion(rawLines, headerIdx, headerLineNumber, candidate, true),
+        };
+      }
+
+      // 3. Invalid suffix attached directly to `radar-beta` (e.g. `radar-beta1`, `radar-beta_v2`, `radar-beta-chart`)
+      if (/^radar-beta.+$/i.test(token) && token.toLowerCase() !== 'radar-beta:') {
+        const normalizedRest = normalizeRadarHeaderRest(headerRest);
+        const candidate =
+          !hasMidLineDir && normalizedRest !== undefined
+            ? `${leadingDirPrefix}${indent}radar-beta${normalizedRest}`
+            : undefined;
+        return {
+          code: 'RADAR_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col,
+          hint: `Invalid Radar diagram header '${displayToken}'. Use 'radar-beta' on its own line.`,
+          suggestion: formatRadarSuggestion(rawLines, headerIdx, headerLineNumber, candidate, true),
+        };
+      }
+    }
+  } else if (structure.headerTrailingError) {
+    const trailing = structure.headerTrailingError;
+    const beforeTrailing = headerNoLeadingDir
+      .slice(indent.length, Math.max(indent.length, trailing.col - 1 - leadingDirPrefix.length))
+      .trim();
+    if (/^radar-beta(?::|[\t ]*:)?$/.test(beforeTrailing)) {
+      const rawRest = trailing.rest;
+      const firstChar = rawRest.charAt(0);
+      if (firstChar === '\u3000' || firstChar === '：' || firstChar === '；') {
+        const restAfter = rawRest.slice(1);
+        const normalizedRest = normalizeRadarHeaderRest(restAfter);
+        const candidate =
+          !hasMidLineDir && normalizedRest !== undefined
+            ? `${leadingDirPrefix}${indent}radar-beta${normalizedRest}`
+            : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: trailing.col,
+          hint:
+            firstChar === '\u3000'
+              ? "Full-width space ('\\u3000') detected after 'radar-beta'. Use an ASCII space or newline instead."
+              : `Full-width '${firstChar}' detected after 'radar-beta'. Use 'radar-beta' on its own line.`,
+          suggestion: formatRadarSuggestion(rawLines, headerIdx, headerLineNumber, candidate, true),
+        };
+      }
+      const normalizedRest = normalizeRadarHeaderRest(rawRest);
+      const candidate =
+        !hasMidLineDir && normalizedRest !== undefined
+          ? `${leadingDirPrefix}${indent}radar-beta${normalizedRest}`
+          : undefined;
+      return {
+        code: 'RADAR_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: `Unexpected trailing text '${truncateHintExcerpt(rawRest.trim(), 32)}' on the 'radar-beta' header line. Start with 'radar-beta' on its own line.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, headerLineNumber, candidate, true),
+      };
+    }
+  }
+
+  // P1: Unclosed multiline `accDescr { ...`
+  if (structure.unclosedAccDescr) {
+    return {
+      code: 'RADAR_UNCLOSED_ACC_DESCR',
+      line: structure.unclosedAccDescr.openLine,
+      column: structure.unclosedAccDescr.openCol,
+      hint: `On line ${structure.unclosedAccDescr.openLine}, multiline 'accDescr {' is missing its closing '}'. Add '}' on a new line to close the description block.`,
+    };
+  }
+
+  // P2: Unclosed string literal (verified against swallowed-string multiline decoys)
+  const stringErr = structure.unclosedString ?? structure.swallowedStringLine;
+  if (stringErr) {
+    const { openLine, openCol, quote } = stringErr;
+    const openRaw = rawLines[openLine - 1] ?? '';
+    const { code, comment } = splitPacketTrailingComment(openRaw);
+    const candidate = `${code.trimEnd()}${quote}${comment}`;
+    let shouldEmitUnclosed = structure.unclosedString !== undefined;
+    if (
+      !shouldEmitUnclosed &&
+      structure.swallowedStringLine !== undefined &&
+      candidate.length <= MAX_SUGGESTION_LENGTH
+    ) {
+      const patched = [...rawLines];
+      patched[openLine - 1] = candidate;
+      const patchedStruct = scanRadarStructure(patched, headerIdx);
+      shouldEmitUnclosed =
+        patchedStruct.syntaxValid ||
+        (patchedStruct.firstError !== undefined &&
+          patchedStruct.firstError.line > structure.swallowedStringLine.closeLine);
+    }
+    if (shouldEmitUnclosed) {
+      return {
+        code: 'RADAR_UNCLOSED_STRING',
+        line: openLine,
+        column: openCol,
+        hint: `On line ${openLine}, unclosed ${quote === '"' ? 'double' : 'single'} quote (${quote}) in Radar label. Add the matching closing ${quote}.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, openLine, candidate, true),
+      };
+    }
+  }
+
+  return undefined;
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -58806,6 +60383,7 @@ export function buildErrorDiagnostic(
   const isArchitecture = isArchitectureDiagram(options?.diagramType, headerLine);
   const isKanban = isKanbanDiagram(options?.diagramType, headerLine);
   const isPacket = isPacketDiagram(options?.diagramType, headerLine);
+  const isRadar = isRadarDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -59059,6 +60637,7 @@ export function buildErrorDiagnostic(
     : undefined;
   const kanbanStructure = isKanban ? scanKanbanStructure(rawLines, headerIdx) : undefined;
   const packetStructure = isPacket ? scanPacketStructure(rawLines, headerIdx) : undefined;
+  const radarStructure = isRadar ? scanRadarStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -59134,6 +60713,9 @@ export function buildErrorDiagnostic(
     kanbanRawLines: rawLines,
     packetStructure,
     packetRawLines: rawLines,
+    isRadar,
+    radarStructure,
+    radarRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -59268,6 +60850,17 @@ export function buildErrorDiagnostic(
           headerIdx,
           parsedPos.hasExplicitPosition,
           packetStructure
+        )
+      : undefined) ??
+    (isRadar && radarStructure
+      ? detectRadarDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          parsedPos.hasExplicitPosition,
+          radarStructure
         )
       : undefined);
   if (domainMistake) {
@@ -59426,6 +61019,8 @@ export function buildErrorDiagnostic(
     );
   } else if (isPacket && packetStructure) {
     syntaxMistake = detectPacketSyntaxMistakes(rawLines, baseLine, headerIdx, packetStructure);
+  } else if (isRadar && radarStructure) {
+    syntaxMistake = detectRadarSyntaxMistakes(rawLines, baseLine, headerIdx, radarStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

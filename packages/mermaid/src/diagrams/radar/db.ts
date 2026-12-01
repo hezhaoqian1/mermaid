@@ -18,7 +18,161 @@ import type {
   Entry,
 } from '../../../../parser/dist/src/language/generated/ast.js';
 import type { RadarAxis, RadarCurve, RadarOptions, RadarDB, RadarData } from './types.js';
+import { registerDiagnosticLocation, type DiagnosticLocation } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
+
+interface RadarCstPositionLike {
+  line: number;
+  character: number;
+}
+
+interface RadarCstChildNodeLike {
+  offset?: number;
+  range: { start: RadarCstPositionLike; end: RadarCstPositionLike };
+  text: string;
+  content?: readonly RadarCstChildNodeLike[];
+  grammarSource?: { $container?: { feature?: string } };
+}
+
+interface RadarCstNodeLike {
+  offset?: number;
+  range: { start: RadarCstPositionLike; end?: RadarCstPositionLike };
+  text: string;
+  root?: { text?: string };
+  content?: readonly RadarCstChildNodeLike[];
+}
+
+const isWordCharCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
+const isDigitCharCode = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const countEncodedEntityExpansion = (slice: string): number => {
+  let extra = 0;
+  let idx = slice.indexOf('ﬂ°');
+  while (idx !== -1) {
+    const isInt = slice.charAt(idx + 2) === '°';
+    const innerStart = idx + (isInt ? 3 : 2);
+    let i = innerStart;
+    if (isInt) {
+      if (i < slice.length && slice.charCodeAt(i) === 0x2b) {
+        i++;
+      }
+      const digitsStart = i;
+      while (i < slice.length && isDigitCharCode(slice.charCodeAt(i))) {
+        i++;
+      }
+      if (i > digitsStart && slice.startsWith('¶ß', i)) {
+        extra += 3;
+        idx = slice.indexOf('ﬂ°', i + 2);
+        continue;
+      }
+    } else {
+      while (i < slice.length && isWordCharCode(slice.charCodeAt(i))) {
+        i++;
+      }
+      if (i > innerStart && slice.startsWith('¶ß', i)) {
+        extra += 2;
+        idx = slice.indexOf('ﬂ°', i + 2);
+        continue;
+      }
+    }
+    idx = slice.indexOf('ﬂ°', Math.max(idx + 2, i));
+  }
+  return extra;
+};
+
+const findRadarCstLeaf = (
+  children: readonly RadarCstChildNodeLike[] | undefined,
+  feature: string,
+  depth = 0
+): RadarCstChildNodeLike | undefined => {
+  if (!children || depth > 4) {
+    return undefined;
+  }
+  for (const child of children) {
+    if (child.grammarSource?.$container?.feature === feature) {
+      return child;
+    }
+    if (child.content) {
+      const nested = findRadarCstLeaf(child.content, feature, depth + 1);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  return undefined;
+};
+
+const computeLinePrefixEntityExtra = (
+  cstNode: RadarCstNodeLike,
+  targetOffset: number | undefined
+): number => {
+  const rootText = cstNode.root?.text;
+  if (typeof rootText === 'string' && typeof targetOffset === 'number') {
+    const clamped = Math.max(0, Math.min(targetOffset, rootText.length));
+    const lastNl = rootText.lastIndexOf('\n', clamped - 1);
+    return countEncodedEntityExpansion(rootText.slice(lastNl + 1, clamped));
+  }
+  if (typeof targetOffset === 'number' && typeof cstNode.offset === 'number') {
+    const relOffset = targetOffset - cstNode.offset;
+    if (relOffset > 0 && relOffset <= cstNode.text.length) {
+      const lastNl = cstNode.text.lastIndexOf('\n', relOffset - 1);
+      return countEncodedEntityExpansion(cstNode.text.slice(lastNl + 1, relOffset));
+    }
+  }
+  return 0;
+};
+
+const locateRadarCstRange = (
+  cstNode: RadarCstNodeLike | undefined,
+  feature: string
+): DiagnosticLocation | undefined => {
+  if (!cstNode) {
+    return undefined;
+  }
+  const leaf = findRadarCstLeaf(cstNode.content, feature);
+  if (leaf) {
+    const startExtra = computeLinePrefixEntityExtra(cstNode, leaf.offset);
+    const leafEndOffset =
+      typeof leaf.offset === 'number' ? leaf.offset + leaf.text.length : undefined;
+    const endExtra = computeLinePrefixEntityExtra(cstNode, leafEndOffset);
+    const firstCol = Math.max(0, leaf.range.start.character - startExtra);
+    const lastCol =
+      leaf.range.end.line === leaf.range.start.line
+        ? Math.max(firstCol, leaf.range.end.character - endExtra)
+        : Math.max(0, leaf.range.end.character - endExtra);
+    return {
+      first_line: leaf.range.start.line + 1,
+      last_line: leaf.range.end.line + 1,
+      first_column: firstCol,
+      last_column: lastCol,
+    };
+  }
+
+  const text = cstNode.text;
+  let end = 0;
+  while (end < text.length) {
+    const ch = text.charAt(end);
+    if (ch === '\n' || ch === '\r') {
+      break;
+    }
+    end++;
+  }
+  const lineSlice = text.slice(0, end).trimEnd();
+  const startExtra = computeLinePrefixEntityExtra(cstNode, cstNode.offset);
+  const innerExtra = countEncodedEntityExpansion(lineSlice);
+  const firstCol = Math.max(0, cstNode.range.start.character - startExtra);
+  return {
+    first_line: cstNode.range.start.line + 1,
+    last_line: cstNode.range.start.line + 1,
+    first_column: firstCol,
+    last_column: firstCol + Math.max(1, lineSlice.length - innerExtra),
+  };
+};
 
 const defaultOptions: RadarOptions = {
   showLegend: true,
@@ -67,24 +221,37 @@ const setCurves = (curves: Curve[]) => {
     return {
       name: curve.name,
       label: curve.label ?? curve.name,
-      entries: computeCurveEntries(curve.entries),
+      entries: computeCurveEntries(curve.entries, curve),
     };
   });
 };
 
-const computeCurveEntries = (entries: Entry[]): number[] => {
+const computeCurveEntries = (entries: Entry[], curve?: Curve): number[] => {
   // If entries have axis reference, we must order them according to the axes
   if (entries[0].axis == undefined) {
     return entries.map((entry) => entry.value);
   }
   const axes = getAxes();
   if (axes.length === 0) {
-    throw new Error('Axes must be populated before curves for reference entries');
+    const err = new Error('Axes must be populated before curves for reference entries');
+    const entryCst = (entries[0] as { $cstNode?: RadarCstNodeLike } | undefined)?.$cstNode;
+    const curveCst = (curve as { $cstNode?: RadarCstNodeLike } | undefined)?.$cstNode;
+    const loc = locateRadarCstRange(entryCst, 'axis') ?? locateRadarCstRange(curveCst, 'name');
+    if (loc) {
+      registerDiagnosticLocation(err, loc);
+    }
+    throw err;
   }
   return axes.map((axis) => {
     const entry = entries.find((entry) => entry.axis?.$refText === axis.name);
     if (entry === undefined) {
-      throw new Error('Missing entry for axis ' + axis.label);
+      const err = new Error('Missing entry for axis ' + axis.label);
+      const curveCst = (curve as { $cstNode?: RadarCstNodeLike } | undefined)?.$cstNode;
+      const loc = locateRadarCstRange(curveCst, 'name');
+      if (loc) {
+        registerDiagnosticLocation(err, loc);
+      }
+      throw err;
     }
     return entry.value;
   });
