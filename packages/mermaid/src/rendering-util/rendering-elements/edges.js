@@ -80,6 +80,37 @@ export const getLabelStyles = (styleArray) => {
   return styleArray.reduce((acc, style) => acc + ';' + style, '');
 };
 
+const insertTerminalLabel = async (edgeTerminal, edge, key, text, useHtmlLabels) => {
+  const inner = edgeTerminal.insert('g').attr('class', 'inner');
+  const labelElement = await createLabel(
+    inner,
+    text,
+    getLabelStyles(edge.labelStyle) || '',
+    false,
+    false
+  );
+  let slBox;
+  if (useHtmlLabels) {
+    const div = labelElement.children[0];
+    const dv = select(labelElement);
+    slBox = await fastdom.measure(() => div.getBoundingClientRect());
+    dv.attr('width', slBox.width);
+    dv.attr('height', slBox.height);
+  } else {
+    slBox = await fastdom.measure(() => labelElement.getBBox());
+  }
+  inner.attr('transform', computeLabelTransform(slBox, useHtmlLabels));
+
+  let edgeTerminalMap = terminalLabels.get(edge.id);
+  if (!edgeTerminalMap) {
+    edgeTerminalMap = Object.create(null);
+    terminalLabels.set(edge.id, edgeTerminalMap);
+  }
+  edgeTerminalMap[key] = edgeTerminal;
+  setTerminalWidth(labelElement, text, slBox);
+  recordTerminalLabelSize(edge, key, slBox);
+};
+
 export const insertEdgeLabel = async (elem, edge) => {
   const config = getConfig();
   let useHtmlLabels = getEffectiveHtmlLabels(config);
@@ -91,6 +122,39 @@ export const insertEdgeLabel = async (elem, edge) => {
 
   // Create inner g, label, this will be positioned now for centering the text
   const label = edgeLabel.insert('g').attr('class', 'label').attr('data-id', edge.id);
+
+  // Synchronously pre-create terminal label wrappers in canonical order BEFORE the first
+  // `await` so `<g class="edgeTerminals">` DOM child ordering stays 100% deterministic
+  // when multiple `insertEdgeLabel` calls run concurrently under `Promise.all`.
+  const terminalSlots = [];
+  if (edge.startLabelLeft) {
+    terminalSlots.push({
+      key: 'startLeft',
+      text: edge.startLabelLeft,
+      edgeTerminal: elem.insert('g').attr('class', 'edgeTerminals'),
+    });
+  }
+  if (edge.startLabelRight) {
+    terminalSlots.push({
+      key: 'startRight',
+      text: edge.startLabelRight,
+      edgeTerminal: elem.insert('g').attr('class', 'edgeTerminals'),
+    });
+  }
+  if (edge.endLabelLeft) {
+    terminalSlots.push({
+      key: 'endLeft',
+      text: edge.endLabelLeft,
+      edgeTerminal: elem.insert('g').attr('class', 'edgeTerminals'),
+    });
+  }
+  if (edge.endLabelRight) {
+    terminalSlots.push({
+      key: 'endRight',
+      text: edge.endLabelRight,
+      edgeTerminal: elem.insert('g').attr('class', 'edgeTerminals'),
+    });
+  }
 
   const isMarkdown = edge.labelType === 'markdown';
   const markdownWidth = undefined; // Use default width for markdown labels
@@ -145,118 +209,12 @@ export const insertEdgeLabel = async (elem, edge) => {
   edge.width = bbox.width;
   edge.height = bbox.height;
 
-  let fo;
-  if (edge.startLabelLeft) {
-    // Create the actual text element
-    const startEdgeLabelLeft = elem.insert('g').attr('class', 'edgeTerminals');
-    const inner = startEdgeLabelLeft.insert('g').attr('class', 'inner');
-    const startLabelElement = await createLabel(
-      inner,
-      edge.startLabelLeft,
-      getLabelStyles(edge.labelStyle) || '',
-      false,
-      false
+  if (terminalSlots.length > 0) {
+    await Promise.all(
+      terminalSlots.map(({ edgeTerminal, key, text }) =>
+        insertTerminalLabel(edgeTerminal, edge, key, text, useHtmlLabels)
+      )
     );
-    fo = startLabelElement;
-    let slBox = startLabelElement.getBBox();
-    if (useHtmlLabels) {
-      const div = startLabelElement.children[0];
-      const dv = select(startLabelElement);
-      slBox = div.getBoundingClientRect();
-      dv.attr('width', slBox.width);
-      dv.attr('height', slBox.height);
-    }
-    inner.attr('transform', computeLabelTransform(slBox, useHtmlLabels));
-    if (!terminalLabels.get(edge.id)) {
-      terminalLabels.set(edge.id, {});
-    }
-    terminalLabels.get(edge.id).startLeft = startEdgeLabelLeft;
-    setTerminalWidth(fo, edge.startLabelLeft, slBox);
-    recordTerminalLabelSize(edge, 'startLeft', slBox);
-  }
-  if (edge.startLabelRight) {
-    const startEdgeLabelRight = elem.insert('g').attr('class', 'edgeTerminals');
-    const inner = startEdgeLabelRight.insert('g').attr('class', 'inner');
-    const startLabelElement = await createLabel(
-      inner,
-      edge.startLabelRight,
-      getLabelStyles(edge.labelStyle) || '',
-      false,
-      false
-    );
-    fo = startLabelElement;
-    let slBox = startLabelElement.getBBox();
-    if (useHtmlLabels) {
-      const div = startLabelElement.children[0];
-      const dv = select(startLabelElement);
-      slBox = div.getBoundingClientRect();
-      dv.attr('width', slBox.width);
-      dv.attr('height', slBox.height);
-    }
-    inner.attr('transform', computeLabelTransform(slBox, useHtmlLabels));
-
-    if (!terminalLabels.get(edge.id)) {
-      terminalLabels.set(edge.id, {});
-    }
-    terminalLabels.get(edge.id).startRight = startEdgeLabelRight;
-    setTerminalWidth(fo, edge.startLabelRight, slBox);
-    recordTerminalLabelSize(edge, 'startRight', slBox);
-  }
-  if (edge.endLabelLeft) {
-    const endEdgeLabelLeft = elem.insert('g').attr('class', 'edgeTerminals');
-    const inner = endEdgeLabelLeft.insert('g').attr('class', 'inner');
-    const endLabelElement = await createLabel(
-      inner,
-      edge.endLabelLeft,
-      getLabelStyles(edge.labelStyle) || '',
-      false,
-      false
-    );
-    fo = endLabelElement;
-    let slBox = endLabelElement.getBBox();
-    if (useHtmlLabels) {
-      const div = endLabelElement.children[0];
-      const dv = select(endLabelElement);
-      slBox = div.getBoundingClientRect();
-      dv.attr('width', slBox.width);
-      dv.attr('height', slBox.height);
-    }
-    inner.attr('transform', computeLabelTransform(slBox, useHtmlLabels));
-
-    if (!terminalLabels.get(edge.id)) {
-      terminalLabels.set(edge.id, {});
-    }
-    terminalLabels.get(edge.id).endLeft = endEdgeLabelLeft;
-    setTerminalWidth(fo, edge.endLabelLeft, slBox);
-    recordTerminalLabelSize(edge, 'endLeft', slBox);
-  }
-  if (edge.endLabelRight) {
-    const endEdgeLabelRight = elem.insert('g').attr('class', 'edgeTerminals');
-    const inner = endEdgeLabelRight.insert('g').attr('class', 'inner');
-    const endLabelElement = await createLabel(
-      inner,
-      edge.endLabelRight,
-      getLabelStyles(edge.labelStyle) || '',
-      false,
-      false
-    );
-    fo = endLabelElement;
-    let slBox = endLabelElement.getBBox();
-    if (useHtmlLabels) {
-      const div = endLabelElement.children[0];
-      const dv = select(endLabelElement);
-      slBox = div.getBoundingClientRect();
-      dv.attr('width', slBox.width);
-      dv.attr('height', slBox.height);
-    }
-    inner.attr('transform', computeLabelTransform(slBox, useHtmlLabels));
-
-    if (!terminalLabels.get(edge.id)) {
-      terminalLabels.set(edge.id, {});
-    }
-    terminalLabels.get(edge.id).endRight = endEdgeLabelRight;
-    setTerminalWidth(fo, edge.endLabelRight, slBox);
-    recordTerminalLabelSize(edge, 'endRight', slBox);
   }
   return labelElement;
 };
@@ -981,12 +939,12 @@ export const insertEdge = function (
     //strokeColor = /stroke:([^;]+)/.exec(pathStyle)?.[1];
 
     animatedEdge = isAnimatedEdge(edge);
-    const pathNode = svgPath.node();
-    const len = typeof pathNode.getTotalLength === 'function' ? pathNode.getTotalLength() : 0;
-    const oValueS = markerOffsets2[edge.arrowTypeStart] || 0;
-    const oValueE = markerOffsets2[edge.arrowTypeEnd] || 0;
 
     if (edge.look === 'neo' && !animatedEdge) {
+      const pathNode = svgPath.node();
+      const len = typeof pathNode.getTotalLength === 'function' ? pathNode.getTotalLength() : 0;
+      const oValueS = markerOffsets2[edge.arrowTypeStart] || 0;
+      const oValueE = markerOffsets2[edge.arrowTypeEnd] || 0;
       const dashArray =
         edge.pattern === 'dotted' || edge.pattern === 'dashed'
           ? generateDashArray(len, oValueS, oValueE)

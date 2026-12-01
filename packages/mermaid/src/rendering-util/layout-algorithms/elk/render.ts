@@ -688,6 +688,24 @@ export function prepareLayoutForElk(
   return { algorithm: elkContext.algorithm };
 }
 
+interface ElkInstance {
+  layout: (graph: Record<string, unknown>) => Promise<ElkLayoutResult>;
+}
+
+type ElkConstructor = new () => ElkInstance;
+
+let sharedElkInstance: ElkInstance | undefined;
+let sharedElkCtor: unknown;
+
+function getSharedElkInstance(): ElkInstance {
+  if (!sharedElkInstance || sharedElkCtor !== ELK) {
+    const ElkCtor = ELK as unknown as ElkConstructor;
+    sharedElkInstance = new ElkCtor();
+    sharedElkCtor = ELK;
+  }
+  return sharedElkInstance;
+}
+
 export async function runElkLayoutCore(
   data4Layout: LayoutData,
   context: CommonLayoutRenderContext<ElkPreparedLayout>
@@ -695,11 +713,19 @@ export async function runElkLayoutCore(
   const elkContext = getElkLayoutContext(context);
   const layoutState = buildElkGraphFromLayoutData(data4Layout, elkContext);
 
-  // @ts-ignore - ELK is not typed
-  const elk = new ELK();
+  const elk = getSharedElkInstance();
   elkContext.log.info('Drawing flowchart using v4 renderer', elk);
 
-  const graph = await runElkLayout(elk, layoutState.elkGraph, elkContext.log);
+  let graph: ElkLayoutResult;
+  try {
+    graph = await runElkLayout(elk, layoutState.elkGraph, elkContext.log);
+  } catch (error) {
+    if (sharedElkInstance === elk) {
+      sharedElkInstance = undefined;
+      sharedElkCtor = undefined;
+    }
+    throw error;
+  }
   applyElkLayoutResult(data4Layout, graph, layoutState, elkContext.log);
   orderNodesForElkPaint(data4Layout.nodes);
   return graph;
@@ -709,7 +735,10 @@ export function buildElkGraphFromLayoutData(
   data4Layout: LayoutData,
   elkContext: ElkLayoutContext
 ): ElkLayoutState {
-  const nodeDb: Record<string, NodeWithVertex> = {};
+  const nodeDb: Record<string, NodeWithVertex> = Object.create(null) as Record<
+    string,
+    NodeWithVertex
+  >;
   const elkGraph = createRootElkGraph(
     data4Layout,
     elkContext.algorithm,
@@ -1031,19 +1060,49 @@ function createRootElkGraph(
 }
 
 function addSubGraphs(nodeArr: Node[], log: ElkLayoutContext['log']): TreeData {
-  const parentLookupDb: TreeData = { parentById: {}, childrenById: {} };
-  const subgraphs = nodeArr.filter((node) => node.isGroup);
+  const parentLookupDb: TreeData = {
+    parentById: Object.create(null) as Record<string, string>,
+    childrenById: Object.create(null) as Record<string, string[]>,
+  };
+  const groupIds = new Set<string>();
+  const subgraphs: Node[] = [];
+  for (const node of nodeArr) {
+    if (node.isGroup) {
+      groupIds.add(node.id);
+      subgraphs.push(node);
+    }
+  }
   log.info('Subgraphs - ', subgraphs);
-  subgraphs.forEach((subgraph) => {
-    const children = nodeArr.filter((node) => node.parentId === subgraph.id);
-    children.forEach((node) => {
-      parentLookupDb.parentById[node.id] = subgraph.id;
-      parentLookupDb.childrenById[subgraph.id] ??= [];
-      parentLookupDb.childrenById[subgraph.id].push(node.id);
-    });
-  });
+  for (const node of nodeArr) {
+    if (node.parentId && groupIds.has(node.parentId)) {
+      parentLookupDb.parentById[node.id] = node.parentId;
+      let list = parentLookupDb.childrenById[node.parentId];
+      if (!list) {
+        list = [];
+        parentLookupDb.childrenById[node.parentId] = list;
+      }
+      list.push(node.id);
+    }
+  }
 
   return parentLookupDb;
+}
+
+function groupNodesByParent(nodeArr: Node[]): Map<string | undefined, Node[]> {
+  const byParent = new Map<string | undefined, Node[]>();
+  for (const node of nodeArr) {
+    if (!node) {
+      continue;
+    }
+    const key = node.parentId;
+    let list = byParent.get(key);
+    if (!list) {
+      list = [];
+      byParent.set(key, list);
+    }
+    list.push(node);
+  }
+  return byParent;
 }
 
 function addVertices(
@@ -1051,13 +1110,14 @@ function addVertices(
   graph: { children: NodeWithVertex[] },
   nodeDb: Record<string, NodeWithVertex>,
   elkContext: ElkLayoutContext,
-  parentId?: string
+  parentId?: string,
+  nodesByParent: Map<string | undefined, Node[]> = groupNodesByParent(nodeArr)
 ): { children: NodeWithVertex[] } {
-  const siblings = nodeArr.filter((node) => node?.parentId === parentId);
+  const siblings = nodesByParent.get(parentId) ?? [];
   elkContext.log.info('addVertices APA12', siblings, parentId);
 
   siblings.forEach((node) => {
-    addVertex(graph, nodeArr, node, nodeDb, elkContext);
+    addVertex(graph, nodeArr, node, nodeDb, elkContext, nodesByParent);
   });
   return graph;
 }
@@ -1067,7 +1127,8 @@ function addVertex(
   nodeArr: Node[],
   node: Node,
   nodeDb: Record<string, NodeWithVertex>,
-  elkContext: ElkLayoutContext
+  elkContext: ElkLayoutContext,
+  nodesByParent: Map<string | undefined, Node[]>
 ): void {
   const child = createElkNode(node);
   graph.children.push(child);
@@ -1075,7 +1136,14 @@ function addVertex(
 
   if (node.isGroup) {
     child.children = [];
-    addVertices(nodeArr, child as { children: NodeWithVertex[] }, nodeDb, elkContext, node.id);
+    addVertices(
+      nodeArr,
+      child as { children: NodeWithVertex[] },
+      nodeDb,
+      elkContext,
+      node.id,
+      nodesByParent
+    );
     child.labelData = getMeasuredLabelData(node, elkContext.getConfig());
   }
 }
@@ -1178,19 +1246,15 @@ function addEdgesToElkGraph(
   elkContext: ElkLayoutContext
 ): { edges: any[] } {
   elkContext.log.info('abc78 DAGA edges = ', dataForLayout);
-  const linkIdCnt: Record<string, number> = {};
+  const linkIdCnt = new Map<string, number>();
 
   dataForLayout.edges.forEach((edge) => {
     const linkIdBase = edge.id;
-    linkIdCnt[linkIdBase] = (linkIdCnt[linkIdBase] ?? -1) + 1;
+    const nextCnt = (linkIdCnt.get(linkIdBase) ?? -1) + 1;
+    linkIdCnt.set(linkIdBase, nextCnt);
     const linkId = linkIdBase;
     edge.id = linkId;
-    elkContext.log.info(
-      'abc78 new link id to be used is',
-      linkIdBase,
-      linkId,
-      linkIdCnt[linkIdBase]
-    );
+    elkContext.log.info('abc78 new link id to be used is', linkIdBase, linkId, nextCnt);
 
     const { source, target, sourceId, targetId } = getEdgeStartEndPoint(edge, nodeDb);
     elkContext.log.debug('abc78 source and target', source, target);
@@ -1462,30 +1526,149 @@ export function collectDescendantIds(elkNode: any, into = new Set<string>()): Se
  * on the group is added, never the edge's other points: those belong to the
  * layout outside the frame.
  */
-function internalEdgePoints(
-  graph: ElkLayoutResult,
-  descendants: Set<string>,
-  layoutState: ElkLayoutState,
-  groupId: string
-): P[] {
-  const points: P[] = [];
+interface GroupEdgeEntry {
+  edge: any;
+  source: string;
+  target: string;
+  isInternal: boolean;
+  attachesAtStart: boolean;
+  attachesAtEnd: boolean;
+}
+
+/**
+ * Pre-indexes every ELK edge onto the group(s) it belongs to in O(N + E * depth)
+ * so `evenGroupFrames` does not rescan all edges and descendants per group.
+ */
+function buildGroupEdgeIndex(
+  elkNodes: any[],
+  graph: ElkLayoutResult
+): Map<string, GroupEdgeEntry[]> {
+  const treeParent = new Map<string, string>();
+  const groupIds = new Set<string>();
+  const walk = (nodes: any[], parentId?: string) => {
+    for (const node of nodes) {
+      if (!node?.id) {
+        continue;
+      }
+      if (parentId !== undefined) {
+        treeParent.set(node.id, parentId);
+      }
+      if (node.isGroup) {
+        groupIds.add(node.id);
+      }
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        walk(node.children, node.id);
+      }
+    }
+  };
+  walk(elkNodes);
+
+  const byGroup = new Map<string, GroupEdgeEntry[]>();
+  const pushEntry = (groupId: string, entry: GroupEdgeEntry) => {
+    let list = byGroup.get(groupId);
+    if (!list) {
+      list = [];
+      byGroup.set(groupId, list);
+    }
+    list.push(entry);
+  };
+
+  const sourceAncestors = new Set<string>();
   for (const edge of graph.edges ?? []) {
-    const source = edge.sources?.[0] ?? edge.start;
-    const target = edge.targets?.[0] ?? edge.end;
-    const isInternal = descendants.has(source) && descendants.has(target);
-    const attachesAtStart = source === groupId;
-    const attachesAtEnd = target === groupId;
-    if (!isInternal && !attachesAtStart && !attachesAtEnd) {
+    const source: string = edge.sources?.[0] ?? edge.start;
+    const target: string = edge.targets?.[0] ?? edge.end;
+
+    const sourceIsGroup = groupIds.has(source);
+    const targetIsGroup = groupIds.has(target);
+    if (sourceIsGroup && source === target) {
+      pushEntry(source, {
+        edge,
+        source,
+        target,
+        isInternal: false,
+        attachesAtStart: true,
+        attachesAtEnd: true,
+      });
+    } else {
+      if (sourceIsGroup) {
+        pushEntry(source, {
+          edge,
+          source,
+          target,
+          isInternal: false,
+          attachesAtStart: true,
+          attachesAtEnd: false,
+        });
+      }
+      if (targetIsGroup) {
+        pushEntry(target, {
+          edge,
+          source,
+          target,
+          isInternal: false,
+          attachesAtStart: false,
+          attachesAtEnd: true,
+        });
+      }
+    }
+
+    sourceAncestors.clear();
+    let cur = treeParent.get(source);
+    while (cur !== undefined) {
+      sourceAncestors.add(cur);
+      cur = treeParent.get(cur);
+    }
+    if (sourceAncestors.size === 0) {
       continue;
     }
+    let targetAnc = treeParent.get(target);
+    while (targetAnc !== undefined) {
+      if (sourceAncestors.has(targetAnc)) {
+        pushEntry(targetAnc, {
+          edge,
+          source,
+          target,
+          isInternal: true,
+          attachesAtStart: false,
+          attachesAtEnd: false,
+        });
+      }
+      targetAnc = treeParent.get(targetAnc);
+    }
+  }
+
+  return byGroup;
+}
+
+function internalEdgePointsFromIndex(
+  entries: readonly GroupEdgeEntry[] | undefined,
+  layoutState: ElkLayoutState
+): P[] {
+  if (!entries || entries.length === 0) {
+    return [];
+  }
+  const points: P[] = [];
+  for (const { edge, source, target, isInternal, attachesAtStart, attachesAtEnd } of entries) {
     const offset = calcOffset(source, target, layoutState.parentLookupDb, layoutState.nodeDb);
     for (const section of edge.sections ?? []) {
-      const sectionPoints = isInternal
-        ? [section.startPoint, ...(section.bendPoints ?? []), section.endPoint]
-        : [attachesAtStart ? section.startPoint : null, attachesAtEnd ? section.endPoint : null];
-      for (const p of sectionPoints) {
-        if (p) {
-          points.push({ x: p.x + offset.x, y: p.y + offset.y });
+      if (isInternal) {
+        if (section.startPoint) {
+          points.push({ x: section.startPoint.x + offset.x, y: section.startPoint.y + offset.y });
+        }
+        for (const p of section.bendPoints ?? []) {
+          if (p) {
+            points.push({ x: p.x + offset.x, y: p.y + offset.y });
+          }
+        }
+        if (section.endPoint) {
+          points.push({ x: section.endPoint.x + offset.x, y: section.endPoint.y + offset.y });
+        }
+      } else {
+        if (attachesAtStart && section.startPoint) {
+          points.push({ x: section.startPoint.x + offset.x, y: section.startPoint.y + offset.y });
+        }
+        if (attachesAtEnd && section.endPoint) {
+          points.push({ x: section.endPoint.x + offset.x, y: section.endPoint.y + offset.y });
         }
       }
     }
@@ -1497,14 +1680,15 @@ export function evenGroupFrames(
   elkNodes: any[],
   layoutState: ElkLayoutState,
   nodeById: Map<string, Node>,
-  graph: ElkLayoutResult = {}
+  graph: ElkLayoutResult = {},
+  groupEdgeIndex: Map<string, GroupEdgeEntry[]> = buildGroupEdgeIndex(elkNodes, graph)
 ): void {
   for (const elkNode of elkNodes) {
     if (!elkNode?.isGroup) {
       continue;
     }
     const children = elkNode.children ?? [];
-    evenGroupFrames(children, layoutState, nodeById, graph);
+    evenGroupFrames(children, layoutState, nodeById, graph, groupEdgeIndex);
 
     const group = layoutState.nodeDb[elkNode.id];
     const boxes = children
@@ -1514,7 +1698,7 @@ export function evenGroupFrames(
       continue;
     }
 
-    const lane = internalEdgePoints(graph, collectDescendantIds(elkNode), layoutState, elkNode.id);
+    const lane = internalEdgePointsFromIndex(groupEdgeIndex.get(elkNode.id), layoutState);
     const xs = [
       ...boxes.map((b: NodeWithVertex) => b.offset!.posX),
       ...boxes.map((b: NodeWithVertex) => b.offset!.posX + b.width!),
@@ -1946,21 +2130,56 @@ const labelBox = (center: P, size: { width: number; height: number }): Box => ({
  * `applyElkEdgeLayout`) — the label's `x`/`y` is set from ELK's own layout
  * before this runs, and does not move on its own when a run does.
  */
+const boxesTouchOrOverlap = (a: Box, b: Box): boolean =>
+  a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
+
+function boxOfPoints(points: readonly P[]): Box | undefined {
+  if (points.length === 0) {
+    return undefined;
+  }
+  let x1 = Number.POSITIVE_INFINITY;
+  let y1 = Number.POSITIVE_INFINITY;
+  let x2 = Number.NEGATIVE_INFINITY;
+  let y2 = Number.NEGATIVE_INFINITY;
+  for (const p of points) {
+    if (p.x < x1) {
+      x1 = p.x;
+    }
+    if (p.x > x2) {
+      x2 = p.x;
+    }
+    if (p.y < y1) {
+      y1 = p.y;
+    }
+    if (p.y > y2) {
+      y2 = p.y;
+    }
+  }
+  return { x1, y1, x2, y2 };
+}
+
 export function straightenEdgeTerminals(edges: Edge[]): { edge: Edge; runs: StraightenedRun[] }[] {
   const routes = edges.map((edge) => (edge as { points?: P[] }).points ?? []);
+  const routeBoxes = routes.map((route) => boxOfPoints(route));
   const labels = edges.map((edge) =>
     edge.x == null || edge.y == null || !edge.label || !edge.width || !edge.height
       ? undefined
       : { centre: { x: edge.x, y: edge.y }, size: { width: edge.width, height: edge.height } }
   );
-  const covers = (route: P[], label: (typeof labels)[number]) => {
-    const box = label && labelBox(label.centre, label.size);
-    return (
-      !!box && route.some((p, i) => i < route.length - 1 && segmentHitsBox(p, route[i + 1], box))
-    );
+  const labelBoxes = labels.map((label) =>
+    label ? labelBox(label.centre, label.size) : undefined
+  );
+  const routeHitsBox = (route: P[], box: Box | undefined): boolean => {
+    if (!box) {
+      return false;
+    }
+    for (let i = 0; i < route.length - 1; i++) {
+      if (segmentHitsBox(route[i], route[i + 1], box)) {
+        return true;
+      }
+    }
+    return false;
   };
-  const overlaps = (a: (typeof labels)[number], b: (typeof labels)[number]) =>
-    !!a && !!b && boxesOverlap(labelBox(a.centre, a.size), labelBox(b.centre, b.size));
   const changed: { edge: Edge; runs: StraightenedRun[] }[] = [];
 
   for (const [index, edge] of edges.entries()) {
@@ -1973,10 +2192,22 @@ export function straightenEdgeTerminals(edges: Edge[]): { edge: Edge; runs: Stra
       continue;
     }
 
+    const origBox = routeBoxes[index];
+    const candidateBox = boxOfPoints(candidate);
+    if (!origBox || !candidateBox) {
+      continue;
+    }
+
     // Where the label lands if this goes ahead: the call site carries it along.
     const label = labels[index];
+    const origLabelBox = labelBoxes[index];
     const moved = label && projectLabelOntoStraightenedRun(label.centre, runs);
     const candidateLabel = label && moved ? { centre: moved, size: label.size } : label;
+    const candidateLabelBox = candidateLabel
+      ? moved
+        ? labelBox(candidateLabel.centre, candidateLabel.size)
+        : origLabelBox
+      : undefined;
 
     let before = 0;
     let after = 0;
@@ -1989,12 +2220,53 @@ export function straightenEdgeTerminals(edges: Edge[]): { edge: Edge; runs: Stra
       if (other === index || route.length < 2) {
         continue;
       }
-      before += crossingCount(original, route);
-      after += crossingCount(candidate, route);
-      coveredBefore += Number(covers(route, label)) + Number(covers(original, labels[other]));
-      coveredAfter +=
-        Number(covers(route, candidateLabel)) + Number(covers(candidate, labels[other]));
-      collides ||= overlaps(candidateLabel, labels[other]) && !overlaps(label, labels[other]);
+      const otherRouteBox = routeBoxes[other]!;
+      const otherLabelBox = labelBoxes[other];
+
+      // Lossless bounding-box guards reject disjoint edge/label boxes in O(1) before segment checks.
+      if (boxesTouchOrOverlap(origBox, otherRouteBox)) {
+        before += crossingCount(original, route);
+      }
+      if (boxesTouchOrOverlap(candidateBox, otherRouteBox)) {
+        after += crossingCount(candidate, route);
+      }
+      if (
+        origLabelBox &&
+        boxesTouchOrOverlap(otherRouteBox, origLabelBox) &&
+        routeHitsBox(route, origLabelBox)
+      ) {
+        coveredBefore++;
+      }
+      if (
+        otherLabelBox &&
+        boxesTouchOrOverlap(origBox, otherLabelBox) &&
+        routeHitsBox(original, otherLabelBox)
+      ) {
+        coveredBefore++;
+      }
+      if (
+        candidateLabelBox &&
+        boxesTouchOrOverlap(otherRouteBox, candidateLabelBox) &&
+        routeHitsBox(route, candidateLabelBox)
+      ) {
+        coveredAfter++;
+      }
+      if (
+        otherLabelBox &&
+        boxesTouchOrOverlap(candidateBox, otherLabelBox) &&
+        routeHitsBox(candidate, otherLabelBox)
+      ) {
+        coveredAfter++;
+      }
+      if (
+        !collides &&
+        candidateLabelBox &&
+        otherLabelBox &&
+        boxesOverlap(candidateLabelBox, otherLabelBox) &&
+        !(origLabelBox && boxesOverlap(origLabelBox, otherLabelBox))
+      ) {
+        collides = true;
+      }
     }
     if (after > before || coveredAfter > coveredBefore || collides) {
       continue;
@@ -2002,7 +2274,9 @@ export function straightenEdgeTerminals(edges: Edge[]): { edge: Edge; runs: Stra
 
     (edge as { points?: P[] }).points = candidate;
     routes[index] = candidate;
+    routeBoxes[index] = candidateBox;
     labels[index] = candidateLabel;
+    labelBoxes[index] = candidateLabelBox;
     changed.push({ edge, runs });
   }
   return changed;
@@ -2289,6 +2563,47 @@ function terminalLabelObstacles(edges: Edge[], nodes: LayoutData['nodes']) {
       labelBox({ x: edge.x!, y: edge.y! }, { width: edge.width!, height: edge.height! })
     );
 
+  const edgeRoutes = edges
+    .map((edge) => {
+      const points = edge.points ?? [];
+      const bounds = points.length >= 2 ? boxOfPoints(points) : undefined;
+      return bounds ? { edge, points, bounds } : undefined;
+    })
+    .filter((entry): entry is { edge: Edge; points: P[]; bounds: Box } => entry !== undefined);
+  const terminalLabelEntries: { edge: Edge; key: string; box: Box }[] = [];
+  const terminalLabelEntryByEdge = new Map<
+    Edge,
+    Map<string, { edge: Edge; key: string; box: Box }>
+  >();
+  for (const edge of edges) {
+    if (!edge.terminalLabelCenters || !edge.terminalLabelSizes) {
+      continue;
+    }
+    const perEdge = new Map<string, { edge: Edge; key: string; box: Box }>();
+    for (const [otherKey, otherCenter] of Object.entries(edge.terminalLabelCenters)) {
+      const otherSize = edge.terminalLabelSizes[otherKey as TerminalLabelKey];
+      if (otherSize !== undefined) {
+        const entry = { edge, key: otherKey, box: labelBox(otherCenter, otherSize) };
+        terminalLabelEntries.push(entry);
+        perEdge.set(otherKey, entry);
+      }
+    }
+    if (perEdge.size > 0) {
+      terminalLabelEntryByEdge.set(edge, perEdge);
+    }
+  }
+  const updateTerminalLabelBox = (
+    edge: Edge,
+    key: string,
+    newCenter: P,
+    size: { width: number; height: number }
+  ) => {
+    const entry = terminalLabelEntryByEdge.get(edge)?.get(key);
+    if (entry) {
+      entry.box = labelBox(newCenter, size);
+    }
+  };
+
   const hitsFrame = (box: Box, frameClearance = 0) => {
     const padded = {
       x1: box.x1 - frameClearance,
@@ -2302,25 +2617,20 @@ function terminalLabelObstacles(edges: Edge[], nodes: LayoutData['nodes']) {
     nodeBoxes.some((node) => boxesOverlap(box, node)) ||
     centreLabelBoxes.some((label) => boxesOverlap(box, label)) ||
     hitsFrame(box, frameClearance) ||
-    edges.some((other) =>
-      (other.points ?? []).some(
-        (point, i, all) =>
-          i < all.length - 1 &&
-          !(other === edge && i === segment) &&
-          segmentHitsBox(point, all[i + 1], box)
-      )
+    edgeRoutes.some(
+      ({ edge: other, points, bounds }) =>
+        boxesTouchOrOverlap(box, bounds) &&
+        points.some(
+          (point, i) =>
+            i < points.length - 1 &&
+            !(other === edge && i === segment) &&
+            segmentHitsBox(point, points[i + 1], box)
+        )
     ) ||
-    edges.some((other) =>
-      Object.entries(other.terminalLabelCenters ?? {}).some(([otherKey, otherCenter]) => {
-        const otherSize = other.terminalLabelSizes?.[otherKey as TerminalLabelKey];
-        return (
-          !(other === edge && otherKey === key) &&
-          otherSize !== undefined &&
-          boxesOverlap(box, labelBox(otherCenter, otherSize))
-        );
-      })
+    terminalLabelEntries.some(
+      (entry) => !(entry.edge === edge && entry.key === key) && boxesOverlap(box, entry.box)
     );
-  return { hitsFrame, blocked };
+  return { hitsFrame, blocked, updateTerminalLabelBox };
 }
 
 /** Each placed terminal label with its size and the end segment it sits beside. */
@@ -2353,18 +2663,12 @@ const TERMINAL_LABEL_FRAME_CLEARANCE = 2;
  * by the shortest distance, until it clears every frame — never off that segment.
  */
 export function slideTerminalLabelsOffFrames(edges: Edge[], nodes: LayoutData['nodes']): void {
-  const { hitsFrame, blocked } = terminalLabelObstacles(edges, nodes);
-  for (const {
-    edge,
-    key,
-    center,
-    size,
-    atStart,
-    segment,
-    from,
-    to,
-    length,
-  } of placedTerminalLabels(edges)) {
+  const placed = [...placedTerminalLabels(edges)];
+  if (placed.length === 0) {
+    return;
+  }
+  const { hitsFrame, blocked, updateTerminalLabelBox } = terminalLabelObstacles(edges, nodes);
+  for (const { edge, key, center, size, atStart, segment, from, to, length } of placed) {
     if (!hitsFrame(labelBox(center, size))) {
       continue;
     }
@@ -2385,6 +2689,7 @@ export function slideTerminalLabelsOffFrames(edges: Edge[], nodes: LayoutData['n
         );
       if (found) {
         edge.terminalLabelCenters![key as TerminalLabelKey] = found;
+        updateTerminalLabelBox(edge, key, found, size);
         break;
       }
     }
@@ -2400,10 +2705,12 @@ export function slideTerminalLabelsOffFrames(edges: Edge[], nodes: LayoutData['n
  * mirrored spot can belong to an edge leaving a neighbouring port.
  */
 export function putTerminalLabelsOnTheirSide(edges: Edge[], nodes: LayoutData['nodes']): void {
-  const { blocked } = terminalLabelObstacles(edges, nodes);
-  for (const { edge, key, center, size, segment, from, to, length } of placedTerminalLabels(
-    edges
-  )) {
+  const placed = [...placedTerminalLabels(edges)];
+  if (placed.length === 0) {
+    return;
+  }
+  const { blocked, updateTerminalLabelBox } = terminalLabelObstacles(edges, nodes);
+  for (const { edge, key, center, size, segment, from, to, length } of placed) {
     // Unit normal pointing to the right of travel (y points down).
     const normal = { x: -(to.y - from.y) / length, y: (to.x - from.x) / length };
     const offset = (center.x - from.x) * normal.x + (center.y - from.y) * normal.y;
@@ -2413,6 +2720,7 @@ export function putTerminalLabelsOnTheirSide(edges: Edge[], nodes: LayoutData['n
     const mirrored = { x: center.x - 2 * offset * normal.x, y: center.y - 2 * offset * normal.y };
     if (!blocked(labelBox(mirrored, size), edge, key, segment)) {
       edge.terminalLabelCenters![key as TerminalLabelKey] = mirrored;
+      updateTerminalLabelBox(edge, key, mirrored, size);
     }
   }
 }

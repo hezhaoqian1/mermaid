@@ -10,6 +10,7 @@ import type { D3Selection, Point } from '../../../types.js';
 import { configureLabelImages } from './labelImageUtils.js';
 import { profiler } from '../../../profiler.js';
 import { c4LabelHelper } from './c4LabelHelper.js';
+import { clearNodeBoundsKnown, markNodeBoundsKnown } from './knownBounds.js';
 
 /**
  * Widens a measured label box to `minWidth`. `createText` already sizes HTML labels
@@ -232,11 +233,19 @@ export const updateNodeBounds = <T extends SVGGraphicsElement>(
    */
   knownBounds?: { width: number; height: number }
 ) => {
-  if (knownBounds) {
+  if (
+    knownBounds &&
+    Number.isFinite(knownBounds.width) &&
+    Number.isFinite(knownBounds.height) &&
+    knownBounds.width > 0 &&
+    knownBounds.height > 0
+  ) {
     node.width = knownBounds.width;
     node.height = knownBounds.height;
+    markNodeBoundsKnown(node);
     return;
   }
+  clearNodeBoundsKnown(node);
   // TODO: Make this function `async` and use `fastdom.measure` to batch reflow
   const bbox =
     injected.profiling && profiler.tickSync

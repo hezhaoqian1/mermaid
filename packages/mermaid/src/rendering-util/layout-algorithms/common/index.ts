@@ -105,6 +105,10 @@ export interface CommonLayoutRendererDefinition<
   paintOptions?: CommonLayoutPaintOptions;
 }
 
+// Tracks overlapping in-flight renders so a finishing/failing render never clears
+// shared global node/edge/cluster maps while another concurrent render is still active.
+let activeLayoutRenders = 0;
+
 export function createCommonLayoutRenderer<
   CoreResult = unknown,
   PreparedLayout = void,
@@ -145,7 +149,10 @@ export function createCommonLayoutRenderer<
       data4Layout.type,
       data4Layout.diagramId
     );
-    clearLayoutRenderState();
+    if (activeLayoutRenders === 0) {
+      clearLayoutRenderState();
+    }
+    activeLayoutRenders++;
 
     // Convenience struct containing everything you need to render
     // the root element and helper function from core mermaid
@@ -155,51 +162,64 @@ export function createCommonLayoutRenderer<
       options, // { algorithm: "elk.layered" }
     };
 
-    // Algorithm-specific transformations onto the original parsed layout data so the algorithm-specific
-    // layout core has the inputs and setup it needs
-    renderContext.preparedLayout = injected.profiling
-      ? await profiler.span('prepare', () => prepareLayout?.(data4Layout, renderContext))
-      : await prepareLayout?.(data4Layout, renderContext);
+    try {
+      // Algorithm-specific transformations onto the original parsed layout data so the algorithm-specific
+      // layout core has the inputs and setup it needs
+      renderContext.preparedLayout = injected.profiling
+        ? await profiler.span('prepare', () => prepareLayout?.(data4Layout, renderContext))
+        : await prepareLayout?.(data4Layout, renderContext);
 
-    // Get the sizes of the labels and other elements by running the measureLayout function,
-    // which by default creates a graph with the elements and measures them.
-    // This is needed for layout algorithms that require size information to compute the layout.
-    const measure = injected.profiling
-      ? await profiler.span('measure', () => measureLayoutFn(data4Layout, renderContext))
-      : await measureLayoutFn(data4Layout, renderContext);
+      // Get the sizes of the labels and other elements by running the measureLayout function,
+      // which by default creates a graph with the elements and measures them.
+      // This is needed for layout algorithms that require size information to compute the layout.
+      const measure = injected.profiling
+        ? await profiler.span('measure', () => measureLayoutFn(data4Layout, renderContext))
+        : await measureLayoutFn(data4Layout, renderContext);
 
-    // Next, run the core layout algorithm to compute the positions of nodes and edges based on the algorithm,
-    // layoutData and the measurements. This is the core piece where functions are supposed to be different
-    // between different algorithms.
-    const coreResult = injected.profiling
-      ? await profiler.span('layout', () => runLayoutCore(data4Layout, renderContext))
-      : await runLayoutCore(data4Layout, renderContext);
+      // Next, run the core layout algorithm to compute the positions of nodes and edges based on the algorithm,
+      // layoutData and the measurements. This is the core piece where functions are supposed to be different
+      // between different algorithms.
+      const coreResult = injected.profiling
+        ? await profiler.span('layout', () => runLayoutCore(data4Layout, renderContext))
+        : await runLayoutCore(data4Layout, renderContext);
 
-    const paintContext: CommonLayoutPaintContext<PreparedLayout, MeasureResult> = {
-      ...renderContext,
-      measure,
-    };
+      const paintContext: CommonLayoutPaintContext<PreparedLayout, MeasureResult> = {
+        ...renderContext,
+        measure,
+      };
 
-    if (injected.profiling) {
-      profiler.begin('paint');
-    }
-    if (paintLayout) {
-      // Escape hatch: if a custom paintLayout is provided, we assume it handles everything including painting
-      // based on the layout data and measurements, so we just call it directly with the core result. Only to be used
-      // sparingly during transitions to the new system or for very custom layouts that don't fit the common pattern.
-      await paintLayout(data4Layout, paintContext, coreResult);
-    } else {
-      await paintLayoutData(
-        data4Layout,
-        paintContext as unknown as CommonLayoutPaintContext<unknown, CommonLayoutMeasure>,
-        paintOptions
-      );
-    }
-    // Some algorithms may need to do some post-processing after the initial paint, for example to position edge
-    // labels after the edges have been rendered and their paths are known.
-    await afterPaint?.(data4Layout, paintContext, coreResult);
-    if (injected.profiling) {
-      profiler.end(); // paint
+      if (injected.profiling) {
+        profiler.begin('paint');
+      }
+      try {
+        if (paintLayout) {
+          // Escape hatch: if a custom paintLayout is provided, we assume it handles everything including painting
+          // based on the layout data and measurements, so we just call it directly with the core result. Only to be used
+          // sparingly during transitions to the new system or for very custom layouts that don't fit the common pattern.
+          await paintLayout(data4Layout, paintContext, coreResult);
+        } else {
+          await paintLayoutData(
+            data4Layout,
+            paintContext as unknown as CommonLayoutPaintContext<unknown, CommonLayoutMeasure>,
+            paintOptions
+          );
+        }
+        // Some algorithms may need to do some post-processing after the initial paint, for example to position edge
+        // labels after the edges have been rendered and their paths are known.
+        await afterPaint?.(data4Layout, paintContext, coreResult);
+      } finally {
+        if (injected.profiling) {
+          profiler.end(); // paint
+        }
+      }
+    } finally {
+      // Release detached SVG DOM handles & Dagre cluster tables immediately after the
+      // last active render completes or throws so large graphs do not stay pinned across
+      // idle periods, without clobbering maps used by overlapping concurrent renders.
+      activeLayoutRenders = Math.max(0, activeLayoutRenders - 1);
+      if (activeLayoutRenders === 0) {
+        clearLayoutRenderState();
+      }
     }
   };
 }

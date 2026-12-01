@@ -207,59 +207,160 @@ function crossingSitsInRoundedCorner(edge: EdgeGeom, segIndex: number, t: number
   return leaving !== null && segLen - d < leaving.cutLen;
 }
 
+interface IndexedSegment extends Segment {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+interface IndexedEdge {
+  origIndex: number;
+  edge: EdgeGeom;
+  segments: IndexedSegment[];
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function buildIndexedEdge(edge: EdgeGeom, origIndex: number): IndexedEdge | null {
+  const pts = edge.points;
+  if (pts.length < 2) {
+    return null;
+  }
+  const segments: IndexedSegment[] = [];
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const sMinX = Math.min(a.x, b.x);
+    const sMaxX = Math.max(a.x, b.x);
+    const sMinY = Math.min(a.y, b.y);
+    const sMaxY = Math.max(a.y, b.y);
+    segments.push({ a, b, minX: sMinX, maxX: sMaxX, minY: sMinY, maxY: sMaxY });
+    if (sMinX < minX) {
+      minX = sMinX;
+    }
+    if (sMaxX > maxX) {
+      maxX = sMaxX;
+    }
+    if (sMinY < minY) {
+      minY = sMinY;
+    }
+    if (sMaxY > maxY) {
+      maxY = sMaxY;
+    }
+  }
+  return { origIndex, edge, segments, minX, maxX, minY, maxY };
+}
+
 export function findEdgeIntersections(edges: EdgeGeom[]): Crossing[] {
   const crossings: Crossing[] = [];
+  const indexed: IndexedEdge[] = [];
+  for (const [i, edge] of edges.entries()) {
+    const entry = buildIndexedEdge(edge, i);
+    if (entry) {
+      indexed.push(entry);
+    }
+  }
+  if (indexed.length < 2) {
+    return crossings;
+  }
 
-  for (let i = 0; i < edges.length; i++) {
-    const edgeA = edges[i];
-    const segmentsA = buildSegmentList(edgeA.points);
-    for (let j = i + 1; j < edges.length; j++) {
-      const edgeB = edges[j];
-      const segmentsB = buildSegmentList(edgeB.points);
+  // Sweep-line by minX to prune disjoint edge bounding boxes in O(E log E + overlapping pairs)
+  // instead of O(E^2), then sort candidate pairs by (origIndexA, origIndexB) to preserve
+  // exact crossing emission order and tie-breaking semantics.
+  const byMinX = [...indexed].sort((a, b) => a.minX - b.minX);
+  const candidatePairs: [IndexedEdge, IndexedEdge][] = [];
 
-      for (const [si, segA] of segmentsA.entries()) {
-        for (const [sj, segB] of segmentsB.entries()) {
-          const hit = segmentIntersection(segA.a, segA.b, segB.a, segB.b);
-          if (!hit) {
-            continue;
-          }
+  for (let i = 0; i < byMinX.length; i++) {
+    const itemA = byMinX[i];
+    for (let j = i + 1; j < byMinX.length; j++) {
+      const itemB = byMinX[j];
+      if (itemB.minX > itemA.maxX + ENDPOINT_EPSILON) {
+        break;
+      }
+      if (
+        itemA.maxY + ENDPOINT_EPSILON < itemB.minY ||
+        itemB.maxY + ENDPOINT_EPSILON < itemA.minY
+      ) {
+        continue;
+      }
+      if (itemA.origIndex < itemB.origIndex) {
+        candidatePairs.push([itemA, itemB]);
+      } else {
+        candidatePairs.push([itemB, itemA]);
+      }
+    }
+  }
 
-          // Either edge rounding a bend here means the polyline is not where
-          // the stroke is, so there is nothing trustworthy to hop over.
-          if (
-            crossingSitsInRoundedCorner(edgeA, si, hit.tA) ||
-            crossingSitsInRoundedCorner(edgeB, sj, hit.tB)
-          ) {
-            continue;
-          }
+  candidatePairs.sort((p1, p2) =>
+    p1[0].origIndex !== p2[0].origIndex
+      ? p1[0].origIndex - p2[0].origIndex
+      : p1[1].origIndex - p2[1].origIndex
+  );
 
-          // Orthogonal-orientation rule: when one segment is horizontal-
-          // dominant and the other vertical-dominant, the HORIZONTAL one
-          // gets the jump (classic line-hop convention — arcs arch upward
-          // over the vertical line beneath). Falls back to later-index-wins
-          // when both segments share an orientation.
-          const aHoriz = isHorizontalSeg(segA);
-          const bHoriz = isHorizontalSeg(segB);
-          const orthogonalPair = aHoriz !== bHoriz;
-          const jumpOnA = orthogonalPair ? aHoriz : false;
+  for (const [entryA, entryB] of candidatePairs) {
+    const edgeA = entryA.edge;
+    const edgeB = entryB.edge;
+    const segmentsA = entryA.segments;
+    const segmentsB = entryB.segments;
 
-          if (jumpOnA) {
-            crossings.push({
-              jumpEdgeId: edgeA.id,
-              otherEdgeId: edgeB.id,
-              segIndex: si,
-              t: hit.tA,
-              point: hit.point,
-            });
-          } else {
-            crossings.push({
-              jumpEdgeId: edgeB.id,
-              otherEdgeId: edgeA.id,
-              segIndex: sj,
-              t: hit.tB,
-              point: hit.point,
-            });
-          }
+    for (const [si, segA] of segmentsA.entries()) {
+      for (const [sj, segB] of segmentsB.entries()) {
+        if (
+          segA.maxX + ENDPOINT_EPSILON < segB.minX ||
+          segB.maxX + ENDPOINT_EPSILON < segA.minX ||
+          segA.maxY + ENDPOINT_EPSILON < segB.minY ||
+          segB.maxY + ENDPOINT_EPSILON < segA.minY
+        ) {
+          continue;
+        }
+        const hit = segmentIntersection(segA.a, segA.b, segB.a, segB.b);
+        if (!hit) {
+          continue;
+        }
+
+        // Either edge rounding a bend here means the polyline is not where
+        // the stroke is, so there is nothing trustworthy to hop over.
+        if (
+          crossingSitsInRoundedCorner(edgeA, si, hit.tA) ||
+          crossingSitsInRoundedCorner(edgeB, sj, hit.tB)
+        ) {
+          continue;
+        }
+
+        // Orthogonal-orientation rule: when one segment is horizontal-
+        // dominant and the other vertical-dominant, the HORIZONTAL one
+        // gets the jump (classic line-hop convention — arcs arch upward
+        // over the vertical line beneath). Falls back to later-index-wins
+        // when both segments share an orientation.
+        const aHoriz = isHorizontalSeg(segA);
+        const bHoriz = isHorizontalSeg(segB);
+        const orthogonalPair = aHoriz !== bHoriz;
+        const jumpOnA = orthogonalPair ? aHoriz : false;
+
+        if (jumpOnA) {
+          crossings.push({
+            jumpEdgeId: edgeA.id,
+            otherEdgeId: edgeB.id,
+            segIndex: si,
+            t: hit.tA,
+            point: hit.point,
+          });
+        } else {
+          crossings.push({
+            jumpEdgeId: edgeB.id,
+            otherEdgeId: edgeA.id,
+            segIndex: sj,
+            t: hit.tB,
+            point: hit.point,
+          });
         }
       }
     }

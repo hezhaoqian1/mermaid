@@ -109,9 +109,12 @@ export class FlowDB implements DiagramDB {
   private diagramId = '';
   private vertices = new Map<string, FlowVertex>();
   private edges: FlowEdge[] & { defaultInterpolate?: string; defaultStyle?: string[] } = [];
+  private edgeById = new Map<string, FlowEdge>();
+  private edgePairCount = new Map<string, number>();
   private classes = new Map<string, FlowClass>();
   private subGraphs: FlowSubGraph[] = [];
   private subGraphLookup = new Map<string, FlowSubGraph>();
+  private subGraphNodeOwner = new Map<string, FlowSubGraph>();
   private droppedSubGraphMembers: DroppedSubGraphMember[] = [];
   private tooltips = new Map<string, string>();
   private subCount = 0;
@@ -333,7 +336,7 @@ export class FlowDB implements DiagramDB {
     }
 
     // Check if this is an edge
-    const edge = this.edges.find((e) => e.id === id);
+    const edge = this.edgeById.get(id);
     if (edge) {
       const edgeDoc = doc as EdgeMetaData;
       if (edgeDoc?.animate !== undefined) {
@@ -511,24 +514,27 @@ export class FlowDB implements DiagramDB {
       edge.stroke = type.stroke;
       edge.length = type.length > 10 ? 10 : type.length;
     }
-    if (id && !this.edges.some((e) => e.id === id)) {
+    const pairKey = `${edge.start}\0${edge.end}`;
+    const existingCount = this.edgePairCount.get(pairKey) ?? 0;
+    if (id && !this.edgeById.has(id)) {
       edge.id = id;
       edge.isUserDefinedId = true;
+    } else if (existingCount === 0) {
+      edge.id = getEdgeId(edge.start, edge.end, { counter: 0, prefix: 'L' });
     } else {
-      const existingLinks = this.edges.filter((e) => e.start === edge.start && e.end === edge.end);
-      if (existingLinks.length === 0) {
-        edge.id = getEdgeId(edge.start, edge.end, { counter: 0, prefix: 'L' });
-      } else {
-        edge.id = getEdgeId(edge.start, edge.end, {
-          counter: existingLinks.length + 1,
-          prefix: 'L',
-        });
-      }
+      edge.id = getEdgeId(edge.start, edge.end, {
+        counter: existingCount + 1,
+        prefix: 'L',
+      });
     }
 
     if (this.edges.length < (this.config.maxEdges ?? 500)) {
       log.info('Pushing edge...');
       this.edges.push(edge);
+      if (edge.id && !this.edgeById.has(edge.id)) {
+        this.edgeById.set(edge.id, edge);
+      }
+      this.edgePairCount.set(pairKey, existingCount + 1);
     } else {
       throw new Error(
         `Edge limit exceeded. ${this.edges.length} edges found, but the limit is ${this.config.maxEdges}.
@@ -688,7 +694,7 @@ You have to call mermaid.initialize.`
       if (vertex) {
         vertex.classes.push(className);
       }
-      const edge = this.edges.find((e) => e.id === id);
+      const edge = this.edgeById.get(id);
       if (edge) {
         edge.classes.push(className);
       }
@@ -860,10 +866,13 @@ You have to call mermaid.initialize.`
     this.vertices = new Map();
     this.classes = new Map();
     this.edges = [];
+    this.edgeById = new Map();
+    this.edgePairCount = new Map();
     this.funs = [this.setupToolTips.bind(this)];
     this.diagramId = '';
     this.subGraphs = [];
     this.subGraphLookup = new Map();
+    this.subGraphNodeOwner = new Map();
     this.droppedSubGraphMembers = [];
     this.subCount = 0;
     this.tooltips = new Map();
@@ -960,15 +969,21 @@ You have to call mermaid.initialize.`
 
     // A repeated id merges its members into the first declaration, which keeps its
     // title, direction and position, so every layout sees a single subgraph.
-    const existing = this.subGraphs.find((sg) => sg.id === id);
+    const existing = this.subGraphLookup.get(id);
     if (existing) {
       existing.nodes.push(...subGraph.nodes);
     } else {
       this.subGraphs.push(subGraph);
     }
+    const targetSubGraph = existing ?? subGraph;
     // The lookup points at the subgraph that is drawn, so classes and metadata such as
     // `view: collapsed` apply whichever declaration they follow.
-    this.subGraphLookup.set(id, existing ?? subGraph);
+    this.subGraphLookup.set(id, targetSubGraph);
+    for (const nodeId of subGraph.nodes) {
+      if (!this.subGraphNodeOwner.has(nodeId)) {
+        this.subGraphNodeOwner.set(nodeId, targetSubGraph);
+      }
+    }
     return id;
   }
 
@@ -979,28 +994,28 @@ You have to call mermaid.initialize.`
    */
   private recordDroppedMembers(subGraph: FlowSubGraph, uniqueNodes: string[]) {
     const kept = new Set(uniqueNodes);
+    const ancestorNodeSet = new Set(subGraph.nodes);
     for (const node of subGraph.nodes) {
       if (kept.has(node) || node === subGraph.id) {
         continue;
       }
-      const owner = this.subGraphs.find((sg) => sg.nodes.includes(node));
-      if (owner && owner.id !== subGraph.id && !this.isNestedIn(owner.id, subGraph)) {
+      const owner = this.subGraphNodeOwner.get(node);
+      if (owner && owner.id !== subGraph.id && !this.isNestedIn(owner.id, ancestorNodeSet)) {
         this.droppedSubGraphMembers.push({ node, keptBy: owner.id, droppedFrom: subGraph.id });
       }
     }
   }
 
   /** Whether the subgraph `id` sits under `ancestor`, at any depth, among the subgraphs so far. */
-  private isNestedIn(id: string, ancestor: FlowSubGraph): boolean {
+  private isNestedIn(id: string, ancestorNodeSet: Set<string>): boolean {
     const visited = new Set<string>();
     let current: string | undefined = id;
     while (current !== undefined && !visited.has(current)) {
-      if (ancestor.nodes.includes(current)) {
+      if (ancestorNodeSet.has(current)) {
         return true;
       }
       visited.add(current);
-      const child: string = current;
-      current = this.subGraphs.find((sg) => sg.nodes.includes(child))?.id;
+      current = this.subGraphNodeOwner.get(current)?.id;
     }
     return false;
   }
@@ -1205,8 +1220,10 @@ You have to call mermaid.initialize.`
     return info;
   }
 
-  // Todo optimizer this by caching existing nodes
   public exists(allSgs: FlowSubGraph[], _id: string) {
+    if (allSgs === this.subGraphs) {
+      return this.subGraphNodeOwner.has(_id);
+    }
     for (const sg of allSgs) {
       if (sg.nodes.includes(_id)) {
         return true;
@@ -1220,11 +1237,25 @@ You have to call mermaid.initialize.`
    */
   public makeUniq(sg: FlowSubGraph, allSubgraphs: FlowSubGraph[]) {
     const res: string[] = [];
-    sg.nodes.forEach((_id, pos) => {
-      if (!this.exists(allSubgraphs, _id)) {
-        res.push(sg.nodes[pos]);
+    if (allSubgraphs === this.subGraphs) {
+      for (const nodeId of sg.nodes) {
+        if (!this.subGraphNodeOwner.has(nodeId)) {
+          res.push(nodeId);
+        }
       }
-    });
+      return { nodes: res };
+    }
+    const existingNodes = new Set<string>();
+    for (const existingSg of allSubgraphs) {
+      for (const nodeId of existingSg.nodes) {
+        existingNodes.add(nodeId);
+      }
+    }
+    for (const nodeId of sg.nodes) {
+      if (!existingNodes.has(nodeId)) {
+        res.push(nodeId);
+      }
+    }
     return { nodes: res };
   }
 
@@ -1260,9 +1291,6 @@ You have to call mermaid.initialize.`
     }
   }
 
-  private findNode(nodes: Node[], id: string) {
-    return nodes.find((node) => node.id === id);
-  }
   private destructEdgeType(type: string | undefined) {
     let arrowTypeStart = 'none';
     let arrowTypeEnd = 'arrow_point';
@@ -1290,6 +1318,7 @@ You have to call mermaid.initialize.`
   private addNodeFromVertex(
     vertex: FlowVertex,
     nodes: Node[],
+    nodeById: Map<string, Node>,
     parentDB: Map<string, string>,
     subGraphDB: Map<string, boolean>,
     config: any,
@@ -1298,7 +1327,7 @@ You have to call mermaid.initialize.`
     const parentId = parentDB.get(vertex.id);
     const isGroup = subGraphDB.get(vertex.id) ?? false;
 
-    const node = this.findNode(nodes, vertex.id);
+    const node = nodeById.get(vertex.id);
     if (node) {
       node.cssStyles = vertex.styles;
       node.cssCompiledStyles = this.getCompiledStyles(vertex.classes);
@@ -1328,20 +1357,20 @@ You have to call mermaid.initialize.`
         constraint: vertex.constraint,
         metadata: pickFlowchartLayoutMetadata(vertex.metadata),
       };
-      if (isGroup) {
-        nodes.push({
-          ...baseNode,
-          isGroup: true,
-          shape: 'rect',
-        });
-      } else {
-        nodes.push({
-          ...baseNode,
-          isGroup: false,
-          shape: this.getTypeFromVertex(vertex),
-          minWidth: config.flowchart?.minNodeWidth,
-        });
-      }
+      const createdNode: Node = isGroup
+        ? {
+            ...baseNode,
+            isGroup: true,
+            shape: 'rect',
+          }
+        : {
+            ...baseNode,
+            isGroup: false,
+            shape: this.getTypeFromVertex(vertex),
+            minWidth: config.flowchart?.minNodeWidth,
+          };
+      nodes.push(createdNode);
+      nodeById.set(createdNode.id, createdNode);
     }
   }
 
@@ -1477,47 +1506,51 @@ You have to call mermaid.initialize.`
     }
 
     // Data is setup, add the nodes
+    const nodeById = new Map<string, Node>();
     for (let i = subGraphs.length - 1; i >= 0; i--) {
       const subGraph = subGraphs[i];
       if (hiddenIds.has(subGraph.id)) {
         continue;
       }
-      if (subGraph.metadata?.view === 'collapsed') {
-        // Collapsed: draw as a single compact node instead of a container.
-        nodes.push({
-          id: subGraph.id,
-          label: subGraph.title,
-          labelStyle: '',
-          labelType: subGraph.labelType,
-          parentId: parentDB.get(subGraph.id),
-          padding: 8,
-          cssCompiledStyles: this.getCompiledStyles(subGraph.classes),
-          cssClasses: subGraph.classes.join(' '),
-          shape: 'collapsedGroup',
-          dir: subGraph.dir,
-          isGroup: false,
-          look: config.look,
-          // A collapsed subgraph still consumes its slot, so the cycle does not shift
-          // when one is collapsed.
-          colorIndex: declarationIndex.get(subGraph.id),
-        });
-      } else {
-        nodes.push({
-          id: subGraph.id,
-          label: subGraph.title,
-          labelStyle: '',
-          labelType: subGraph.labelType,
-          parentId: parentDB.get(subGraph.id),
-          padding: 8,
-          cssCompiledStyles: this.getCompiledStyles(subGraph.classes),
-          cssClasses: subGraph.classes.join(' '),
-          shape: 'rect',
-          dir: subGraph.dir,
-          isGroup: true,
-          look: config.look,
-          colorIndex: declarationIndex.get(subGraph.id),
-          metadata: pickFlowchartLayoutMetadata(subGraph.metadata, true),
-        });
+      const sgNode: Node =
+        subGraph.metadata?.view === 'collapsed'
+          ? {
+              // Collapsed: draw as a single compact node instead of a container.
+              id: subGraph.id,
+              label: subGraph.title,
+              labelStyle: '',
+              labelType: subGraph.labelType,
+              parentId: parentDB.get(subGraph.id),
+              padding: 8,
+              cssCompiledStyles: this.getCompiledStyles(subGraph.classes),
+              cssClasses: subGraph.classes.join(' '),
+              shape: 'collapsedGroup',
+              dir: subGraph.dir,
+              isGroup: false,
+              look: config.look,
+              // A collapsed subgraph still consumes its slot, so the cycle does not shift
+              // when one is collapsed.
+              colorIndex: declarationIndex.get(subGraph.id),
+            }
+          : {
+              id: subGraph.id,
+              label: subGraph.title,
+              labelStyle: '',
+              labelType: subGraph.labelType,
+              parentId: parentDB.get(subGraph.id),
+              padding: 8,
+              cssCompiledStyles: this.getCompiledStyles(subGraph.classes),
+              cssClasses: subGraph.classes.join(' '),
+              shape: 'rect',
+              dir: subGraph.dir,
+              isGroup: true,
+              look: config.look,
+              colorIndex: declarationIndex.get(subGraph.id),
+              metadata: pickFlowchartLayoutMetadata(subGraph.metadata, true),
+            };
+      nodes.push(sgNode);
+      if (!nodeById.has(sgNode.id)) {
+        nodeById.set(sgNode.id, sgNode);
       }
     }
 
@@ -1527,7 +1560,15 @@ You have to call mermaid.initialize.`
       if (hiddenIds.has(vertex.id)) {
         return;
       }
-      this.addNodeFromVertex(vertex, nodes, parentDB, subGraphDB, config, config.look || 'classic');
+      this.addNodeFromVertex(
+        vertex,
+        nodes,
+        nodeById,
+        parentDB,
+        subGraphDB,
+        config,
+        config.look || 'classic'
+      );
     });
 
     const e = this.getEdges();
