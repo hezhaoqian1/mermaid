@@ -4855,6 +4855,15 @@ const scanLineForFullwidth = (
   if (options.isRadar) {
     return undefined;
   }
+  if (options.isTreemap && options.treemapStructure) {
+    return scanTreemapLineForFullwidth(
+      options.treemapRawLines ?? [],
+      line,
+      lineNumber,
+      options.treemapStructure.headerIdx,
+      options.treemapStructure
+    );
+  }
   if (options.isTreemap) {
     return undefined;
   }
@@ -63048,6 +63057,9 @@ export function scanTreemapStructure(
         continue;
       }
       // `title: ...` — `TITLE` consumes only `'title'`, leaving `:` to fail on next iteration!
+      if (cleanLines[wsScan] === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
       if (pendingIndent !== undefined) {
         danglingIndentError ??= { ...pendingIndent, collisionLine: cleanLines[p] };
         setFirstError(pendingIndent.line, pendingIndent.col);
@@ -63750,7 +63762,1422 @@ const detectTreemapSyntaxMistakes = (
     };
   }
 
+  // P4: Focused Top-6 body syntax mistakes on candidate failing lines
+  const candidateLines: number[] = [];
+  if (
+    structure.firstError &&
+    (structure.firstError.line > headerLineNumber ||
+      (structure.firstError.line === headerLineNumber &&
+        structure.headerValid &&
+        !structure.headerTrailingError))
+  ) {
+    candidateLines.push(structure.firstError.line);
+  }
+  const primaryLine = Math.max(headerLineNumber, Math.min(_mappedLine, rawLines.length));
+  if (primaryLine > headerLineNumber && !candidateLines.includes(primaryLine)) {
+    candidateLines.push(primaryLine);
+  }
+  if (primaryLine - 1 > headerLineNumber && !candidateLines.includes(primaryLine - 1)) {
+    candidateLines.push(primaryLine - 1);
+  }
+
+  for (const lineNum of candidateLines) {
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (
+      ctx?.inDirective ||
+      ctx?.isComment ||
+      ctx?.inAccDescr ||
+      ctx?.inString ||
+      structure.validStatementLines.has(lineNum)
+    ) {
+      continue;
+    }
+    const hit = detectTreemapBodyLineMistake(rawLines, lineNum, headerIdx, structure);
+    if (hit) {
+      return hit;
+    }
+  }
+
   return undefined;
+};
+
+// ============================================================================
+// #20 Treemap PR #2Y-2: O(N) Zero-FP CJK Fullwidth Scanner & Top-6 Body Detectors
+// ============================================================================
+
+/**
+ * Quote-aware O(L) trailing `%%` comment splitter matching Treemap's `STRING2` (NO backslash
+ * escapes!). Leaves `%%{...}%%` directives inside `code` untouched.
+ */
+const splitTreemapTrailingComment = (line: string): { code: string; comment: string } => {
+  let inDouble = false;
+  let inSingle = false;
+  let noMoreDirClose = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '%' && i + 1 < line.length && line.charAt(i + 1) === '%') {
+      if (i + 2 < line.length && line.charAt(i + 2) === '{') {
+        if (!noMoreDirClose) {
+          const closeDir = line.indexOf('}%%', i + 3);
+          if (closeDir !== -1) {
+            i = closeDir + 2;
+            continue;
+          }
+          noMoreDirClose = true;
+        }
+        continue;
+      }
+      return { code: line.slice(0, i), comment: line.slice(i) };
+    }
+  }
+  return { code: line, comment: '' };
+};
+
+const hasAnyTreemapFullwidthChar = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (
+      code === 0x3000 ||
+      code === 0x3010 ||
+      code === 0x3011 ||
+      (code >= 0x2018 && code <= 0x201f) ||
+      (code >= 0xff01 && code <= 0xff5e)
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isTreemapFullwidthDigitCode = (code: number): boolean => code >= 0xff10 && code <= 0xff19;
+
+const isTreemapValueTriggerCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  code === 0x2e ||
+  isTreemapFullwidthDigitCode(code) ||
+  code === 0xff0e;
+
+/**
+ * Strictly O(L) zero-FP CJK full-width scanner for Treemap body lines, guarded by the P0-1 O(1)
+ * `structure.firstError` gate so thousands of trailing full-width lines after an earlier syntax
+ * error exit immediately in O(1).
+ *
+ * Preserves ALL valid Chinese punctuation (`：`, `，`, `（`, `）`, `；`, `【`, `】`, etc.) inside
+ * quoted labels, `title`, `accTitle`, `accDescr`, comments, directives, and YAML frontmatter.
+ */
+const scanTreemapLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: TreemapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1) {
+    return undefined;
+  }
+  // P0-1 O(1) DoS guard: never scan trailing lines past an earlier structural/syntax error
+  if (
+    structure.firstError !== undefined &&
+    lineNumber !== structure.firstError.line &&
+    lineNumber !== structure.swallowedStringLine?.openLine &&
+    lineNumber !== structure.danglingIndentError?.line
+  ) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (
+    ctx?.inDirective ||
+    ctx?.isComment ||
+    ctx?.inAccDescr ||
+    ctx?.inString ||
+    structure.validStatementLines.has(lineNumber)
+  ) {
+    return undefined;
+  }
+  if (line.trim().length === 0 || !hasAnyTreemapFullwidthChar(line)) {
+    return undefined;
+  }
+
+  const { code, comment } = splitTreemapTrailingComment(line);
+  const trimmedCode = code.trimStart();
+  if (trimmedCode.length === 0 || trimmedCode.startsWith('%%')) {
+    return undefined;
+  }
+
+  // Special case 1: `accTitle：` or `accDescr：` (optional leading ASCII/full-width spaces)
+  const fwAccMatch = /^([\t \u3000]*)(accTitle|accDescr)([\t \u3000]*)(：)([\S\s]*)$/.exec(code);
+  if (fwAccMatch) {
+    const fixedIndent = fwAccMatch[1].replace(/\u3000/g, ' ');
+    const kw = fwAccMatch[2];
+    const spaceBeforeColon = fwAccMatch[3].replace(/\u3000/g, ' ');
+    const restText = fwAccMatch[5];
+    const firstFwIdx = code.indexOf('\u3000');
+    const colonIdx = fwAccMatch[1].length + kw.length + fwAccMatch[3].length;
+    const isSpaceFirst = firstFwIdx !== -1 && firstFwIdx < colonIdx;
+    const candidate = `${fixedIndent}${kw}${spaceBeforeColon}:${restText.trimEnd()}${comment}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: (isSpaceFirst ? firstFwIdx : colonIdx) + 1,
+      hint: isSpaceFirst
+        ? `On line ${lineNumber}, full-width space ('\\u3000') breaks Treemap indentation. Use ASCII spaces instead.`
+        : `On line ${lineNumber}, full-width '：' after '${kw}' breaks Treemap syntax. Use ASCII ':' instead.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+    };
+  }
+
+  // Special case 2: `title：...` (full-width colon right after `title` — Treemap forbids BOTH `：` and `:`)
+  // Guard against indented capitalized numeric leaves like `  Title：100` becoming a diagram `title 100`.
+  const fwTitleColonMatch = /^([\t \u3000]*)(title)([\t \u3000]*)(：)([\S\s]*)$/i.exec(code);
+  if (fwTitleColonMatch) {
+    const fixedIndent = fwTitleColonMatch[1].replace(/\u3000/g, ' ');
+    const restText = fwTitleColonMatch[5].trim();
+    const isIndentedCapitalizedNumericLeaf =
+      fwTitleColonMatch[1].length > 0 &&
+      fwTitleColonMatch[2] !== 'title' &&
+      /^(?:[\d,._]+|[\uff10-\uff19][，．\uff10-\uff19]*)(?:[\t ]*(?::::|：：：)[A-Z_a-z]\w*)?$/.test(
+        restText
+      );
+    if (!isIndentedCapitalizedNumericLeaf) {
+      const firstFwIdx = code.indexOf('\u3000');
+      const colonIdx =
+        fwTitleColonMatch[1].length + fwTitleColonMatch[2].length + fwTitleColonMatch[3].length;
+      const isSpaceFirst = firstFwIdx !== -1 && firstFwIdx < colonIdx;
+      const candidate = `${fixedIndent}title${restText.length > 0 ? ` ${restText}` : ''}${comment}`;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: (isSpaceFirst ? firstFwIdx : colonIdx) + 1,
+        hint: isSpaceFirst
+          ? `On line ${lineNumber}, full-width space ('\\u3000') breaks Treemap indentation. Use ASCII spaces instead.`
+          : `On line ${lineNumber}, 'title' in Treemap diagrams does not take a full-width '：' (or ':'). Use a space after 'title' instead.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+      };
+    }
+  }
+
+  // Never hijack valid Chinese prose punctuation inside `title:` / `Title` / `accTitle` / `acctitle:` /
+  // `accDescr` / `accdescr:` lines — let Step 7 `detectTreemapTitleMistake` diagnose the real error!
+  // (Leading `\u3000` before an otherwise valid keyword is still caught cleanly.)
+  const asciiLeadTrimmed = code.replace(/^[\t ]+/, '');
+  if (/^(?:title|acctitle|accdescr)(?:$|[\t :;{])/i.test(asciiLeadTrimmed)) {
+    return undefined;
+  }
+
+  // Precompute last ASCII quotes & last non-trailing-semicolon index ONCE in O(L) (zero O(L²) scans)
+  const lastAsciiDouble = code.lastIndexOf('"');
+  const lastAsciiSingle = code.lastIndexOf("'");
+  let lastNonTrailingSemiIdx = code.length - 1;
+  while (
+    lastNonTrailingSemiIdx >= 0 &&
+    (code.charCodeAt(lastNonTrailingSemiIdx) === 0x20 ||
+      code.charCodeAt(lastNonTrailingSemiIdx) === 0x09 ||
+      code.charCodeAt(lastNonTrailingSemiIdx) === 0xff1b ||
+      code.charCodeAt(lastNonTrailingSemiIdx) === 0x3b)
+  ) {
+    lastNonTrailingSemiIdx--;
+  }
+
+  let inDouble = false;
+  let inSingle = false;
+  let nestedCurlyDoubleDepth = 0;
+  let nestedCurlySingleDepth = 0;
+  let inCurlyDouble = false;
+  let inCurlySingle = false;
+  let seenNonWs = false;
+  let afterValueSep = false;
+  let fixedCode = '';
+  let firstHitCol = -1;
+  let firstHitChar = '';
+  let firstHitAscii = '';
+
+  const recordHit = (idx: number, rawCh: string, asciiCh: string): void => {
+    if (firstHitCol === -1) {
+      firstHitCol = idx + 1;
+      firstHitChar = rawCh;
+      firstHitAscii = asciiCh;
+    }
+  };
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    const chCode = code.charCodeAt(i);
+
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        nestedCurlyDoubleDepth = 0;
+        fixedCode += ch;
+        continue;
+      }
+      if (ch === '\u201c') {
+        nestedCurlyDoubleDepth++;
+        fixedCode += ch;
+        continue;
+      }
+      if (ch === '\u201d') {
+        if (nestedCurlyDoubleDepth > 0) {
+          nestedCurlyDoubleDepth--;
+          fixedCode += ch;
+          continue;
+        }
+        // Mismatched curly close quote `”` when no ASCII `"` remains on this line
+        if (lastAsciiDouble <= i) {
+          inDouble = false;
+          recordHit(i, ch, '"');
+          fixedCode += '"';
+          continue;
+        }
+      }
+      fixedCode += ch;
+      continue;
+    }
+
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+        nestedCurlySingleDepth = 0;
+        fixedCode += ch;
+        continue;
+      }
+      if (ch === '\u2018') {
+        nestedCurlySingleDepth++;
+        fixedCode += ch;
+        continue;
+      }
+      if (ch === '\u2019') {
+        if (nestedCurlySingleDepth > 0) {
+          nestedCurlySingleDepth--;
+          fixedCode += ch;
+          continue;
+        }
+        if (lastAsciiSingle <= i) {
+          inSingle = false;
+          recordHit(i, ch, "'");
+          fixedCode += "'";
+          continue;
+        }
+      }
+      fixedCode += ch;
+      continue;
+    }
+
+    if (inCurlyDouble) {
+      if (ch === '\u201d' || ch === '"') {
+        inCurlyDouble = false;
+        if (ch === '\u201d') {
+          recordHit(i, ch, '"');
+        }
+        fixedCode += '"';
+        continue;
+      }
+      // Preserve ALL inner Chinese punctuation (`：`, `，`, `（`, `）`, etc.) inside `“...”`!
+      fixedCode += ch;
+      continue;
+    }
+
+    if (inCurlySingle) {
+      if (ch === '\u2019' || ch === "'") {
+        inCurlySingle = false;
+        if (ch === '\u2019') {
+          recordHit(i, ch, "'");
+        }
+        fixedCode += "'";
+        continue;
+      }
+      fixedCode += ch;
+      continue;
+    }
+
+    // Leading whitespace (including full-width ideographic space `\u3000`)
+    if (!seenNonWs) {
+      if (chCode === 0x20 || chCode === 0x09) {
+        fixedCode += ch;
+        continue;
+      }
+      if (chCode === 0x3000) {
+        recordHit(i, ch, ' ');
+        fixedCode += ' ';
+        continue;
+      }
+      seenNonWs = true;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      afterValueSep = false;
+      fixedCode += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      afterValueSep = false;
+      fixedCode += ch;
+      continue;
+    }
+    if (ch === '\u201c') {
+      inCurlyDouble = true;
+      afterValueSep = false;
+      recordHit(i, ch, '"');
+      fixedCode += '"';
+      continue;
+    }
+    if (ch === '\u2018') {
+      inCurlySingle = true;
+      afterValueSep = false;
+      recordHit(i, ch, "'");
+      fixedCode += "'";
+      continue;
+    }
+    if (ch === '\u201d') {
+      recordHit(i, ch, '"');
+      fixedCode += '"';
+      continue;
+    }
+    if (ch === '\u2019') {
+      recordHit(i, ch, "'");
+      fixedCode += "'";
+      continue;
+    }
+
+    // Full-width `：：：` class shorthand
+    if (
+      ch === '：' &&
+      i + 2 < code.length &&
+      code.charAt(i + 1) === '：' &&
+      code.charAt(i + 2) === '：'
+    ) {
+      recordHit(i, '：：：', ':::');
+      fixedCode += ':::';
+      afterValueSep = false;
+      i += 2;
+      continue;
+    }
+
+    // Full-width `：` or `，` structural leaf separator (or thousands comma `１，０００` inside value!)
+    if (ch === '：' || ch === '，') {
+      const asciiSep = ch === '：' ? ':' : ',';
+      const isThousandsComma = ch === '，' && afterValueSep;
+      recordHit(i, ch, asciiSep);
+      afterValueSep = true;
+      const nextCode = i + 1 < code.length ? code.charCodeAt(i + 1) : 0;
+      fixedCode +=
+        !isThousandsComma && isTreemapValueTriggerCode(nextCode) ? `${asciiSep} ` : asciiSep;
+      continue;
+    }
+
+    // ASCII `:` or `,` outside quotes toggles `afterValueSep` (unless `:::`)
+    if ((ch === ':' || ch === ',') && !code.startsWith(':::', i)) {
+      afterValueSep = true;
+      fixedCode += ch;
+      continue;
+    }
+
+    // Full-width digits `０`–`９` and full-width dot `．` in numeric value position
+    if (afterValueSep && isTreemapFullwidthDigitCode(chCode)) {
+      const asciiDigit = String.fromCharCode(chCode - 0xfee0);
+      recordHit(i, ch, asciiDigit);
+      fixedCode += asciiDigit;
+      continue;
+    }
+    if (afterValueSep && chCode === 0xff0e) {
+      recordHit(i, ch, '.');
+      fixedCode += '.';
+      continue;
+    }
+
+    // Full-width ideographic space `\u3000` mid-line outside quotes
+    if (chCode === 0x3000) {
+      recordHit(i, ch, ' ');
+      fixedCode += ' ';
+      continue;
+    }
+
+    // Trailing full-width semicolon `；`
+    if (chCode === 0xff1b && i > lastNonTrailingSemiIdx) {
+      recordHit(i, ch, '');
+      continue;
+    }
+
+    fixedCode += ch;
+  }
+
+  if (firstHitCol === -1) {
+    return undefined;
+  }
+
+  const candidate = `${fixedCode.trimEnd()}${comment}`;
+  let hint: string;
+  if (firstHitChar === '\u3000') {
+    hint = `On line ${lineNumber}, full-width space ('\\u3000') breaks Treemap syntax. Use ASCII spaces instead.`;
+  } else if (firstHitAscii.length === 0) {
+    hint = `On line ${lineNumber}, trailing full-width '${firstHitChar}' is not allowed in Treemap syntax. Remove it.`;
+  } else {
+    hint = `On line ${lineNumber}, full-width '${firstHitChar}' breaks Treemap syntax. Use ASCII '${firstHitAscii}' instead.`;
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: firstHitCol,
+    hint,
+    suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNumber, candidate),
+  };
+};
+
+/**
+ * Evaluates a patched single Treemap line once via `scanTreemapStructure` and returns both
+ * whether the line's error was resolved and the verified full-diagram suggestion (if valid).
+ */
+const evaluateTreemapPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string
+): { resolved: boolean; suggestion: string | undefined } => {
+  const clean = candidateLine.trimEnd();
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  const check = scanTreemapStructure(patched, headerIdx);
+  const resolved =
+    check.valid || (check.firstError !== undefined && check.firstError.line > targetLine);
+  return {
+    resolved,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+interface TreemapQuotedPrefix {
+  indent: string;
+  quote: '"' | "'";
+  quotedLabel: string;
+  /** 0-based index immediately after closing quote */
+  restOffset: number;
+  rest: string;
+}
+
+const parseTreemapQuotedPrefix = (code: string): TreemapQuotedPrefix | undefined => {
+  let leadEnd = 0;
+  while (
+    leadEnd < code.length &&
+    (code.charCodeAt(leadEnd) === 0x20 || code.charCodeAt(leadEnd) === 0x09)
+  ) {
+    leadEnd++;
+  }
+  if (leadEnd >= code.length) {
+    return undefined;
+  }
+  const ch = code.charAt(leadEnd);
+  if (ch !== '"' && ch !== "'") {
+    return undefined;
+  }
+  const closeIdx = code.indexOf(ch, leadEnd + 1);
+  if (closeIdx === -1) {
+    return undefined;
+  }
+  return {
+    indent: code.slice(0, leadEnd),
+    quote: ch,
+    quotedLabel: code.slice(leadEnd, closeIdx + 1),
+    restOffset: closeIdx + 1,
+    rest: code.slice(closeIdx + 1),
+  };
+};
+
+/**
+ * Category #6 (`TREEMAP_TITLE_SYNTAX`): catches `title: ...`, wrong-case `Title ...`,
+ * wrong-case `acctitle:`/`accdescr:`, missing colon `accTitle Foo`, and inline `treemap-beta title: ...`.
+ */
+const detectTreemapTitleMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const isHeaderLine = lineNum === headerIdx + 1;
+  let prefix = '';
+  let body = code;
+  if (isHeaderLine) {
+    const { prefix: dirPrefix, rest: afterDir } = splitLeadingInlineDirectives(code);
+    const hdrMatch = /^([\t ]*(?:treemap-beta|treemap)[\t ]+)([\S\s]*)$/.exec(afterDir);
+    if (!hdrMatch) {
+      return undefined;
+    }
+    prefix = `${dirPrefix}${hdrMatch[1]}`;
+    body = hdrMatch[2];
+  } else {
+    const leadLen = code.length - code.trimStart().length;
+    prefix = code.slice(0, leadLen);
+    body = code.slice(leadLen);
+  }
+
+  const titleColon = /^title:([\S\s]*)$/.exec(body);
+  if (titleColon) {
+    const restText = titleColon[1].trimStart();
+    const candidate = `${prefix}title${restText.length > 0 ? ` ${restText.trimEnd()}` : ''}${comment}`;
+    return {
+      code: 'TREEMAP_TITLE_SYNTAX',
+      line: lineNum,
+      column: prefix.length + 6,
+      hint: `On line ${lineNum}, 'title' in Treemap diagrams does not take a colon right after 'title'. Use 'title ${truncateHintExcerpt(restText.trim() || 'My Treemap', 28)}'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  const wrongCaseTitle = /^(title)(?:[\t ]+([\S\s]*)|:([\S\s]*))$/i.exec(body);
+  if (wrongCaseTitle && wrongCaseTitle[1] !== 'title') {
+    // Do NOT turn an indented capitalized leaf like `  Title: 100` or `  Title: 100:::cls1` into a diagram `title`!
+    if (
+      !isHeaderLine &&
+      prefix.length > 0 &&
+      wrongCaseTitle[3] !== undefined &&
+      /^[\t ]*(?:\d[\d,._]*|\.\d[\d,._]*)(?:[\t ]*:::[A-Z_a-z]\w*)?$/.test(
+        wrongCaseTitle[3].trimEnd()
+      )
+    ) {
+      return undefined;
+    }
+    const restText = (wrongCaseTitle[2] ?? wrongCaseTitle[3] ?? '').trimStart();
+    const candidate = `${prefix}title${restText.length > 0 ? ` ${restText.trimEnd()}` : ''}${comment}`;
+    return {
+      code: 'TREEMAP_TITLE_SYNTAX',
+      line: lineNum,
+      column: prefix.length + 1,
+      hint: `On line ${lineNum}, '${wrongCaseTitle[1]}' is case-sensitive in Treemap diagrams. Use lowercase 'title'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  const accMatch = /^(acctitle|accdescr)(?:[\t ]*(:)[\S\s]*|[\t ]+([^\s:{][\S\s]*))?$/i.exec(body);
+  if (accMatch) {
+    const rawKw = accMatch[1];
+    const canonicalKw = rawKw.toLowerCase() === 'acctitle' ? 'accTitle' : 'accDescr';
+    const hasColon = accMatch[2] === ':';
+    const restAfterSpace = accMatch[3];
+    if (rawKw !== canonicalKw || (!hasColon && restAfterSpace !== undefined)) {
+      const restText = hasColon
+        ? body.slice(rawKw.length).replace(/^[\t ]*:[\t ]*/, '')
+        : (restAfterSpace ?? '');
+      const candidate = `${prefix}${canonicalKw}: ${restText.trimEnd()}${comment}`;
+      return {
+        code: 'TREEMAP_TITLE_SYNTAX',
+        line: lineNum,
+        column: hasColon ? prefix.length + 1 : prefix.length + rawKw.length + 1,
+        hint: !hasColon
+          ? `On line ${lineNum}, '${canonicalKw}' requires a colon (':'). Use '${canonicalKw}: ...'.`
+          : `On line ${lineNum}, '${rawKw}' is case-sensitive. Use '${canonicalKw}:'.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #4 (`TREEMAP_CLASSDEF_SYNTAX`): catches unsupported `style`/`class` statements,
+ * wrong-case `classdef`/`ClassDef`, 1-char/hyphenated/digit-leading class names, and mid-line `;`.
+ */
+const detectTreemapClassDefMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const leadLen = code.length - code.trimStart().length;
+  const indent = code.slice(0, leadLen);
+  const trimmed = code.slice(leadLen);
+
+  // 1. Flowchart-style lowercase `style <node> ...` or `class <node> <cls>` (strictly lowercase
+  //    so capitalized unquoted leaves like `Class A: 50` or `Style Guide: 50` are NEVER hijacked!)
+  const unsupportedStmt = /^(style|class)[\t ]+\S/.exec(trimmed);
+  if (unsupportedStmt) {
+    const kw = unsupportedStmt[1];
+    return {
+      code: 'TREEMAP_CLASSDEF_SYNTAX',
+      line: lineNum,
+      column: leadLen + 1,
+      hint: `On line ${lineNum}, '${kw}' statements are not supported in Treemap diagrams. Define styles with 'classDef <name> fill:...' and attach them inline using ':::<name>' on the node.`,
+    };
+  }
+
+  // 2. Wrong-case `classdef` / `ClassDef` / `CLASSDEF`
+  const classDefCase = /^(classdef)(?:$|[\t ]+([\S\s]*))$/i.exec(trimmed);
+  if (classDefCase && classDefCase[1] !== 'classDef') {
+    const rest = classDefCase[2] ?? '';
+    const candidate = `${indent}classDef${rest.length > 0 ? ` ${rest.trimEnd()}` : ''}${comment}`;
+    return {
+      code: 'TREEMAP_CLASSDEF_SYNTAX',
+      line: lineNum,
+      column: leadLen + 1,
+      hint: `On line ${lineNum}, '${classDefCase[1]}' is case-sensitive in Treemap diagrams. Use 'classDef'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // 3. `classDef ...` name & mid-line semicolon errors
+  const classDefMatch = /^classDef([\t ]+)(\S+)([\S\s]*)$/.exec(trimmed);
+  if (!classDefMatch) {
+    return undefined;
+  }
+  const spaceAfterKw = classDefMatch[1];
+  const rawNameWithSemi = classDefMatch[2];
+  const rawName = rawNameWithSemi.endsWith(';') ? rawNameWithSemi.slice(0, -1) : rawNameWithSemi;
+  const nameCol = leadLen + 8 + spaceAfterKw.length + 1;
+  const restStyles = classDefMatch[3];
+
+  if (rawName.length === 1 && isTreemapIdStartCode(rawName.charCodeAt(0))) {
+    return {
+      code: 'TREEMAP_CLASSDEF_SYNTAX',
+      line: lineNum,
+      column: nameCol,
+      hint: `On line ${lineNum}, Treemap 'classDef' class name '${rawName}' must be at least 2 characters long (e.g. 'classDef cls_${rawName} ...').`,
+    };
+  }
+
+  if (!/^[A-Z_a-z]\w+$/.test(rawName)) {
+    const displayName = truncateHintExcerpt(rawName, 24);
+    const hasHyphen = rawName.includes('-');
+    return {
+      code: 'TREEMAP_CLASSDEF_SYNTAX',
+      line: lineNum,
+      column: nameCol,
+      hint: hasHyphen
+        ? `On line ${lineNum}, Treemap 'classDef' class name '${displayName}' cannot contain hyphens ('-'). Use letters, digits, and underscores (e.g. '${truncateHintExcerpt(rawName.replace(/-/g, '_'), 24)}').`
+        : `On line ${lineNum}, invalid Treemap 'classDef' class name '${displayName}'. Class names must start with a letter or '_' and be at least 2 characters of '[A-Za-z0-9_]'.`,
+    };
+  }
+
+  // Valid class name but failed line -> check for mid-line `;` separating CSS properties.
+  // Require EVERY segment after `;` (once trailing `;` are stripped) to be a valid CSS property
+  // (`prop: ...`) and NOT another Treemap row or `classDef`/`title`/`accTitle`/`accDescr` statement!
+  const trimmedStyles = restStyles.trimEnd();
+  let trailEnd = trimmedStyles.length;
+  while (trailEnd > 0 && trimmedStyles.charCodeAt(trailEnd - 1) === 0x3b) {
+    trailEnd--;
+  }
+  const withoutTrailSemi = trimmedStyles.slice(0, trailEnd).trimEnd();
+  const firstSemiInStyles = withoutTrailSemi.indexOf(';');
+  if (firstSemiInStyles !== -1) {
+    const trailingSegments = withoutTrailSemi.slice(firstSemiInStyles + 1).split(';');
+    let allSegmentsAreCssProps = trailingSegments.length > 0;
+    for (const seg of trailingSegments) {
+      const segTrim = seg.trim();
+      if (
+        segTrim.length === 0 ||
+        !/^[A-Za-z-]+[\t ]*:/.test(segTrim) ||
+        /^(?:classdef|title|acctitle|accdescr)(?:$|[\t :;{])/i.test(segTrim)
+      ) {
+        allSegmentsAreCssProps = false;
+        break;
+      }
+    }
+    if (!allSegmentsAreCssProps) {
+      return undefined;
+    }
+    const semiCol =
+      leadLen + 8 + spaceAfterKw.length + rawNameWithSemi.length + firstSemiInStyles + 1;
+    let fixedStyles = '';
+    for (let i = 0; i < withoutTrailSemi.length; i++) {
+      const ch = withoutTrailSemi.charAt(i);
+      if (ch === ';') {
+        const nextCh = i + 1 < withoutTrailSemi.length ? withoutTrailSemi.charAt(i + 1) : '';
+        fixedStyles += nextCh === ' ' || nextCh === '\t' ? ',' : ', ';
+      } else {
+        fixedStyles += ch;
+      }
+    }
+    const candidate = `${indent}classDef${spaceAfterKw}${rawNameWithSemi}${fixedStyles}${comment}`;
+    return {
+      code: 'TREEMAP_CLASSDEF_SYNTAX',
+      line: lineNum,
+      column: semiCol,
+      hint: `On line ${lineNum}, Treemap 'classDef' stops at the first ';'. Separate multiple CSS properties with commas (',') instead of ';'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #3 (`TREEMAP_CLASS_SHORTHAND_SYNTAX`): catches `:::` before `: value`, spaces before
+ * or after `:::`, double colon `::cls`, missing class name after `:::`, and invalid/prefix-stealing
+ * `ID2` selectors (`:::title`, `:::title_cls`, `:::treemap_cls`, `:::my-cls`, `:::1cls`).
+ */
+const detectTreemapClassShorthandMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number,
+  quoted: TreemapQuotedPrefix
+): DiagnosticMistakeMatch | undefined => {
+  const restTrimEnd = quoted.rest.trimEnd();
+  if (!restTrimEnd.includes('::')) {
+    return undefined;
+  }
+
+  // 3a. `:::` placed BEFORE leaf `: value` / `, value` (`"Leaf":::cls1: 20` or `"Leaf":::cls1, 20`)
+  const beforeValMatch =
+    /^([\t ]*)(:::)([\t ]*)([A-Z_a-z]\w*)([\t ]*)([,:])([\t ]*)(\d[\d,._]*|\.\d[\d,._]*)$/.exec(
+      restTrimEnd
+    );
+  if (beforeValMatch) {
+    const sep = beforeValMatch[6];
+    const numVal = beforeValMatch[8];
+    const clsName = beforeValMatch[4];
+    const candidate = `${quoted.indent}${quoted.quotedLabel}${sep} ${numVal}:::${clsName}${comment}`;
+    return {
+      code: 'TREEMAP_CLASS_SHORTHAND_SYNTAX',
+      line: lineNum,
+      column: quoted.restOffset + beforeValMatch[1].length + 1,
+      hint: `On line ${lineNum}, ':::${truncateHintExcerpt(clsName, 24)}' must appear after the leaf numeric value (e.g. '${sep} ${truncateHintExcerpt(numVal, 16)}:::${truncateHintExcerpt(clsName, 24)}').`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Separate optional leaf value prefix (`: 20` / `, 20`) before `:::` / `::`
+  const leafPrefixMatch = /^([\t ]*[,:][\t ]*(?:\d[\d,._]*|\.\d[\d,._]*))([\S\s]*)$/.exec(
+    restTrimEnd
+  );
+  const beforeClassPart = leafPrefixMatch ? leafPrefixMatch[1] : '';
+  const classTail = leafPrefixMatch ? leafPrefixMatch[2] : restTrimEnd;
+  const classTailOffset = quoted.restOffset + beforeClassPart.length;
+
+  // 3b & 3c. Space before `:::` and/or space after `:::` (`"A" :::cls1`, `"A"::: cls1`, `"A": 10 ::: cls1`)
+  const tripleMatch = /^([\t ]*)(:::)([\t ]*)([\S\s]*)$/.exec(classTail);
+  if (tripleMatch) {
+    const spaceBefore = tripleMatch[1];
+    const spaceAfter = tripleMatch[3];
+    const rawSelector = tripleMatch[4].trim();
+    const tripleCol = classTailOffset + spaceBefore.length + 1;
+
+    if (rawSelector.length === 0) {
+      return {
+        code: 'TREEMAP_CLASS_SHORTHAND_SYNTAX',
+        line: lineNum,
+        column: tripleCol + 3,
+        hint: `On line ${lineNum}, missing class name after ':::'. Add a class identifier (e.g. ':::important') or remove ':::'.`,
+      };
+    }
+
+    // Check `ID2` validity + Chevrotain `TITLE`/`TREEMAP_KEYWORD` prefix stealing
+    if (rawSelector.startsWith('title') || rawSelector.startsWith('treemap')) {
+      const stolenKw = rawSelector.startsWith('title') ? 'title' : 'treemap';
+      return {
+        code: 'TREEMAP_CLASS_SHORTHAND_SYNTAX',
+        line: lineNum,
+        column: tripleCol + 3 + spaceAfter.length,
+        hint: `On line ${lineNum}, class selector '${truncateHintExcerpt(rawSelector, 24)}' starts with reserved keyword '${stolenKw}', which Treemap's lexer captures before class IDs. Prefix the class name (e.g. 'cls_${truncateHintExcerpt(rawSelector, 20)}').`,
+      };
+    }
+
+    if (!/^[A-Z_a-z]\w*$/.test(rawSelector)) {
+      const displaySel = truncateHintExcerpt(rawSelector, 24);
+      const hyphenIdx = rawSelector.indexOf('-');
+      return {
+        code: 'TREEMAP_CLASS_SHORTHAND_SYNTAX',
+        line: lineNum,
+        column: tripleCol + 3 + spaceAfter.length + (hyphenIdx !== -1 ? hyphenIdx : 0),
+        hint:
+          hyphenIdx !== -1
+            ? `On line ${lineNum}, Treemap class selector '${displaySel}' cannot contain hyphens ('-'). Use letters, digits, and underscores (e.g. '${truncateHintExcerpt(rawSelector.replace(/-/g, '_'), 24)}').`
+            : `On line ${lineNum}, invalid Treemap class selector '${displaySel}'. Class selectors must start with a letter or '_' and contain only '[A-Za-z0-9_]'.`,
+      };
+    }
+
+    if (spaceBefore.length > 0 || spaceAfter.length > 0) {
+      const errCol = spaceBefore.length > 0 ? classTailOffset + 1 : tripleCol + 3;
+      const candidate = `${quoted.indent}${quoted.quotedLabel}${beforeClassPart}:::${rawSelector}${comment}`;
+      return {
+        code: 'TREEMAP_CLASS_SHORTHAND_SYNTAX',
+        line: lineNum,
+        column: errCol,
+        hint: `On line ${lineNum}, Treemap class shorthand ':::' cannot have spaces around it. Write ':::${truncateHintExcerpt(rawSelector, 24)}' directly attached to the node.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+  }
+
+  // 3d. Double colon `::className` instead of `:::className` (strictly requires `[A-Za-z_]` selector,
+  //     NEVER hijacking `"Leaf":: 20` which belongs to Category #2!)
+  const doubleColonMatch = /^([\t ]*)(::)([\t ]*)([A-Z_a-z]\w*)$/.exec(classTail);
+  if (doubleColonMatch) {
+    const sel = doubleColonMatch[4];
+    const candidate = `${quoted.indent}${quoted.quotedLabel}${beforeClassPart}:::${sel}${comment}`;
+    return {
+      code: 'TREEMAP_CLASS_SHORTHAND_SYNTAX',
+      line: lineNum,
+      column: classTailOffset + doubleColonMatch[1].length + 1,
+      hint: `On line ${lineNum}, attaching a class in Treemap requires three colons (':::'), not '::'. Use ':::${truncateHintExcerpt(sel, 24)}'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #2 (`TREEMAP_LEAF_VALUE_SYNTAX`): catches negative values, leading `+`, currency (`$`, `€`, `£`, `¥`),
+ * `%` suffix, unit suffixes (`10GB`, `512MB`, `10k`), quoted numbers (`"100"`), scientific notation (`1e6`),
+ * missing value / trailing colon on section (`"Operations":`), wrong/duplicate separators (`=`, `::`, `,:`, missing `:`),
+ * and non-numeric bare text values.
+ */
+const detectTreemapLeafValueMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number,
+  quoted: TreemapQuotedPrefix
+): DiagnosticMistakeMatch | undefined => {
+  const restTrimEnd = quoted.rest.trimEnd();
+  if (restTrimEnd.length === 0) {
+    return undefined;
+  }
+
+  // Never misclassify same-line second quoted row (`"A" "B" ...`) as a leaf value mistake
+  const restTrimStart = restTrimEnd.trimStart();
+  if (restTrimStart.startsWith('"') || restTrimStart.startsWith("'")) {
+    return undefined;
+  }
+
+  const leadSpacesInRest = restTrimEnd.length - restTrimStart.length;
+  const firstRestCol = quoted.restOffset + leadSpacesInRest + 1;
+
+  // 2a. Missing value / trailing `:` or `,` on a section (`"Operations":` or `"Operations",`)
+  if (restTrimStart === ':' || restTrimStart === ',') {
+    const curIndentLen = quoted.indent.length;
+    let nextChildIndented = false;
+    for (let k = lineNum; k < rawLines.length; k++) {
+      const nextRaw = rawLines[k] ?? '';
+      const nextTrim = nextRaw.trimStart();
+      if (nextTrim.length === 0 || nextTrim.startsWith('%%')) {
+        continue;
+      }
+      nextChildIndented = nextRaw.length - nextTrim.length > curIndentLen;
+      break;
+    }
+    const removeSepCandidate = `${quoted.indent}${quoted.quotedLabel}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: firstRestCol,
+      hint: nextChildIndented
+        ? `On line ${lineNum}, Treemap section headers do not take a trailing '${restTrimStart}' (only leaf rows take ': <number>'). Remove '${restTrimStart}'.`
+        : `On line ${lineNum}, missing numeric value after '${restTrimStart}'. Add a non-negative number (e.g. ': 100') for a leaf node, or remove '${restTrimStart}' for a section.`,
+      suggestion: nextChildIndented
+        ? formatTreemapSuggestion(rawLines, headerIdx, lineNum, removeSepCandidate)
+        : undefined,
+    };
+  }
+
+  // 2b. Wrong separator `=` (`"Item" = 10`), missing separator (`"Item" 10`), or duplicate separator (`::`, `,:`, `:,`, `,,`)
+  const eqMatch = /^=([\t ]*)(\d[\d,._]*|\.\d[\d,._]*)(:::[A-Z_a-z]\w*)?$/.exec(restTrimStart);
+  if (eqMatch) {
+    const suffix = eqMatch[3] ?? '';
+    const candidate = `${quoted.indent}${quoted.quotedLabel}: ${eqMatch[2]}${suffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: firstRestCol,
+      hint: `On line ${lineNum}, Treemap leaf values use ':' or ',' — not '='. Use ': ${truncateHintExcerpt(eqMatch[2], 16)}'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  const missingSepMatch = /^(\d[\d,._]*|\.\d[\d,._]*)(:::[A-Z_a-z]\w*)?$/.exec(restTrimStart);
+  if (missingSepMatch && leadSpacesInRest > 0) {
+    const suffix = missingSepMatch[2] ?? '';
+    const candidate = `${quoted.indent}${quoted.quotedLabel}: ${missingSepMatch[1]}${suffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: firstRestCol,
+      hint: `On line ${lineNum}, add ':' (or ',') between the label and its numeric value '${truncateHintExcerpt(missingSepMatch[1], 16)}'.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Disjoint `[,:]{2,}` vs `(\d...|.\d...)` guarantees strictly O(L) linear matching (zero ReDoS on comma floods)
+  const dupSepMatch = /^([,:]{2,})([\t ]*)(\d[\d,._]*|\.\d[\d,._]*)(:::[A-Z_a-z]\w*)?$/.exec(
+    restTrimStart
+  );
+  if (dupSepMatch && !restTrimStart.startsWith(':::')) {
+    const suffix = dupSepMatch[4] ?? '';
+    const candidate = `${quoted.indent}${quoted.quotedLabel}: ${dupSepMatch[3]}${suffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: firstRestCol + 1,
+      hint: `On line ${lineNum}, duplicate separator '${truncateHintExcerpt(dupSepMatch[1], 8)}' before leaf value. Use a single ':' (or ',').`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // 2c. Valid single separator (`:` or `,`) followed by a malformed value
+  if (
+    (!restTrimStart.startsWith(':') && !restTrimStart.startsWith(',')) ||
+    restTrimStart.startsWith(':::')
+  ) {
+    return undefined;
+  }
+  const sep = restTrimStart.charAt(0);
+  const afterSepRaw = restTrimStart.slice(1);
+  const afterSepLead = afterSepRaw.length - afterSepRaw.trimStart().length;
+  const valAndOptClass = afterSepRaw.slice(afterSepLead);
+  const valCol = firstRestCol + 1 + afterSepLead;
+
+  // Peel optional valid `:::<ID2>` suffix in O(L) (zero regex backtracking!)
+  let rawVal = valAndOptClass;
+  let classSuffix = '';
+  const tripleIdx = valAndOptClass.lastIndexOf(':::');
+  if (tripleIdx > 0) {
+    const maybeSel = valAndOptClass.slice(tripleIdx + 3);
+    if (
+      /^[A-Z_a-z]\w*$/.test(maybeSel) &&
+      !maybeSel.startsWith('title') &&
+      !maybeSel.startsWith('treemap')
+    ) {
+      rawVal = valAndOptClass.slice(0, tripleIdx).trimEnd();
+      classSuffix = `:::${maybeSel}`;
+    }
+  }
+
+  const displayVal = truncateHintExcerpt(rawVal, 24);
+
+  // Negative number (`-50`, `-12.5`)
+  if (/^-\s*(?:\d[\d,._]*|\.\d[\d,._]*)$/.test(rawVal)) {
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: valCol,
+      hint: `On line ${lineNum}, negative value '${displayVal}' is not supported by Treemap (leaf values must be non-negative numbers >= 0).`,
+    };
+  }
+
+  // Leading `+` (`+50`)
+  const plusMatch = /^\+([\t ]*)(\d[\d,._]*|\.\d[\d,._]*)$/.exec(rawVal);
+  if (plusMatch) {
+    const candidate = `${quoted.indent}${quoted.quotedLabel}${sep} ${plusMatch[2]}${classSuffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: valCol,
+      hint: `On line ${lineNum}, remove the leading '+' from '${displayVal}'. Treemap expects a plain non-negative number ('${truncateHintExcerpt(plusMatch[2], 20)}').`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Currency prefix (`$400,000`, `€100`, `£50`, `¥200`) — flagship `compare-99` scenario!
+  const currencyMatch = /^([$£¥€])([\t ]*)(\d[\d,._]*|\.\d[\d,._]*)$/.exec(rawVal);
+  if (currencyMatch) {
+    const sym = currencyMatch[1];
+    const plainNum = currencyMatch[3];
+    const candidate = `${quoted.indent}${quoted.quotedLabel}${sep} ${plainNum}${classSuffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: valCol,
+      hint: `On line ${lineNum}, Treemap leaf values must be plain numbers without '${sym}' ('${truncateHintExcerpt(plainNum, 20)}'). Format currency display via frontmatter config (e.g. valueFormat: '${sym}0,0').`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Percent suffix (`45%`, `12.5%`)
+  const pctMatch = /^(\d[\d,._]*|\.\d[\d,._]*)[\t ]*%$/.exec(rawVal);
+  if (pctMatch) {
+    const plainNum = pctMatch[1];
+    const pctCol = valCol + rawVal.lastIndexOf('%');
+    const candidate = `${quoted.indent}${quoted.quotedLabel}${sep} ${plainNum}${classSuffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: pctCol,
+      hint: `On line ${lineNum}, remove '%' from '${displayVal}' — Treemap leaf values must be plain numbers. Format percentages via frontmatter valueFormat (e.g. '.1%').`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Quoted numeric value (`"100"`, `'42.5'`)
+  const quotedNumMatch = /^(["'])[\t ]*(\d[\d,._]*|\.\d[\d,._]*)[\t ]*\1$/.exec(rawVal);
+  if (quotedNumMatch) {
+    const plainNum = quotedNumMatch[2];
+    const candidate = `${quoted.indent}${quoted.quotedLabel}${sep} ${plainNum}${classSuffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: valCol,
+      hint: `On line ${lineNum}, Treemap leaf values must be unquoted numbers (use '${truncateHintExcerpt(plainNum, 20)}', not ${displayVal}).`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Scientific notation (`1e6`, `2.5e3`)
+  const sciMatch = /^(\d+(?:\.\d+)?)([Ee])([+-]?\d+)$/.exec(rawVal);
+  if (sciMatch) {
+    const exp = Number.parseInt(sciMatch[3], 10);
+    const expanded = Math.abs(exp) <= 9 ? Number(rawVal) : Number.NaN;
+    const expandedStr =
+      Number.isFinite(expanded) && expanded >= 0 && !/[Ee]/.test(String(expanded))
+        ? String(expanded)
+        : undefined;
+    const candidate =
+      expandedStr !== undefined
+        ? `${quoted.indent}${quoted.quotedLabel}${sep} ${expandedStr}${classSuffix}${comment}`
+        : undefined;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: valCol + sciMatch[1].length,
+      hint:
+        expandedStr !== undefined
+          ? `On line ${lineNum}, scientific notation '${displayVal}' is not supported by Treemap. Write a plain number ('${expandedStr}').`
+          : `On line ${lineNum}, scientific notation '${displayVal}' is not supported by Treemap. Write a plain non-negative decimal number instead.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Unit suffix (`10GB`, `512MB`, `200ms`, `10k`, `5M`)
+  const unitMatch = /^(\d[\d,._]*|\.\d[\d,._]*)([\t ]*)([A-Za-z]+)$/.exec(rawVal);
+  if (unitMatch) {
+    const plainNum = unitMatch[1];
+    const unit = unitMatch[3];
+    const unitCol = valCol + plainNum.length + unitMatch[2].length;
+    const isScaleMultiplier = /^[BKMTbkmt]$/.test(unit);
+    const candidate = isScaleMultiplier
+      ? undefined
+      : `${quoted.indent}${quoted.quotedLabel}${sep} ${plainNum}${classSuffix}${comment}`;
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: unitCol,
+      hint: isScaleMultiplier
+        ? `On line ${lineNum}, shorthand suffix '${unit}' in '${displayVal}' is not supported by Treemap. Write the full plain number instead.`
+        : `On line ${lineNum}, unit suffix '${truncateHintExcerpt(unit, 16)}' in '${displayVal}' is not supported by Treemap. Use a plain number ('${truncateHintExcerpt(plainNum, 20)}').`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+    };
+  }
+
+  // Non-numeric bare text (`"Item": high`, `"Item": N/A`)
+  if (rawVal.length > 0 && !isTreemapNumberStartCode(rawVal.charCodeAt(0))) {
+    return {
+      code: 'TREEMAP_LEAF_VALUE_SYNTAX',
+      line: lineNum,
+      column: valCol,
+      hint: `On line ${lineNum}, expected a non-negative number after '${sep}', but found '${displayVal}'.`,
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #1 (`TREEMAP_UNQUOTED_LABEL`): catches unquoted Section/Leaf labels (`Operations`,
+ * `Storage: 1850`, `Item A1, 10`, `研发部: 500`) AND backslash-escaped quotes (`"Say \"Hi\""`)
+ * that break Treemap's non-escaping `STRING2` lexer.
+ */
+const detectTreemapUnquotedLabelMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const leadLen = code.length - code.trimStart().length;
+  const indent = code.slice(0, leadLen);
+  const trimmed = code.slice(leadLen).trimEnd();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // 1a. Backslash-escaped quotes inside `"..."` or `'...'` (`"Say \"Hi\""` — Treemap has NO backslash escaping!)
+  //     Only trigger when an actual matching closing quote follows on the line (`intendedClose !== -1`),
+  //     so valid Windows paths ending in `\` like `"C:\Temp\": -50` are NEVER falsely hijacked!
+  const firstCh = trimmed.charAt(0);
+  if (firstCh === '"' || firstCh === "'") {
+    const escapedSeq = `\\${firstCh}`;
+    const escIdx = trimmed.indexOf(escapedSeq, 1);
+    if (escIdx !== -1) {
+      const altQuote = firstCh === '"' ? "'" : '"';
+      let intendedClose = -1;
+      for (let i = 1; i < trimmed.length; i++) {
+        if (
+          trimmed.charAt(i) === '\\' &&
+          i + 1 < trimmed.length &&
+          trimmed.charAt(i + 1) === firstCh
+        ) {
+          i++;
+          continue;
+        }
+        if (trimmed.charAt(i) === firstCh) {
+          intendedClose = i;
+          break;
+        }
+      }
+      if (intendedClose === -1) {
+        return undefined;
+      }
+      // Guard against `"C:\Temp\": "100"` where `intendedClose` lands on the opening quote of `"100"`
+      // leaving an odd number of quotes in the trailing slice!
+      let remainingQuotes = 0;
+      for (let k = intendedClose + 1; k < trimmed.length; k++) {
+        if (trimmed.charAt(k) === firstCh) {
+          remainingQuotes++;
+        }
+      }
+      if (remainingQuotes % 2 !== 0) {
+        return undefined;
+      }
+      const innerUnescaped = trimmed.slice(1, intendedClose).split(escapedSeq).join(firstCh);
+      const candidate = !innerUnescaped.includes(altQuote)
+        ? `${indent}${altQuote}${innerUnescaped}${altQuote}${trimmed.slice(intendedClose + 1)}${comment}`
+        : undefined;
+      return {
+        code: 'TREEMAP_UNQUOTED_LABEL',
+        line: lineNum,
+        column: leadLen + escIdx + 1,
+        hint: `On line ${lineNum}, Treemap strings do not support backslash escapes ('${escapedSeq}'). Wrap the label in ${altQuote === "'" ? "single quotes ('...')" : 'double quotes ("...")'} instead.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+      };
+    }
+    return undefined;
+  }
+
+  // Skip lowercase Treemap/Mermaid statement keywords (never blocking capitalized unquoted leaves
+  // like `Title: 100`, `Class A: 50`, or `Style Guide: 50`!)
+  if (
+    /^(?:treemap(?:-beta)?|acctitle|accdescr|classdef)(?:$|[\t :;{])/i.test(trimmed) ||
+    /^(?:title|class|style)(?:$|[\t :;{])/.test(trimmed) ||
+    trimmed.startsWith('%%') ||
+    trimmed.startsWith(':') ||
+    trimmed.startsWith('}')
+  ) {
+    return undefined;
+  }
+
+  // 1b. Strictly O(L) backward suffix peel for optional `:::<ID2>` and optional `[:,] <NUMBER2>`
+  let pos = trimmed.length;
+  let classSuffix = '';
+  let idStart = pos;
+  while (idStart > 0 && isTreemapIdPartCode(trimmed.charCodeAt(idStart - 1))) {
+    idStart--;
+  }
+  if (
+    idStart < pos &&
+    isTreemapIdStartCode(trimmed.charCodeAt(idStart)) &&
+    idStart >= 3 &&
+    trimmed.startsWith(':::', idStart - 3)
+  ) {
+    const sel = trimmed.slice(idStart, pos);
+    if (!sel.startsWith('title') && !sel.startsWith('treemap')) {
+      classSuffix = `:::${sel}`;
+      pos = idStart - 3;
+      while (
+        pos > 0 &&
+        (trimmed.charCodeAt(pos - 1) === 0x20 || trimmed.charCodeAt(pos - 1) === 0x09)
+      ) {
+        pos--;
+      }
+    }
+  }
+
+  // Try peeling valid leaf suffix `[\t ]*[:,][\t ]*<NUMBER2>`
+  let valueSuffix = '';
+  const beforeValPos = pos;
+  let numStart = pos;
+  while (numStart > 0 && isTreemapNumberPartCode(trimmed.charCodeAt(numStart - 1))) {
+    numStart--;
+  }
+  if (numStart < pos && isTreemapNumberStartCode(trimmed.charCodeAt(numStart))) {
+    let sepScan = numStart;
+    while (
+      sepScan > 0 &&
+      (trimmed.charCodeAt(sepScan - 1) === 0x20 || trimmed.charCodeAt(sepScan - 1) === 0x09)
+    ) {
+      sepScan--;
+    }
+    if (
+      sepScan > 0 &&
+      (trimmed.charCodeAt(sepScan - 1) === 0x3a || trimmed.charCodeAt(sepScan - 1) === 0x2c)
+    ) {
+      const sepCh = trimmed.charAt(sepScan - 1);
+      const numStr = trimmed.slice(numStart, pos);
+      let labelEnd = sepScan - 1;
+      while (
+        labelEnd > 0 &&
+        (trimmed.charCodeAt(labelEnd - 1) === 0x20 || trimmed.charCodeAt(labelEnd - 1) === 0x09)
+      ) {
+        labelEnd--;
+      }
+      if (labelEnd > 0) {
+        pos = labelEnd;
+        valueSuffix = `${sepCh} ${numStr}`;
+      }
+    }
+  }
+
+  const rawLabel = trimmed.slice(0, pos).trimEnd();
+  if (rawLabel.length === 0) {
+    return undefined;
+  }
+
+  // Guard: if there was NO valid `NUMBER2` suffix, check if the line is an unquoted leaf with a
+  // clearly malformed value (e.g. `Storage: $1850`, `Storage: -50`, `Storage: 45%`, `Storage: "1850"`,
+  // `Storage: 1e6`, `Storage: 100;`) or malformed `:::` shorthand (`Category:::my-cls`) so we do NOT
+  // falsely turn it into a bogus section label! Anchored on `lastIndexOf(':')` for O(L) guarantee.
+  let candidate: string | undefined;
+  const lastColonInLabel = rawLabel.lastIndexOf(':');
+  const afterLastColon = lastColonInLabel !== -1 ? rawLabel.slice(lastColonInLabel + 1) : '';
+  const looksLikeMalformedLeafVal =
+    valueSuffix.length === 0 &&
+    beforeValPos === pos &&
+    (rawLabel.includes(':::') ||
+      (lastColonInLabel !== -1 &&
+        (/^[\t ]*(?:[$+£¥€-]\s*[\d.]|\d[\d,._]*[\t ]*(?:%|[A-Za-z]+|;+)$)/.test(afterLastColon) ||
+          /^[\t ]*(["'])[\t ]*(?:\d[\d,._]*|\.\d[\d,._]*)[\t ]*\1$/.test(afterLastColon) ||
+          /^[\t ]*\d+(?:\.\d+)?[Ee][+-]?\d+$/.test(afterLastColon))));
+
+  if (!looksLikeMalformedLeafVal) {
+    if (!rawLabel.includes('"')) {
+      candidate = `${indent}"${rawLabel}"${valueSuffix}${classSuffix}${comment}`;
+    } else if (!rawLabel.includes("'")) {
+      candidate = `${indent}'${rawLabel}'${valueSuffix}${classSuffix}${comment}`;
+    }
+  }
+
+  const displayLabel = truncateHintExcerpt(rawLabel, 28);
+  return {
+    code: 'TREEMAP_UNQUOTED_LABEL',
+    line: lineNum,
+    column: leadLen + 1,
+    hint: `On line ${lineNum}, Treemap node labels must be wrapped in quotes (e.g. '"${displayLabel}"${valueSuffix ? valueSuffix : ''}').`,
+    suggestion: formatTreemapSuggestion(rawLines, headerIdx, lineNum, candidate),
+  };
+};
+
+const detectTreemapBodyLineMistake = (
+  rawLines: readonly string[],
+  lineNum: number,
+  headerIdx: number,
+  _structure: TreemapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawLine = rawLines[lineNum - 1] ?? '';
+  const { code, comment } = splitTreemapTrailingComment(rawLine);
+  if (code.trim().length === 0) {
+    return undefined;
+  }
+
+  // 1. Category #6: `title:`, wrong-case `Title`, `accTitle`/`accDescr` colon/case mistakes
+  const titleHit = detectTreemapTitleMistake(rawLines, code, comment, lineNum, headerIdx);
+  if (titleHit) {
+    return titleHit;
+  }
+
+  // If this is the header line itself, only inline `title:`/`accTitle`/`accDescr` applies
+  if (lineNum === headerIdx + 1) {
+    return undefined;
+  }
+
+  // 2. Category #4: `classDef` / `style` / `class` syntax mistakes
+  const classDefHit = detectTreemapClassDefMistake(rawLines, code, comment, lineNum, headerIdx);
+  if (classDefHit) {
+    return classDefHit;
+  }
+
+  const quoted = parseTreemapQuotedPrefix(code);
+  if (quoted) {
+    // Escaped quotes (`"Say \"Hi\""`) inside Treemap's non-escaping `STRING2` must run before leaf-value checks
+    if (quoted.quotedLabel.endsWith(`\\${quoted.quote}`)) {
+      const escapedHit = detectTreemapUnquotedLabelMistake(
+        rawLines,
+        code,
+        comment,
+        lineNum,
+        headerIdx
+      );
+      if (escapedHit) {
+        return escapedHit;
+      }
+    }
+
+    // 3. Category #5: Trailing semicolon on quoted Section/Leaf (`"Root";`, `"Leaf": 10;`, `"Leaf": 10:::cls1;`)
+    const codeTrimEnd = code.trimEnd();
+    if (codeTrimEnd.endsWith(';')) {
+      let semiStart = codeTrimEnd.length - 1;
+      while (semiStart > 0 && codeTrimEnd.charCodeAt(semiStart - 1) === 0x3b) {
+        semiStart--;
+      }
+      if (semiStart >= quoted.restOffset) {
+        const candidate = `${codeTrimEnd.slice(0, semiStart).trimEnd()}${comment}`;
+        const check = evaluateTreemapPatchedLine(rawLines, headerIdx, lineNum, candidate);
+        if (check.resolved) {
+          return {
+            code: 'TREEMAP_TRAILING_SEMICOLON',
+            line: lineNum,
+            column: semiStart + 1,
+            hint: `On line ${lineNum}, Treemap node rows do not allow trailing semicolons (';'). Remove the ';'.`,
+            suggestion: check.suggestion,
+          };
+        }
+      }
+    }
+
+    // 4. Category #3: Class shorthand `:::` / `::` mistakes (`"A" :::cls`, `"A"::: cls`, `"A":::cls: 10`, `:::title`)
+    const classHit = detectTreemapClassShorthandMistake(
+      rawLines,
+      code,
+      comment,
+      lineNum,
+      headerIdx,
+      quoted
+    );
+    if (classHit) {
+      return classHit;
+    }
+
+    // 5. Category #2: Leaf value & separator mistakes (`-50`, `$400,000`, `45%`, `10GB`, `"100"`, `1e6`, `=`, `"Ops":`)
+    const leafHit = detectTreemapLeafValueMistake(
+      rawLines,
+      code,
+      comment,
+      lineNum,
+      headerIdx,
+      quoted
+    );
+    if (leafHit) {
+      return leafHit;
+    }
+  }
+
+  // 6. Category #1: Unquoted Section/Leaf label (`Storage: 1850`, `Operations`) & escaped quotes (`"Say \"Hi\""`)
+  return detectTreemapUnquotedLabelMistake(rawLines, code, comment, lineNum, headerIdx);
 };
 
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;

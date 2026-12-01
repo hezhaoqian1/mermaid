@@ -603,4 +603,511 @@ describe('PR #2Y-1: Treemap (`treemap-beta` / `treemap`) Diagnostics Infrastruct
       expect(errBare.diagnostic?.hint).toContain("empty '%%' comment line");
     });
   });
+
+  describe('7. PR #2Y-2: Focused Top-6 Body Mistakes & O(N) Zero-FP CJK Fullwidth Scanner', () => {
+    it('1. TREEMAP_UNQUOTED_LABEL: diagnoses unquoted sections/leaves (compare-98), CJK unquoted labels, and escaped quotes', async () => {
+      // Flagship compare-98 scenario: unquoted leaf preserving exact 4-space indent
+      const compare98 = [
+        'treemap-beta',
+        '"Cloud Spend"',
+        '    "Compute": 4200',
+        '    Storage: 1850',
+        '    "Network": 950',
+      ].join('\n');
+      const err98 = await captureParseError(compare98);
+      expect(err98.diagnostic?.code).toBe('TREEMAP_UNQUOTED_LABEL');
+      expect(err98.diagnostic?.line).toBe(4);
+      expect(err98.diagnostic?.column).toBe(5);
+      expect(err98.diagnostic?.suggestion).toBe('    "Storage": 1850');
+      await applySuggestionAndParse(compare98, 4, err98.diagnostic!.suggestion!);
+
+      const fixableCases: { code: string; line: number; expectedSug: string }[] = [
+        {
+          code: 'treemap-beta\nOperations\n  "Salaries": 700',
+          line: 2,
+          expectedSug: '"Operations"',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  Item A1, 10',
+          line: 3,
+          expectedSug: '  "Item A1", 10',
+        },
+        {
+          code: 'treemap-beta\n"公司"\n  研发部: 500',
+          line: 3,
+          expectedSug: '  "研发部": 500',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  Category A:::cls1',
+          line: 3,
+          expectedSug: '  "Category A":::cls1',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  "Say \\"Hi\\"": 10',
+          line: 3,
+          expectedSug: '  \'Say "Hi"\': 10',
+        },
+      ];
+      for (const tc of fixableCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_UNQUOTED_LABEL');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+
+      // Unquoted leaf with malformed currency value MUST NOT fabricate `"Storage: $1850"` section!
+      const unquotedBadVal = 'treemap-beta\n"Root"\n  Storage: $1850';
+      const errBadVal = await captureParseError(unquotedBadVal);
+      expect(errBadVal.diagnostic?.code).toBe('TREEMAP_UNQUOTED_LABEL');
+      expect(errBadVal.diagnostic?.suggestion).toBeUndefined();
+    });
+
+    it('2. TREEMAP_LEAF_VALUE_SYNTAX: diagnoses currency (compare-99), %, +, units, quoted numbers, sci notation, negatives, and separators', async () => {
+      // Flagship compare-99 scenario: currency prefix `$400,000`
+      const compare99 = [
+        'treemap-beta',
+        '"Marketing"',
+        '    "Advertising": $400,000',
+        '    "Events": 100,000',
+      ].join('\n');
+      const err99 = await captureParseError(compare99);
+      expect(err99.diagnostic?.code).toBe('TREEMAP_LEAF_VALUE_SYNTAX');
+      expect(err99.diagnostic?.line).toBe(3);
+      expect(err99.diagnostic?.column).toBe(20);
+      expect(err99.diagnostic?.hint).toContain('valueFormat');
+      expect(err99.diagnostic?.suggestion).toBe('    "Advertising": 400,000');
+      await applySuggestionAndParse(compare99, 3, err99.diagnostic!.suggestion!);
+
+      const fixableCases: { code: string; line: number; expectedSug: string }[] = [
+        { code: 'treemap-beta\n"Root"\n  "Gain": +50', line: 3, expectedSug: '  "Gain": 50' },
+        { code: 'treemap-beta\n"Root"\n  "Share": 45%', line: 3, expectedSug: '  "Share": 45' },
+        { code: 'treemap-beta\n"Root"\n  "Disk": 10GB', line: 3, expectedSug: '  "Disk": 10' },
+        { code: 'treemap-beta\n"Root"\n  "Item": "100"', line: 3, expectedSug: '  "Item": 100' },
+        {
+          code: 'treemap-beta\n"Root"\n  "Bytes": 1e6',
+          line: 3,
+          expectedSug: '  "Bytes": 1000000',
+        },
+        { code: 'treemap-beta\n"Root"\n  "Item" = 10', line: 3, expectedSug: '  "Item": 10' },
+        { code: 'treemap-beta\n"Root"\n  "Item" 10', line: 3, expectedSug: '  "Item": 10' },
+        { code: 'treemap-beta\n"Root"\n  "Item":: 10', line: 3, expectedSug: '  "Item": 10' },
+        {
+          code: 'treemap-beta\n"Operations":\n  "Salaries": 700',
+          line: 2,
+          expectedSug: '"Operations"',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  "Budget": $500:::cls1',
+          line: 3,
+          expectedSug: '  "Budget": 500:::cls1',
+        },
+      ];
+      for (const tc of fixableCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_LEAF_VALUE_SYNTAX');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+
+      // Non-fixable value errors: negative, scale shorthand `10k`, huge sci `1e500`, non-numeric text
+      for (const code of [
+        'treemap-beta\n"Root"\n  "Loss": -50',
+        'treemap-beta\n"Root"\n  "Count": 10k',
+        'treemap-beta\n"Root"\n  "Huge": 1e500',
+        'treemap-beta\n"Root"\n  "Item": high',
+      ]) {
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.code, code).toBe('TREEMAP_LEAF_VALUE_SYNTAX');
+        expect(err.diagnostic?.line, code).toBe(3);
+        expect(err.diagnostic?.suggestion, code).toBeUndefined();
+      }
+    });
+
+    it('3. TREEMAP_CLASS_SHORTHAND_SYNTAX: diagnoses ::: spacing, ordering before value, :: typo, missing selector, hyphens, and prefix-stealing keywords', async () => {
+      const fixableCases: { code: string; line: number; expectedSug: string }[] = [
+        {
+          code: 'treemap-beta\n"Section" :::cls1',
+          line: 2,
+          expectedSug: '"Section":::cls1',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  "Leaf": 20 :::cls1',
+          line: 3,
+          expectedSug: '  "Leaf": 20:::cls1',
+        },
+        {
+          code: 'treemap-beta\n"Section"::: cls1',
+          line: 2,
+          expectedSug: '"Section":::cls1',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  "Leaf":::cls1: 20',
+          line: 3,
+          expectedSug: '  "Leaf": 20:::cls1',
+        },
+        {
+          code: 'treemap-beta\n"Section"::cls1',
+          line: 2,
+          expectedSug: '"Section":::cls1',
+        },
+      ];
+      for (const tc of fixableCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_CLASS_SHORTHAND_SYNTAX');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+
+      // Non-fixable selector traps (missing selector, prefix-stealing `title`/`treemap`, hyphen, digit-leading)
+      const nonFixable: { code: string; hintSubstr: string }[] = [
+        { code: 'treemap-beta\n"Root":::', hintSubstr: 'missing class name' },
+        { code: 'treemap-beta\n"Root":::title_cls', hintSubstr: "'title'" },
+        { code: 'treemap-beta\n"Root":::treemap_cls', hintSubstr: "'treemap'" },
+        { code: 'treemap-beta\n"Root":::my-class', hintSubstr: 'hyphens' },
+        { code: 'treemap-beta\n"Root":::1cls', hintSubstr: '[A-Za-z0-9_]' },
+      ];
+      for (const tc of nonFixable) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_CLASS_SHORTHAND_SYNTAX');
+        expect(err.diagnostic?.hint, tc.code).toContain(tc.hintSubstr);
+        expect(err.diagnostic?.suggestion, tc.code).toBeUndefined();
+      }
+    });
+
+    it('4. TREEMAP_CLASSDEF_SYNTAX: diagnoses style/class statements, wrong-case classDef, 1-char/hyphen names, and mid-line semicolons', async () => {
+      const fixableCases: { code: string; line: number; expectedSug: string }[] = [
+        {
+          code: 'treemap-beta\nclassdef cls1 fill:red\n"Root":::cls1',
+          line: 2,
+          expectedSug: 'classDef cls1 fill:red',
+        },
+        {
+          code: 'treemap-beta\nclassDef cls1 fill:red; stroke:blue;\n"Root":::cls1',
+          line: 2,
+          expectedSug: 'classDef cls1 fill:red, stroke:blue',
+        },
+      ];
+      for (const tc of fixableCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_CLASSDEF_SYNTAX');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+
+      const nonFixable: { code: string; hintSubstr: string }[] = [
+        { code: 'treemap-beta\n"Root"\nstyle Root fill:red', hintSubstr: 'classDef' },
+        { code: 'treemap-beta\n"Root"\nclass Root cls1', hintSubstr: 'classDef' },
+        { code: 'treemap-beta\nclassDef a fill:red\n"Root"', hintSubstr: 'at least 2 characters' },
+        { code: 'treemap-beta\nclassDef my-cls fill:red\n"Root"', hintSubstr: 'hyphens' },
+      ];
+      for (const tc of nonFixable) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_CLASSDEF_SYNTAX');
+        expect(err.diagnostic?.hint, tc.code).toContain(tc.hintSubstr);
+      }
+    });
+
+    it('5. TREEMAP_TRAILING_SEMICOLON & TREEMAP_TITLE_SYNTAX: diagnoses trailing ; on rows and title:/Title/accTitle mistakes', async () => {
+      const cases: { code: string; line: number; expectedCode: string; expectedSug: string }[] = [
+        {
+          code: 'treemap-beta\n"Root";\n  "Child": 10',
+          line: 2,
+          expectedCode: 'TREEMAP_TRAILING_SEMICOLON',
+          expectedSug: '"Root"',
+        },
+        {
+          code: 'treemap-beta\n"Root"\n  "Child": 10;',
+          line: 3,
+          expectedCode: 'TREEMAP_TRAILING_SEMICOLON',
+          expectedSug: '  "Child": 10',
+        },
+        {
+          code: 'treemap-beta\n  title: Q1 Budget\n"Root"',
+          line: 2,
+          expectedCode: 'TREEMAP_TITLE_SYNTAX',
+          expectedSug: '  title Q1 Budget',
+        },
+        {
+          code: 'treemap-beta title: Q1 Budget\n"Root"',
+          line: 1,
+          expectedCode: 'TREEMAP_TITLE_SYNTAX',
+          expectedSug: 'treemap-beta title Q1 Budget',
+        },
+        {
+          code: 'treemap-beta\n  Title Q1 Budget\n"Root"',
+          line: 2,
+          expectedCode: 'TREEMAP_TITLE_SYNTAX',
+          expectedSug: '  title Q1 Budget',
+        },
+        {
+          code: 'treemap-beta\n  acctitle: Q1 Budget\n"Root"',
+          line: 2,
+          expectedCode: 'TREEMAP_TITLE_SYNTAX',
+          expectedSug: '  accTitle: Q1 Budget',
+        },
+        {
+          code: 'treemap-beta\n  accTitle Q1 Budget\n"Root"',
+          line: 2,
+          expectedCode: 'TREEMAP_TITLE_SYNTAX',
+          expectedSug: '  accTitle: Q1 Budget',
+        },
+      ];
+      for (const tc of cases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe(tc.expectedCode);
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+    });
+
+    it('6. Zero-FP CJK Full-Width Scanner: pinpoints structural full-width chars (compare-100) while preserving valid inner CJK punctuation', async () => {
+      // Flagship compare-100 scenario: full-width `：` on line 3, preserving valid inner CJK on lines 2, 3, 4!
+      const compare100 = [
+        'treemap-beta',
+        '"技术架构：核心系统"',
+        '    "订单与支付（核心）"：320',
+        '    "消息队列，缓存": 180',
+      ].join('\n');
+      const err100 = await captureParseError(compare100);
+      expect(err100.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(err100.diagnostic?.line).toBe(3);
+      expect(err100.diagnostic?.column).toBe(16);
+      expect(err100.diagnostic?.visualColumn).toBe(25);
+      expect(err100.diagnostic?.suggestion).toBe('    "订单与支付（核心）": 320');
+      await applySuggestionAndParse(compare100, 3, err100.diagnostic!.suggestion!);
+
+      // Curly quotes + full-width colon + full-width digits preserving valid inner CJK punctuation
+      const curlyAndDigits = [
+        'treemap-beta',
+        '"总览（一）：2026"',
+        '  “订单与支付（核心）”：３２０',
+      ].join('\n');
+      const errCurly = await captureParseError(curlyAndDigits);
+      expect(errCurly.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errCurly.diagnostic?.line).toBe(3);
+      expect(errCurly.diagnostic?.suggestion).toBe('  "订单与支付（核心）": 320');
+      await applySuggestionAndParse(curlyAndDigits, 3, errCurly.diagnostic!.suggestion!);
+
+      // Full-width ideographic space `\u3000` indentation (preserved via preserveSuggestionIndent!)
+      const fwSpaceIndent = ['treemap-beta', '"根节点"', '\u3000\u3000"子项": 10'].join('\n');
+      const errSpace = await captureParseError(fwSpaceIndent);
+      expect(errSpace.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errSpace.diagnostic?.line).toBe(3);
+      expect(errSpace.diagnostic?.hint).toContain('\\u3000');
+      expect(errSpace.diagnostic?.suggestion).toBe('  "子项": 10');
+      await applySuggestionAndParse(fwSpaceIndent, 3, errSpace.diagnostic!.suggestion!);
+
+      // Full-width `accTitle：` preserving Chinese text
+      const fwAcc = 'treemap-beta\n  accTitle：预算分配（2026）\n"总计": 100';
+      const errAcc = await captureParseError(fwAcc);
+      expect(errAcc.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errAcc.diagnostic?.line).toBe(2);
+      expect(errAcc.diagnostic?.suggestion).toBe('  accTitle:预算分配（2026）');
+      await applySuggestionAndParse(fwAcc, 2, errAcc.diagnostic!.suggestion!);
+
+      // Zero TRY_FAIL when another syntax error exists on a different line
+      const multiErr = ['treemap-beta', '"根"', '  "子"：10', '  "错": -5'].join('\n');
+      const errMulti = await captureParseError(multiErr);
+      expect(errMulti.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errMulti.diagnostic?.suggestion).toBeUndefined();
+    });
+
+    it('7. P0 O(1) DoS & ReDoS guards: survives 45KB fullwidth flood & 40KB comma/quote adversarial inputs (< 150ms)', () => {
+      const probes: { name: string; input: string; errMsg: string; budgetMs: number }[] = [
+        {
+          name: 'P0-1 fullwidth flood after line-2 error (6,000 rows)',
+          input: `treemap-beta\n  bad_stmt\n${'  "子"：10\n'.repeat(6_000)}`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: 'dupSepMatch 40K comma flood',
+          input: `treemap-beta\n  "A"${','.repeat(40_000)}!`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: 'unclosed double quote + 40K curly quotes',
+          input: `treemap-beta\n  "${'\u201d'.repeat(40_000)}x`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: '40K fullwidth semicolons',
+          input: `treemap-beta\n  ${'\uff1b'.repeat(40_000)}x`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: '40K colons in unquoted label',
+          input: `treemap-beta\n  ${':'.repeat(40_000)}!`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+      ];
+      for (const probe of probes) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error(probe.errMsg), probe.input, {
+          diagramType: 'treemap',
+        });
+        const elapsed = performance.now() - t0;
+        expect(diag.line, probe.name).toBeGreaterThanOrEqual(2);
+        expect(elapsed, `${probe.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(probe.budgetMs);
+      }
+    });
+  });
+
+  describe('8. PR #2Y-2 Round-1 Audit Regressions (CJK Prose in Title/Acc, Backslash Paths, ClassDef Swallowing, Capitalized Leaves & Thousands Comma)', () => {
+    it('P0 #1: preserves valid CJK prose in title:/Title/accTitle/acctitle: and gives accurate advice + Try: on title：', async () => {
+      const proseCases: { code: string; expectedSug: string }[] = [
+        {
+          code: 'treemap-beta\n  title: 2026预算：核心模块\n"Root"',
+          expectedSug: '  title 2026预算：核心模块',
+        },
+        {
+          code: 'treemap-beta\n  Title 2026预算：核心模块\n"Root"',
+          expectedSug: '  title 2026预算：核心模块',
+        },
+        {
+          code: 'treemap-beta\n  accTitle 预算：2026\n"Root"',
+          expectedSug: '  accTitle: 预算：2026',
+        },
+        {
+          code: 'treemap-beta\n  acctitle: 预算：2026\n"Root"',
+          expectedSug: '  accTitle: 预算：2026',
+        },
+      ];
+      for (const tc of proseCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_TITLE_SYNTAX');
+        expect(err.diagnostic?.line, tc.code).toBe(2);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, 2, err.diagnostic!.suggestion!);
+      }
+
+      const fwTitleColon = 'treemap-beta\n  title：2026年度预算\n"Root"';
+      const errFwTitle = await captureParseError(fwTitleColon);
+      expect(errFwTitle.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errFwTitle.diagnostic?.line).toBe(2);
+      expect(errFwTitle.diagnostic?.hint).not.toContain("Use ASCII ':'");
+      expect(errFwTitle.diagnostic?.suggestion).toBe('  title 2026年度预算');
+      await applySuggestionAndParse(fwTitleColon, 2, errFwTitle.diagnostic!.suggestion!);
+    });
+
+    it('P0 #2: valid trailing-backslash strings ("C:\\Temp\\") are NEVER hijacked as escaped quotes', async () => {
+      const negPath = 'treemap-beta\n"Root"\n  "C:\\Temp\\": -50';
+      const errNeg = await captureParseError(negPath);
+      expect(errNeg.diagnostic?.code).toBe('TREEMAP_LEAF_VALUE_SYNTAX');
+
+      const currencyPath = 'treemap-beta\n"Root"\n  "C:\\Temp\\": $500';
+      const errCur = await captureParseError(currencyPath);
+      expect(errCur.diagnostic?.code).toBe('TREEMAP_LEAF_VALUE_SYNTAX');
+      expect(errCur.diagnostic?.suggestion).toBe('  "C:\\Temp\\": 500');
+      await applySuggestionAndParse(currencyPath, 3, errCur.diagnostic!.suggestion!);
+
+      const semiPath = 'treemap-beta\n"Root"\n  "C:\\Temp\\";';
+      const errSemi = await captureParseError(semiPath);
+      expect(errSemi.diagnostic?.code).toBe('TREEMAP_TRAILING_SEMICOLON');
+      expect(errSemi.diagnostic?.suggestion).toBe('  "C:\\Temp\\"');
+      await applySuggestionAndParse(semiPath, 3, errSemi.diagnostic!.suggestion!);
+
+      const classPath = 'treemap-beta\n"Root"\n  "C:\\Temp\\" :::cls1';
+      const errCls = await captureParseError(classPath);
+      expect(errCls.diagnostic?.code).toBe('TREEMAP_CLASS_SHORTHAND_SYNTAX');
+      expect(errCls.diagnostic?.suggestion).toBe('  "C:\\Temp\\":::cls1');
+      await applySuggestionAndParse(classPath, 3, errCls.diagnostic!.suggestion!);
+
+      const quotedValPath = 'treemap-beta\n"Root"\n  "C:\\Temp\\": "100"';
+      const errQVal = await captureParseError(quotedValPath);
+      expect(errQVal.diagnostic?.code).toBe('TREEMAP_LEAF_VALUE_SYNTAX');
+      expect(errQVal.diagnostic?.suggestion).toBe('  "C:\\Temp\\": 100');
+      await applySuggestionAndParse(quotedValPath, 3, errQVal.diagnostic!.suggestion!);
+    });
+
+    it('P0 #3: classDef mid-line semicolon NEVER rewrites ; to , and swallows a following Treemap row or classDef (1 or 2+ CSS props)', async () => {
+      for (const code of [
+        'treemap-beta\nclassDef aa fill:red; "Root": -50',
+        'treemap-beta\nclassDef aa fill:red; stroke:blue; "Root": -50',
+        'treemap-beta\nclassDef aa fill:red; stroke:blue; "Root": 100',
+        'treemap-beta\nclassDef aa fill:red; stroke:blue; classDef bb fill:green\n"Root"',
+      ]) {
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.suggestion, code).toBeUndefined();
+      }
+
+      // Double trailing semicolon on valid multi-prop CSS still repairs cleanly
+      const doubleTrailSemi = 'treemap-beta\nclassDef aa fill:red; stroke:blue;;\n"Root":::aa';
+      const errDoubleSemi = await captureParseError(doubleTrailSemi);
+      expect(errDoubleSemi.diagnostic?.code).toBe('TREEMAP_CLASSDEF_SYNTAX');
+      expect(errDoubleSemi.diagnostic?.suggestion).toBe('classDef aa fill:red, stroke:blue');
+      await applySuggestionAndParse(doubleTrailSemi, 2, errDoubleSemi.diagnostic!.suggestion!);
+    });
+
+    it('P1 #4: capitalized unquoted leaves (Title/Class/Style) quote cleanly and malformed unquoted leaves never become bogus sections', async () => {
+      const capLeaves: { code: string; expectedSug: string }[] = [
+        { code: 'treemap-beta\n"Book"\n  Title: 100', expectedSug: '  "Title": 100' },
+        { code: 'treemap-beta\n"Book"\n  Title: 100:::cls1', expectedSug: '  "Title": 100:::cls1' },
+        { code: 'treemap-beta\n"School"\n  Class A: 50', expectedSug: '  "Class A": 50' },
+        { code: 'treemap-beta\n"Design"\n  Style Guide: 50', expectedSug: '  "Style Guide": 50' },
+      ];
+      for (const tc of capLeaves) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('TREEMAP_UNQUOTED_LABEL');
+        expect(err.diagnostic?.line, tc.code).toBe(3);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, 3, err.diagnostic!.suggestion!);
+      }
+
+      // Indented capitalized `  Title：100` must NOT become diagram `  title 100`
+      const fwCapLeaf = 'treemap-beta\n"Book"\n  Title：100';
+      const errFwCapLeaf = await captureParseError(fwCapLeaf);
+      expect(errFwCapLeaf.diagnostic?.suggestion).not.toBe('  title 100');
+
+      // Malformed unquoted leaves / selectors must NEVER emit bogus section-conversion Try:
+      for (const code of [
+        'treemap-beta\n"Root"\n  Storage: "1850"',
+        'treemap-beta\n"Root"\n  Storage: 1e6',
+        'treemap-beta\n"Root"\n  Storage: 100;',
+        'treemap-beta\n"Root"\n  Category:::title_cls',
+        'treemap-beta\n"Root"\n  Category:::my-cls',
+      ]) {
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.code, code).toBe('TREEMAP_UNQUOTED_LABEL');
+        expect(err.diagnostic?.suggestion, code).toBeUndefined();
+      }
+    });
+
+    it('P1 #5 & Polish: full-width thousands comma (１，０００) omits trailing space and paired curly quotes inside unclosed ASCII string route to TREEMAP_UNCLOSED_STRING', async () => {
+      for (const code of [
+        'treemap-beta\n"Root"\n  "预算"：１，０００',
+        'treemap-beta\n"Root"\n  "预算": １，０００',
+        'treemap-beta\n"Root"\n  "预算": 1，000',
+      ]) {
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.code, code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(err.diagnostic?.line, code).toBe(3);
+        expect(err.diagnostic?.suggestion, code).toBe('  "预算": 1,000');
+        await applySuggestionAndParse(code, 3, err.diagnostic!.suggestion!);
+      }
+
+      // Paired curly quotes inside an unclosed ASCII double quote -> TREEMAP_UNCLOSED_STRING (NOT orphan `“`)
+      const pairedCurlyUnclosed = 'treemap-beta\n"Root"\n  "Say \u201cHello\u201d';
+      const errPaired = await captureParseError(pairedCurlyUnclosed);
+      expect(errPaired.diagnostic?.code).toBe('TREEMAP_UNCLOSED_STRING');
+      expect(errPaired.diagnostic?.suggestion).toBe('  "Say \u201cHello\u201d"');
+      await applySuggestionAndParse(pairedCurlyUnclosed, 3, errPaired.diagnostic!.suggestion!);
+
+      // Genuinely mismatched `"Hello”` STILL emits full-width punctuation error -> `  "Hello"`
+      const mismatchedCurly = 'treemap-beta\n"Root"\n  "Hello\u201d';
+      const errMismatch = await captureParseError(mismatchedCurly);
+      expect(errMismatch.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errMismatch.diagnostic?.suggestion).toBe('  "Hello"');
+      await applySuggestionAndParse(mismatchedCurly, 3, errMismatch.diagnostic!.suggestion!);
+    });
+  });
 });
