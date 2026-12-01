@@ -15786,6 +15786,19 @@ const findClassInvalidArrow = (
   //    - Flowchart pipe-labeled arrows (`A -->|uses| B`, `A -.->|uses| B`, `A ==>|uses| B`)
   //    - Flowchart inline-labeled arrows (`A -- uses --> B`, `A == uses ==> B`, `A -. uses .-> B`)
   {
+    const isTrimWsChar = (ch: string): boolean => {
+      const c = ch.charCodeAt(0);
+      return c === 0x20 || (c >= 0x09 && c <= 0x0d) || (c >= 0xa0 && ch.trim().length === 0);
+    };
+    let firstNonWs = 0;
+    while (firstNonWs < relPart.length && isTrimWsChar(relPart[firstNonWs])) {
+      firstNonWs++;
+    }
+    let lastNonWs = relPart.length - 1;
+    while (lastNonWs >= firstNonWs && isTrimWsChar(relPart[lastNonWs])) {
+      lastNonWs--;
+    }
+
     let inQ = false;
     let inB = false;
     let inT = false;
@@ -15795,47 +15808,71 @@ const findClassInvalidArrow = (
     const la = relPart.lastIndexOf('>>');
 
     let inlineOpen: { idx: number; end: number; tok: '--' | '==' | '-.' } | undefined;
+    let inlineHasNonWs = false;
+    let inlineHasForbidden = false;
+
+    const noteInlineChar = (c: string): void => {
+      if (!inlineOpen) {
+        return;
+      }
+      if (!isTrimWsChar(c)) {
+        inlineHasNonWs = true;
+      }
+      if (c === ':' || c === '<' || c === '=' || c === '>' || c === '|') {
+        inlineHasForbidden = true;
+      }
+    };
 
     for (let i = 0; i < relPart.length; i++) {
       const ch = relPart[i];
       if (inQ) {
+        noteInlineChar(ch);
         if (ch === '"') {
           inQ = false;
         }
         continue;
       }
       if (inB) {
+        noteInlineChar(ch);
         if (ch === '`') {
           inB = false;
         }
         continue;
       }
       if (inT) {
+        noteInlineChar(ch);
         if (ch === '~') {
           inT = false;
         }
         continue;
       }
       if (inAnn) {
+        noteInlineChar(ch);
         if (ch === '>' && relPart[i + 1] === '>') {
+          noteInlineChar('>');
           inAnn = false;
           i++;
         }
         continue;
       }
       if (ch === '"') {
+        noteInlineChar(ch);
         inQ = true;
         continue;
       }
       if (ch === '`' && lb > i) {
+        noteInlineChar(ch);
         inB = true;
         continue;
       }
       if (ch === '~' && lt > i) {
+        noteInlineChar(ch);
         inT = true;
         continue;
       }
       if (ch === '<' && relPart[i + 1] === '<' && la > i + 1) {
+        noteInlineChar('<');
+        noteInlineChar('<');
         inAnn = true;
         i++;
         continue;
@@ -15845,44 +15882,57 @@ const findClassInvalidArrow = (
       if (ch === '|' && relPart[i - 1] !== '<' && relPart[i + 1] !== '>') {
         const closePipe = relPart.indexOf('|', i + 1);
         if (closePipe !== -1) {
-          let arrowEnd = i;
-          while (
-            arrowEnd > 0 &&
-            (relPart[arrowEnd - 1] === ' ' || relPart[arrowEnd - 1] === '\t')
-          ) {
-            arrowEnd--;
-          }
-          // Extract candidate arrow token ending at `arrowEnd` (at most 5 chars long)
-          let matchedArrow: { start: number; raw: string; canonical: string } | undefined;
-          const maxLen = Math.min(5, arrowEnd);
-          for (let len = maxLen; len >= 2; len--) {
-            const rawArrow = relPart.slice(arrowEnd - len, arrowEnd);
-            const canonical = normalizeClassArrowForPipe(rawArrow);
-            if (canonical !== undefined) {
-              matchedArrow = { start: arrowEnd - len, raw: rawArrow, canonical };
+          // O(1) pre-checks before slicing (P1-2 fix: avoids O(L^2) space-trim rescans on `-->||` floods)
+          let pipeHasNonWs = false;
+          for (let p = i + 1; p < closePipe; p++) {
+            if (!isTrimWsChar(relPart[p])) {
+              pipeHasNonWs = true;
               break;
             }
           }
-          if (matchedArrow) {
-            const lhs = relPart.slice(0, matchedArrow.start).trim();
-            const pipeLabel = relPart.slice(i + 1, closePipe).trim();
-            const rhs = relPart.slice(closePipe + 1).trim();
-            if (lhs.length > 0 && pipeLabel.length > 0 && rhs.length > 0) {
-              const suggestion =
-                !hasExistingLabel &&
-                !pipeLabel.includes(';') &&
-                !pipeLabel.includes(':') &&
-                code.length <= MAX_SUGGESTION_LENGTH
-                  ? `${lhs} ${matchedArrow.canonical} ${rhs} : ${pipeLabel}`
-                  : undefined;
-              return {
-                code: 'CLASS_INVALID_ARROW',
-                line: lineNumber,
-                column: matchedArrow.start + 1,
-                hint: `Class diagrams place relationship labels after ':' at the end of the line instead of flowchart '|label|' syntax. Did you mean '${truncateDisplay(`${lhs} ${matchedArrow.canonical} ${rhs} : ${pipeLabel}`, 60)}'?`,
-                suggestion,
-              };
+          if (pipeHasNonWs && closePipe < lastNonWs) {
+            let arrowEnd = i;
+            while (
+              arrowEnd > 0 &&
+              (relPart[arrowEnd - 1] === ' ' || relPart[arrowEnd - 1] === '\t')
+            ) {
+              arrowEnd--;
             }
+            // Extract candidate arrow token ending at `arrowEnd` (at most 5 chars long)
+            let matchedArrow: { start: number; raw: string; canonical: string } | undefined;
+            const maxLen = Math.min(5, arrowEnd);
+            for (let len = maxLen; len >= 2; len--) {
+              const rawArrow = relPart.slice(arrowEnd - len, arrowEnd);
+              const canonical = normalizeClassArrowForPipe(rawArrow);
+              if (canonical !== undefined) {
+                matchedArrow = { start: arrowEnd - len, raw: rawArrow, canonical };
+                break;
+              }
+            }
+            if (matchedArrow && matchedArrow.start > firstNonWs) {
+              const lhs = relPart.slice(0, matchedArrow.start).trim();
+              const pipeLabel = relPart.slice(i + 1, closePipe).trim();
+              const rhs = relPart.slice(closePipe + 1).trim();
+              if (lhs.length > 0 && pipeLabel.length > 0 && rhs.length > 0) {
+                const suggestion =
+                  !hasExistingLabel &&
+                  !pipeLabel.includes(';') &&
+                  !pipeLabel.includes(':') &&
+                  code.length <= MAX_SUGGESTION_LENGTH
+                    ? `${lhs} ${matchedArrow.canonical} ${rhs} : ${pipeLabel}`
+                    : undefined;
+                return {
+                  code: 'CLASS_INVALID_ARROW',
+                  line: lineNumber,
+                  column: matchedArrow.start + 1,
+                  hint: `Class diagrams place relationship labels after ':' at the end of the line instead of flowchart '|label|' syntax. Did you mean '${truncateDisplay(`${lhs} ${matchedArrow.canonical} ${rhs} : ${pipeLabel}`, 60)}'?`,
+                  suggestion,
+                };
+              }
+            }
+          }
+          if (inlineOpen) {
+            inlineHasForbidden = true;
           }
           i = closePipe;
           continue;
@@ -15905,13 +15955,15 @@ const findClassInvalidArrow = (
               (relPart[i + 2] === ' ' || relPart[i + 2] === '\t'))
           ) {
             const tok = relPart.slice(i, i + 2) as '--' | '==' | '-.';
-            if (relPart.slice(0, i).trim().length > 0) {
+            if (i > firstNonWs) {
               inlineOpen = { idx: i, end: i + 2, tok };
+              inlineHasNonWs = false;
+              inlineHasForbidden = false;
             }
             i += 1;
             continue;
           }
-        } else {
+        } else if (!inlineHasForbidden) {
           let closeLen = 0;
           let canonical: string | undefined;
           if (inlineOpen.tok === '--') {
@@ -15963,7 +16015,13 @@ const findClassInvalidArrow = (
               canonical = '..';
             }
           }
-          if (closeLen > 0 && canonical !== undefined) {
+          if (
+            closeLen > 0 &&
+            canonical !== undefined &&
+            inlineHasNonWs &&
+            inlineOpen.idx > firstNonWs &&
+            i + closeLen <= lastNonWs
+          ) {
             const lhs = relPart.slice(0, inlineOpen.idx).trim();
             const inlineLabel = relPart.slice(inlineOpen.end, i).trim();
             const rhs = relPart.slice(i + closeLen).trim();
@@ -15991,6 +16049,8 @@ const findClassInvalidArrow = (
           }
         }
       }
+
+      noteInlineChar(ch);
     }
   }
 
