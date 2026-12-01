@@ -342,3 +342,74 @@ test('nonMarkdownToLines - splits text by newlines, preserves SVG tags, does not
     ],
   ]);
 });
+
+test('markdownToLines - preserves adjacency without spurious spaces for inline CJK and ASCII markdown', () => {
+  const cjkLines = markdownToLines('订单**支付**模块与**风控**系统');
+  expect(cjkLines).toHaveLength(1);
+  const rendered = cjkLines[0]
+    .map((word, idx) => (idx > 0 && word.precededBySpace !== false ? ' ' : '') + word.content)
+    .join('');
+  expect(rendered).toBe('订单支付模块与风控系统');
+  expect(cjkLines[0].filter((w) => w.type === 'strong').map((w) => w.content)).toEqual([
+    '支',
+    '付',
+    '风',
+    '控',
+  ]);
+
+  // Intentional spaces around CJK inline markdown remain preserved.
+  const spacedLines = markdownToLines('订单 **支付** 系统');
+  const renderedSpaced = spacedLines[0]
+    .map((word, idx) => (idx > 0 && word.precededBySpace !== false ? ' ' : '') + word.content)
+    .join('');
+  expect(renderedSpaced).toBe('订单 支付 系统');
+
+  // Adjacent ASCII inline markdown and punctuation have no spurious space.
+  expect(markdownToLines('foo**bar**')).toEqual([
+    [
+      { content: 'foo', type: 'normal' },
+      { content: 'bar', type: 'strong', precededBySpace: false },
+    ],
+  ]);
+  expect(markdownToLines('This is **bold**.')).toEqual([
+    [
+      { content: 'This', type: 'normal' },
+      { content: 'is', type: 'normal' },
+      { content: 'bold', type: 'strong' },
+      { content: '.', type: 'normal', precededBySpace: false },
+    ],
+  ]);
+});
+
+test('markdownToLines and nonMarkdownToLines - tokenize mixed CJK/ASCII atomically with punctuation binding and U+3000', () => {
+  const mixed = '调用核心订单PaymentAPI获取详情，然后回调通知。';
+  for (const lines of [markdownToLines(mixed), nonMarkdownToLines(mixed)]) {
+    expect(lines).toHaveLength(1);
+    const contents = lines[0].map((w) => w.content);
+    expect(contents).toContain('PaymentAPI');
+    expect(contents).toContain('情，');
+    expect(contents).toContain('知。');
+    expect(contents).not.toContain('，');
+    expect(contents).not.toContain('。');
+    // Reconstructed text has zero spurious spaces.
+    const joined = lines[0]
+      .map((w, idx) => (idx > 0 && w.precededBySpace !== false ? ' ' : '') + w.content)
+      .join('');
+    expect(joined).toBe(mixed);
+  }
+
+  // Opening punctuation binds forward and version tokens stay atomic.
+  const bracketed = nonMarkdownToLines('版本v2.0（测试）')[0].map((w) => w.content);
+  expect(bracketed).toContain('v2.0');
+  expect(bracketed).toContain('（测');
+  expect(bracketed).toContain('试）');
+
+  // Full-width ideographic space (U+3000) acts as a word separator.
+  const fullWidthSpaced = markdownToLines('北京\u3000上海')[0];
+  const shanghaiStart = fullWidthSpaced.find((w) => w.content === '上');
+  expect(shanghaiStart?.precededBySpace).toBeUndefined();
+
+  // CJK Extension B surrogate-pair Han characters (e.g. 𠮷, U+20BB7) stay intact and breakable.
+  const astral = nonMarkdownToLines('𠮷野家API')[0].map((w) => w.content);
+  expect(astral).toEqual(['𠮷', '野', '家', 'API']);
+});

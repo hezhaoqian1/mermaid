@@ -1,4 +1,22 @@
 import type { CheckFitFunction, MarkdownLine, MarkdownWord, MarkdownWordType } from './types.js';
+import { PROHIBITED_LINE_END_CHARS, PROHIBITED_LINE_START_CHARS } from './handle-markdown-text.js';
+
+const startsWithProhibitedLineStart = (text: string): boolean => {
+  if (!text) {
+    return false;
+  }
+  const first = [...text][0];
+  return first !== undefined && PROHIBITED_LINE_START_CHARS.has(first);
+};
+
+const endsWithProhibitedLineEnd = (text: string): boolean => {
+  if (!text) {
+    return false;
+  }
+  const chars = [...text];
+  const last = chars[chars.length - 1];
+  return last !== undefined && PROHIBITED_LINE_END_CHARS.has(last);
+};
 
 /**
  * Splits a string into graphemes if available, otherwise characters.
@@ -154,6 +172,9 @@ export function splitLineToFitWidth(
     } else if (state.idx < line.length) {
       nextWord = line[state.idx++];
     } else {
+      // A standalone trailing space token reached the end of `line`; clear `joiner` so
+      // it is emitted once rather than duplicated.
+      joiner = '';
       nextWord = { content: ' ', type: 'normal' };
     }
 
@@ -243,6 +264,26 @@ export function splitLineToFitWidth(
         left = mid + 1;
       } else {
         right = mid - 1;
+      }
+    }
+
+    // Enforce cross-token opening/closing punctuation boundaries when tokens are directly
+    // adjacent (e.g. `订单**支付**。` or `（**支付**）`), bounded to at most 2 adjustments so
+    // forward progress (`best >= 1`) is always guaranteed.
+    let adjustments = 0;
+    while (best > 1 && adjustments < 2) {
+      const nextUnit = units[best];
+      const prevUnit = units[best - 1];
+      const adjacent = nextUnit.nextWord.precededBySpace === false;
+      if (
+        adjacent &&
+        (startsWithProhibitedLineStart(nextUnit.nextWord.content) ||
+          endsWithProhibitedLineEnd(prevUnit.nextWord.content))
+      ) {
+        best--;
+        adjustments++;
+      } else {
+        break;
       }
     }
 

@@ -75,6 +75,18 @@ async function addHtmlSpan(
     div.style('display', 'table');
     div.style('white-space', 'break-spaces');
     div.style('width', width + 'px');
+    // `display: table` defaults to `table-layout: auto`, which expands past `width`
+    // whenever an unbreakable token/URL exceeds `width`. Lock table width and allow
+    // emergency wrapping inside oversized tokens without disturbing `markdownAutoWrap: false`,
+    // KaTeX, or embedded media/tables.
+    if (
+      config?.markdownAutoWrap !== false &&
+      !hasKatex(node.label) &&
+      !div.node()?.querySelector('img, svg, table')
+    ) {
+      div.style('table-layout', 'fixed');
+      div.style('overflow-wrap', 'anywhere');
+    }
   } else if (bbox.width < minWidth) {
     div.style('display', 'table');
     div.style('width', minWidth + 'px');
@@ -117,11 +129,13 @@ function computeWidthOfText(
   line: MarkdownLine
 ): number {
   const testElement = parentNode.append('text');
-  const testSpan = createTspan(testElement, 1, lineHeight);
-  updateTextContentAndStyles(testSpan, line);
-  const textLength = testSpan.node()!.getComputedTextLength();
-  testElement.remove();
-  return textLength;
+  try {
+    const testSpan = createTspan(testElement, 1, lineHeight);
+    updateTextContentAndStyles(testSpan, line);
+    return testSpan.node()!.getComputedTextLength();
+  } finally {
+    testElement.remove();
+  }
 }
 
 export function computeDimensionOfText(
@@ -164,14 +178,16 @@ function createFormattedText(
     textElement.attr('text-anchor', 'middle');
   }
   let lineIndex = 0;
+  const shouldWrap = Number.isFinite(width);
+  const checkWidth = (line: MarkdownLine) =>
+    computeWidthOfText(labelGroup, lineHeight, line) <= width;
   for (const line of structuredText) {
     /**
      * Preprocess raw string content of line data
      * Creating an array of strings pre-split to satisfy width limit
      */
-    const checkWidth = (line: MarkdownLine) =>
-      computeWidthOfText(labelGroup, lineHeight, line) <= width;
-    const linesUnderWidth = checkWidth(line) ? [line] : splitLineToFitWidth(line, checkWidth);
+    const linesUnderWidth =
+      !shouldWrap || checkWidth(line) ? [line] : splitLineToFitWidth(line, checkWidth);
     /** Add each prepared line as a tspan to the parent node */
     for (const preparedLine of linesUnderWidth) {
       const tspan = createTspan(textElement, lineIndex, lineHeight, centerText);
@@ -240,19 +256,38 @@ function updateTextContentAndStyles(
 ) {
   tspan.text('');
 
+  let currentTspan: D3Selection<SVGTSpanElement> | undefined;
+  let currentType: MarkdownWord['type'] | undefined;
+  let currentText = '';
+
+  const flush = () => {
+    if (currentTspan) {
+      currentTspan.text(currentText);
+    }
+  };
+
   wrappedLine.forEach((word, index) => {
-    const innerTspan = tspan
+    const decoded = decodeHTMLEntities(word.content);
+    const needsSpace = index > 0 && word.precededBySpace !== false;
+
+    // Coalesce adjacent non-space-separated tokens of identical style into one <tspan>
+    // (avoids one <tspan> per CJK character while keeping space-separated word elements intact).
+    if (!needsSpace && currentTspan && currentType === word.type) {
+      currentText += decoded;
+      return;
+    }
+
+    flush();
+    currentType = word.type;
+    currentText = needsSpace ? ' ' + decoded : decoded;
+    currentTspan = tspan
       .append('tspan')
       .attr('font-style', word.type === 'em' ? 'italic' : 'normal')
       .attr('class', 'text-inner-tspan')
       .attr('font-weight', word.type === 'strong' ? 'bold' : 'normal');
-    if (index === 0) {
-      innerTspan.text(decodeHTMLEntities(word.content));
-    } else {
-      // TODO: check what joiner to use.
-      innerTspan.text(' ' + decodeHTMLEntities(word.content));
-    }
   });
+
+  flush();
 }
 
 /**

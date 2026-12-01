@@ -6,6 +6,11 @@ import type { Bounds, Point } from '../types.js';
 export interface MarkdownWord {
   content: string;
   type: MarkdownWordType;
+  /**
+   * Whether a space separates this word from the preceding word on the same line.
+   * Defaults to `true` when omitted for backward compatibility.
+   */
+  precededBySpace?: boolean;
 }
 export type MarkdownLine = MarkdownWord[];
 /** Returns `true` if the line fits a constraint (e.g. it's under 𝑛 chars) */
