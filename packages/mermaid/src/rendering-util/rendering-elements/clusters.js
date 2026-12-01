@@ -12,6 +12,37 @@ import { compileStyles, styles2String, userNodeOverrides } from './shapes/handDr
 import { swimlane } from './clusters/swimlane.js';
 import { stampColorSlot } from '../../diagrams/common/colorThemeGate.js';
 
+/**
+ * Computes the wrapping width used when painting a markdown cluster label.
+ * Layout measurement wraps markdown labels at `wrappingWidth` (typically `flowchart.wrappingWidth`),
+ * so painting must never wrap narrower than the measured width or `wrappingWidth`, which would
+ * otherwise make the painted title taller than the vertical space reserved by the layout engine.
+ *
+ * @param {object} node
+ * @param {object} siteConfig
+ * @returns {number}
+ */
+export const resolveMarkdownClusterLabelWidth = (node, siteConfig) => {
+  const rawWrappingWidth = node.wrappingWidth ?? siteConfig?.flowchart?.wrappingWidth ?? 200;
+  const wrappingWidth =
+    typeof rawWrappingWidth === 'number' && Number.isFinite(rawWrappingWidth)
+      ? Math.max(0, rawWrappingWidth)
+      : 200;
+  const rawMeasuredWidth = node.labelBBox?.width;
+  const measuredWidth =
+    typeof rawMeasuredWidth === 'number' && Number.isFinite(rawMeasuredWidth)
+      ? Math.max(0, rawMeasuredWidth)
+      : 0;
+  const rawPadding = node.padding;
+  const padding =
+    typeof rawPadding === 'number' && Number.isFinite(rawPadding) ? Math.max(0, rawPadding) : 0;
+  const availableClusterWidth =
+    typeof node.width === 'number' && Number.isFinite(node.width)
+      ? Math.max(0, node.width - padding)
+      : 0;
+  return Math.max(wrappingWidth, measuredWidth, availableClusterWidth);
+};
+
 const rect = async (parent, node) => {
   log.info('Creating subgraph rect for ', node.id, node);
   const siteConfig = getConfig();
@@ -39,12 +70,17 @@ const rect = async (parent, node) => {
 
   let text;
   if (node.labelType === 'markdown') {
-    text = await createText(labelEl, node.label, {
-      style: node.labelStyle,
-      useHtmlLabels,
-      isNode: true,
-      width: node.width,
-    });
+    text = await createText(
+      labelEl,
+      node.label,
+      {
+        style: node.labelStyle,
+        useHtmlLabels,
+        isNode: true,
+        width: resolveMarkdownClusterLabelWidth(node, siteConfig),
+      },
+      siteConfig
+    );
   } else {
     text = await createLabel(labelEl, node.label, node.labelStyle || '', false, true);
   }
@@ -553,12 +589,17 @@ const createContainerGroup = async (parent, node, opts) => {
   if (hasLabel) {
     let text;
     if (node.labelType === 'markdown') {
-      text = await createText(labelEl, node.label, {
-        style: node.labelStyle,
-        useHtmlLabels,
-        isNode: true,
-        width: node.width,
-      });
+      text = await createText(
+        labelEl,
+        node.label,
+        {
+          style: node.labelStyle,
+          useHtmlLabels,
+          isNode: true,
+          width: resolveMarkdownClusterLabelWidth(node, siteConfig),
+        },
+        siteConfig
+      );
     } else {
       text = await createLabel(labelEl, node.label, node.labelStyle || '', false, true);
     }

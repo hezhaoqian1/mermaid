@@ -1,5 +1,5 @@
 import { select } from 'd3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { sanitizeText } from '../diagram-api/diagramAPI.js';
 import mermaid from '../mermaid.js';
 import { createText, replaceIconSubstring } from './createText.js';
@@ -99,4 +99,132 @@ describe('createText', () => {
       expect(output.textContent).toEqual(expected);
     }
   );
+
+  it('renders inline CJK markdown without spurious spaces when useHtmlLabels is false', async () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const svgGroup = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'g'));
+    const output = await createText(select(svgGroup), '订单**支付**模块与**风控**系统', {
+      useHtmlLabels: false,
+      markdown: true,
+      width: 500,
+    });
+
+    expect(output.textContent).toBe('订单支付模块与风控系统');
+    const innerTspans = [...output.querySelectorAll('tspan.text-inner-tspan')];
+    expect(innerTspans.map((el) => el.textContent)).toEqual([
+      '订单',
+      '支付',
+      '模块与',
+      '风控',
+      '系统',
+    ]);
+    expect(innerTspans.map((el) => el.getAttribute('font-weight'))).toEqual([
+      'normal',
+      'bold',
+      'normal',
+      'bold',
+      'normal',
+    ]);
+  });
+
+  it('skips getComputedTextLength probes when width is Infinity', async () => {
+    const getLengthSpy = vi.fn(() => 100);
+    (window.SVGElement.prototype as unknown as SVGTSpanElement).getComputedTextLength =
+      getLengthSpy;
+
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const svgGroup = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'g'));
+    const output = await createText(select(svgGroup), 'Unwrapped plain label', {
+      useHtmlLabels: false,
+      markdown: false,
+      width: Number.POSITIVE_INFINITY,
+    });
+
+    expect(output.textContent).toBe('Unwrapped plain label');
+    expect(getLengthSpy).not.toHaveBeenCalled();
+  });
+
+  it('locks fixed table-layout and overflow-wrap on overflowing HTML labels without clipping images', async () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 320,
+      height: 24,
+      top: 0,
+      left: 0,
+      bottom: 24,
+      right: 320,
+      toJSON: () => ({}),
+    });
+
+    try {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const svgGroup = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'g'));
+      const urlFo = await createText(
+        select(svgGroup),
+        'https://api.payments.example.com/v2/checkout/sessions/create',
+        {
+          useHtmlLabels: true,
+          markdown: true,
+          width: 120,
+        }
+      );
+      const urlDiv = urlFo.children[0] as HTMLDivElement;
+      expect(urlDiv.style.display).toBe('table');
+      expect(urlDiv.style.width).toBe('120px');
+      expect(urlDiv.style.tableLayout).toBe('fixed');
+      expect(urlDiv.style.overflowWrap).toBe('anywhere');
+
+      // Labels containing embedded images or tables should not be locked to table-layout: fixed.
+      const imgGroup = svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'g'));
+      const imgFo = await createText(
+        select(imgGroup),
+        '<img src="https://example.com/logo.png" width="200" />',
+        {
+          useHtmlLabels: true,
+          markdown: false,
+          width: 120,
+        },
+        { securityLevel: 'loose' }
+      );
+      const imgDiv = imgFo.children[0] as HTMLDivElement;
+      expect(imgDiv.style.tableLayout).toBe('');
+
+      const tableGroup = svg.appendChild(
+        document.createElementNS('http://www.w3.org/2000/svg', 'g')
+      );
+      const tableFo = await createText(
+        select(tableGroup),
+        '<table><tr><td>WideCellContent</td></tr></table>',
+        {
+          useHtmlLabels: true,
+          markdown: false,
+          width: 120,
+        },
+        { securityLevel: 'loose' }
+      );
+      const tableDiv = tableFo.children[0] as HTMLDivElement;
+      expect(tableDiv.style.tableLayout).toBe('');
+
+      // Respect markdownAutoWrap: false by leaving table-layout and overflow-wrap unset.
+      const noWrapGroup = svg.appendChild(
+        document.createElementNS('http://www.w3.org/2000/svg', 'g')
+      );
+      const noWrapFo = await createText(
+        select(noWrapGroup),
+        'https://api.payments.example.com/v2/checkout/sessions/create',
+        {
+          useHtmlLabels: true,
+          markdown: true,
+          width: 120,
+        },
+        { markdownAutoWrap: false }
+      );
+      const noWrapDiv = noWrapFo.children[0] as HTMLDivElement;
+      expect(noWrapDiv.style.tableLayout).toBe('');
+      expect(noWrapDiv.style.overflowWrap).toBe('');
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });

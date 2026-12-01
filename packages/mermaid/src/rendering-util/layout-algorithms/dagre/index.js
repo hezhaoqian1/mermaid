@@ -1,7 +1,11 @@
 /* global injected */ // build-time constant injected via esbuild `define` (see .esbuild/util.ts)
 import { layout as dagreLayout } from 'dagre-d3-es/src/dagre/index.js';
 import * as graphlib from 'dagre-d3-es/src/graphlib/index.js';
-import { createLayoutElementGroups, insertMeasuredNode } from '../../createGraph.js';
+import {
+  createLayoutElementGroups,
+  insertMeasuredNode,
+  measureGroupLabel,
+} from '../../createGraph.js';
 import { createCommonLayoutRenderer } from '../common/index.js';
 import { profiler } from '../../../profiler.js';
 import { updateNodeBounds } from '../../rendering-elements/shapes/util.js';
@@ -416,9 +420,29 @@ const measureDagreGraph = async ({
     await Promise.all(edgePromises);
   };
 
+  // Measure non-recursive top-overlay cluster titles (including `parentCluster` added during
+  // recursive subgraph rendering) so `runDagreGraphLayout` knows real title dimensions before layout.
+  const hasDom = nodes.node() != null;
+  if (hasDom) {
+    const nonRecursiveClusters = graph
+      .nodes()
+      .filter((v) => graph.children(v).length > 0)
+      .map((v) => graph.node(v))
+      .filter((node) => isTopOverlayTitleCluster(node));
+
+    await Promise.all(
+      nonRecursiveClusters.map((clusterNode) => {
+        const measureWidth =
+          clusterNode.labelType === 'markdown' ? undefined : Number.POSITIVE_INFINITY;
+        return measureGroupLabel(nodes, clusterNode, measureWidth);
+      })
+    );
+  }
+
   await processEdges();
 
-  const { subGraphTitleTotalMargin } = getSubGraphTitleMargins(siteConfig);
+  const subGraphTitleMargins = getSubGraphTitleMargins(siteConfig);
+  const { subGraphTitleTotalMargin } = subGraphTitleMargins;
   return {
     elem,
     graph,
@@ -427,10 +451,550 @@ const measureDagreGraph = async ({
     id,
     mergeSelfLoops,
     subGraphTitleTotalMargin,
+    subGraphTitleMargins,
   };
 };
 
-const runDagreGraphLayout = (graph) => {
+const DEFAULT_TITLE_CLEARANCE_GAP = 16;
+const DEFAULT_LR_TITLE_CLEARANCE_GAP = 12;
+const ARROWHEAD_TITLE_CLEARANCE = 7;
+
+/**
+ * Shared eligibility predicate for clusters that paint a top-overlay title via `rect` or
+ * `flowGroup`. Other cluster shapes (`roundedWithTitle` in stateDiagram-v2,
+ * `usecaseSystemBoundary`, `kanbanSection`, `swimlane`, `divider`, `noteGroup`) manage
+ * their own header/frame geometry and must not receive flowchart title spacers.
+ */
+const isTopOverlayTitleCluster = (node) => {
+  if (!node) {
+    return false;
+  }
+  if (node.shape && node.shape !== 'rect' && node.shape !== 'flowGroup') {
+    return false;
+  }
+  const rawLabel = Array.isArray(node.label) ? node.label[0] : node.label;
+  return typeof rawLabel === 'string' && rawLabel.trim().length > 0;
+};
+
+const getAncestorClusters = (graph, nodeId) => {
+  const ancestors = [];
+  let current = graph.parent(nodeId);
+  while (current !== undefined) {
+    ancestors.push(current);
+    current = graph.parent(current);
+  }
+  return ancestors;
+};
+
+const collectEntryLeafTargets = (
+  graph,
+  nodeId,
+  titleSpacerByCluster,
+  internalPredecessorChildrenByCluster
+) => {
+  if (titleSpacerByCluster.has(nodeId)) {
+    return [titleSpacerByCluster.get(nodeId)];
+  }
+  const children = graph.children(nodeId);
+  if (children.length === 0) {
+    return [nodeId];
+  }
+  const internalPredecessors = internalPredecessorChildrenByCluster.get(nodeId);
+  const entryChildren = children.filter((childId) => !internalPredecessors?.has(childId));
+  const selected = entryChildren.length > 0 ? entryChildren : children;
+  const targets = [];
+  for (const childId of selected) {
+    targets.push(
+      ...collectEntryLeafTargets(
+        graph,
+        childId,
+        titleSpacerByCluster,
+        internalPredecessorChildrenByCluster
+      )
+    );
+  }
+  return targets;
+};
+
+const makeUniqueTitleSpacerId = (graph, clusterId) => {
+  let candidate = `__mermaid_cluster_title__${clusterId}`;
+  let suffix = 0;
+  while (graph.hasNode(candidate)) {
+    candidate = `__mermaid_cluster_title__${clusterId}_${++suffix}`;
+  }
+  return candidate;
+};
+
+const prepareVerticalClusterTitleSpacers = (graph, subGraphTitleMargins, isReversed) => {
+  const compoundIds = graph.nodes().filter((v) => graph.children(v).length > 0);
+  if (compoundIds.length === 0) {
+    return { addedDummies: [], modifiedEdges: [], titledClusters: new Set() };
+  }
+
+  const graphConfig = graph.graph() ?? {};
+  const ranksep = typeof graphConfig.ranksep === 'number' ? graphConfig.ranksep : 50;
+  const nodesep = typeof graphConfig.nodesep === 'number' ? graphConfig.nodesep : 50;
+  const edgesep = typeof graphConfig.edgesep === 'number' ? graphConfig.edgesep : 20;
+  const borderSidePadding = nodesep + edgesep;
+  const {
+    subGraphTitleTopMargin = 0,
+    subGraphTitleBottomMargin = 0,
+    subGraphTitleTotalMargin = 0,
+  } = subGraphTitleMargins ?? {};
+
+  const ancestorsByNode = new Map();
+  const maxDescendantWidthByCluster = new Map();
+  for (const v of graph.nodes()) {
+    const ancestors = getAncestorClusters(graph, v);
+    ancestorsByNode.set(v, new Set(ancestors));
+    if (graph.children(v).length === 0) {
+      const leafWidth = graph.node(v)?.width ?? 0;
+      for (const anc of ancestors) {
+        const prev = maxDescendantWidthByCluster.get(anc) ?? 0;
+        if (leafWidth > prev) {
+          maxDescendantWidthByCluster.set(anc, leafWidth);
+        }
+      }
+    }
+  }
+
+  // Single O(E * depth) pre-index pass recording, for every enclosing cluster:
+  // - which direct children have an internal predecessor inside that cluster (fixes both
+  //   O(C * E) scanning and 2-level nested cluster predecessor resolution), and
+  // - which direct children receive an incoming boundary edge from outside that cluster.
+  const originalEdges = graph.edges();
+  const internalPredecessorChildrenByCluster = new Map();
+  const boundaryEntryChildrenByCluster = new Map();
+  const recordClusterChild = (map, clusterId, childId) => {
+    let set = map.get(clusterId);
+    if (!set) {
+      set = new Set();
+      map.set(clusterId, set);
+    }
+    set.add(childId);
+  };
+
+  for (const e of originalEdges) {
+    const from = isReversed ? e.w : e.v;
+    const to = isReversed ? e.v : e.w;
+    const fromAncestors = ancestorsByNode.get(from);
+    let step = to;
+    let container = graph.parent(step);
+    while (container !== undefined) {
+      if (fromAncestors?.has(container)) {
+        if (from !== step && !fromAncestors.has(step)) {
+          recordClusterChild(internalPredecessorChildrenByCluster, container, step);
+        }
+      } else if (from !== container) {
+        recordClusterChild(boundaryEntryChildrenByCluster, container, step);
+      }
+      step = container;
+      container = graph.parent(step);
+    }
+  }
+
+  // Process bottom-up (inner clusters before outer clusters) so an outer cluster can
+  // connect its spacer cleanly to a nested cluster's title spacer.
+  const orderedClusters = sortNodesByHierarchy(graph)
+    .filter((v) => graph.children(v).length > 0)
+    .reverse();
+
+  const titleSpacerByCluster = new Map();
+  const addedDummies = [];
+  const titledClusters = new Set();
+
+  for (const clusterId of orderedClusters) {
+    const node = graph.node(clusterId);
+    if (!isTopOverlayTitleCluster(node)) {
+      continue;
+    }
+    const labelBBox = node.labelBBox;
+    if (!labelBBox || (labelBBox.width <= 0 && labelBBox.height <= 0)) {
+      continue;
+    }
+
+    const directChildren = graph.children(clusterId);
+    if (directChildren.length === 0) {
+      continue;
+    }
+
+    const hasInternalPredecessor = internalPredecessorChildrenByCluster.get(clusterId);
+    const entryDirectChildren = directChildren.filter(
+      (childId) => !hasInternalPredecessor?.has(childId)
+    );
+    const chosenDirectChildren =
+      entryDirectChildren.length > 0 ? entryDirectChildren : directChildren;
+
+    const boundaryEntryChildren = boundaryEntryChildrenByCluster.get(clusterId);
+    const hasTopEntryBoundaryEdge = boundaryEntryChildren
+      ? chosenDirectChildren.some((childId) => boundaryEntryChildren.has(childId))
+      : false;
+
+    const padding = node.padding ?? 8;
+    const defaultTopClearance = ranksep / 2 + subGraphTitleTotalMargin;
+    const titleGap = Math.max(DEFAULT_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
+    const requiredTopClearance = labelBBox.height + subGraphTitleTopMargin + titleGap;
+    const maxChildWidth = maxDescendantWidthByCluster.get(clusterId) ?? 0;
+
+    const needsHeight = labelBBox.height + subGraphTitleTopMargin > defaultTopClearance;
+    const needsArrowClearance =
+      hasTopEntryBoundaryEdge &&
+      labelBBox.height + subGraphTitleTopMargin + ARROWHEAD_TITLE_CLEARANCE > defaultTopClearance;
+    const needsWidth = labelBBox.width + padding + 16 > maxChildWidth + borderSidePadding;
+
+    if (!needsHeight && !needsArrowClearance && !needsWidth) {
+      continue;
+    }
+
+    const connectTargets = [];
+    const seenTargets = new Set();
+    for (const childId of chosenDirectChildren) {
+      for (const leafId of collectEntryLeafTargets(
+        graph,
+        childId,
+        titleSpacerByCluster,
+        internalPredecessorChildrenByCluster
+      )) {
+        if (!seenTargets.has(leafId)) {
+          seenTargets.add(leafId);
+          connectTargets.push(leafId);
+        }
+      }
+    }
+    if (connectTargets.length === 0) {
+      continue;
+    }
+
+    const dummyId = makeUniqueTitleSpacerId(graph, clusterId);
+    const dummyWidth = Math.max(0, labelBBox.width + padding + 16 - borderSidePadding);
+    const dummyHeight = Math.max(0, requiredTopClearance - (ranksep + subGraphTitleTotalMargin));
+
+    graph.setNode(dummyId, {
+      id: dummyId,
+      width: dummyWidth,
+      height: dummyHeight,
+    });
+    graph.setParent(dummyId, clusterId);
+
+    connectTargets.forEach((targetId, idx) => {
+      const edgeName = `${dummyId}__${idx}`;
+      if (isReversed) {
+        graph.setEdge(targetId, dummyId, { minlen: 1, weight: 1 }, edgeName);
+      } else {
+        graph.setEdge(dummyId, targetId, { minlen: 1, weight: 1 }, edgeName);
+      }
+    });
+
+    titleSpacerByCluster.set(clusterId, dummyId);
+    addedDummies.push(dummyId);
+    titledClusters.add(clusterId);
+  }
+
+  // Bump minlen on edges entering titled clusters so the inserted title rank never pushes
+  // a downstream cluster's top border upward into an upstream cluster.
+  const modifiedEdges = [];
+  if (titledClusters.size > 0) {
+    for (const e of originalEdges) {
+      const entryNode = isReversed ? e.v : e.w;
+      const otherNode = isReversed ? e.w : e.v;
+      const otherAncestors = ancestorsByNode.get(otherNode);
+      let crossedCount = 0;
+      for (const anc of ancestorsByNode.get(entryNode) ?? []) {
+        if (titledClusters.has(anc) && otherNode !== anc && !otherAncestors?.has(anc)) {
+          crossedCount++;
+        }
+      }
+      if (crossedCount > 0) {
+        const edgeObj = graph.edge(e);
+        if (edgeObj) {
+          const hadMinlen = Object.hasOwn(edgeObj, 'minlen');
+          const prevMinlen = edgeObj.minlen;
+          modifiedEdges.push({ edgeObj, hadMinlen, prevMinlen });
+          edgeObj.minlen = (typeof prevMinlen === 'number' ? prevMinlen : 1) + crossedCount;
+        }
+      }
+    }
+  }
+
+  return { addedDummies, modifiedEdges, titledClusters };
+};
+
+const adjustHorizontalClusterTitleBounds = (graph, subGraphTitleMargins) => {
+  const orderedClusters = sortNodesByHierarchy(graph)
+    .filter((v) => graph.children(v).length > 0)
+    .reverse();
+  if (orderedClusters.length === 0) {
+    return;
+  }
+
+  const graphConfig = graph.graph() ?? {};
+  const ranksep = typeof graphConfig.ranksep === 'number' ? graphConfig.ranksep : 50;
+  const edgesep = typeof graphConfig.edgesep === 'number' ? graphConfig.edgesep : 20;
+  const minVertGap = Math.max(12, Math.min(edgesep, 20));
+  const minHorizGap = Math.max(12, Math.min(ranksep / 2, 20));
+
+  const {
+    subGraphTitleTopMargin = 0,
+    subGraphTitleBottomMargin = 0,
+    subGraphTitleTotalMargin = 0,
+  } = subGraphTitleMargins ?? {};
+
+  // Snapshot original post-Dagre bounds before any title expansion so sibling overlap
+  // resolution preserves Dagre's exact pre-expansion relative ordering.
+  const origBounds = new Map();
+  for (const v of graph.nodes()) {
+    const n = graph.node(v);
+    if (
+      n &&
+      typeof n.x === 'number' &&
+      typeof n.y === 'number' &&
+      typeof n.width === 'number' &&
+      typeof n.height === 'number'
+    ) {
+      origBounds.set(v, {
+        x: n.x,
+        y: n.y,
+        left: n.x - n.width / 2,
+        right: n.x + n.width / 2,
+        top: n.y - n.height / 2,
+        bottom: n.y + n.height / 2,
+      });
+    }
+  }
+
+  const cumulativeShiftByNode = new Map();
+  const expandedNodes = new Set();
+
+  const shiftSubtree = (rootId, dx, dy) => {
+    if (dx === 0 && dy === 0) {
+      return;
+    }
+    const stack = [rootId];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      const n = graph.node(id);
+      if (n) {
+        if (typeof n.x === 'number') {
+          n.x += dx;
+        }
+        if (typeof n.y === 'number') {
+          n.y += dy;
+        }
+      }
+      const prev = cumulativeShiftByNode.get(id);
+      if (prev) {
+        prev.dx += dx;
+        prev.dy += dy;
+      } else {
+        cumulativeShiftByNode.set(id, { dx, dy });
+      }
+      for (const childId of graph.children(id)) {
+        stack.push(childId);
+      }
+    }
+  };
+
+  const getCurrentBox = (id) => {
+    const n = graph.node(id);
+    if (
+      !n ||
+      typeof n.x !== 'number' ||
+      typeof n.y !== 'number' ||
+      typeof n.width !== 'number' ||
+      typeof n.height !== 'number'
+    ) {
+      return undefined;
+    }
+    return {
+      left: n.x - n.width / 2,
+      right: n.x + n.width / 2,
+      top: n.y - n.height / 2,
+      bottom: n.y + n.height / 2,
+    };
+  };
+
+  const resolveSiblingOverlaps = (siblingIds) => {
+    if (siblingIds.length < 2 || !siblingIds.some((id) => expandedNodes.has(id))) {
+      return;
+    }
+    const measuredIds = siblingIds.filter((id) => origBounds.has(id) && getCurrentBox(id));
+    if (measuredIds.length < 2) {
+      return;
+    }
+
+    // Resolve vertical overlaps (stacked LR/RL clusters whose titles grew upward).
+    const byOrigY = [...measuredIds].sort((a, b) => origBounds.get(a).y - origBounds.get(b).y);
+    for (let i = 1; i < byOrigY.length; i++) {
+      const lowerId = byOrigY[i];
+      const origLower = origBounds.get(lowerId);
+      const lowerBox = getCurrentBox(lowerId);
+      let neededDy = 0;
+      for (let j = 0; j < i; j++) {
+        const upperId = byOrigY[j];
+        const origUpper = origBounds.get(upperId);
+        if (origUpper.bottom > origLower.top + 1) {
+          continue;
+        }
+        const upperBox = getCurrentBox(upperId);
+        if (upperBox.left < lowerBox.right && lowerBox.left < upperBox.right) {
+          const overlap = upperBox.bottom + minVertGap - (lowerBox.top + neededDy);
+          if (overlap > 0) {
+            neededDy += overlap;
+          }
+        }
+      }
+      if (neededDy > 0) {
+        shiftSubtree(lowerId, 0, neededDy);
+        expandedNodes.add(lowerId);
+      }
+    }
+
+    // Resolve horizontal overlaps (side-by-side LR/RL clusters whose titles widened).
+    const byOrigX = [...measuredIds].sort((a, b) => origBounds.get(a).x - origBounds.get(b).x);
+    for (let i = 1; i < byOrigX.length; i++) {
+      const rightId = byOrigX[i];
+      const origRight = origBounds.get(rightId);
+      const rightBox = getCurrentBox(rightId);
+      let neededDx = 0;
+      for (let j = 0; j < i; j++) {
+        const leftId = byOrigX[j];
+        const origLeft = origBounds.get(leftId);
+        if (origLeft.right > origRight.left + 1) {
+          continue;
+        }
+        const leftBox = getCurrentBox(leftId);
+        if (leftBox.top < rightBox.bottom && rightBox.top < leftBox.bottom) {
+          const overlap = leftBox.right + minHorizGap - (rightBox.left + neededDx);
+          if (overlap > 0) {
+            neededDx += overlap;
+          }
+        }
+      }
+      if (neededDx > 0) {
+        shiftSubtree(rightId, neededDx, 0);
+        expandedNodes.add(rightId);
+      }
+    }
+  };
+
+  for (const clusterId of orderedClusters) {
+    const directChildren = graph.children(clusterId);
+    resolveSiblingOverlaps(directChildren);
+
+    const node = graph.node(clusterId);
+    if (
+      !node ||
+      typeof node.x !== 'number' ||
+      typeof node.y !== 'number' ||
+      typeof node.height !== 'number' ||
+      typeof node.width !== 'number'
+    ) {
+      continue;
+    }
+
+    let minChildTop = Number.POSITIVE_INFINITY;
+    let maxChildBottom = Number.NEGATIVE_INFINITY;
+    let minChildLeft = Number.POSITIVE_INFINITY;
+    let maxChildRight = Number.NEGATIVE_INFINITY;
+
+    for (const childId of directChildren) {
+      const childBox = getCurrentBox(childId);
+      if (childBox) {
+        minChildTop = Math.min(minChildTop, childBox.top);
+        maxChildBottom = Math.max(maxChildBottom, childBox.bottom);
+        minChildLeft = Math.min(minChildLeft, childBox.left);
+        maxChildRight = Math.max(maxChildRight, childBox.right);
+      }
+    }
+
+    if (!Number.isFinite(minChildTop)) {
+      continue;
+    }
+
+    const prevLeft = node.x - node.width / 2;
+    const prevRight = node.x + node.width / 2;
+    const prevTop = node.y - node.height / 2;
+    const prevBottom = node.y + node.height / 2;
+
+    let clusterLeft = Math.min(prevLeft, minChildLeft);
+    let clusterRight = Math.max(prevRight, maxChildRight);
+    let clusterTop = Math.min(prevTop, minChildTop);
+    const clusterBottom = Math.max(prevBottom, maxChildBottom);
+
+    if (isTopOverlayTitleCluster(node)) {
+      const labelBBox = node.labelBBox;
+      if (labelBBox && (labelBBox.height > 0 || labelBBox.width > 0)) {
+        const titleGap = Math.max(DEFAULT_LR_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
+        const requiredTopGap = labelBBox.height + subGraphTitleTopMargin + titleGap;
+        const currentTopGap = minChildTop - clusterTop + subGraphTitleTotalMargin;
+        if (requiredTopGap > currentTopGap) {
+          clusterTop -= requiredTopGap - currentTopGap;
+        }
+
+        const padding = node.padding ?? 8;
+        const minTitleWidth = labelBBox.width + padding + 8;
+        const currentWidth = clusterRight - clusterLeft;
+        if (currentWidth < minTitleWidth) {
+          const extraHalfWidth = (minTitleWidth - currentWidth) / 2;
+          clusterLeft -= extraHalfWidth;
+          clusterRight += extraHalfWidth;
+        }
+      }
+    }
+
+    node.width = clusterRight - clusterLeft;
+    node.x = (clusterLeft + clusterRight) / 2;
+    node.height = clusterBottom - clusterTop;
+    node.y = (clusterTop + clusterBottom) / 2;
+
+    if (
+      clusterLeft < prevLeft - 1e-6 ||
+      clusterRight > prevRight + 1e-6 ||
+      clusterTop < prevTop - 1e-6 ||
+      clusterBottom > prevBottom + 1e-6
+    ) {
+      expandedNodes.add(clusterId);
+    }
+  }
+
+  const rootIds = graph.nodes().filter((v) => graph.parent(v) === undefined);
+  resolveSiblingOverlaps(rootIds);
+
+  if (cumulativeShiftByNode.size > 0) {
+    const zeroShift = { dx: 0, dy: 0 };
+    for (const e of graph.edges()) {
+      const shiftV = cumulativeShiftByNode.get(e.v) ?? zeroShift;
+      const shiftW = cumulativeShiftByNode.get(e.w) ?? zeroShift;
+      if (shiftV.dx === 0 && shiftV.dy === 0 && shiftW.dx === 0 && shiftW.dy === 0) {
+        continue;
+      }
+      const edgeObj = graph.edge(e);
+      if (!edgeObj) {
+        continue;
+      }
+      if (Array.isArray(edgeObj.points) && edgeObj.points.length > 0) {
+        const lastIndex = edgeObj.points.length - 1;
+        edgeObj.points.forEach((pt, idx) => {
+          const t = lastIndex > 0 ? idx / lastIndex : 0.5;
+          if (typeof pt.x === 'number') {
+            pt.x += (1 - t) * shiftV.dx + t * shiftW.dx;
+          }
+          if (typeof pt.y === 'number') {
+            pt.y += (1 - t) * shiftV.dy + t * shiftW.dy;
+          }
+        });
+      }
+      if (typeof edgeObj.x === 'number') {
+        edgeObj.x += (shiftV.dx + shiftW.dx) / 2;
+      }
+      if (typeof edgeObj.y === 'number') {
+        edgeObj.y += (shiftV.dy + shiftW.dy) / 2;
+      }
+    }
+  }
+};
+
+const runDagreGraphLayout = (graph, subGraphTitleMargins = {}) => {
   // perf: skip eager graphlibJson.write() serialization (the arg runs every render even when the log is a no-op)
   // log.info('Graph before layout:', JSON.stringify(graphlibJson.write(graph)));
 
@@ -438,14 +1002,41 @@ const runDagreGraphLayout = (graph) => {
   log.info('###                Layout                 ### XXX');
   log.info('############################################# XXX');
 
+  const rankdir = (graph.graph()?.rankdir ?? 'TB').toUpperCase();
+  const isVertical = rankdir === 'TB' || rankdir === 'TD' || rankdir === 'BT';
+  const isReversed = rankdir === 'BT';
+
+  const { addedDummies, modifiedEdges } = isVertical
+    ? prepareVerticalClusterTitleSpacers(graph, subGraphTitleMargins, isReversed)
+    : { addedDummies: [], modifiedEdges: [] };
+
   // Time the actual external dagre call on its own ("layoutCore"); the rest of
   // this function is our wrapper (DOM, graph (de)serialization, …).
   if (injected.profiling) {
     profiler.begin('layoutCore');
   }
-  dagreLayout(graph);
-  if (injected.profiling) {
-    profiler.end(); // layoutCore
+  try {
+    dagreLayout(graph);
+  } finally {
+    if (injected.profiling) {
+      profiler.end(); // layoutCore
+    }
+    for (const dummyId of addedDummies) {
+      if (graph.hasNode(dummyId)) {
+        graph.removeNode(dummyId);
+      }
+    }
+    for (const { edgeObj, hadMinlen, prevMinlen } of modifiedEdges) {
+      if (hadMinlen) {
+        edgeObj.minlen = prevMinlen;
+      } else {
+        delete edgeObj.minlen;
+      }
+    }
+  }
+
+  if (!isVertical) {
+    adjustHorizontalClusterTitleBounds(graph, subGraphTitleMargins);
   }
 
   // perf: skip eager graphlibJson.write() serialization (the arg runs every render even when the log is a no-op)
@@ -642,7 +1233,7 @@ const paintDagreLayoutCore = async ({
 
 const renderDagreSubgraph = async (options) => {
   const measuredLayout = await measureDagreGraph(options);
-  runDagreGraphLayout(measuredLayout.graph);
+  runDagreGraphLayout(measuredLayout.graph, measuredLayout.subGraphTitleMargins);
   return await paintDagreLayoutCore(measuredLayout);
 };
 
@@ -791,7 +1382,7 @@ export const runDagreLayoutCore = (data4Layout, context) => {
     throw new Error('runDagreLayoutCore requires measureDagreLayout to run first');
   }
 
-  runDagreGraphLayout(measuredLayout.graph);
+  runDagreGraphLayout(measuredLayout.graph, measuredLayout.subGraphTitleMargins);
   applyDagreLayoutResult(data4Layout, measuredLayout);
   return measuredLayout;
 };

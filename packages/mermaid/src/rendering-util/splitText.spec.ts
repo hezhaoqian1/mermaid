@@ -1,4 +1,5 @@
 import { splitTextToChars, splitLineToFitWidth, splitLineToWords } from './splitText.js';
+import { markdownToLines, nonMarkdownToLines } from './handle-markdown-text.js';
 import { describe, it, expect, vi } from 'vitest';
 import type { CheckFitFunction, MarkdownLine, MarkdownWordType } from './types.js';
 
@@ -123,6 +124,77 @@ it('should handle strings with newlines', () => {
   ).toThrowErrorMatchingInlineSnapshot(
     `[Error: splitLineToFitWidth does not support newlines in the line]`
   );
+});
+
+describe('mixed CJK/ASCII wrapping and punctuation boundaries', () => {
+  const renderLineText = (line: MarkdownLine): string =>
+    line
+      .map((word, index) => (index > 0 && word.precededBySpace !== false ? ' ' : '') + word.content)
+      .join('');
+
+  // Realistic width approximation: full-width/CJK chars ~16px, ASCII chars ~8px.
+  const createPixelCheckFn = (maxPx: number): CheckFitFunction => {
+    return (candidate: MarkdownLine) => {
+      const text = renderLineText(candidate);
+      let px = 0;
+      for (const ch of text) {
+        px += (ch.codePointAt(0) ?? 0) > 0xff ? 16 : 8;
+      }
+      return px <= maxPx;
+    };
+  };
+
+  it('keeps PaymentAPI intact and never orphans closing punctuation when wrapping mixed CJK/ASCII', () => {
+    const input = '调用核心订单PaymentAPI获取详情，然后回调通知。';
+    const [tokenizedLine] = nonMarkdownToLines(input);
+    const wrapped = splitLineToFitWidth(tokenizedLine, createPixelCheckFn(120));
+    const renderedLines = wrapped.map(renderLineText);
+
+    expect(renderedLines.join('')).toBe(input);
+    expect(renderedLines.some((line) => line.includes('PaymentAPI'))).toBe(true);
+    for (const line of renderedLines) {
+      expect(line).not.toMatch(/^[!),.:;?、。》」』】！），：；？]/);
+    }
+  });
+
+  it('prevents orphaned closing punctuation and trailing opening punctuation across inline markdown boundaries', () => {
+    const [closingLine] = markdownToLines('订单**支付**。');
+    // Force a wrap right before `。` (`订单支付` = 64px fits, `订单支付。` = 80px overflows 64px).
+    const wrappedClosing = splitLineToFitWidth(closingLine, createPixelCheckFn(64));
+    const renderedClosing = wrappedClosing.map(renderLineText);
+    expect(renderedClosing.join('')).toBe('订单支付。');
+    expect(renderedClosing[1]).not.toMatch(/^。/);
+    expect(renderedClosing[1]).toBe('付。');
+
+    const [openingLine] = markdownToLines('测试（**支付**）');
+    // Force a wrap right after `（` (`测试（` = 48px fits, `测试（支` = 64px overflows 48px).
+    const wrappedOpening = splitLineToFitWidth(openingLine, createPixelCheckFn(48));
+    const renderedOpening = wrappedOpening.map(renderLineText);
+    expect(renderedOpening.join('')).toBe('测试（支付）');
+    expect(renderedOpening[0]).not.toMatch(/（$/);
+  });
+
+  it('does not double standalone or trailing space tokens in readNextUnit', () => {
+    const checkFit10 = createCheckFn(10);
+    expect(
+      splitLineToFitWidth(
+        [
+          { content: 'hello', type: 'normal' },
+          { content: ' ', type: 'normal' },
+        ],
+        checkFit10
+      )
+    ).toEqual([
+      [
+        { content: 'hello', type: 'normal' },
+        { content: ' ', type: 'normal' },
+      ],
+    ]);
+
+    expect(splitLineToFitWidth([{ content: ' ', type: 'normal' }], checkFit10)).toEqual([
+      [{ content: ' ', type: 'normal' }],
+    ]);
+  });
 });
 
 const getLineFromString = (str: string, type: MarkdownWordType = 'normal'): MarkdownLine => {

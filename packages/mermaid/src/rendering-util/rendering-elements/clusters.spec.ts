@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getUsecaseSystemBoundaryGeometry } from './clusters.js';
+import { getUsecaseSystemBoundaryGeometry, resolveMarkdownClusterLabelWidth } from './clusters.js';
 
 const node = {
   x: 150,
@@ -48,5 +48,59 @@ describe('usecaseSystemBoundary geometry', () => {
 
     expect(geometry.height).toBe(70);
     expect(geometry.bodyHeight).toBe(40);
+  });
+});
+
+describe('resolveMarkdownClusterLabelWidth', () => {
+  it('never paints narrower than the wrappingWidth used during layout measurement', () => {
+    const width = resolveMarkdownClusterLabelWidth(
+      {
+        width: 120,
+        padding: 8,
+        labelBBox: { width: 185, height: 48 },
+      },
+      { flowchart: { wrappingWidth: 200 } }
+    );
+    expect(width).toBe(200);
+  });
+
+  it('honors a wider measured labelBBox width or node-specific wrappingWidth', () => {
+    const width = resolveMarkdownClusterLabelWidth(
+      {
+        width: 150,
+        padding: 8,
+        wrappingWidth: 160,
+        labelBBox: { width: 220, height: 48 },
+      },
+      { flowchart: { wrappingWidth: 200 } }
+    );
+    expect(width).toBe(220);
+  });
+
+  it('allows wide clusters to use their inner width beyond wrappingWidth', () => {
+    const width = resolveMarkdownClusterLabelWidth(
+      {
+        width: 360,
+        padding: 16,
+        labelBBox: { width: 190, height: 48 },
+      },
+      { flowchart: { wrappingWidth: 200 } }
+    );
+    expect(width).toBe(344);
+  });
+
+  it('falls back safely when node width, config, or numeric fields are omitted or NaN', () => {
+    expect(resolveMarkdownClusterLabelWidth({}, {})).toBe(200);
+    expect(
+      resolveMarkdownClusterLabelWidth(
+        {
+          width: Number.NaN,
+          padding: Number.NaN,
+          wrappingWidth: Number.NaN,
+          labelBBox: { width: Number.NaN, height: 24 },
+        },
+        { flowchart: { wrappingWidth: Number.NaN } }
+      )
+    ).toBe(200);
   });
 });

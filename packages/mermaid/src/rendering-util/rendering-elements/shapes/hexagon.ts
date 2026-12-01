@@ -34,19 +34,30 @@ export async function hexagon<T extends SVGGraphicsElement>(parent: D3Selection<
 
   const labelPaddingX = node.look === 'neo' ? wa : nodePadding;
   const labelPaddingY = node.look === 'neo' ? ha : nodePadding;
-  if (node.width || node.height) {
-    const originalHeight = node.height ?? 0;
-    const m = originalHeight / f;
-    node.width = (node?.width ?? 0) - 2 * m - labelPaddingY;
-    node.height = (node.height ?? 0) - labelPaddingX;
+  const explicitWidth =
+    typeof node.width === 'number' && Number.isFinite(node.width) && node.width > 0
+      ? node.width
+      : undefined;
+  const explicitHeight =
+    typeof node.height === 'number' && Number.isFinite(node.height) && node.height > 0
+      ? node.height
+      : undefined;
+
+  if (explicitHeight !== undefined) {
+    node.height = Math.max(0, explicitHeight - labelPaddingY);
+  }
+  if (explicitWidth !== undefined) {
+    const refHeight = explicitHeight ?? 0;
+    const refM = refHeight / f;
+    node.width = Math.max(0, explicitWidth - 2 * refM - labelPaddingX);
   }
 
   const { shapeSvg, bbox } = await labelHelper(parent, node, getNodeClasses(node));
 
-  const h = (node?.height ? node?.height : bbox.height) + labelPaddingX;
+  const h = Math.max(explicitHeight ?? 0, bbox.height + labelPaddingY);
   const m = h / f;
 
-  const w = (node?.width ? node?.width : bbox.width) + 2 * m + labelPaddingY;
+  const w = Math.max(explicitWidth ?? 0, bbox.width + 2 * m + labelPaddingX);
   const points = [
     { x: m, y: 0 },
     { x: w - m, y: 0 },
