@@ -474,4 +474,292 @@ describe('PR #2W-1: Packet diagram diagnostics infrastructure & runtime semantic
       expect(performance.now() - t3).toBeLessThan(100);
     });
   });
+
+  describe('PR #2W-2: Focused Top-6 Packet syntax mistakes & zero-FP CJK fullwidth scanner', () => {
+    it('diagnoses unquoted & empty labels (PACKET_UNQUOTED_LABEL) and unclosed strings (PACKET_UNCLOSED_STRING)', async () => {
+      const unquotedCases = [
+        'packet\n  0-15: Source Port',
+        'packet\n  +8: Flags %% trailing comment',
+        'packet\n  0: Version',
+        'packet\n  0-15: Source "TCP" Port',
+        'packet 0-15: Source Port',
+      ];
+      for (const code of unquotedCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('PACKET_UNQUOTED_LABEL');
+        await applyPacketSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const emptyLabel = 'packet\n  0-15:';
+      const elRes = await parseAndCaptureError(emptyLabel);
+      expect(elRes.diagnostic.code).toBe('PACKET_UNQUOTED_LABEL');
+      expect(elRes.diagnostic.line).toBe(2);
+      expect(elRes.diagnostic.suggestion).toBeUndefined();
+
+      for (const unclosed of [
+        'packet\n  0-15: "Source Port',
+        "packet\n  +8: 'Flags %% note",
+        'packet\n  0-15: "Source Port\n  16-31: "Dest Port"',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(unclosed);
+        expect(diagnostic.code, unclosed).toBe('PACKET_UNCLOSED_STRING');
+        expect(diagnostic.line).toBe(2);
+        await applyPacketSuggestionAndVerify(unclosed, diagnostic.line, diagnostic.suggestion);
+      }
+    });
+
+    it('diagnoses +bits mistakes (PACKET_INVALID_BIT_COUNT)', async () => {
+      const fixableCases: { code: string; expectedSubstr: string }[] = [
+        { code: 'packet\n  +8 bits: "Type"', expectedSubstr: '+8: "Type"' },
+        { code: 'packet\n  +1 bit: "Flag"', expectedSubstr: '+1: "Flag"' },
+        { code: 'packet\n  +8b: "Byte"', expectedSubstr: '+8: "Byte"' },
+        { code: 'packet\n  +2 bytes: "Port"', expectedSubstr: '+16: "Port"' },
+        { code: 'packet\n  8+: "Type"', expectedSubstr: '+8: "Type"' },
+        { code: 'packet\n  +0-7: "Header"', expectedSubstr: '0-7: "Header"' },
+        { code: 'packet\n  0-7: "A"\n  +0-7: "B"', expectedSubstr: '+8: "B"' },
+      ];
+      for (const tc of fixableCases) {
+        const { diagnostic } = await parseAndCaptureError(tc.code);
+        expect(diagnostic.code, tc.code).toBe('PACKET_INVALID_BIT_COUNT');
+        const patched = await applyPacketSuggestionAndVerify(
+          tc.code,
+          diagnostic.line,
+          diagnostic.suggestion
+        );
+        expect(patched).toContain(tc.expectedSubstr);
+      }
+
+      for (const neg of ['packet\n  -8: "Neg"', 'packet\n  +-8: "Neg"']) {
+        const { diagnostic } = await parseAndCaptureError(neg);
+        expect(diagnostic.code, neg).toBe('PACKET_INVALID_BIT_COUNT');
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBeUndefined();
+      }
+    });
+
+    it('diagnoses range separator, leading zero, float, and hex mistakes (PACKET_INVALID_RANGE_SYNTAX)', async () => {
+      const fixableRangeCases = [
+        'packet\n  0..15: "Port"',
+        'packet\n  0...15: "Port"',
+        'packet\n  0~15: "Port"',
+        'packet\n  0 to 15: "Port"',
+        'packet\n  0--15: "Port"',
+        'packet\n  00-07: "Header"',
+        'packet\n  0-7: "A"\n  08-15: "B"',
+        'packet\n  +08: "Byte"',
+        'packet\n  00: "Zero"',
+        'packet\n  0x0-0xF: "Nibble"',
+        'packet\n  +0x8: "Byte"',
+      ];
+      for (const code of fixableRangeCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('PACKET_INVALID_RANGE_SYNTAX');
+        await applyPacketSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      for (const floatCase of [
+        'packet\n  0-15.: "Port"',
+        'packet\n  0.5-7: "Port"',
+        'packet\n  +8.0: "Byte"',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(floatCase);
+        expect(diagnostic.code, floatCase).toBe('PACKET_INVALID_RANGE_SYNTAX');
+        expect(diagnostic.line).toBe(2);
+        expect(diagnostic.suggestion).toBeUndefined();
+      }
+    });
+
+    it('diagnoses missing colon, swapped fields, trailing delimiters, and directive syntax mistakes', async () => {
+      // Missing colon
+      for (const code of [
+        'packet\n  0-15 "Source Port"',
+        'packet\n  +8 "Byte"',
+        'packet\n  0-15 Source Port',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('PACKET_MISSING_COLON');
+        expect(diagnostic.line).toBe(2);
+        await applyPacketSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Swapped field order
+      for (const code of ['packet\n  "Source Port": 0-15', 'packet\n  "Byte": +8']) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('PACKET_SWAPPED_FIELD');
+        expect(diagnostic.line).toBe(2);
+        await applyPacketSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Trailing `;` and `,`
+      for (const code of [
+        'packet\n  0-15: "Source Port";',
+        'packet\n  0-15: "Source Port", %% note',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('PACKET_TRAILING_DELIMITER');
+        expect(diagnostic.line).toBe(2);
+        await applyPacketSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      // Directive mistakes (`title:`, `Title`, `acctitle:`, `accTitle` missing `:`, unclosed `accDescr {`)
+      for (const code of [
+        'packet\n  title: TCP Header\n  0-15: "Port"',
+        'packet\n  Title TCP Header\n  0-15: "Port"',
+        'packet\n  acctitle: Packet\n  0-15: "Port"',
+        'packet\n  accTitle Packet\n  0-15: "Port"',
+        'packet\n  accDescr Packet desc\n  0-15: "Port"',
+      ]) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('PACKET_HEADER_SYNTAX');
+        expect(diagnostic.line).toBe(2);
+        await applyPacketSuggestionAndVerify(code, diagnostic.line, diagnostic.suggestion);
+      }
+
+      const unclosedAccDescr = 'packet\n  accDescr {\n    Line 1\n  0-7: "Byte"';
+      const uad = await parseAndCaptureError(unclosedAccDescr);
+      expect(uad.diagnostic.code).toBe('PACKET_HEADER_SYNTAX');
+      expect(uad.diagnostic.line).toBe(2);
+    });
+
+    it('diagnoses structural full-width punctuation in Packet fields while strictly preserving valid inner CJK text', async () => {
+      const fwCases = [
+        'packet\n  0-15：“源端口（高16位）：TCP”',
+        'packet\n  0－15: "源端口（高16位）：TCP"',
+        'packet\n  ＋8: "标志位：高，中；低"',
+        'packet\n  ０-７: "版本（v1）"',
+        'packet\n  0-15: "源端口（一期）”',
+        'packet\n  0-15: ‘源端口（一期）’',
+        'packet\n  0-15: "源端口（一期）"；',
+        'packet\n  accTitle： 协议头（2026）\n  0-15: "源端口"',
+      ];
+      for (const code of fwCases) {
+        const { diagnostic } = await parseAndCaptureError(code);
+        expect(diagnostic.code, code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagnostic.line).toBe(2);
+        const patched = await applyPacketSuggestionAndVerify(
+          code,
+          diagnostic.line,
+          diagnostic.suggestion
+        );
+        if (code.includes('源端口（高16位）：TCP')) {
+          expect(patched).toContain('"源端口（高16位）：TCP"');
+        }
+        if (code.includes('标志位：高，中；低')) {
+          expect(patched).toContain('"标志位：高，中；低"');
+        }
+      }
+
+      // Zero-FP: complex valid CJK lines above an unrelated syntax error must NEVER be hijacked!
+      const validCjkWithTailSyntaxError = [
+        '---',
+        'title: "协议报头（2026年）：第一版"',
+        '---',
+        'packet-beta',
+        '  title 协议结构（核心）：TCP，版本；v1',
+        '  accTitle: 协议报头（全角）：说明',
+        '  accDescr {',
+        '    多行描述：支持全角（括号）、逗号，分号；',
+        '  }',
+        '  %% 中文注释：保留全角（标点）',
+        '  0-15: "源端口（高16位）：TCP" %% 行尾注释：源端口',
+        "  +8: '标志位（核心）：高，中；低'",
+        '  24-31: Unquoted Tail Error',
+      ].join('\n');
+      const res = await parseAndCaptureError(validCjkWithTailSyntaxError);
+      expect(res.diagnostic.code).toBe('PACKET_UNQUOTED_LABEL');
+      expect(res.diagnostic.line).toBe(13);
+      await applyPacketSuggestionAndVerify(
+        validCjkWithTailSyntaxError,
+        res.diagnostic.line,
+        res.diagnostic.suggestion
+      );
+    });
+
+    it('keeps PR #2W-2 scanners strictly O(N) (< 100ms) on 40KB adversarial lines', () => {
+      const fwFlood = `packet\n  0-15: "${'”'.repeat(40_000)}`;
+      const t0 = performance.now();
+      const d0 = buildErrorDiagnostic(new Error('Lexer error on line 2, column 9'), fwFlood, {
+        diagramType: 'packet',
+      });
+      expect(d0.line).toBe(2);
+      expect(performance.now() - t0).toBeLessThan(100);
+
+      const semiFlood = `packet\n  0-15: "Port"${';'.repeat(40_000)}`;
+      const t1 = performance.now();
+      const d1 = buildErrorDiagnostic(new Error('Parse error on line 2, column 16'), semiFlood, {
+        diagramType: 'packet',
+      });
+      expect(d1.line).toBe(2);
+      expect(performance.now() - t1).toBeLessThan(100);
+    });
+
+    it('guards against PR #2W-2 audit edge cases (multiline string + ;, bad-suggestion decoys, U+3000 hint, comment preservation, zero TRY_FAIL)', async () => {
+      // 1. Valid multiline string followed by trailing `;` must NOT be misclassified as PACKET_UNCLOSED_STRING on line 2!
+      const multiLineSemi = 'packet\n  0-7: "Line 1\nLine 2";';
+      const mlsRes = await parseAndCaptureError(multiLineSemi);
+      expect(mlsRes.diagnostic.code).not.toBe('PACKET_UNCLOSED_STRING');
+      expect(mlsRes.diagnostic.line).toBe(3);
+
+      // 2. Decoy lines must NOT emit bogus verified suggestions via missingColonMatch / colonBlockMatch
+      for (const decoy of [
+        'packet\n  0 15: "Port"',
+        'packet\n  0-15 = "Port"',
+        'packet\n  0-15 "Source Port',
+        'packet\n  0-15 "A" "B"',
+        'packet\n  0-15:: "Port"',
+        'packet\n  0-15: “Source Port',
+      ]) {
+        const res = await parseAndCaptureError(decoy);
+        expect(
+          res.diagnostic.suggestion,
+          `Unexpected bogus suggestion for:\n${decoy}`
+        ).toBeUndefined();
+      }
+
+      // 3. `title;` must NOT be mislabeled as PACKET_TRAILING_DELIMITER for packet fields
+      const titleSemi = 'packet\n  title;\n  0-7: "A"';
+      const tsRes = await parseAndCaptureError(titleSemi);
+      expect(tsRes.diagnostic.code).not.toBe('PACKET_TRAILING_DELIMITER');
+
+      // 4. Full-width U+3000 space emits accurate space hint (not "remove trailing"), and trailing `%%` comment punctuation is preserved!
+      const u3000Line = 'packet\n  \u30000-15: "Port"';
+      const u3Res = await parseAndCaptureError(u3000Line);
+      expect(u3Res.diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(u3Res.diagnostic.hint).toMatch(/full-width space/i);
+      await applyPacketSuggestionAndVerify(
+        u3000Line,
+        u3Res.diagnostic.line,
+        u3Res.diagnostic.suggestion
+      );
+
+      const commentPreserve = 'packet\n  0-15: "源端口（一期）” %% 注释，说明；v1';
+      const cpRes = await parseAndCaptureError(commentPreserve);
+      expect(cpRes.diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      const patchedCp = await applyPacketSuggestionAndVerify(
+        commentPreserve,
+        cpRes.diagnostic.line,
+        cpRes.diagnostic.suggestion
+      );
+      expect(patchedCp).toContain('%% 注释，说明；v1');
+
+      // 5. Zero TRY_FAIL: trailing `;` or fullwidth fix followed by semantic overlap omits suggestion
+      const semiThenOverlap = 'packet\n  0-15: "A";\n  15-31: "B"';
+      const stoRes = await parseAndCaptureError(semiThenOverlap);
+      expect(stoRes.diagnostic.code).toBe('PACKET_TRAILING_DELIMITER');
+      expect(stoRes.diagnostic.suggestion).toBeUndefined();
+
+      const fwThenOverlap = 'packet\n  0-15：“A”\n  15-31: "B"';
+      const ftoRes = await parseAndCaptureError(fwThenOverlap);
+      expect(ftoRes.diagnostic.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(ftoRes.diagnostic.suggestion).toBeUndefined();
+
+      // 6. Bounded hint excerpts on 10KB digit token
+      const hugeDigits = `packet\n  ${'0'.repeat(10_000)}8: "A"`;
+      const hdDiag = buildErrorDiagnostic(new Error('Parse error on line 2'), hugeDigits, {
+        diagramType: 'packet',
+      });
+      expect(hdDiag.code).toBe('PACKET_INVALID_RANGE_SYNTAX');
+      expect((hdDiag.hint ?? '').length).toBeLessThan(200);
+    });
+  });
 });

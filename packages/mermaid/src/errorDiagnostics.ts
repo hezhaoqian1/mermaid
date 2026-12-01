@@ -1042,6 +1042,7 @@ export interface PacketDiagramStructure {
   };
   unclosedAccDescr?: { openLine: number; openCol: number };
   unclosedString?: { openLine: number; openCol: number; quote: '"' | "'" };
+  swallowedStringLine?: { openLine: number; openCol: number; closeLine: number; quote: '"' | "'" };
   lineContexts: PacketLineContext[];
   validStatementLines: Set<number>;
   firstError?: { line: number; col: number };
@@ -4479,6 +4480,15 @@ const scanLineForFullwidth = (
   }
   if (options.isKanban) {
     return undefined;
+  }
+  if (options.isPacket && options.packetStructure) {
+    return scanPacketLineForFullwidth(
+      options.packetRawLines ?? [],
+      line,
+      lineNumber,
+      options.packetStructure.headerIdx,
+      options.packetStructure
+    );
   }
   if (options.isPacket) {
     return undefined;
@@ -56974,6 +56984,7 @@ export function scanPacketStructure(
   let firstZeroBits: PacketDiagramStructure['firstZeroBits'];
   let unclosedAccDescr: PacketDiagramStructure['unclosedAccDescr'];
   let unclosedString: PacketDiagramStructure['unclosedString'];
+  let swallowedStringLine: PacketDiagramStructure['swallowedStringLine'];
   let syntaxValid = true;
   let semanticsValid = true;
   let lastBit = -1;
@@ -57335,13 +57346,17 @@ export function scanPacketStructure(
 
       let labelRaw = '';
       let blockEndLine = stmtLine;
+      let labelOpenLine = stmtLine;
+      let labelOpenCol = col;
+      let labelQuote: '"' | "'" = '"';
       if (blockOk) {
         const q = pos < len ? src.charAt(pos) : '';
         if (q !== '"' && q !== "'") {
           blockOk = false;
         } else {
-          const openLine = line;
-          const openCol = col;
+          labelOpenLine = line;
+          labelOpenCol = col;
+          labelQuote = q;
           const strStart = pos;
           advanceChar(); // opening quote
           let closed = false;
@@ -57370,8 +57385,8 @@ export function scanPacketStructure(
             advanceChar();
           }
           if (!closed) {
-            unclosedString ??= { openLine, openCol, quote: q };
-            setFirstError(openLine, openCol);
+            unclosedString ??= { openLine: labelOpenLine, openCol: labelOpenCol, quote: q };
+            setFirstError(labelOpenLine, labelOpenCol);
             break;
           }
           labelRaw = src.slice(strStart, pos);
@@ -57392,6 +57407,14 @@ export function scanPacketStructure(
       }
 
       if (!consumeOptionalTrailingCommentAndEol(blockEndLine)) {
+        if (blockEndLine > labelOpenLine) {
+          swallowedStringLine ??= {
+            openLine: labelOpenLine,
+            openCol: labelOpenCol,
+            closeLine: blockEndLine,
+            quote: labelQuote,
+          };
+        }
         continue;
       }
 
@@ -57479,6 +57502,7 @@ export function scanPacketStructure(
     firstZeroBits,
     unclosedAccDescr,
     unclosedString,
+    swallowedStringLine,
     lineContexts,
     validStatementLines,
     firstError,
@@ -57661,13 +57685,701 @@ const detectPacketDomainErrors = (
   return undefined;
 };
 
+const splitPacketTrailingComment = (rawLine: string): { code: string; comment: string } => {
+  let quote = '';
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine.charAt(i);
+    if (quote.length > 0) {
+      if ((quote === '"' || quote === "'") && ch === '\\' && i + 1 < rawLine.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote || (quote === '“' && ch === '”') || (quote === '‘' && ch === '’')) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '“' || ch === '‘') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '%' && rawLine.charAt(i + 1) === '%') {
+      let splitAt = i;
+      while (
+        splitAt > 0 &&
+        (rawLine.charCodeAt(splitAt - 1) === 0x20 || rawLine.charCodeAt(splitAt - 1) === 0x09)
+      ) {
+        splitAt--;
+      }
+      return { code: rawLine.slice(0, splitAt), comment: rawLine.slice(splitAt) };
+    }
+  }
+  return { code: rawLine, comment: '' };
+};
+
+const hasAnyPacketFullwidthChar = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c < 0x2013) {
+      continue;
+    }
+    if (
+      c === 0x2013 ||
+      c === 0x2014 ||
+      c === 0x2018 ||
+      c === 0x2019 ||
+      c === 0x201c ||
+      c === 0x201d ||
+      c === 0x3000 ||
+      c === 0xff0b ||
+      c === 0xff0c ||
+      c === 0xff0d ||
+      (c >= 0xff10 && c <= 0xff19) ||
+      c === 0xff1a ||
+      c === 0xff1b
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const scanPacketLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: PacketDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1 || !hasAnyPacketFullwidthChar(line)) {
+    return undefined;
+  }
+  // P0-1 DoS guard: if an earlier line already failed syntax, patching any later line can never
+  // fix the diagram; skip immediately in O(1) so Step 8 `detectFullwidthInBody` stays strictly O(N).
+  if (
+    structure.firstError !== undefined &&
+    lineNumber !== structure.firstError.line &&
+    lineNumber !== structure.swallowedStringLine?.openLine
+  ) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (
+    ctx?.inDirective ||
+    ctx?.isComment ||
+    ctx?.inAccDescr ||
+    ctx?.inString ||
+    structure.validStatementLines.has(lineNumber)
+  ) {
+    return undefined;
+  }
+
+  const trimmedStart = line.trimStart();
+  if (
+    trimmedStart.length === 0 ||
+    trimmedStart.startsWith('%%') ||
+    /^title(?:$|[\t ])/.test(trimmedStart)
+  ) {
+    return undefined;
+  }
+
+  // 1. Full-width colon on `accTitle：` / `accDescr：` (preserve all CJK text after colon!)
+  const accFwColonMatch = /^([\t ]*)(accTitle|accDescr)([\t ]*)：/.exec(line);
+  if (accFwColonMatch) {
+    const colonIdx =
+      accFwColonMatch[1].length + accFwColonMatch[2].length + accFwColonMatch[3].length;
+    const fixed = `${line.slice(0, colonIdx)}:${line.slice(colonIdx + 1)}`;
+    const semVerified = formatPacketSuggestion(rawLines, headerIdx, lineNumber, fixed, true);
+    const synVerified =
+      semVerified ?? formatPacketSuggestion(rawLines, headerIdx, lineNumber, fixed, false);
+    if (
+      semVerified !== undefined ||
+      (synVerified !== undefined && structure.firstError?.line === lineNumber)
+    ) {
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: lineNumber,
+        column: colonIdx + 1,
+        hint: `On line ${lineNumber}, full-width colon '：' after '${accFwColonMatch[2]}' breaks parsing. Use ASCII ':' instead.`,
+        suggestion: semVerified,
+      };
+    }
+    return undefined;
+  }
+  if (/^acc(?:Title|Descr)(?:[\t ]*:|\s*{)/.test(trimmedStart)) {
+    return undefined;
+  }
+
+  // 2. Structural full-width punctuation on a PacketBlock line (strictly O(L), preserving valid inner CJK!)
+  const { code, comment } = splitPacketTrailingComment(line);
+  const codeEnd = code.length;
+  const lastAsciiDouble = code.lastIndexOf('"');
+  const lastAsciiSingle = code.lastIndexOf("'");
+
+  // Locate first structural colon (`:` or `：`) outside quotes
+  let colonPos = -1;
+  {
+    let q = '';
+    for (let i = 0; i < codeEnd; i++) {
+      const ch = code.charAt(i);
+      if (q.length > 0) {
+        if ((q === '"' || q === "'") && ch === '\\' && i + 1 < codeEnd) {
+          i++;
+          continue;
+        }
+        if (ch === q || (q === '“' && ch === '”') || (q === '‘' && ch === '’')) {
+          q = '';
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '“' || ch === '‘') {
+        q = ch;
+        continue;
+      }
+      if (ch === ':' || ch === '：') {
+        colonPos = i;
+        break;
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  let firstBadCol = -1;
+  let firstBadChar = '';
+  let firstReplacement = '';
+  let asciiQuote = '';
+  let curlyDoubleOpen = false;
+  let curlySingleOpen = false;
+  let seenClosedLabel = false;
+
+  const replaceAt = (idx: number, bad: string, repl: string): void => {
+    if (firstBadCol === -1) {
+      firstBadCol = idx + 1;
+      firstBadChar = bad;
+      firstReplacement = repl;
+    }
+    parts.push(code.slice(cursor, idx), repl);
+    cursor = idx + 1;
+  };
+
+  for (let i = 0; i < codeEnd; i++) {
+    const ch = code.charAt(i);
+    const chCode = code.charCodeAt(i);
+
+    if (colonPos === -1 || i < colonPos) {
+      // Bit range / `+bits` prefix section
+      if (ch === '＋') {
+        replaceAt(i, '＋', '+');
+      } else if (ch === '－' || ch === '–' || ch === '—') {
+        replaceAt(i, ch, '-');
+      } else if (chCode >= 0xff10 && chCode <= 0xff19) {
+        replaceAt(i, ch, String.fromCharCode(chCode - 0xfee0));
+      } else if (ch === '\u3000') {
+        replaceAt(i, '\u3000', ' ');
+      }
+      continue;
+    }
+
+    if (i === colonPos) {
+      if (ch === '：') {
+        const nextCh = code.charAt(i + 1);
+        const needsSpace = nextCh === '"' || nextCh === "'" || nextCh === '“' || nextCh === '‘';
+        replaceAt(i, '：', needsSpace ? ': ' : ':');
+      }
+      continue;
+    }
+
+    // Label section (after `:` / `：`)
+    if (asciiQuote.length > 0) {
+      if (ch === '\\' && i + 1 < codeEnd) {
+        i++;
+        continue;
+      }
+      if (ch === asciiQuote) {
+        asciiQuote = '';
+        seenClosedLabel = true;
+      } else if (asciiQuote === '"' && ch === '”' && lastAsciiDouble <= i) {
+        replaceAt(i, '”', '"');
+        asciiQuote = '';
+        seenClosedLabel = true;
+      } else if (asciiQuote === "'" && ch === '’' && lastAsciiSingle <= i) {
+        replaceAt(i, '’', "'");
+        asciiQuote = '';
+        seenClosedLabel = true;
+      }
+      continue;
+    }
+    if (curlyDoubleOpen) {
+      if (ch === '”') {
+        replaceAt(i, '”', '"');
+        curlyDoubleOpen = false;
+        seenClosedLabel = true;
+      }
+      continue;
+    }
+    if (curlySingleOpen) {
+      if (ch === '’') {
+        replaceAt(i, '’', "'");
+        curlySingleOpen = false;
+        seenClosedLabel = true;
+      }
+      continue;
+    }
+
+    if (!seenClosedLabel) {
+      if (ch === '"' || ch === "'") {
+        asciiQuote = ch;
+      } else if (ch === '“') {
+        replaceAt(i, '“', '"');
+        curlyDoubleOpen = true;
+      } else if (ch === '”') {
+        replaceAt(i, '”', '"');
+      } else if (ch === '‘') {
+        replaceAt(i, '‘', "'");
+        curlySingleOpen = true;
+      } else if (ch === '’') {
+        replaceAt(i, '’', "'");
+      } else if (ch === '\u3000') {
+        replaceAt(i, '\u3000', ' ');
+      }
+    } else if (ch === '%' && code.charAt(i + 1) === '%') {
+      // Stop before trailing `%%` comment so comment punctuation (`，` / `；` / `\u3000`) is preserved untouched!
+      break;
+    } else if (ch === '；' || ch === '，') {
+      replaceAt(i, ch, '');
+    } else if (ch === '\u3000') {
+      replaceAt(i, '\u3000', ' ');
+    }
+  }
+
+  if (firstBadCol === -1) {
+    return undefined;
+  }
+  parts.push(code.slice(cursor));
+  const fixed = `${parts.join('')}${comment}`;
+  const semVerified = formatPacketSuggestion(rawLines, headerIdx, lineNumber, fixed, true);
+  const synVerified =
+    semVerified ?? formatPacketSuggestion(rawLines, headerIdx, lineNumber, fixed, false);
+  if (
+    semVerified === undefined &&
+    (synVerified === undefined || structure.firstError?.line !== lineNumber)
+  ) {
+    return undefined;
+  }
+  const cleanReplacement = firstReplacement.trim();
+  const hint =
+    firstBadChar === '\u3000'
+      ? `On line ${lineNumber}, full-width space (U+3000) breaks Packet field syntax. Use regular ASCII spaces instead.`
+      : firstReplacement.length === 0
+        ? `On line ${lineNumber}, remove trailing full-width '${firstBadChar}' after the packet field label.`
+        : `On line ${lineNumber}, full-width '${firstBadChar}' breaks Packet field syntax. Use ASCII '${cleanReplacement}' instead.`;
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: firstBadCol,
+    hint,
+    suggestion: semVerified,
+  };
+};
+
+const stripLeadingZerosInt = (digits: string): string => {
+  let i = 0;
+  while (i + 1 < digits.length && digits.charAt(i) === '0') {
+    i++;
+  }
+  return digits.slice(i);
+};
+
+const quotePacketLabel = (rawLabel: string): string | undefined => {
+  const trimmed = rawLabel.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (!trimmed.includes('"')) {
+    return `"${trimmed}"`;
+  }
+  if (!trimmed.includes("'")) {
+    return `'${trimmed}'`;
+  }
+  return undefined;
+};
+
+const detectPacketBodyLineMistake = (
+  rawLines: readonly string[],
+  lineNum: number,
+  headerIdx: number,
+  linePrefix: string,
+  colOffset: number,
+  segment: string
+): DiagnosticMistakeMatch | undefined => {
+  const { ws: segIndent, rest } = extractLeadingWhitespace(segment);
+  const { code, comment } = splitPacketTrailingComment(rest);
+  const trimmed = code.trimEnd();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const baseCol = colOffset + segIndent.length;
+  const fullPrefix = `${linePrefix}${segIndent}`;
+
+  // 1. Accessibility / title directive mistakes (Category #6)
+  const titleColonMatch = /^title:(.*)$/.exec(trimmed);
+  if (titleColonMatch) {
+    const restText = titleColonMatch[1].trimStart();
+    const candidate = `${fullPrefix}title${restText.length > 0 ? ` ${restText}` : ''}${comment}`;
+    return {
+      code: 'PACKET_HEADER_SYNTAX',
+      line: lineNum,
+      column: baseCol + 6,
+      hint: `On line ${lineNum}, 'title' in Packet diagrams does not take a colon right after 'title'. Use 'title ${truncateHintExcerpt(restText || 'My Packet', 28)}'.`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+  const wrongCaseTitleMatch = /^(title)(?:[\t ]+(.*)|:(.*))$/i.exec(trimmed);
+  if (wrongCaseTitleMatch && wrongCaseTitleMatch[1] !== 'title') {
+    const restText = (wrongCaseTitleMatch[2] ?? wrongCaseTitleMatch[3] ?? '').trimStart();
+    const candidate = `${fullPrefix}title${restText.length > 0 ? ` ${restText}` : ''}${comment}`;
+    return {
+      code: 'PACKET_HEADER_SYNTAX',
+      line: lineNum,
+      column: baseCol + 1,
+      hint: `On line ${lineNum}, '${wrongCaseTitleMatch[1]}' is case-sensitive in Packet diagrams. Use lowercase 'title'.`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+  const accDirectiveMatch = /^(acctitle|accdescr)(?:[\t ]*(:).*|[\t ]+([^\s:{].*))?$/i.exec(
+    trimmed
+  );
+  if (accDirectiveMatch) {
+    const rawKw = accDirectiveMatch[1];
+    const canonicalKw = rawKw.toLowerCase() === 'acctitle' ? 'accTitle' : 'accDescr';
+    const hasColon = accDirectiveMatch[2] === ':';
+    const bareRest = accDirectiveMatch[3];
+    if (rawKw !== canonicalKw && hasColon) {
+      const restAfterKw = trimmed.slice(rawKw.length);
+      const candidate = `${fullPrefix}${canonicalKw}${restAfterKw}${comment}`;
+      return {
+        code: 'PACKET_HEADER_SYNTAX',
+        line: lineNum,
+        column: baseCol + 1,
+        hint: `On line ${lineNum}, '${rawKw}' is case-sensitive in Packet diagrams. Use '${canonicalKw}'.`,
+        suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+    if (!hasColon && bareRest !== undefined && bareRest.length > 0) {
+      const candidate = `${fullPrefix}${canonicalKw}: ${bareRest}${comment}`;
+      return {
+        code: 'PACKET_HEADER_SYNTAX',
+        line: lineNum,
+        column: baseCol + rawKw.length + 1,
+        hint: `On line ${lineNum}, '${canonicalKw}' requires a colon ':' before its text (for example, '${canonicalKw}: ${truncateHintExcerpt(bareRest, 24)}').`,
+        suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+  }
+
+  // 2. Trailing `;` or `,` after an otherwise valid packet block (Category #5)
+  if (trimmed.endsWith(';') || trimmed.endsWith(',')) {
+    let stripEnd = trimmed.length;
+    while (
+      stripEnd > 0 &&
+      (trimmed.charAt(stripEnd - 1) === ';' || trimmed.charAt(stripEnd - 1) === ',')
+    ) {
+      stripEnd--;
+    }
+    const strippedBody = trimmed.slice(0, stripEnd).trimEnd();
+    if (/^[\d+]/.test(strippedBody)) {
+      const candidate = `${fullPrefix}${strippedBody}${comment}`;
+      const synVerified = formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, false);
+      if (synVerified !== undefined) {
+        const badSep = trimmed.charAt(stripEnd);
+        return {
+          code: 'PACKET_TRAILING_DELIMITER',
+          line: lineNum,
+          column: baseCol + stripEnd + 1,
+          hint: `On line ${lineNum}, Packet fields do not use trailing '${badSep}'. Remove the trailing '${badSep}'.`,
+          suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+    }
+  }
+
+  // 3. `+bits` mistakes (Category #3: `+8 bits`, `+2 bytes`, `8+`, `+0-7`, `+-8`, `-8`)
+  const plusUnitMatch = /^\+[\t ]*(\d+)[\t ]*(bits?|bytes?|b)([\t ]*:.*)$/i.exec(trimmed);
+  if (plusUnitMatch) {
+    const rawNum = Number(plusUnitMatch[1]);
+    const unit = plusUnitMatch[2];
+    const isBytes = /^bytes?$/i.test(unit);
+    const bitCount = isBytes ? rawNum * 8 : rawNum;
+    const afterColon = plusUnitMatch[3];
+    const candidate =
+      Number.isSafeInteger(bitCount) && bitCount > 0
+        ? `${fullPrefix}+${bitCount}${afterColon}${comment}`
+        : undefined;
+    const unitCol = baseCol + trimmed.toLowerCase().indexOf(unit.toLowerCase(), 1) + 1;
+    const displayNum = truncateHintExcerpt(plusUnitMatch[1], 16);
+    return {
+      code: 'PACKET_INVALID_BIT_COUNT',
+      line: lineNum,
+      column: unitCol,
+      hint: isBytes
+        ? Number.isSafeInteger(bitCount) && bitCount > 0
+          ? `On line ${lineNum}, Packet bit-width syntax does not accept unit '${unit}'. Specify bits directly without a unit ('+${bitCount}' for ${displayNum} ${unit}).`
+          : `On line ${lineNum}, Packet bit-width syntax does not accept unit '${unit}'. Specify a positive bit count directly before ':'.`
+        : `On line ${lineNum}, Packet bit-width syntax does not accept unit '${unit}'. Write '+${displayNum}' directly before ':'.`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  const trailingPlusMatch = /^(\d+)\+([\t ]*:.*)$/.exec(trimmed);
+  if (trailingPlusMatch) {
+    const cleanNum = stripLeadingZerosInt(trailingPlusMatch[1]);
+    const candidate = `${fullPrefix}+${cleanNum}${trailingPlusMatch[2]}${comment}`;
+    return {
+      code: 'PACKET_INVALID_BIT_COUNT',
+      line: lineNum,
+      column: baseCol + trailingPlusMatch[1].length + 1,
+      hint: `On line ${lineNum}, put '+' before the bit count ('+${truncateHintExcerpt(cleanNum, 20)}'), not after ('${truncateHintExcerpt(trailingPlusMatch[1], 20)}+').`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  const plusRangeMatch = /^\+[\t ]*(\d+)[\t ]*-[\t ]*(\d+)([\t ]*:.*)$/.exec(trimmed);
+  if (plusRangeMatch) {
+    const s = stripLeadingZerosInt(plusRangeMatch[1]);
+    const e = stripLeadingZerosInt(plusRangeMatch[2]);
+    const afterColon = plusRangeMatch[3];
+    const width = Number(e) - Number(s) + 1;
+    const rangeCandidate = `${fullPrefix}${s}-${e}${afterColon}${comment}`;
+    const bitsCandidate =
+      Number.isSafeInteger(width) && width > 0
+        ? `${fullPrefix}+${width}${afterColon}${comment}`
+        : undefined;
+    const verified =
+      formatPacketSuggestion(rawLines, headerIdx, lineNum, rangeCandidate, true) ??
+      formatPacketSuggestion(rawLines, headerIdx, lineNum, bitsCandidate, true);
+    const dispRange = `${truncateHintExcerpt(s, 12)}-${truncateHintExcerpt(e, 12)}`;
+    const widthText = Number.isSafeInteger(width) && width > 0 ? `+${width}` : '+1';
+    return {
+      code: 'PACKET_INVALID_BIT_COUNT',
+      line: lineNum,
+      column: baseCol + 1,
+      hint: `On line ${lineNum}, cannot combine '+' with a bit range ('+${dispRange}'). Use either an explicit range ('${dispRange}') or a bit width ('${widthText}').`,
+      suggestion: verified,
+    };
+  }
+
+  const negBitMatch = /^(\+?[\t ]*-\d+)(?:[\t ]*-[\t ]*\d+)?[\t ]*:/.exec(trimmed);
+  if (negBitMatch) {
+    return {
+      code: 'PACKET_INVALID_BIT_COUNT',
+      line: lineNum,
+      column: baseCol + 1,
+      hint: `On line ${lineNum}, packet bit positions and widths cannot be negative ('${truncateHintExcerpt(negBitMatch[1], 20)}'). Use non-negative integers starting from 0.`,
+    };
+  }
+
+  // 4. Bit range separator, leading zero, float, and hex mistakes (Category #4)
+  const altSepMatch = /^(\d+)[\t ]*(\.{2,3}|~|--+|to)[\t ]*(\d+)([\t ]*:.*)$/i.exec(trimmed);
+  if (altSepMatch) {
+    const s = stripLeadingZerosInt(altSepMatch[1]);
+    const sep = altSepMatch[2];
+    const e = stripLeadingZerosInt(altSepMatch[3]);
+    const candidate = `${fullPrefix}${s}-${e}${altSepMatch[4]}${comment}`;
+    const dispFixed = `${truncateHintExcerpt(s, 12)}-${truncateHintExcerpt(e, 12)}`;
+    const dispRaw = `${truncateHintExcerpt(altSepMatch[1], 10)}${truncateHintExcerpt(sep, 6)}${truncateHintExcerpt(altSepMatch[3], 10)}`;
+    return {
+      code: 'PACKET_INVALID_RANGE_SYNTAX',
+      line: lineNum,
+      column: baseCol + altSepMatch[1].length + 1,
+      hint: `On line ${lineNum}, use a single hyphen '-' for bit ranges (write '${dispFixed}' instead of '${dispRaw}').`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  const hexRangeMatch = /^(\+)?[\t ]*0x([\da-f]+)(?:[\t ]*-[\t ]*0x([\da-f]+))?([\t ]*:.*)$/i.exec(
+    trimmed
+  );
+  if (hexRangeMatch) {
+    const plus = hexRangeMatch[1] ?? '';
+    const v1 = Number.parseInt(hexRangeMatch[2], 16);
+    const v2 = hexRangeMatch[3] !== undefined ? Number.parseInt(hexRangeMatch[3], 16) : undefined;
+    const isValidDec =
+      Number.isSafeInteger(v1) &&
+      (v2 === undefined || (plus.length === 0 && Number.isSafeInteger(v2)));
+    const decPrefix = isValidDec ? (v2 !== undefined ? `${v1}-${v2}` : `${plus}${v1}`) : undefined;
+    const candidate =
+      decPrefix !== undefined
+        ? `${fullPrefix}${decPrefix}${hexRangeMatch[4]}${comment}`
+        : undefined;
+    return {
+      code: 'PACKET_INVALID_RANGE_SYNTAX',
+      line: lineNum,
+      column: baseCol + 1,
+      hint:
+        decPrefix !== undefined
+          ? `On line ${lineNum}, Packet bit positions must be decimal integers, not hexadecimal (use '${truncateHintExcerpt(decPrefix, 24)}').`
+          : `On line ${lineNum}, Packet bit positions must be decimal integers, not hexadecimal.`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  const floatRangeMatch =
+    /^(\+)?[\t ]*(\d+\.\d*(?:[\t ]*-[\t ]*\d+(?:\.\d*)?)?|\d+[\t ]*-[\t ]*\d+\.\d*)[\t ]*:/.exec(
+      trimmed
+    );
+  if (floatRangeMatch) {
+    return {
+      code: 'PACKET_INVALID_RANGE_SYNTAX',
+      line: lineNum,
+      column: baseCol + 1,
+      hint: `On line ${lineNum}, Packet bit positions and widths must be whole integers (decimals like '${truncateHintExcerpt(floatRangeMatch[2], 20)}' are not allowed).`,
+    };
+  }
+
+  const leadingZeroPlusMatch = /^(\+[\t ]*)(0\d+)([\t ]*:.*)$/.exec(trimmed);
+  if (leadingZeroPlusMatch) {
+    const cleanNum = stripLeadingZerosInt(leadingZeroPlusMatch[2]);
+    const isZero = cleanNum === '0';
+    const candidate = !isZero
+      ? `${fullPrefix}+${cleanNum}${leadingZeroPlusMatch[3]}${comment}`
+      : undefined;
+    return {
+      code: 'PACKET_INVALID_RANGE_SYNTAX',
+      line: lineNum,
+      column: baseCol + leadingZeroPlusMatch[1].length + 1,
+      hint: isZero
+        ? `On line ${lineNum}, leading zeros in '+${truncateHintExcerpt(leadingZeroPlusMatch[2], 20)}' are not allowed and Packet bit counts must be at least '+1'.`
+        : `On line ${lineNum}, leading zeros in '+${truncateHintExcerpt(leadingZeroPlusMatch[2], 20)}' are not allowed in Packet bit counts. Write '+${truncateHintExcerpt(cleanNum, 20)}'.`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  const leadingZeroRangeMatch = /^(\d+)(?:([\t ]*-[\t ]*)(\d+))?([\t ]*:.*)$/.exec(trimmed);
+  if (
+    leadingZeroRangeMatch &&
+    ((leadingZeroRangeMatch[1].length > 1 && leadingZeroRangeMatch[1].startsWith('0')) ||
+      (leadingZeroRangeMatch[3] !== undefined &&
+        leadingZeroRangeMatch[3].length > 1 &&
+        leadingZeroRangeMatch[3].startsWith('0')))
+  ) {
+    const s = stripLeadingZerosInt(leadingZeroRangeMatch[1]);
+    const e =
+      leadingZeroRangeMatch[3] !== undefined
+        ? stripLeadingZerosInt(leadingZeroRangeMatch[3])
+        : undefined;
+    const fixedRange = e !== undefined ? `${s}-${e}` : s;
+    const candidate = `${fullPrefix}${fixedRange}${leadingZeroRangeMatch[4]}${comment}`;
+    return {
+      code: 'PACKET_INVALID_RANGE_SYNTAX',
+      line: lineNum,
+      column: baseCol + 1,
+      hint: `On line ${lineNum}, leading zeros in bit positions are not allowed in Packet diagrams. Write '${truncateHintExcerpt(fixedRange, 24)}' instead.`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  // 5. Swapped `"Label": 0-15` or `"Byte": +8` (Category #5)
+  const swappedMatch =
+    /^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')[\t ]*:[\t ]*(\+[\t ]*(?:0|[1-9]\d*)|(?:0|[1-9]\d*)(?:[\t ]*-[\t ]*(?:0|[1-9]\d*))?)$/.exec(
+      trimmed
+    );
+  if (swappedMatch) {
+    const labelStr = swappedMatch[1];
+    const rangeStr = swappedMatch[2];
+    const dispRange = truncateHintExcerpt(rangeStr, 24);
+    const candidate = `${fullPrefix}${rangeStr}: ${labelStr}${comment}`;
+    return {
+      code: 'PACKET_SWAPPED_FIELD',
+      line: lineNum,
+      column: baseCol + 1,
+      hint: `On line ${lineNum}, put the bit range before the label ('${dispRange}: ${truncateHintExcerpt(labelStr, 28)}', not '${truncateHintExcerpt(labelStr, 20)}: ${dispRange}').`,
+      suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+
+  // 6. Missing colon (`0-15 "Source Port"`, `+8 "Byte"`, `0-15 Source Port`) (Category #5)
+  const missingColonMatch =
+    /^(\+[\t ]*(?:0|[1-9]\d*)|(?:0|[1-9]\d*)(?:[\t ]*-[\t ]*(?:0|[1-9]\d*))?)([\t ]+)([^\s:].*)$/.exec(
+      trimmed
+    );
+  if (missingColonMatch) {
+    const rangeStr = missingColonMatch[1];
+    const tail = missingColonMatch[3];
+    const startsWithAsciiQuote = tail.startsWith('"') || tail.startsWith("'");
+    const isCompleteSingleQuoted =
+      startsWithAsciiQuote && /^"(?:[^"\\]|\\.)*"$|^'(?:[^'\\]|\\.)*'$/.test(tail);
+    const isCleanUnquotedTail =
+      !startsWithAsciiQuote &&
+      !tail.includes(':') &&
+      !/["'‘’“”]/.test(tail) &&
+      !/^[;<=>|-]/.test(tail);
+    if (isCompleteSingleQuoted || isCleanUnquotedTail) {
+      const fixedLabel = isCompleteSingleQuoted ? tail : quotePacketLabel(tail);
+      const dispRange = truncateHintExcerpt(rangeStr, 24);
+      const candidate =
+        fixedLabel !== undefined ? `${fullPrefix}${rangeStr}: ${fixedLabel}${comment}` : undefined;
+      return {
+        code: 'PACKET_MISSING_COLON',
+        line: lineNum,
+        column: baseCol + rangeStr.length + 1,
+        hint: `On line ${lineNum}, missing ':' between bit range '${dispRange}' and label. Use '${dispRange}: ${truncateHintExcerpt(fixedLabel ?? '"Label"', 32)}'.`,
+        suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+  }
+
+  // 7. Unquoted or empty label after `:` (`0-15: Source Port`, `+8: Flags`, `0-15:`) (Category #1)
+  const colonBlockMatch =
+    /^(\+[\t ]*(?:0|[1-9]\d*)|(?:0|[1-9]\d*)(?:[\t ]*-[\t ]*(?:0|[1-9]\d*))?)([\t ]*):([\t ]*)(.*)$/.exec(
+      trimmed
+    );
+  if (colonBlockMatch) {
+    const rangeStr = colonBlockMatch[1];
+    const wsBeforeColon = colonBlockMatch[2];
+    const wsAfterColon = colonBlockMatch[3];
+    const labelPart = colonBlockMatch[4];
+    const dispRange = truncateHintExcerpt(rangeStr, 24);
+    if (labelPart.length === 0) {
+      return {
+        code: 'PACKET_UNQUOTED_LABEL',
+        line: lineNum,
+        column: baseCol + rangeStr.length + wsBeforeColon.length + 1,
+        hint: `On line ${lineNum}, packet field '${dispRange}:' is missing a quoted label string (for example, '${dispRange}: "Field"').`,
+      };
+    }
+    if (
+      !labelPart.startsWith('"') &&
+      !labelPart.startsWith("'") &&
+      !labelPart.startsWith(':') &&
+      !/^[‘’“”]/.test(labelPart) &&
+      !/^[,;=][\t ]*["']/.test(labelPart)
+    ) {
+      const quoted = quotePacketLabel(labelPart);
+      const candidate =
+        quoted !== undefined ? `${fullPrefix}${rangeStr}: ${quoted}${comment}` : undefined;
+      return {
+        code: 'PACKET_UNQUOTED_LABEL',
+        line: lineNum,
+        column: baseCol + rangeStr.length + wsBeforeColon.length + 1 + wsAfterColon.length + 1,
+        hint: `On line ${lineNum}, packet field labels must be wrapped in quotes (for example, '${dispRange}: ${truncateHintExcerpt(quoted ?? '"Label"', 32)}').`,
+        suggestion: formatPacketSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+  }
+
+  return undefined;
+};
+
 const detectPacketSyntaxMistakes = (
   rawLines: readonly string[],
+  mappedLine: number,
   headerIdx: number,
   structure: PacketDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
   const headerLine = rawLines[headerIdx] ?? '';
   const headerLineNumber = headerIdx + 1;
+  const primaryLine = Math.max(headerLineNumber, Math.min(mappedLine, rawLines.length));
   const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
     splitLeadingInlineDirectives(headerLine);
   const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
@@ -57676,7 +58388,7 @@ const detectPacketSyntaxMistakes = (
     headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
   );
 
-  // Header syntax errors (`packet:`, `packet-beta:`, `packet－beta`, `packet+8`, `packetDiagram`, `packet LR`)
+  // P0: Header syntax errors (`packet:`, `packet-beta:`, `packet－beta`, `packet+8`, `packetDiagram`, `packet LR`)
   if (!structure.headerValid) {
     const tokenMatch = /^([\t ]*)(\S+)/.exec(headerNoLeadingDir);
     if (tokenMatch) {
@@ -57850,6 +58562,21 @@ const detectPacketSyntaxMistakes = (
             : undefined,
       };
     }
+    // Check if trailing text on the header line is an inline body/directive mistake (e.g. `packet 0-15: Port`)
+    if (/^(?:[\d"'+‘“-]|title:|acctitle|accdescr)/i.test(trimmedRest)) {
+      const prefixBeforeRest = headerLine.slice(0, Math.max(0, trailing.col - 1));
+      const inlineBodyHit = detectPacketBodyLineMistake(
+        rawLines,
+        headerLineNumber,
+        headerIdx,
+        prefixBeforeRest,
+        trailing.col - 1,
+        trailing.rest
+      );
+      if (inlineBodyHit) {
+        return inlineBodyHit;
+      }
+    }
     const normalizedRest = !hasMidLineDir ? normalizePacketHeaderRest(trailing.rest) : undefined;
     return {
       code: 'PACKET_HEADER_SYNTAX',
@@ -57867,6 +58594,92 @@ const detectPacketSyntaxMistakes = (
             )
           : undefined,
     };
+  }
+
+  // P1: Unclosed `accDescr { ... }`
+  if (structure.unclosedAccDescr) {
+    const { openLine, openCol } = structure.unclosedAccDescr;
+    return {
+      code: 'PACKET_HEADER_SYNTAX',
+      line: openLine,
+      column: openCol,
+      hint: `Unclosed 'accDescr { ... }' block opened on line ${openLine}. Add a matching closing '}'.`,
+    };
+  }
+
+  // P2: Unclosed string quote or swallowed-quote cascade across lines (with distant CJK full-width closer check first!)
+  const badString = structure.unclosedString ?? structure.swallowedStringLine;
+  if (badString) {
+    const { openLine, openCol, quote } = badString;
+    const openRaw = rawLines[openLine - 1] ?? '';
+    const distantFullwidth = scanPacketLineForFullwidth(
+      rawLines,
+      openRaw,
+      openLine,
+      headerIdx,
+      structure
+    );
+    if (distantFullwidth) {
+      return distantFullwidth;
+    }
+    const { code, comment } = splitPacketTrailingComment(openRaw);
+    const candidate = `${code.trimEnd()}${quote}${comment}`;
+    // When triggered by `swallowedStringLine` (not EOF `unclosedString`), confirm closing `openLine`
+    // actually fixes syntax or advances past `closeLine` so a valid multiline string followed by `;`
+    // (`0-7: "Line 1\nLine 2";`) is never misclassified as unclosed on line 2!
+    let shouldEmitUnclosed = structure.unclosedString !== undefined;
+    if (
+      !shouldEmitUnclosed &&
+      structure.swallowedStringLine !== undefined &&
+      candidate.length <= MAX_SUGGESTION_LENGTH
+    ) {
+      const patched = [...rawLines];
+      patched[openLine - 1] = candidate;
+      const patchedStruct = scanPacketStructure(patched, headerIdx);
+      shouldEmitUnclosed =
+        patchedStruct.syntaxValid ||
+        (patchedStruct.firstError !== undefined &&
+          patchedStruct.firstError.line > structure.swallowedStringLine.closeLine);
+    }
+    if (shouldEmitUnclosed) {
+      return {
+        code: 'PACKET_UNCLOSED_STRING',
+        line: openLine,
+        column: openCol,
+        hint: `On line ${openLine}, unclosed ${quote === '"' ? 'double' : 'single'} quote (${quote}) in packet field label. Add the matching closing ${quote}.`,
+        suggestion: formatPacketSuggestion(rawLines, headerIdx, openLine, candidate, true),
+      };
+    }
+  }
+
+  // P3: Focused Top-6 body syntax mistakes on candidate failing lines
+  const candidateLines: number[] = [];
+  if (structure.firstError && structure.firstError.line > headerLineNumber) {
+    candidateLines.push(structure.firstError.line);
+  }
+  if (primaryLine > headerLineNumber && !candidateLines.includes(primaryLine)) {
+    candidateLines.push(primaryLine);
+  }
+  if (primaryLine - 1 > headerLineNumber && !candidateLines.includes(primaryLine - 1)) {
+    candidateLines.push(primaryLine - 1);
+  }
+
+  for (const lineNum of candidateLines) {
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (
+      ctx?.inDirective ||
+      ctx?.isComment ||
+      ctx?.inAccDescr ||
+      ctx?.inString ||
+      structure.validStatementLines.has(lineNum)
+    ) {
+      continue;
+    }
+    const rawLine = rawLines[lineNum - 1] ?? '';
+    const hit = detectPacketBodyLineMistake(rawLines, lineNum, headerIdx, '', 0, rawLine);
+    if (hit) {
+      return hit;
+    }
   }
 
   return undefined;
@@ -58612,7 +59425,7 @@ export function buildErrorDiagnostic(
       kanbanStructure
     );
   } else if (isPacket && packetStructure) {
-    syntaxMistake = detectPacketSyntaxMistakes(rawLines, headerIdx, packetStructure);
+    syntaxMistake = detectPacketSyntaxMistakes(rawLines, baseLine, headerIdx, packetStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({

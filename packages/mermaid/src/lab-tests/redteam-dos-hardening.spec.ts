@@ -1,4 +1,4 @@
-// cspell:ignore fullwidth redteam
+// cspell:ignore fullwidth redteam acctitle
 import { describe, it, expect } from 'vitest';
 import {
   attachFrontmatterYamlDiagnostic,
@@ -8,6 +8,26 @@ import {
 import { wrapErrorMessage } from '../diagrams/error/errorRenderer.js';
 
 describe('Red-Team Audit P0/P1/P2 DoS & Memory Hardening Regressions', () => {
+  it('P0-1: prevents O(N^2) full-document rescan hang in Packet scanPacketLineForFullwidth (< 150ms)', () => {
+    const blockFlood = `packet\nfoo\n${'+8："a"\n'.repeat(6_000)}`;
+    const t0 = performance.now();
+    const d0 = buildErrorDiagnostic(new Error('Parse error on line 2'), blockFlood, {
+      diagramType: 'packet',
+    });
+    const elapsed0 = performance.now() - t0;
+    expect(d0.line).toBe(2);
+    expect(elapsed0).toBeLessThan(150);
+
+    const accFlood = `packet\nfoo\n${'accTitle：a\n'.repeat(4_000)}`;
+    const t1 = performance.now();
+    const d1 = buildErrorDiagnostic(new Error('Parse error on line 2'), accFlood, {
+      diagramType: 'packet',
+    });
+    const elapsed1 = performance.now() - t1;
+    expect(d1.line).toBe(2);
+    expect(elapsed1).toBeLessThan(150);
+  });
+
   it('P0-2: prevents O(N^2) and YAML-amplified full-document rescan hang in Kanban scanKanbanLineForFullwidth (< 150ms)', () => {
     const plainFlood = `kanban\n  col\n    a[ok] extra\n${'    t＠{a: 1}\n'.repeat(3_500)}`;
     const t0 = performance.now();
