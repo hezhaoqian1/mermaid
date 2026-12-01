@@ -1,4 +1,4 @@
-// cspell:ignore fullwidth usecases acctitle accdescr Backnd Checkot Custmer fillColor
+// cspell:ignore fullwidth usecases acctitle accdescr Backnd Checkot Custmer fillColor skinparam allowmixing newpage plantuml
 import { beforeAll, describe, expect, it } from 'vitest';
 import mermaid from '../mermaid.js';
 import { mermaidAPI } from '../mermaidAPI.js';
@@ -1527,6 +1527,1267 @@ describe('PR #2AA-1: Use Case (`usecase-beta`) Diagnostics Infrastructure & Stru
       expect(errConflict.diagnostic?.code).toBe('USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT');
       expect(errConflict.diagnostic?.line).toBe(7);
       expect(errConflict.diagnostic?.column).toBe(10);
+    });
+  });
+
+  describe('PR #2AA-2 Step 2: Top-8 Use Case Body Syntax, 7-Safe-Zone CJK Full-Width & Adversarial Stress Suite', () => {
+    describe('8. USECASE_PLANTUML_SYNTAX (Containers, Directives, Aliases, :Actor:, Directional Arrows & Notes)', () => {
+      it('diagnoses PlantUML containers (package/rectangle/boundary) and directives (skinparam/allowmixing/newpage)', async () => {
+        const cases: { name: string; code: string }[] = [
+          {
+            name: 'package container',
+            code: ['usecase-beta', '  package "Auth" {', '    Login', '  }'].join('\n'),
+          },
+          {
+            name: 'rectangle container',
+            code: ['usecase-beta', '  rectangle "Auth" {', '    Login', '  }'].join('\n'),
+          },
+          {
+            name: 'boundary container',
+            code: ['usecase-beta', '  boundary "Auth" {', '    Login', '  }'].join('\n'),
+          },
+          {
+            name: 'skinparam directive',
+            code: 'usecase-beta\n  skinparam backgroundColor #fff\n  actor Customer',
+          },
+          {
+            name: 'allowmixing directive',
+            code: 'usecase-beta\n  allowmixing\n  actor Customer',
+          },
+          {
+            name: 'newpage directive',
+            code: 'usecase-beta\n  newpage\n  actor Customer',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_PLANTUML_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(2);
+          expect(err.diagnostic?.column, tc.name).toBe(3);
+          expect(err.diagnostic?.suggestion, tc.name).toBeUndefined();
+        }
+      });
+
+      it('diagnoses PlantUML usecase/actor aliases, :Actor:, direction keywords, directional arrows, and notes with 100% live-verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'usecase "Login" as UC1',
+            code: 'usecase-beta\n  usecase "Login" as UC1',
+            line: 2,
+            col: 3,
+            expectedSug: '  UC1("Login")',
+          },
+          {
+            name: 'usecase (Login) as UC1',
+            code: 'usecase-beta\n  usecase (Login) as UC1',
+            line: 2,
+            col: 3,
+            expectedSug: '  UC1("Login")',
+          },
+          {
+            name: 'actor User as U1',
+            code: 'usecase-beta\n  actor User as U1',
+            line: 2,
+            col: 14,
+            expectedSug: '  actor U1("User")',
+          },
+          {
+            name: 'actor "Customer" as C1',
+            code: 'usecase-beta\n  actor "Customer" as C1',
+            line: 2,
+            col: 20,
+            expectedSug: '  actor C1("Customer")',
+          },
+          {
+            name: ':Customer: standalone actor',
+            code: 'usecase-beta\n  :Customer:',
+            line: 2,
+            col: 3,
+            expectedSug: '  actor Customer',
+          },
+          {
+            name: ':Customer: --> Checkout inline actor',
+            code: 'usecase-beta\n  :Customer: --> Checkout',
+            line: 2,
+            col: 3,
+            expectedSug: '  actor Customer --> Checkout',
+          },
+          {
+            name: 'left to right direction',
+            code: 'usecase-beta\n  left to right direction\n  actor Customer',
+            line: 2,
+            col: 3,
+            expectedSug: '  direction LR',
+          },
+          {
+            name: 'top to bottom direction',
+            code: 'usecase-beta\n  top to bottom direction\n  actor Customer',
+            line: 2,
+            col: 3,
+            expectedSug: '  direction TB',
+          },
+          {
+            name: 'directional arrow -right->',
+            code: 'usecase-beta\n  A -right-> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'directional arrow -left->',
+            code: 'usecase-beta\n  A -left-> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'directional arrow -up->',
+            code: 'usecase-beta\n  A -up-> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'directional arrow -down->',
+            code: 'usecase-beta\n  A -down-> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'directional arrow -r->',
+            code: 'usecase-beta\n  A -r-> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'note left of Login : text',
+            code: 'usecase-beta\n  Login("Login")\n  note left of Login : Check MFA',
+            line: 3,
+            col: 8,
+            expectedSug: '  note for Login "Check MFA"',
+          },
+          {
+            name: 'note right of Login "text"',
+            code: 'usecase-beta\n  Login("Login")\n  note right of Login "Must verify"',
+            line: 3,
+            col: 8,
+            expectedSug: '  note for Login "Must verify"',
+          },
+          {
+            name: 'note top of Login : text',
+            code: 'usecase-beta\n  Login("Login")\n  note top of Login : Audit trail',
+            line: 3,
+            col: 8,
+            expectedSug: '  note for Login "Audit trail"',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_PLANTUML_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+    });
+
+    describe('9. USECASE_INCLUDE_EXTEND_SYNTAX (Flagship #3, PlantUML Suffix, Dashed Pipe, Missing Colon, Extra Angles/Dots)', () => {
+      it('diagnoses Flagship #3 (Checkout ..> Payment : <<include>>) at exact line 7, col 14 with live-verified Try:', async () => {
+        const flagship3 = [
+          'usecase-beta',
+          'direction LR',
+          'actor Customer',
+          'Customer --> Checkout',
+          'Checkout("Checkout")',
+          'Payment("Payment")',
+          'Checkout ..> Payment : <<include>>',
+        ].join('\n');
+
+        const err = await captureParseError(flagship3);
+        expect(err.diagnostic?.code).toBe('USECASE_INCLUDE_EXTEND_SYNTAX');
+        expect(err.diagnostic?.line).toBe(7);
+        expect(err.diagnostic?.column).toBe(14);
+        expect(err.diagnostic?.suggestion).toBe('Checkout ..> : include Payment');
+        await applySuggestionAndParse(flagship3, 7, err.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses PlantUML suffixes, Flowchart dashed pipes, missing colon, extra angle brackets, and extra dots with 100% live-verified Try:', async () => {
+        const cases: { name: string; lineText: string; col: number; expectedSug: string }[] = [
+          {
+            name: 'trailing : include',
+            lineText: '  Checkout ..> Payment : include',
+            col: 16,
+            expectedSug: '  Checkout ..> : include Payment',
+          },
+          {
+            name: 'trailing : extend',
+            lineText: '  Checkout ..> Payment : extend',
+            col: 16,
+            expectedSug: '  Checkout ..> : extend Payment',
+          },
+          {
+            name: 'trailing : <<extend>>',
+            lineText: '  Checkout ..> Payment : <<extend>>',
+            col: 16,
+            expectedSug: '  Checkout ..> : extend Payment',
+          },
+          {
+            name: 'Flowchart dashed pipe -.->|include|',
+            lineText: '  Checkout -.->|include| Payment',
+            col: 12,
+            expectedSug: '  Checkout ..> : include Payment',
+          },
+          {
+            name: 'Flowchart dashed pipe -.->|<<extend>>|',
+            lineText: '  Checkout -.->|<<extend>>| Payment',
+            col: 12,
+            expectedSug: '  Checkout ..> : extend Payment',
+          },
+          {
+            name: 'missing colon ..> include',
+            lineText: '  Checkout ..> include Payment',
+            col: 16,
+            expectedSug: '  Checkout ..> : include Payment',
+          },
+          {
+            name: 'missing colon ..> extend',
+            lineText: '  Checkout ..> extend Payment',
+            col: 16,
+            expectedSug: '  Checkout ..> : extend Payment',
+          },
+          {
+            name: 'extra angle brackets ..> : <<include>>',
+            lineText: '  Checkout ..> : <<include>> Payment',
+            col: 18,
+            expectedSug: '  Checkout ..> : include Payment',
+          },
+          {
+            name: 'extra dots ...> : include',
+            lineText: '  Checkout ...> : include Payment',
+            col: 12,
+            expectedSug: '  Checkout ..> : include Payment',
+          },
+        ];
+
+        for (const tc of cases) {
+          const code = [
+            'usecase-beta',
+            '  Checkout("Checkout")',
+            '  Payment("Payment")',
+            tc.lineText,
+          ].join('\n');
+          const err = await captureParseError(code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_INCLUDE_EXTEND_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(4);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(code, 4, err.diagnostic!.suggestion!);
+        }
+      });
+    });
+
+    describe('10. USECASE_ARROW_SYNTAX (Flagship #4, Pipe Labels, Single-Dash, Unsupported, Over-Long, Chained & Multi-Actor)', () => {
+      it('diagnoses Flagship #4 (Customer -->|places order| Checkout) at exact line 5, col 13 with live-verified Try:', async () => {
+        const flagship4 = [
+          'usecase-beta',
+          'direction LR',
+          'actor Customer',
+          'Checkout("Checkout")',
+          'Customer -->|places order| Checkout',
+        ].join('\n');
+
+        const err = await captureParseError(flagship4);
+        expect(err.diagnostic?.code).toBe('USECASE_ARROW_SYNTAX');
+        expect(err.diagnostic?.line).toBe(5);
+        expect(err.diagnostic?.column).toBe(13);
+        expect(err.diagnostic?.suggestion).toBe('Customer -- "places order" --> Checkout');
+        await applySuggestionAndParse(flagship4, 5, err.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses Flowchart pipe labels, single-dash, unsupported, and over-long labeled arrows with 100% live-verified Try: (while keeping valid ---> zero-FP)', async () => {
+        // Confirm valid long unlabeled solid arrow `A ---> B` (`ForwardSolid = /--+>/`) and valid
+        // `--|places order|-->` (`|` is valid `CssPunctuation` / `LabelText`) parse cleanly (zero FP)
+        for (const validArrowCode of [
+          'usecase-beta\n  A ---> B',
+          'usecase-beta\n  actor Customer\n  Customer --|places order|--> Checkout',
+        ]) {
+          await expect(mermaidAPI.parse(validArrowCode), validArrowCode).resolves.toBeTruthy();
+          expect(scanUsecaseStructure(validArrowCode.split('\n'), 0).valid, validArrowCode).toBe(
+            true
+          );
+        }
+
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'triple-dash mid-pipe ---|places order|-->',
+            code: 'usecase-beta\n  actor Customer\n  Customer ---|places order|--> Checkout',
+            line: 3,
+            col: 15,
+            expectedSug: '  Customer -- "places order" --> Checkout',
+          },
+          {
+            name: 'backward pipe <--|places order|',
+            code: 'usecase-beta\n  actor Customer\n  Customer <--|places order| Checkout',
+            line: 3,
+            col: 15,
+            expectedSug: '  Customer <-- "places order" -- Checkout',
+          },
+          {
+            name: 'circle pipe --o|monitors|',
+            code: 'usecase-beta\n  actor Customer\n  Customer --o|monitors| Status',
+            line: 3,
+            col: 15,
+            expectedSug: '  Customer -- "monitors" --o Status',
+          },
+          {
+            name: 'cross pipe --x|cancels|',
+            code: 'usecase-beta\n  actor Customer\n  Customer --x|cancels| Order',
+            line: 3,
+            col: 15,
+            expectedSug: '  Customer -- "cancels" --x Order',
+          },
+          {
+            name: 'single-dash ->',
+            code: 'usecase-beta\n  A -> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'single-dash <-',
+            code: 'usecase-beta\n  A <- B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A <-- B',
+          },
+          {
+            name: 'unsupported dashed -.->',
+            code: 'usecase-beta\n  A -.-> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'unsupported thick ==>',
+            code: 'usecase-beta\n  A ==> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'unsupported bidirectional <-->',
+            code: 'usecase-beta\n  A <--> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --> B',
+          },
+          {
+            name: 'over-long forward circle ---o',
+            code: 'usecase-beta\n  A ---o B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --o B',
+          },
+          {
+            name: 'over-long forward cross ---x',
+            code: 'usecase-beta\n  A ---x B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --x B',
+          },
+          {
+            name: 'over-long backward circle o---',
+            code: 'usecase-beta\n  A o--- B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A o-- B',
+          },
+          {
+            name: 'over-long backward cross x---',
+            code: 'usecase-beta\n  A x--- B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A x-- B',
+          },
+          {
+            name: 'over-long generalization ---|>',
+            code: 'usecase-beta\n  A ---|> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A --|> B',
+          },
+          {
+            name: 'over-long labeled forward --- "label" -->',
+            code: 'usecase-beta\n  A --- "label" --> B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A -- "label" --> B',
+          },
+          {
+            name: 'over-long labeled backward <--- "label" --',
+            code: 'usecase-beta\n  A <--- "label" -- B',
+            line: 2,
+            col: 5,
+            expectedSug: '  A <-- "label" -- B',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_ARROW_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses chained relationships (A --> B --> C) and multi-actor inline relationships (actor A, B --> C) at exact col with no single-line Try:', async () => {
+        const chained = 'usecase-beta\n  A --> B --> C';
+        const errChained = await captureParseError(chained);
+        expect(errChained.diagnostic?.code).toBe('USECASE_ARROW_SYNTAX');
+        expect(errChained.diagnostic?.line).toBe(2);
+        expect(errChained.diagnostic?.column).toBe(11);
+        expect(errChained.diagnostic?.suggestion).toBeUndefined();
+
+        const multiActor = 'usecase-beta\n  actor A, B --> C';
+        const errMulti = await captureParseError(multiActor);
+        expect(errMulti.diagnostic?.code).toBe('USECASE_ARROW_SYNTAX');
+        expect(errMulti.diagnostic?.line).toBe(2);
+        expect(errMulti.diagnostic?.column).toBe(14);
+        expect(errMulti.diagnostic?.suggestion).toBeUndefined();
+      });
+    });
+
+    describe('11. USECASE_METADATA_SYNTAX & USECASE_BOUNDARY_SYNTAX (Suffix Order, = Inside @{...}, Missing Boundary ID)', () => {
+      it('diagnoses wrong suffix order and = inside single-line & multiline @{ ... } with 100% live-verified Try: (and omits Try: when bare ID triggers isMetadataAssignment)', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'labeled usecase stereotype before metadata',
+            code: 'usecase-beta\n  Login("Login") <<Core>>@{ business: true }',
+            line: 2,
+            col: 26,
+            expectedSug: '  Login("Login")@{ business: true } <<Core>>',
+          },
+          {
+            name: 'actor stereotype before metadata',
+            code: 'usecase-beta\n  actor U <<Core>>@{ type: hollow }',
+            line: 2,
+            col: 19,
+            expectedSug: '  actor U@{ type: hollow } <<Core>>',
+          },
+          {
+            name: 'labeled usecase class suffix before metadata',
+            code: 'usecase-beta\n  classDef cls fill:#eef\n  Login("Login"):::cls@{ business: true }',
+            line: 3,
+            col: 23,
+            expectedSug: '  Login("Login")@{ business: true }:::cls',
+          },
+          {
+            name: 'systemBoundary class suffix before metadata',
+            code: [
+              'usecase-beta',
+              '  classDef cls fill:#eef',
+              '  systemBoundary A:::cls@{ type: package }',
+              '    UC1',
+              '  end',
+            ].join('\n'),
+            line: 3,
+            col: 25,
+            expectedSug: '  systemBoundary A@{ type: package }:::cls',
+          },
+          {
+            name: 'class suffix before stereotype',
+            code: 'usecase-beta\n  classDef cls fill:#eef\n  Login:::cls <<Core>>',
+            line: 3,
+            col: 15,
+            expectedSug: '  Login <<Core>>:::cls',
+          },
+          {
+            name: 'single-line = inside @{ ... }',
+            code: 'usecase-beta\n  actor U@{ type = hollow }',
+            line: 2,
+            col: 18,
+            expectedSug: '  actor U@{ type : hollow }',
+          },
+          {
+            name: 'multiline = inside @{ ... }',
+            code: ['usecase-beta', '  actor U@{', '    type = hollow', '  }'].join('\n'),
+            line: 3,
+            col: 10,
+            expectedSug: '    type: hollow',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_METADATA_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        // Bare top-level `Login@{ ... } <<Core>>` / `Login@{ ... }:::cls` is rejected by
+        // `usecase.parser.ts:167` (`isMetadataAssignment()` takes precedence over `entityStatement`),
+        // so `evaluateUsecasePatchedLine` MUST omit `Try:` to maintain 0% TRY_FAIL!
+        await captureParseError('usecase-beta\n  Login@{ business: true } <<Core>>');
+        const bareMetaGuardCases: { name: string; code: string; line: number; col: number }[] = [
+          {
+            name: 'bare stereotype before metadata (isMetadataAssignment guard)',
+            code: 'usecase-beta\n  Login <<Core>>@{ business: true }',
+            line: 2,
+            col: 17,
+          },
+          {
+            name: 'bare class suffix before metadata (isMetadataAssignment guard)',
+            code: 'usecase-beta\n  classDef cls fill:#eef\n  Login:::cls@{ business: true }',
+            line: 3,
+            col: 14,
+          },
+        ];
+        for (const tc of bareMetaGuardCases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_METADATA_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBeUndefined();
+        }
+      });
+
+      it('diagnoses systemBoundary [Title] and systemBoundary (Title) missing identifier with live-verified Try:', async () => {
+        const bracketCode = ['usecase-beta', '  systemBoundary [Title]', '    UC1', '  end'].join(
+          '\n'
+        );
+        const errBracket = await captureParseError(bracketCode);
+        expect(errBracket.diagnostic?.code).toBe('USECASE_BOUNDARY_SYNTAX');
+        expect(errBracket.diagnostic?.line).toBe(2);
+        expect(errBracket.diagnostic?.column).toBe(18);
+        expect(errBracket.diagnostic?.suggestion).toBe('  systemBoundary "Title"');
+        await applySuggestionAndParse(bracketCode, 2, errBracket.diagnostic!.suggestion!);
+
+        const parenCode = ['usecase-beta', '  systemBoundary (Title)', '    UC1', '  end'].join(
+          '\n'
+        );
+        const errParen = await captureParseError(parenCode);
+        expect(errParen.diagnostic?.code).toBe('USECASE_BOUNDARY_SYNTAX');
+        expect(errParen.diagnostic?.line).toBe(2);
+        expect(errParen.diagnostic?.column).toBe(18);
+        expect(errParen.diagnostic?.suggestion).toBe('  systemBoundary "Title"');
+        await applySuggestionAndParse(parenCode, 2, errParen.diagnostic!.suggestion!);
+      });
+    });
+
+    describe('12. USECASE_COMMENT_OR_SEPARATOR_SYNTAX (Inline %%, // & #, style/classDef #hex; Semicolons, Trailing ; & Multi-Stmt)', () => {
+      it('diagnoses inline %% comments (including apostrophe inside comment), // and # comments with live-verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'inline %% after actor',
+            code: 'usecase-beta\n  actor User %% note',
+            line: 2,
+            col: 14,
+            expectedSug: '  actor User',
+          },
+          {
+            name: "inline %% containing apostrophe (does not hijack to unclosed ')",
+            code: "usecase-beta\n  actor User %% user's note",
+            line: 2,
+            col: 14,
+            expectedSug: '  actor User',
+          },
+          {
+            name: 'inline %% after quoted usecase label',
+            code: 'usecase-beta\n  Checkout("Pay") %% note',
+            line: 2,
+            col: 19,
+            expectedSug: '  Checkout("Pay")',
+          },
+          {
+            name: '// comment line',
+            code: 'usecase-beta\n  // actors\n  actor Customer',
+            line: 2,
+            col: 3,
+            expectedSug: '  %% actors',
+          },
+          {
+            name: '# comment line',
+            code: 'usecase-beta\n  # actors\n  actor Customer',
+            line: 2,
+            col: 3,
+            expectedSug: '  %% actors',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses style/classDef ; separators (including #hex; encodeEntities mangling), trailing ;, and multi-statement lines (keeping valid style fill:#c33; zero-FP)', async () => {
+        // Confirm valid `style Checkout fill:#c33;` remains ZERO FP
+        const validStyleTrailingSemi = [
+          'usecase-beta',
+          '  Checkout("Checkout")',
+          '  style Checkout fill:#c33;',
+        ].join('\n');
+        await expect(mermaidAPI.parse(validStyleTrailingSemi)).resolves.toBeTruthy();
+        expect(scanUsecaseStructure(validStyleTrailingSemi.split('\n'), 0).valid).toBe(true);
+
+        const fixableCases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'style with #hex; internal semicolon + trailing semicolon',
+            code: [
+              'usecase-beta',
+              '  Checkout("Checkout")',
+              '  style Checkout fill:#c33; stroke-width:2px;',
+            ].join('\n'),
+            line: 3,
+            col: 27,
+            expectedSug: '  style Checkout fill:#c33, stroke-width:2px',
+          },
+          {
+            name: 'classDef with #hex; internal semicolon + trailing semicolon',
+            code: 'usecase-beta\n  classDef hot fill:#f96; stroke:#333;',
+            line: 2,
+            col: 25,
+            expectedSug: '  classDef hot fill:#f96, stroke:#333',
+          },
+          {
+            name: 'trailing semicolon on non-hex style',
+            code: ['usecase-beta', '  Checkout("Checkout")', '  style Checkout stroke:red;'].join(
+              '\n'
+            ),
+            line: 3,
+            col: 28,
+            expectedSug: '  style Checkout stroke:red',
+          },
+          {
+            name: 'trailing semicolon on space-before-hex style',
+            code: ['usecase-beta', '  Checkout("Checkout")', '  style Checkout fill: #c33;'].join(
+              '\n'
+            ),
+            line: 3,
+            col: 28,
+            expectedSug: '  style Checkout fill: #c33',
+          },
+          {
+            name: 'trailing semicolon on actor statement',
+            code: 'usecase-beta\n  actor User;',
+            line: 2,
+            col: 13,
+            expectedSug: '  actor User',
+          },
+          {
+            name: 'trailing semicolon on relationship statement',
+            code: 'usecase-beta\n  Customer --> Checkout;',
+            line: 2,
+            col: 24,
+            expectedSug: '  Customer --> Checkout',
+          },
+        ];
+
+        for (const tc of fixableCases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        const multiStmt = 'usecase-beta\n  actor A actor B';
+        const errMulti = await captureParseError(multiStmt);
+        expect(errMulti.diagnostic?.code).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect(errMulti.diagnostic?.line).toBe(2);
+        expect(errMulti.diagnostic?.column).toBe(11);
+        expect(errMulti.diagnostic?.suggestion).toBeUndefined();
+      });
+    });
+
+    describe('13. USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT (Empty Stereotypes & Bare Non-ASCII/CJK Identifiers)', () => {
+      it('diagnoses empty <<>> and whitespace-only <<   >> stereotypes at col of << with live-verified Try:', async () => {
+        for (const lineText of ['  actor Customer <<>>', '  actor Customer <<   >>']) {
+          const code = `usecase-beta\n${lineText}`;
+          const err = await captureParseError(code);
+          expect(err.diagnostic?.code, lineText).toBe('USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT');
+          expect(err.diagnostic?.line, lineText).toBe(2);
+          expect(err.diagnostic?.column, lineText).toBe(18);
+          expect(err.diagnostic?.hint, lineText).toContain('cannot be empty');
+          expect(err.diagnostic?.suggestion, lineText).toBe('  actor Customer');
+          await applySuggestionAndParse(code, 2, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses bare unquoted non-ASCII/CJK identifiers with exact col and zero TRY_FAIL', async () => {
+        const fixableCases: { name: string; code: string; col: number; expectedSug: string }[] = [
+          {
+            name: 'bare CJK actor',
+            code: 'usecase-beta\n  actor 客户',
+            col: 9,
+            expectedSug: '  actor "客户"',
+          },
+          {
+            name: 'bare CJK standalone use case',
+            code: 'usecase-beta\n  结账',
+            col: 3,
+            expectedSug: '  "结账"',
+          },
+          {
+            name: 'bare CJK relationship (distinct generated IDs)',
+            code: 'usecase-beta\n  客户 --> 支付结算',
+            col: 3,
+            expectedSug: '  "客户" --> "支付结算"',
+          },
+        ];
+
+        for (const tc of fixableCases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT');
+          expect(err.diagnostic?.line, tc.name).toBe(2);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, 2, err.diagnostic!.suggestion!);
+        }
+
+        // Same-length bare CJK endpoints (`客户 --> 结账`) would both normalize to `__` if quoted;
+        // verify exact col and that any emitted suggestion (or undefined) strictly upholds 0% TRY_FAIL!
+        const sameLenRel = 'usecase-beta\n  客户 --> 结账';
+        const errSameLen = await captureParseError(sameLenRel);
+        expect(errSameLen.diagnostic?.code).toBe('USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT');
+        expect(errSameLen.diagnostic?.line).toBe(2);
+        expect(errSameLen.diagnostic?.column).toBe(3);
+        if (errSameLen.diagnostic?.suggestion !== undefined) {
+          await applySuggestionAndParse(sameLenRel, 2, errSameLen.diagnostic.suggestion);
+        }
+      });
+    });
+
+    describe('14. 7-Safe-Zone Zero-FP Valid CJK Corpus & Full-Width True Positives (Flagship #2 + All Variants)', () => {
+      it('parses comprehensive 7-safe-zone valid CJK usecase-beta corpus with zero false positives', async () => {
+        const sevenSafeZoneCorpus = [
+          '---',
+          'title: 电商用例：架构总览（2026）；',
+          '---',
+          '%% 中文：测试（1），全角分号；',
+          '%%{init: {"theme": "neutral"}}%%',
+          'usecase-beta',
+          '  direction LR',
+          '  accTitle: 标题：核心（2026）',
+          '  accDescr: 描述：说明，汇总',
+          '  accDescr {',
+          '    多行：说明（A），补充；',
+          '  }',
+          '  actor Customer("客户：VIP")',
+          "  actor Agent('测试：单引号')",
+          '  UC0("`粗体：测试（1）`")',
+          '  Checkout(结账：确认（2026）) <<核心：支付>>',
+          '  Report[报表：季度，汇总]',
+          '  json Data@{ "键": "值：测试（1）" }',
+          '  Customer -- 下单：确认（VIP） --> Checkout',
+          '  Agent --> Report',
+          '  Checkout --> Data',
+          '  note for Checkout 需要登录：验证（必填）',
+        ].join('\n');
+
+        await expect(mermaidAPI.parse(sevenSafeZoneCorpus)).resolves.toBeTruthy();
+        const scanned = scanUsecaseStructure(sevenSafeZoneCorpus.split('\n'), 5);
+        expect(scanned.valid).toBe(true);
+        expect(scanned.firstError).toBeUndefined();
+      });
+
+      it('diagnoses Flagship #2 CJK full-width arrow at exact line 4, col 11 with zero FP on line 3 CJK label and live-verified Try:', async () => {
+        const flagship2 = [
+          'usecase-beta',
+          'direction LR',
+          'actor User("客户：VIP")',
+          'UC1("结账") ——> UC2("支付")',
+        ].join('\n');
+
+        const err = await captureParseError(flagship2);
+        expect(err.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(err.diagnostic?.line).toBe(4);
+        expect(err.diagnostic?.column).toBe(11);
+        expect(err.diagnostic?.suggestion).toBe('UC1("结账") --> UC2("支付")');
+        await applySuggestionAndParse(flagship2, 4, err.diagnostic!.suggestion!);
+
+        // Same flagship shifted past YAML frontmatter + 2 %% comments -> exact raw line 9, col 11
+        const flagship2WithFm = [
+          '---',
+          'title: 中文用例（2026）',
+          '---',
+          '%% 注释一：流程',
+          '%% 注释二：付款',
+          'usecase-beta',
+          'direction LR',
+          'actor User("客户：VIP")',
+          'UC1("结账") ——> UC2("支付")',
+        ].join('\n');
+        const errFm = await captureParseError(flagship2WithFm);
+        expect(errFm.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(errFm.diagnostic?.line).toBe(9);
+        expect(errFm.diagnostic?.column).toBe(11);
+        expect(errFm.diagnostic?.suggestion).toBe('UC1("结账") --> UC2("支付")');
+        await applySuggestionAndParse(flagship2WithFm, 9, errFm.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses all full-width arrow, delimiter, metadata, separator, and ideographic-space variants with 100% live-verified Try: (0% TRY_FAIL)', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'single em-dash arrow —>',
+            code: 'usecase-beta\n  UC1("结账") —> UC2("支付")',
+            line: 2,
+            col: 13,
+            expectedSug: '  UC1("结账") --> UC2("支付")',
+          },
+          {
+            name: 'full-width hyphens －－>',
+            code: 'usecase-beta\n  UC1("结账") －－> UC2("支付")',
+            line: 2,
+            col: 13,
+            expectedSug: '  UC1("结账") --> UC2("支付")',
+          },
+          {
+            name: 'full-width backward arrow <——',
+            code: 'usecase-beta\n  UC1("结账") <—— UC2("支付")',
+            line: 2,
+            col: 13,
+            expectedSug: '  UC1("结账") <-- UC2("支付")',
+          },
+          {
+            name: 'full-width dependency arrow 。。>',
+            code: 'usecase-beta\n  UC1("结账") 。。> : include UC2',
+            line: 2,
+            col: 13,
+            expectedSug: '  UC1("结账") ..> : include UC2',
+          },
+          {
+            name: 'full-width parens UC1（"结账"）',
+            code: 'usecase-beta\n  UC1（"结账"）',
+            line: 2,
+            col: 6,
+            expectedSug: '  UC1("结账")',
+          },
+          {
+            name: 'CJK lenticular brackets Report【报表：汇总】 preserving inner ：',
+            code: 'usecase-beta\n  Report【报表：汇总】',
+            line: 2,
+            col: 9,
+            expectedSug: '  Report[报表：汇总]',
+          },
+          {
+            name: 'smart quotes actor “客户”',
+            code: 'usecase-beta\n  actor “客户”',
+            line: 2,
+            col: 9,
+            expectedSug: '  actor "客户"',
+          },
+          {
+            name: 'full-width metadata actor U＠｛type：hollow｝',
+            code: 'usecase-beta\n  actor U＠｛type：hollow｝',
+            line: 2,
+            col: 10,
+            expectedSug: '  actor U@{type:hollow}',
+          },
+          {
+            name: 'full-width comma actor A，B',
+            code: 'usecase-beta\n  actor A，B',
+            line: 2,
+            col: 10,
+            expectedSug: '  actor A,B',
+          },
+          {
+            name: 'full-width accTitle：订单',
+            code: 'usecase-beta\n  accTitle：订单',
+            line: 2,
+            col: 11,
+            expectedSug: '  accTitle:订单',
+          },
+          {
+            name: 'full-width colon in include Checkout ..> ：include Payment',
+            code: 'usecase-beta\n  Checkout ..> ：include Payment',
+            line: 2,
+            col: 16,
+            expectedSug: '  Checkout ..> :include Payment',
+          },
+          {
+            name: 'trailing full-width semicolon actor User；',
+            code: 'usecase-beta\n  actor User；',
+            line: 2,
+            col: 13,
+            expectedSug: '  actor User',
+          },
+          {
+            name: 'full-width semicolon in style -> ASCII comma (never ASCII ;)',
+            code: [
+              'usecase-beta',
+              '  Checkout("Checkout")',
+              '  style Checkout fill:#c33；stroke-width:2px',
+            ].join('\n'),
+            line: 3,
+            col: 27,
+            expectedSug: '  style Checkout fill:#c33,stroke-width:2px',
+          },
+          {
+            name: 'leading full-width space \\u3000',
+            code: 'usecase-beta\n\u3000\u3000actor Customer',
+            line: 2,
+            col: 1,
+            expectedSug: '  actor Customer',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('FULLWIDTH_PUNCTUATION');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+    });
+
+    describe('15. PR #2AA-2 45KB / 6,000-Line / 400KB Adversarial ReDoS & P0-1 DoS Stress Probes (< 150ms)', () => {
+      it('completes 6,000-line fullwidth floods (direct hit & P0-1 O(1) gate) and 45KB \\u3000 flood well under 150ms each', () => {
+        const fwFlood6k = `usecase-beta\n${'  UC1("a") ——> UC2("b")\n'.repeat(6_000)}`;
+        const tFw0 = performance.now();
+        const diagFw = buildErrorDiagnostic(
+          new Error('Error lexing usecase diagram: unexpected char at line 2, column 12 [25,26)'),
+          fwFlood6k,
+          { diagramType: 'usecase' }
+        );
+        const fwMs = performance.now() - tFw0;
+        expect(diagFw.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagFw.line).toBe(2);
+        expect(fwMs, `6000-line fullwidth hit took ${fwMs.toFixed(1)}ms`).toBeLessThan(150);
+
+        // P0-1 O(1) gate: line 2 has a non-fullwidth error followed by 6,000 fullwidth lines
+        const p01Flood6k = `usecase-beta\n  actor User %% inline\n${'  UC1("a") ——> UC2("b")\n'.repeat(6_000)}`;
+        const tP01 = performance.now();
+        const diagP01 = buildErrorDiagnostic(
+          new Error('Error parsing usecase diagram: unexpected token at line 2, column 14 [26,28)'),
+          p01Flood6k,
+          { diagramType: 'usecase' }
+        );
+        const p01Ms = performance.now() - tP01;
+        expect(diagP01.code).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect(diagP01.line).toBe(2);
+        expect(p01Ms, `6000-line P0-1 O(1) gate took ${p01Ms.toFixed(1)}ms`).toBeLessThan(150);
+
+        // 45KB ideographic space \u3000 flood
+        const ideographic45k = `usecase-beta\n${'\u3000'.repeat(45_000)}x`;
+        const tIdeo0 = performance.now();
+        const diagIdeo = buildErrorDiagnostic(
+          new Error('Error lexing usecase diagram: unexpected char at line 2, column 1 [13,14)'),
+          ideographic45k,
+          { diagramType: 'usecase' }
+        );
+        const ideoMs = performance.now() - tIdeo0;
+        expect(diagIdeo.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagIdeo.line).toBe(2);
+        expect(diagIdeo.column).toBe(1);
+        expect(ideoMs, `45KB \\u3000 flood took ${ideoMs.toFixed(1)}ms`).toBeLessThan(150);
+      });
+
+      it('completes 45KB and 7.5KB single-line unclosed ( / [ / << / @{ / | floods and 400KB style/arrow floods well under 150ms each with bounded hints', () => {
+        const unclosedFloods: { name: string; body: string }[] = [
+          { name: '45KB unclosed (', body: '('.repeat(45_000) },
+          { name: '45KB unclosed [', body: '['.repeat(45_000) },
+          { name: '45KB unclosed <<', body: '<<'.repeat(22_500) },
+          { name: '45KB unclosed @{', body: '@{'.repeat(22_500) },
+          { name: '45KB unclosed -->|', body: '-->|'.repeat(11_250) },
+          // Below 8,192-char cutoff so `scanUsecaseBodyLineTopLevel` & `scanUsecaseLineForFullwidth` `noMore*` latches execute directly
+          { name: '7.5KB unclosed （ + |', body: `${'（'.repeat(3_500)}${'-->|'.repeat(500)}` },
+          {
+            name: '7.5KB unclosed @{ + << + ( + [',
+            body: `${'@{'.repeat(1_000)}${'<<'.repeat(1_000)}${'('.repeat(1_500)}${'['.repeat(1_500)}`,
+          },
+        ];
+
+        for (const tc of unclosedFloods) {
+          const input = `usecase-beta\n  ${tc.body}`;
+          const t0 = performance.now();
+          const diag = buildErrorDiagnostic(
+            new Error(
+              'Error parsing usecase diagram: unexpected token at line 2, column 3 [15,16)'
+            ),
+            input,
+            { diagramType: 'usecase' }
+          );
+          const ms = performance.now() - t0;
+          expect((diag.hint ?? '').length, `${tc.name} hint bounded`).toBeLessThan(500);
+          expect(ms, `${tc.name} took ${ms.toFixed(1)}ms`).toBeLessThan(150);
+        }
+
+        // 400KB style Checkout a:b;... flood
+        const style400k = `usecase-beta\n  style Checkout ${'a:b;'.repeat(100_000)}`;
+        const tStyle0 = performance.now();
+        const diagStyle = buildErrorDiagnostic(
+          new Error('Error parsing usecase diagram: unexpected token at line 2, column 21 [34,35)'),
+          style400k,
+          { diagramType: 'usecase' }
+        );
+        const styleMs = performance.now() - tStyle0;
+        expect(diagStyle.suggestion).toBeUndefined();
+        expect((diagStyle.hint ?? '').length).toBeLessThan(500);
+        expect(styleMs, `400KB style flood took ${styleMs.toFixed(1)}ms`).toBeLessThan(150);
+
+        // 400KB chained arrows A --> --> ... flood
+        const arrows400k = `usecase-beta\n  A ${'--> '.repeat(100_000)}`;
+        const tArr0 = performance.now();
+        const diagArr = buildErrorDiagnostic(
+          new Error('Error parsing usecase diagram: unexpected token at line 2, column 9 [22,25)'),
+          arrows400k,
+          { diagramType: 'usecase' }
+        );
+        const arrMs = performance.now() - tArr0;
+        expect(diagArr.suggestion).toBeUndefined();
+        expect((diagArr.hint ?? '').length).toBeLessThan(500);
+        expect(arrMs, `400KB chained arrows flood took ${arrMs.toFixed(1)}ms`).toBeLessThan(150);
+      });
+    });
+
+    describe('16. PR #2AA-2 Round-1 Audit Regressions (O(L) Semicolon Flood, Per-Entity Suffix Order, CSS --var, Reserved Target, Inline Directive)', () => {
+      it('completes 200KB fullwidth ； + trailing-space and ASCII ; + trailing-space floods well under 150ms each (P0 O(L^2) fix)', () => {
+        const fwSemiFlood = `usecase-beta\n  actor A\n  style A ${'；'.repeat(100_000)}${' '.repeat(100_000)}`;
+        const tFw0 = performance.now();
+        const diagFw = buildErrorDiagnostic(
+          new Error('Error lexing usecase diagram: unexpected char at line 3, column 11 [33,34)'),
+          fwSemiFlood,
+          { diagramType: 'usecase' }
+        );
+        const fwMs = performance.now() - tFw0;
+        expect(diagFw.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diagFw.line).toBe(3);
+        expect(diagFw.column).toBe(11);
+        expect(diagFw.suggestion).toBeUndefined();
+        expect(fwMs, `200KB ； + space flood took ${fwMs.toFixed(1)}ms`).toBeLessThan(150);
+
+        const asciiSemiFlood200k = `usecase-beta\n  actor A\n  style A ${';'.repeat(100_000)}${' '.repeat(100_000)}`;
+        const tAsc200 = performance.now();
+        const diagAsc200 = buildErrorDiagnostic(
+          new Error('Error parsing usecase diagram: unexpected token at line 3, column 11 [33,34)'),
+          asciiSemiFlood200k,
+          { diagramType: 'usecase' }
+        );
+        const asc200Ms = performance.now() - tAsc200;
+        expect(diagAsc200.suggestion).toBeUndefined();
+        expect((diagAsc200.hint ?? '').length).toBeLessThan(500);
+        expect(asc200Ms, `200KB ; + space flood took ${asc200Ms.toFixed(1)}ms`).toBeLessThan(150);
+
+        // Under 8,192-char cutoff so 10a's O(L) backward scan executes directly
+        const asciiSemiFlood7k = `usecase-beta\n  actor A\n  style A ${';'.repeat(3_500)}${' '.repeat(3_500)}`;
+        const tAsc7k = performance.now();
+        const diagAsc7k = buildErrorDiagnostic(
+          new Error('Error parsing usecase diagram: unexpected token at line 3, column 11 [33,34)'),
+          asciiSemiFlood7k,
+          { diagramType: 'usecase' }
+        );
+        const asc7kMs = performance.now() - tAsc7k;
+        expect(diagAsc7k.code).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect(diagAsc7k.line).toBe(3);
+        expect(diagAsc7k.column).toBe(11);
+        expect(diagAsc7k.suggestion).toBeUndefined();
+        expect(asc7kMs, `7KB ; + space 10a scan took ${asc7kMs.toFixed(1)}ms`).toBeLessThan(150);
+      });
+
+      it('scopes suffix ordering per entity so cross-entity suffixes never hijack arrow or separator diagnostics (P1)', async () => {
+        const crossArrow = [
+          'usecase-beta',
+          '  classDef vip fill:#ffd',
+          '  actor User <<primary>> :::vip -> UC1("Pay")@{ business: true }',
+        ].join('\n');
+        const errArrow = await captureParseError(crossArrow);
+        expect(errArrow.diagnostic?.code).toBe('USECASE_ARROW_SYNTAX');
+        expect(errArrow.diagnostic?.line).toBe(3);
+        expect(errArrow.diagnostic?.column).toBe(33);
+        expect(errArrow.diagnostic?.suggestion).toBe(
+          '  actor User <<primary>> :::vip --> UC1("Pay")@{ business: true }'
+        );
+        await applySuggestionAndParse(crossArrow, 3, errArrow.diagnostic!.suggestion!);
+
+        const crossArrowStereo = [
+          'usecase-beta',
+          '  classDef vip fill:#ffd',
+          '  actor User:::vip -> Admin <<core>>',
+        ].join('\n');
+        const errArrowStereo = await captureParseError(crossArrowStereo);
+        expect(errArrowStereo.diagnostic?.code).toBe('USECASE_ARROW_SYNTAX');
+        expect(errArrowStereo.diagnostic?.line).toBe(3);
+        expect(errArrowStereo.diagnostic?.column).toBe(20);
+        expect(errArrowStereo.diagnostic?.suggestion).toBe('  actor User:::vip --> Admin <<core>>');
+        await applySuggestionAndParse(crossArrowStereo, 3, errArrowStereo.diagnostic!.suggestion!);
+
+        // Note: `actor User:::vip, Admin@{...}` is inherently invalid in `usecase.parser.ts:557-564`
+        // (`classSuffix`'s greedy `MANY(Comma Identifier)` consumes `, Admin` as a class name).
+        // Cross-entity comma tests use `<<primary>>` before `,` so removing `;` is genuinely valid!
+        const crossCommaMeta = 'usecase-beta\n  actor User <<primary>>, Admin@{ type: hollow };';
+        const errCommaMeta = await captureParseError(crossCommaMeta);
+        expect(errCommaMeta.diagnostic?.code).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect(errCommaMeta.diagnostic?.line).toBe(2);
+        expect(errCommaMeta.diagnostic?.column).toBe(49);
+        expect(errCommaMeta.diagnostic?.suggestion).toBe(
+          '  actor User <<primary>>, Admin@{ type: hollow }'
+        );
+        await applySuggestionAndParse(crossCommaMeta, 2, errCommaMeta.diagnostic!.suggestion!);
+
+        const crossCommaStereo = 'usecase-beta\n  actor User <<primary>>, Admin <<core>>;';
+        const errCommaStereo = await captureParseError(crossCommaStereo);
+        expect(errCommaStereo.diagnostic?.code).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect(errCommaStereo.diagnostic?.line).toBe(2);
+        expect(errCommaStereo.diagnostic?.column).toBe(41);
+        expect(errCommaStereo.diagnostic?.suggestion).toBe(
+          '  actor User <<primary>>, Admin <<core>>'
+        );
+        await applySuggestionAndParse(crossCommaStereo, 2, errCommaStereo.diagnostic!.suggestion!);
+      });
+
+      it('handles CSS custom properties (--var) on style/classDef without misdiagnosing arrows, while keeping style_node relationships intact (P1)', async () => {
+        const cssVarSemi = [
+          'usecase-beta',
+          '  Checkout',
+          '  style Checkout --pad:4px; --gap:8px',
+        ].join('\n');
+        const errSemi = await captureParseError(cssVarSemi);
+        expect(errSemi.diagnostic?.code).toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect(errSemi.diagnostic?.line).toBe(3);
+        expect(errSemi.diagnostic?.column).toBe(27);
+        expect(errSemi.diagnostic?.suggestion).toBe('  style Checkout --pad:4px, --gap:8px');
+        await applySuggestionAndParse(cssVarSemi, 3, errSemi.diagnostic!.suggestion!);
+
+        const cssVarFwSemi = [
+          'usecase-beta',
+          '  Checkout',
+          '  style Checkout --pad:4px；--gap:8px',
+        ].join('\n');
+        const errFwSemi = await captureParseError(cssVarFwSemi);
+        expect(errFwSemi.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(errFwSemi.diagnostic?.line).toBe(3);
+        expect(errFwSemi.diagnostic?.column).toBe(27);
+        expect(errFwSemi.diagnostic?.suggestion).toBe('  style Checkout --pad:4px,--gap:8px');
+        await applySuggestionAndParse(cssVarFwSemi, 3, errFwSemi.diagnostic!.suggestion!);
+
+        // In `usecase.parser.ts:626-663`, `style Checkout --pad:4px --gap:8px` is valid (zero FP),
+        // while `style Checkout --pad:4px, --gap` fails cleanly without misdiagnosing chained arrows!
+        const cssVarSpaceValid = [
+          'usecase-beta',
+          '  Checkout',
+          '  style Checkout --pad:4px --gap:8px',
+        ].join('\n');
+        await expect(mermaidAPI.parse(cssVarSpaceValid)).resolves.toBeTruthy();
+        expect(scanUsecaseStructure(cssVarSpaceValid.split('\n'), 0).valid).toBe(true);
+
+        const cssVarMissingVal = [
+          'usecase-beta',
+          '  Checkout',
+          '  style Checkout --pad:4px, --gap',
+        ].join('\n');
+        const errMissingVal = await captureParseError(cssVarMissingVal);
+        expect(errMissingVal.diagnostic?.code).not.toBe('USECASE_ARROW_SYNTAX');
+        expect((errMissingVal.diagnostic?.hint ?? '').toLowerCase()).not.toContain(
+          'chained relationships'
+        );
+
+        const styleNodeRel = 'usecase-beta\n  style_node -> Checkout';
+        const errStyleNode = await captureParseError(styleNodeRel);
+        expect(errStyleNode.diagnostic?.code).toBe('USECASE_ARROW_SYNTAX');
+        expect(errStyleNode.diagnostic?.line).toBe(2);
+        expect(errStyleNode.diagnostic?.column).toBe(14);
+        expect(errStyleNode.diagnostic?.suggestion).toBe('  style_node --> Checkout');
+        await applySuggestionAndParse(styleNodeRel, 2, errStyleNode.diagnostic!.suggestion!);
+      });
+
+      it('does not misdiagnose reserved keyword relationship target (Customer --> end) as multiple statements on one line (P1)', async () => {
+        const reservedTarget = 'usecase-beta\n  Customer --> end';
+        const err = await captureParseError(reservedTarget);
+        expect(err.diagnostic?.code).not.toBe('USECASE_COMMENT_OR_SEPARATOR_SYNTAX');
+        expect((err.diagnostic?.hint ?? '').toLowerCase()).not.toContain(
+          'allows only one statement per line'
+        );
+      });
+
+      it('preserves safe zones and style/arrow fullwidth detection after leading %%{init:{}}%% inline directives (P2)', async () => {
+        const directiveNoteInBoundary = [
+          'usecase-beta',
+          '  systemBoundary Store',
+          '    Checkout',
+          '    %%{init:{}}%% note for Checkout 备注：必填',
+          '  end',
+        ].join('\n');
+        const errNote = await captureParseError(directiveNoteInBoundary);
+        expect(errNote.diagnostic?.code).toBe('USECASE_BOUNDARY_SYNTAX');
+        expect(errNote.diagnostic?.line).toBe(4);
+
+        const directiveStyleFw = [
+          'usecase-beta',
+          '  Checkout',
+          '  %%{init:{}}%% style Checkout fill:#c33；stroke:red',
+        ].join('\n');
+        const errStyleFw = await captureParseError(directiveStyleFw);
+        expect(errStyleFw.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(errStyleFw.diagnostic?.line).toBe(3);
+        expect(errStyleFw.diagnostic?.column).toBe(41);
+        expect(errStyleFw.diagnostic?.suggestion).toBe(
+          '  %%{init:{}}%% style Checkout fill:#c33,stroke:red'
+        );
+        await applySuggestionAndParse(directiveStyleFw, 3, errStyleFw.diagnostic!.suggestion!);
+
+        const directiveFwArrow = 'usecase-beta\n  %%{init:{}}%% UC1("结账") ——> UC2("支付")';
+        const errFwArrow = await captureParseError(directiveFwArrow);
+        expect(errFwArrow.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(errFwArrow.diagnostic?.line).toBe(2);
+        expect(errFwArrow.diagnostic?.column).toBe(27);
+        expect(errFwArrow.diagnostic?.suggestion).toBe(
+          '  %%{init:{}}%% UC1("结账") --> UC2("支付")'
+        );
+        await applySuggestionAndParse(directiveFwArrow, 2, errFwArrow.diagnostic!.suggestion!);
+      });
     });
   });
 });

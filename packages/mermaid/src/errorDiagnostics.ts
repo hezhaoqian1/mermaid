@@ -5321,6 +5321,15 @@ const scanLineForFullwidth = (
   if (options.isVenn) {
     return undefined;
   }
+  if (options.isUsecase && options.usecaseStructure) {
+    return scanUsecaseLineForFullwidth(
+      options.usecaseRawLines ?? [],
+      line,
+      lineNumber,
+      options.usecaseStructure.headerIdx,
+      options.usecaseStructure
+    );
+  }
   if (options.isUsecase) {
     return undefined;
   }
@@ -71008,6 +71017,8 @@ export function scanUsecaseStructure(
   let rLine = headerIdx + 1;
   let rCol = 1;
   let noMoreDirectiveClose = false;
+  let lineHasCodeOutsideDir = false;
+  let lineStartsInsideMultiLineDir = false;
 
   while (rPos < rawLen) {
     if (
@@ -71020,14 +71031,17 @@ export function scanUsecaseStructure(
       const closeIdx = rawSrc.indexOf('}%%', rPos + 3);
       if (closeIdx !== -1) {
         const endPos = closeIdx + 3;
+        const dirStartLine = rLine;
         while (rPos < endPos) {
           const ctx = lineContexts[rLine - 1];
-          if (ctx) {
+          if (ctx && (rLine > dirStartLine || !lineHasCodeOutsideDir)) {
             ctx.inDirective = true;
           }
           if (rawSrc.charCodeAt(rPos) === 0x0a) {
             rLine++;
             rCol = 1;
+            lineHasCodeOutsideDir = false;
+            lineStartsInsideMultiLineDir = true;
           } else {
             rCol++;
           }
@@ -71048,13 +71062,25 @@ export function scanUsecaseStructure(
       ) {
         break;
       }
+      const ch = rawSrc.charCodeAt(rPos);
       step1Lines[step1Len] = rLine;
       step1Cols[step1Len] = rCol;
       step1Len++;
-      if (rawSrc.charCodeAt(rPos) === 0x0a) {
+      if (ch === 0x0a) {
         rLine++;
         rCol = 1;
+        lineHasCodeOutsideDir = false;
+        lineStartsInsideMultiLineDir = false;
       } else {
+        if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0d) {
+          lineHasCodeOutsideDir = true;
+          if (!lineStartsInsideMultiLineDir) {
+            const ctx = lineContexts[rLine - 1];
+            if (ctx) {
+              ctx.inDirective = false;
+            }
+          }
+        }
         rCol++;
       }
       rPos++;
@@ -74862,9 +74888,2637 @@ const buildUsecaseUnclosedDelimiterDiagnostic = (
   };
 };
 
+/**
+ * Strictly O(L) scanner locating a top-level inline `%%` comment (outside quotes,
+ * markdown strings, `(...)`, `[...]`, `<<...>>`, and `%%{...}%%` directives).
+ * Returns the 1-based column of `%%`, or `undefined` if none exists.
+ */
+const findUsecaseTopLevelInlineComment = (line: string): number | undefined => {
+  const len = line.length;
+  let i = 0;
+  while (i < len && isUsecaseHwsCode(line.charCodeAt(i))) {
+    i++;
+  }
+  if (i >= len) {
+    return undefined;
+  }
+  // Whole-line `%%` comment or `accTitle:` / `accDescr:` / `note for <id>` free text
+  if (
+    line.charCodeAt(i) === 0x25 &&
+    i + 1 < len &&
+    line.charCodeAt(i + 1) === 0x25 &&
+    (i + 2 >= len || line.charCodeAt(i + 2) !== 0x7b)
+  ) {
+    return undefined;
+  }
+  const { rest: afterDirRaw } = splitLeadingInlineDirectives(line.slice(i));
+  const afterDir = afterDirRaw.trimStart();
+  if (
+    /^accTitle[\t ]*:/.test(afterDir) ||
+    /^accDescr[\t ]*[:{]/.test(afterDir) ||
+    /^note[\t ]+for[\t ]+\w+[\t ]+/.test(afterDir)
+  ) {
+    return undefined;
+  }
+
+  let hasCodeBefore = false;
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    // Inline directive `%%{...}%%`
+    if (
+      c === 0x25 &&
+      i + 2 < len &&
+      line.charCodeAt(i + 1) === 0x25 &&
+      line.charCodeAt(i + 2) === 0x7b
+    ) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        i = closeDir + 3;
+        continue;
+      }
+      return undefined;
+    }
+    // Inline `%%` after non-whitespace code
+    if (c === 0x25 && i + 1 < len && line.charCodeAt(i + 1) === 0x25) {
+      return hasCodeBefore ? i + 1 : undefined;
+    }
+    // Markdown string `` "`...`" ``
+    if (c === 0x22 && i + 1 < len && line.charCodeAt(i + 1) === 0x60) {
+      const closeMd = line.indexOf('`"', i + 2);
+      if (closeMd === -1) {
+        return undefined;
+      }
+      hasCodeBefore = true;
+      i = closeMd + 2;
+      continue;
+    }
+    // Plain string `"..."` / `'...'`
+    if (c === 0x22 || c === 0x27) {
+      const closeQ = line.indexOf(c === 0x22 ? '"' : "'", i + 1);
+      if (closeQ === -1) {
+        return undefined;
+      }
+      hasCodeBefore = true;
+      i = closeQ + 1;
+      continue;
+    }
+    // Stereotype `<<...>>`
+    if (c === 0x3c && i + 1 < len && line.charCodeAt(i + 1) === 0x3c) {
+      const closeSt = line.indexOf('>>', i + 2);
+      if (closeSt === -1) {
+        return undefined;
+      }
+      hasCodeBefore = true;
+      i = closeSt + 2;
+      continue;
+    }
+    // Parenthesized / bracketed node label `(...)` / `[...]`
+    if (c === 0x28 || c === 0x5b) {
+      const closeCode = c === 0x28 ? 0x29 : 0x5d;
+      let j = i + 1;
+      let closed = false;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 0x22 && j + 1 < len && line.charCodeAt(j + 1) === 0x60) {
+          const mdEnd = line.indexOf('`"', j + 2);
+          if (mdEnd === -1) {
+            return undefined;
+          }
+          j = mdEnd + 2;
+          continue;
+        }
+        if (jc === 0x22 || jc === 0x27) {
+          const qEnd = line.indexOf(jc === 0x22 ? '"' : "'", j + 1);
+          if (qEnd === -1) {
+            return undefined;
+          }
+          j = qEnd + 1;
+          continue;
+        }
+        if (jc === closeCode) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        return undefined;
+      }
+      hasCodeBefore = true;
+      i = j;
+      continue;
+    }
+    if (!isUsecaseHwsCode(c)) {
+      hasCodeBefore = true;
+    }
+    i++;
+  }
+  return undefined;
+};
+
+/**
+ * Returns `true` when a Use Case body line (after optional leading `%%{...}%%` directives)
+ * begins with a non-relationship statement keyword (`style`, `classDef`, `class`, `direction`,
+ * `note`, `json`, `systemBoundary`, `accTitle`, `accDescr`). Prevents CSS custom properties
+ * such as `--pad:4px` or free-text note dashes from being misclassified as arrows or Zone-4
+ * edge labels.
+ */
+const isUsecaseNonRelationshipStatementLine = (line: string): boolean => {
+  const { rest } = splitLeadingInlineDirectives(line.trimStart());
+  const stmt = rest.trimStart();
+  return (
+    /^(?:style|classDef|class|direction|note|json|systemBoundary)(?:[\t \u3000]|$)/.test(stmt) ||
+    /^accTitle[\t \u3000]*[:：]/.test(stmt) ||
+    /^accDescr[\t \u3000]*[:{：]/.test(stmt)
+  );
+};
+
+/**
+ * Strictly O(L) helper locating the `[start, end)` span of a valid ASCII `edgeLabel`
+ * (`-- label -->`, `-- label --`, `-- label --o`, `-- label --x`, `<-- label --`,
+ * `o-- label --`, `x-- label --`) on a single Use Case line.
+ */
+const findUsecaseAsciiEdgeLabelSpan = (
+  line: string
+): { start: number; end: number; closeArrowEnd: number } | undefined => {
+  if (isUsecaseNonRelationshipStatementLine(line)) {
+    return undefined;
+  }
+  const len = line.length;
+  let i = 0;
+  let seenEntity = false;
+
+  const skipQuotedOrLabel = (pos: number): number => {
+    const c = line.charCodeAt(pos);
+    if (c === 0x22 && pos + 1 < len && line.charCodeAt(pos + 1) === 0x60) {
+      const closeMd = line.indexOf('`"', pos + 2);
+      return closeMd === -1 ? len : closeMd + 2;
+    }
+    if (c === 0x22 || c === 0x27) {
+      const closeQ = line.indexOf(c === 0x22 ? '"' : "'", pos + 1);
+      return closeQ === -1 ? len : closeQ + 1;
+    }
+    if (c === 0x3c && pos + 1 < len && line.charCodeAt(pos + 1) === 0x3c) {
+      const closeSt = line.indexOf('>>', pos + 2);
+      return closeSt === -1 ? len : closeSt + 2;
+    }
+    if (c === 0x28 || c === 0x5b) {
+      const closeCode = c === 0x28 ? 0x29 : 0x5d;
+      let j = pos + 1;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 0x22 || jc === 0x27) {
+          const qEnd = line.indexOf(jc === 0x22 ? '"' : "'", j + 1);
+          if (qEnd === -1) {
+            return len;
+          }
+          j = qEnd + 1;
+          continue;
+        }
+        if (jc === closeCode) {
+          return j + 1;
+        }
+        j++;
+      }
+      return len;
+    }
+    return pos + 1;
+  };
+
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (
+      c === 0x25 &&
+      i + 2 < len &&
+      line.charCodeAt(i + 1) === 0x25 &&
+      line.charCodeAt(i + 2) === 0x7b
+    ) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      i = closeDir === -1 ? len : closeDir + 3;
+      continue;
+    }
+    if (c === 0x22 || c === 0x27 || c === 0x28 || c === 0x5b) {
+      seenEntity = true;
+      i = skipQuotedOrLabel(i);
+      continue;
+    }
+    if (c === 0x3c && i + 1 < len && line.charCodeAt(i + 1) === 0x3c) {
+      i = skipQuotedOrLabel(i);
+      continue;
+    }
+    if (seenEntity) {
+      // Check opening `<--` / `o--` / `x--` (expects closing `--+`)
+      const isBackOpen =
+        (c === 0x3c || c === 0x6f || c === 0x78) &&
+        i + 2 < len &&
+        line.charCodeAt(i + 1) === 0x2d &&
+        line.charCodeAt(i + 2) === 0x2d &&
+        (i + 3 >= len || line.charCodeAt(i + 3) !== 0x2d) &&
+        (c === 0x3c || i === 0 || !isUsecaseWordCode(line.charCodeAt(i - 1)));
+      // Check opening `--` (not `-->`, `---`, `--o`, `--x`, `--|>`, nor the tail of `---` / `<---`)
+      const isForwardOpen =
+        c === 0x2d &&
+        (i === 0 || (line.charCodeAt(i - 1) !== 0x2d && line.charCodeAt(i - 1) !== 0x3c)) &&
+        i + 1 < len &&
+        line.charCodeAt(i + 1) === 0x2d &&
+        (i + 2 >= len ||
+          (line.charCodeAt(i + 2) !== 0x2d &&
+            line.charCodeAt(i + 2) !== 0x3e &&
+            line.charCodeAt(i + 2) !== 0x6f &&
+            line.charCodeAt(i + 2) !== 0x78 &&
+            line.charCodeAt(i + 2) !== 0x7c));
+
+      if (isBackOpen || isForwardOpen) {
+        const labelStart = isBackOpen ? i + 3 : i + 2;
+        let k = labelStart;
+        while (k < len) {
+          const kc = line.charCodeAt(k);
+          if (kc === 0x22 && k + 1 < len && line.charCodeAt(k + 1) === 0x60) {
+            const mdEnd = line.indexOf('`"', k + 2);
+            k = mdEnd === -1 ? len : mdEnd + 2;
+            continue;
+          }
+          if (kc === 0x22 || kc === 0x27) {
+            const qEnd = line.indexOf(kc === 0x22 ? '"' : "'", k + 1);
+            k = qEnd === -1 ? len : qEnd + 1;
+            continue;
+          }
+          if (kc === 0x2d && k + 1 < len && line.charCodeAt(k + 1) === 0x2d) {
+            let dashEnd = k + 2;
+            while (dashEnd < len && line.charCodeAt(dashEnd) === 0x2d) {
+              dashEnd++;
+            }
+            const nextC = dashEnd < len ? line.charCodeAt(dashEnd) : 0;
+            const isValidClose = isBackOpen
+              ? nextC !== 0x3e && nextC !== 0x6f && nextC !== 0x78 && nextC !== 0x7c
+              : nextC === 0x3e ||
+                (dashEnd === k + 2 && (nextC === 0x6f || nextC === 0x78)) ||
+                nextC !== 0x7c;
+            if (isValidClose && line.slice(labelStart, k).trim().length > 0) {
+              const closeArrowEnd =
+                !isBackOpen &&
+                (nextC === 0x3e || (dashEnd === k + 2 && (nextC === 0x6f || nextC === 0x78)))
+                  ? dashEnd + 1
+                  : dashEnd;
+              return { start: labelStart, end: k, closeArrowEnd };
+            }
+            break;
+          }
+          k++;
+        }
+        return undefined;
+      }
+    }
+    if (!isUsecaseHwsCode(c)) {
+      seenEntity = true;
+    }
+    i++;
+  }
+  return undefined;
+};
+
+const isUsecaseFullwidthTriggerCode = (code: number): boolean =>
+  code === 0x3000 || // ideographic space
+  code === 0x201c || // “
+  code === 0x201d || // ”
+  code === 0x2018 || // ‘
+  code === 0x2019 || // ’
+  code === 0x2013 || // –
+  code === 0x2014 || // —
+  code === 0x3002 || // 。
+  code === 0x00b7 || // ·
+  code === 0x300a || // 《
+  code === 0x300b || // 》
+  code === 0x3010 || // 【
+  code === 0x3011 || // 】
+  code === 0xff03 || // ＃
+  code === 0xff08 || // （
+  code === 0xff09 || // ）
+  code === 0xff0c || // ，
+  code === 0xff0d || // －
+  code === 0xff0e || // ．
+  code === 0xff1a || // ：
+  code === 0xff1b || // ；
+  code === 0xff1c || // ＜
+  code === 0xff1d || // ＝
+  code === 0xff1e || // ＞
+  code === 0xff20 || // ＠
+  code === 0xff3b || // ［
+  code === 0xff3d || // ］
+  code === 0xff5b || // ｛
+  code === 0xff5c || // ｜
+  code === 0xff5d; // ｝
+
+const hasAnyUsecaseFullwidthChar = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    if (isUsecaseFullwidthTriggerCode(line.charCodeAt(i))) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isUsecaseFullwidthDashCode = (code: number): boolean =>
+  code === 0x2014 || code === 0x2013 || code === 0xff0d;
+
+const isUsecaseFullwidthDotCode = (code: number): boolean =>
+  code === 0x3002 || code === 0x00b7 || code === 0xff0e;
+
+const matchUsecaseFullwidthArrowAt = (
+  line: string,
+  pos: number
+): { raw: string; replacement: string } | undefined => {
+  const len = line.length;
+  const c0 = line.charCodeAt(pos);
+
+  // Full-width backward arrows: `<——`, `<—`, `<－－`, `＜——`, `＜—`, `＜－－`, `＜--`
+  if (c0 === 0x3c || c0 === 0xff1c) {
+    let q = pos + 1;
+    let hasFullwidth = c0 === 0xff1c;
+    while (
+      q < len &&
+      (isUsecaseFullwidthDashCode(line.charCodeAt(q)) || line.charCodeAt(q) === 0x2d)
+    ) {
+      if (isUsecaseFullwidthDashCode(line.charCodeAt(q))) {
+        hasFullwidth = true;
+      }
+      q++;
+    }
+    if (hasFullwidth && q > pos + 1) {
+      return { raw: line.slice(pos, q), replacement: '<--' };
+    }
+  }
+
+  // Full-width circle/cross backward arrows: `o——`, `o－－`, `x——`, `x－－`
+  if ((c0 === 0x6f || c0 === 0x78) && (pos === 0 || !isUsecaseWordCode(line.charCodeAt(pos - 1)))) {
+    let q = pos + 1;
+    let hasFullwidth = false;
+    while (
+      q < len &&
+      (isUsecaseFullwidthDashCode(line.charCodeAt(q)) || line.charCodeAt(q) === 0x2d)
+    ) {
+      if (isUsecaseFullwidthDashCode(line.charCodeAt(q))) {
+        hasFullwidth = true;
+      }
+      q++;
+    }
+    if (hasFullwidth && q > pos + 1) {
+      return { raw: line.slice(pos, q), replacement: c0 === 0x6f ? 'o--' : 'x--' };
+    }
+  }
+
+  // Full-width forward / generalization / circle / cross / markerless dash arrows
+  if (isUsecaseFullwidthDashCode(c0) || c0 === 0x2d) {
+    let q = pos;
+    let hasFullwidth = false;
+    while (
+      q < len &&
+      (isUsecaseFullwidthDashCode(line.charCodeAt(q)) || line.charCodeAt(q) === 0x2d)
+    ) {
+      if (isUsecaseFullwidthDashCode(line.charCodeAt(q))) {
+        hasFullwidth = true;
+      }
+      q++;
+    }
+    if (q > pos) {
+      // Generalization: `——|>`, `－－|>`, `——｜>`, `——｜＞`, `--｜>`, `--|＞`
+      if (
+        q + 1 < len &&
+        (line.charCodeAt(q) === 0x7c || line.charCodeAt(q) === 0xff5c) &&
+        (line.charCodeAt(q + 1) === 0x3e || line.charCodeAt(q + 1) === 0xff1e) &&
+        (hasFullwidth || line.charCodeAt(q) === 0xff5c || line.charCodeAt(q + 1) === 0xff1e)
+      ) {
+        return { raw: line.slice(pos, q + 2), replacement: '--|>' };
+      }
+      // Forward solid: `——>`, `—>`, `－－>`, `——＞`, `--＞`
+      if (
+        q < len &&
+        (line.charCodeAt(q) === 0x3e || line.charCodeAt(q) === 0xff1e) &&
+        (hasFullwidth || line.charCodeAt(q) === 0xff1e)
+      ) {
+        return { raw: line.slice(pos, q + 1), replacement: '-->' };
+      }
+      // Forward circle/cross: `——o`, `——x`, `－－o`, `－－x`
+      if (
+        hasFullwidth &&
+        q < len &&
+        (line.charCodeAt(q) === 0x6f ||
+          line.charCodeAt(q) === 0x78 ||
+          line.charCodeAt(q) === 0xff4f ||
+          line.charCodeAt(q) === 0xff58) &&
+        (q + 1 >= len || !isUsecaseWordCode(line.charCodeAt(q + 1)))
+      ) {
+        const isCircle = line.charCodeAt(q) === 0x6f || line.charCodeAt(q) === 0xff4f;
+        return { raw: line.slice(pos, q + 1), replacement: isCircle ? '--o' : '--x' };
+      }
+      // Standalone full-width dash run (`——` / `－－`)
+      if (hasFullwidth && (q - pos >= 2 || c0 === 0x2014)) {
+        return { raw: line.slice(pos, q), replacement: '--' };
+      }
+    }
+  }
+
+  // Full-width dependency arrows: `。。>`, `··>`, `．．>`, `..＞`
+  if (isUsecaseFullwidthDotCode(c0) || c0 === 0x2e) {
+    let q = pos;
+    let hasFullwidth = false;
+    while (
+      q < len &&
+      (isUsecaseFullwidthDotCode(line.charCodeAt(q)) || line.charCodeAt(q) === 0x2e)
+    ) {
+      if (isUsecaseFullwidthDotCode(line.charCodeAt(q))) {
+        hasFullwidth = true;
+      }
+      q++;
+    }
+    if (
+      q - pos >= 2 &&
+      q < len &&
+      (line.charCodeAt(q) === 0x3e || line.charCodeAt(q) === 0xff1e) &&
+      (hasFullwidth || line.charCodeAt(q) === 0xff1e)
+    ) {
+      return { raw: line.slice(pos, q + 1), replacement: '..>' };
+    }
+  }
+
+  return undefined;
+};
+
+/**
+ * Strictly O(L) 7-safe-zone zero-FP CJK full-width punctuation scanner for Mermaid Use Case
+ * (`usecase-beta`). Enforces the P0-1 O(1) `structure.firstError` DoS gate, preserves all valid
+ * CJK punctuation across all 7 grammar safe zones (comments/directives/frontmatter/accessibility,
+ * plain & markdown strings, unquoted `(...)`/`[...]` node labels, unquoted `-- ... -->` edge
+ * labels, unquoted `note for <id> <text>`, `<<...>>` stereotypes, and JSON strings), and gates
+ * every `Try:` suggestion through `evaluateUsecasePatchedLine` (0% `TRY_FAIL`).
+ */
+const scanUsecaseLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: UsecaseDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1 || line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH) {
+    return undefined;
+  }
+  // P0-1 O(1) DoS gate: never scan unrelated lines past an earlier error
+  if (
+    structure.firstError !== undefined &&
+    lineNumber !== structure.firstError.line &&
+    lineNumber !== structure.firstUnclosedDelimiter?.line
+  ) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (
+    ctx?.inDirective ||
+    ctx?.isComment ||
+    ctx?.inAccDescr ||
+    ctx?.inMarkdownString ||
+    ctx?.inJsonBlock ||
+    structure.validStatementLines.has(lineNumber)
+  ) {
+    return undefined;
+  }
+  if (line.trim().length === 0 || !hasAnyUsecaseFullwidthChar(line)) {
+    return undefined;
+  }
+
+  // Zone 1: Strip leading whitespace & leading `%%{...}%%` directives before testing
+  // safe-zone / keyword prefixes (preserving exact raw column offsets).
+  const trimmedStart = line.trimStart();
+  const leadOffset = line.length - trimmedStart.length;
+  const hasLeadingFullwidthSpace = leadOffset > 0 && line.slice(0, leadOffset).includes('\u3000');
+  const { prefix: leadingDirPrefix, rest: afterDirRaw } =
+    splitLeadingInlineDirectives(trimmedStart);
+  const afterDirTrim = afterDirRaw.trimStart();
+  const dirGapLen = afterDirRaw.length - afterDirTrim.length;
+  const afterDirOffset = leadOffset + leadingDirPrefix.length + dirGapLen;
+  const hasDirGapFullwidthSpace =
+    dirGapLen > 0 && afterDirRaw.slice(0, dirGapLen).includes('\u3000');
+  const hasPrefixFullwidthSpace = hasLeadingFullwidthSpace || hasDirGapFullwidthSpace;
+
+  if (
+    !hasPrefixFullwidthSpace &&
+    afterDirTrim.startsWith('%%') &&
+    !afterDirTrim.startsWith('%%{')
+  ) {
+    return undefined;
+  }
+  if (
+    !hasPrefixFullwidthSpace &&
+    (/^accTitle[\t ]*:/.test(afterDirTrim) || /^accDescr[\t ]*[:{]/.test(afterDirTrim))
+  ) {
+    return undefined;
+  }
+  // Defer `//` / `#` comment lines and PlantUML `note left/right/top/bottom of ...` lines
+  // (when written with ASCII keywords) to Step 7 syntax detectors instead of misdiagnosing
+  // CJK punctuation inside comment/note text as `FULLWIDTH_PUNCTUATION`.
+  if (
+    !hasPrefixFullwidthSpace &&
+    (afterDirTrim.startsWith('//') ||
+      afterDirTrim.startsWith('#') ||
+      /^note[\t ]+(?:left|right|top|bottom)[\t ]+of[\t ]+/i.test(afterDirTrim))
+  ) {
+    return undefined;
+  }
+
+  // Special case: `accTitle：` / `accDescr：` (or leading `\u3000` before `accTitle:` / `accDescr:`);
+  // preserve accessibility free text after the colon verbatim!
+  const accMatch = /^(accTitle|accDescr)([\t \u3000]*)([:：])(.*)$/.exec(afterDirTrim);
+  if (
+    accMatch &&
+    (accMatch[3] === '：' || hasPrefixFullwidthSpace || accMatch[2].includes('\u3000'))
+  ) {
+    const prefixBefore = line.slice(0, afterDirOffset).replaceAll('\u3000', ' ');
+    const candidate =
+      line.length <= MAX_SUGGESTION_LENGTH * 2
+        ? `${prefixBefore}${accMatch[1]}:${accMatch[4]}`
+        : undefined;
+    const firstPrefixFwIdx = hasLeadingFullwidthSpace
+      ? line.indexOf('\u3000')
+      : hasDirGapFullwidthSpace
+        ? leadOffset + leadingDirPrefix.length + afterDirRaw.indexOf('\u3000')
+        : -1;
+    const isSpaceFirst = firstPrefixFwIdx !== -1 || accMatch[2].includes('\u3000');
+    const col =
+      firstPrefixFwIdx !== -1
+        ? firstPrefixFwIdx + 1
+        : accMatch[2].includes('\u3000')
+          ? afterDirOffset + accMatch[1].length + accMatch[2].indexOf('\u3000') + 1
+          : afterDirOffset + accMatch[1].length + accMatch[2].length + 1;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: col,
+      hint: isSpaceFirst
+        ? `Full-width space ('\\u3000') detected in '${accMatch[1]}' line ${lineNumber}. Replace it with an ASCII space.`
+        : `Full-width colon ('：') detected after '${accMatch[1]}' on line ${lineNumber}. Replace it with ASCII ':'.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNumber, candidate).suggestion,
+    };
+  }
+
+  // Zone 5: Valid ASCII `note for <id> <text>` free text
+  if (!hasPrefixFullwidthSpace && /^note[\t ]+for[\t ]+\w+[\t ]+/.test(afterDirTrim)) {
+    return undefined;
+  }
+
+  const len = line.length;
+  const edgeLabelSpan = findUsecaseAsciiEdgeLabelSpan(line);
+  const isStyleOrClassDef = /^(?:style|classDef)[\t \u3000]+/.test(afterDirTrim);
+
+  let firstHit: { col: number; raw: string; replacement: string; isArrow: boolean } | undefined;
+  let out = '';
+  let candidateOverflow = false;
+  const appendOut = (segment: string): void => {
+    if (!candidateOverflow) {
+      if (out.length + segment.length > MAX_SUGGESTION_LENGTH * 2) {
+        candidateOverflow = true;
+      } else {
+        out += segment;
+      }
+    }
+  };
+  const recordHit = (col: number, raw: string, replacement: string, isArrow = false): void => {
+    firstHit ??= { col, raw, replacement, isArrow };
+  };
+
+  // Handle `note\u3000for` (or leading `\u3000` before `note for`) while preserving Zone 5 free text
+  const noteFwMatch = /^note([\t \u3000]+)for([\t \u3000]+)(\w+)([\t \u3000]+)(.+)$/.exec(
+    afterDirTrim
+  );
+  if (
+    noteFwMatch &&
+    (hasPrefixFullwidthSpace ||
+      noteFwMatch[1].includes('\u3000') ||
+      noteFwMatch[2].includes('\u3000') ||
+      noteFwMatch[4].includes('\u3000'))
+  ) {
+    const firstSpaceIdx = hasLeadingFullwidthSpace
+      ? line.indexOf('\u3000')
+      : hasDirGapFullwidthSpace
+        ? leadOffset + leadingDirPrefix.length + afterDirRaw.indexOf('\u3000')
+        : afterDirOffset + afterDirTrim.indexOf('\u3000');
+    const prefixBefore = line.slice(0, afterDirOffset).replaceAll('\u3000', ' ');
+    const candidate =
+      line.length <= MAX_SUGGESTION_LENGTH * 2
+        ? `${prefixBefore}note for ${noteFwMatch[3]} ${noteFwMatch[5]}`
+        : undefined;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: firstSpaceIdx + 1,
+      hint: `Full-width space ('\\u3000') detected in 'note for' statement on line ${lineNumber}. Replace it with an ASCII space.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNumber, candidate).suggestion,
+    };
+  }
+
+  // Precompute last non-whitespace, non-semicolon index ONCE in O(L) so `0xff1b` (`；`)
+  // checks run in strictly O(1) with zero per-iteration `.slice().trim()` allocations!
+  let lastNonWsNonSemiIdx = -1;
+  for (let k = len - 1; k >= 0; k--) {
+    const kc = line.charCodeAt(k);
+    if (kc !== 0x20 && kc !== 0x09 && kc !== 0x3000 && kc !== 0xff1b && kc !== 0x3b) {
+      lastNonWsNonSemiIdx = k;
+      break;
+    }
+  }
+
+  let noMorePipe = false;
+  let noMoreFwParenClose = false;
+  let noMoreAsciiParenClose = false;
+  let noMoreFwBracketClose = false;
+  let noMoreCjkBracketClose = false;
+  let noMoreAsciiBracketClose = false;
+  let noMoreFwStereoClose = false;
+
+  let i = 0;
+  while (i < len) {
+    // Zone 4: Valid ASCII `edgeLabel` (`-- label -->` etc.)
+    if (edgeLabelSpan !== undefined && i === edgeLabelSpan.start) {
+      appendOut(line.slice(edgeLabelSpan.start, edgeLabelSpan.end));
+      i = edgeLabelSpan.end;
+      continue;
+    }
+
+    const c = line.charCodeAt(i);
+
+    // Zone 1: Inline `%%{...}%%` directive
+    if (
+      c === 0x25 &&
+      i + 2 < len &&
+      line.charCodeAt(i + 1) === 0x25 &&
+      line.charCodeAt(i + 2) === 0x7b
+    ) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        appendOut(line.slice(i, closeDir + 3));
+        i = closeDir + 3;
+        continue;
+      }
+      appendOut(line.slice(i));
+      break;
+    }
+
+    // Inline `%%` comment tail: stop scanning full-width punctuation inside comment text
+    // so `actor User %% 注释：注意` routes to `USECASE_COMMENT_OR_SEPARATOR_SYNTAX` in Step 7.
+    if (c === 0x25 && i + 1 < len && line.charCodeAt(i + 1) === 0x25) {
+      appendOut(line.slice(i));
+      break;
+    }
+
+    // Zone 2: Markdown string `` "`...`" ``
+    if (c === 0x22 && i + 1 < len && line.charCodeAt(i + 1) === 0x60) {
+      const closeMd = line.indexOf('`"', i + 2);
+      if (closeMd !== -1) {
+        appendOut(line.slice(i, closeMd + 2));
+        i = closeMd + 2;
+        continue;
+      }
+      appendOut(line.slice(i));
+      break;
+    }
+
+    // Zone 2 & Zone 7: Plain string `"..."` / `'...'` (including JSON strings)
+    if (c === 0x22 || c === 0x27) {
+      const quoteChar = c === 0x22 ? '"' : "'";
+      const closeQ = line.indexOf(quoteChar, i + 1);
+      if (closeQ !== -1) {
+        appendOut(line.slice(i, closeQ + 1));
+        i = closeQ + 1;
+        continue;
+      }
+      // Mismatched full-width closing smart quote (`"text”` or `'text’`)
+      const smartCloser = c === 0x22 ? '”' : '’';
+      const smartIdx = line.indexOf(smartCloser, i + 1);
+      if (smartIdx !== -1) {
+        recordHit(smartIdx + 1, smartCloser, quoteChar);
+        appendOut(line.slice(i, smartIdx));
+        appendOut(quoteChar);
+        i = smartIdx + 1;
+        continue;
+      }
+      appendOut(line.slice(i));
+      break;
+    }
+
+    // Zone 6: Stereotype `<<...>>`
+    if (c === 0x3c && i + 1 < len && line.charCodeAt(i + 1) === 0x3c) {
+      const closeSt = line.indexOf('>>', i + 2);
+      if (closeSt !== -1) {
+        appendOut(line.slice(i, closeSt + 2));
+        i = closeSt + 2;
+        continue;
+      }
+      appendOut(line.slice(i));
+      break;
+    }
+
+    // Skip Flowchart pipe label `|...|` content so CJK punctuation inside `-->|下单：确认|`
+    // is handled by `USECASE_ARROW_SYNTAX` instead of falsely firing `FULLWIDTH_PUNCTUATION`.
+    if (
+      !noMorePipe &&
+      c === 0x7c &&
+      i > 0 &&
+      (line.charCodeAt(i - 1) === 0x3e || line.charCodeAt(i - 1) === 0x2d)
+    ) {
+      const closePipe = line.indexOf('|', i + 1);
+      if (closePipe !== -1) {
+        appendOut(line.slice(i, closePipe + 1));
+        i = closePipe + 1;
+        continue;
+      }
+      noMorePipe = true;
+    }
+
+    // Zone 3: Unquoted `nodeLabel` inside ASCII `(...)` or `[...]`
+    if (c === 0x28 || c === 0x5b) {
+      const closeCode = c === 0x28 ? 0x29 : 0x5d;
+      const closeChar = c === 0x28 ? ')' : ']';
+      let j = i + 1;
+      let closedAscii = false;
+      let unclosedQuotePos = -1;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 0x22 && j + 1 < len && line.charCodeAt(j + 1) === 0x60) {
+          const mdEnd = line.indexOf('`"', j + 2);
+          if (mdEnd === -1) {
+            unclosedQuotePos = j;
+            break;
+          }
+          j = mdEnd + 2;
+          continue;
+        }
+        if (jc === 0x22 || jc === 0x27) {
+          const qEnd = line.indexOf(jc === 0x22 ? '"' : "'", j + 1);
+          if (qEnd === -1) {
+            unclosedQuotePos = j;
+            break;
+          }
+          j = qEnd + 1;
+          continue;
+        }
+        if (jc === closeCode) {
+          closedAscii = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (closedAscii) {
+        appendOut(line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (unclosedQuotePos !== -1) {
+        // Jump directly to `unclosedQuotePos` (strict O(L), never O(L^2)!) so smart-quote
+        // closer inside `(`/`[` is handled while preserving earlier characters.
+        appendOut(line.slice(i, unclosedQuotePos));
+        i = unclosedQuotePos;
+        continue;
+      }
+      // Mismatched full-width closing paren/bracket (`UC1(结账：确认）` or `UC1[报表：汇总］`),
+      // using a depth-balanced forward scan so `UC1(结账） --> UC2(支付）` repairs both nodes!
+      let fwDepth = 0;
+      let fwCloseIdx = -1;
+      for (let k = i + 1; k < len; k++) {
+        const kc = line.charCodeAt(k);
+        if (c === 0x28) {
+          if (kc === 0xff08) {
+            fwDepth++;
+          } else if (kc === 0xff09) {
+            if (fwDepth === 0) {
+              fwCloseIdx = k;
+              break;
+            }
+            fwDepth--;
+          }
+        } else if (kc === 0xff3b || kc === 0x3010) {
+          fwDepth++;
+        } else if (kc === 0xff3d || kc === 0x3011) {
+          if (fwDepth === 0) {
+            fwCloseIdx = k;
+            break;
+          }
+          fwDepth--;
+        }
+      }
+      if (fwCloseIdx !== -1) {
+        const fwCh = line.charAt(fwCloseIdx);
+        recordHit(fwCloseIdx + 1, fwCh, closeChar);
+        appendOut(line.slice(i, fwCloseIdx));
+        appendOut(closeChar);
+        i = fwCloseIdx + 1;
+        continue;
+      }
+      appendOut(line.slice(i));
+      break;
+    }
+
+    // Outside all 7 safe zones: check full-width arrows first
+    const fwArrow = matchUsecaseFullwidthArrowAt(line, i);
+    if (fwArrow !== undefined) {
+      recordHit(i + 1, fwArrow.raw, fwArrow.replacement, true);
+      appendOut(fwArrow.replacement);
+      i += fwArrow.raw.length;
+      continue;
+    }
+
+    // Multi-char full-width metadata / class separators (`＠｛`, `：：：`)
+    if (
+      (c === 0xff20 || c === 0x40) &&
+      i + 1 < len &&
+      (line.charCodeAt(i + 1) === 0xff5b || line.charCodeAt(i + 1) === 0x7b) &&
+      (c === 0xff20 || line.charCodeAt(i + 1) === 0xff5b)
+    ) {
+      recordHit(i + 1, line.slice(i, i + 2), '@{');
+      appendOut('@{');
+      i += 2;
+      continue;
+    }
+    if (
+      c === 0xff1a &&
+      i + 2 < len &&
+      line.charCodeAt(i + 1) === 0xff1a &&
+      line.charCodeAt(i + 2) === 0xff1a
+    ) {
+      recordHit(i + 1, '：：：', ':::');
+      appendOut(':::');
+      i += 3;
+      continue;
+    }
+
+    // Single-char full-width punctuation outside safe zones
+    if (c === 0x3000) {
+      recordHit(i + 1, '\u3000', ' ');
+      appendOut(' ');
+      i++;
+      continue;
+    }
+    if (c === 0x201c || c === 0x201d) {
+      recordHit(i + 1, line.charAt(i), '"');
+      appendOut('"');
+      i++;
+      continue;
+    }
+    if (c === 0x2018 || c === 0x2019) {
+      recordHit(i + 1, line.charAt(i), "'");
+      appendOut("'");
+      i++;
+      continue;
+    }
+    if (c === 0xff08) {
+      // Full-width outer `（...）` or `（...)`: convert outer parens, preserving inner CJK!
+      recordHit(i + 1, '（', '(');
+      let closeIdx = -1;
+      if (!noMoreFwParenClose) {
+        closeIdx = line.indexOf('）', i + 1);
+        if (closeIdx === -1) {
+          noMoreFwParenClose = true;
+        }
+      }
+      if (closeIdx === -1 && !noMoreAsciiParenClose) {
+        closeIdx = line.indexOf(')', i + 1);
+        if (closeIdx === -1) {
+          noMoreAsciiParenClose = true;
+        }
+      }
+      if (closeIdx !== -1) {
+        appendOut('(');
+        appendOut(line.slice(i + 1, closeIdx));
+        appendOut(')');
+        i = closeIdx + 1;
+      } else {
+        appendOut('(');
+        i++;
+      }
+      continue;
+    }
+    if (c === 0xff09) {
+      recordHit(i + 1, '）', ')');
+      appendOut(')');
+      i++;
+      continue;
+    }
+    if (c === 0xff3b || c === 0x3010) {
+      const isFwBrk = c === 0xff3b;
+      recordHit(i + 1, line.charAt(i), '[');
+      let closeIdx = -1;
+      if (isFwBrk && !noMoreFwBracketClose) {
+        closeIdx = line.indexOf('］', i + 1);
+        if (closeIdx === -1) {
+          noMoreFwBracketClose = true;
+        }
+      } else if (!isFwBrk && !noMoreCjkBracketClose) {
+        closeIdx = line.indexOf('】', i + 1);
+        if (closeIdx === -1) {
+          noMoreCjkBracketClose = true;
+        }
+      }
+      if (closeIdx === -1 && !noMoreAsciiBracketClose) {
+        closeIdx = line.indexOf(']', i + 1);
+        if (closeIdx === -1) {
+          noMoreAsciiBracketClose = true;
+        }
+      }
+      if (closeIdx !== -1) {
+        appendOut('[');
+        appendOut(line.slice(i + 1, closeIdx));
+        appendOut(']');
+        i = closeIdx + 1;
+      } else {
+        appendOut('[');
+        i++;
+      }
+      continue;
+    }
+    if (c === 0xff3d || c === 0x3011) {
+      recordHit(i + 1, line.charAt(i), ']');
+      appendOut(']');
+      i++;
+      continue;
+    }
+    if (c === 0x300a) {
+      recordHit(i + 1, '《', '<<');
+      let closeFwStereo = -1;
+      if (!noMoreFwStereoClose) {
+        closeFwStereo = line.indexOf('》', i + 1);
+        if (closeFwStereo === -1) {
+          noMoreFwStereoClose = true;
+        }
+      }
+      if (closeFwStereo !== -1) {
+        appendOut('<<');
+        appendOut(line.slice(i + 1, closeFwStereo));
+        appendOut('>>');
+        i = closeFwStereo + 1;
+      } else {
+        appendOut('<<');
+        i++;
+      }
+      continue;
+    }
+    if (c === 0x300b) {
+      recordHit(i + 1, '》', '>>');
+      appendOut('>>');
+      i++;
+      continue;
+    }
+    if (c === 0xff5b) {
+      recordHit(i + 1, '｛', '{');
+      appendOut('{');
+      i++;
+      continue;
+    }
+    if (c === 0xff5d) {
+      recordHit(i + 1, '｝', '}');
+      appendOut('}');
+      i++;
+      continue;
+    }
+    if (c === 0xff20) {
+      recordHit(i + 1, '＠', '@');
+      appendOut('@');
+      i++;
+      continue;
+    }
+    if (c === 0xff1a) {
+      recordHit(i + 1, '：', ':');
+      appendOut(':');
+      i++;
+      continue;
+    }
+    if (c === 0xff0c) {
+      recordHit(i + 1, '，', ',');
+      appendOut(',');
+      i++;
+      continue;
+    }
+    if (c === 0xff03) {
+      recordHit(i + 1, '＃', '#');
+      appendOut('#');
+      i++;
+      continue;
+    }
+    if (c === 0xff1d) {
+      recordHit(i + 1, '＝', '=');
+      appendOut('=');
+      i++;
+      continue;
+    }
+    if (c === 0xff1c) {
+      recordHit(i + 1, '＜', '<');
+      appendOut('<');
+      i++;
+      continue;
+    }
+    if (c === 0xff1e) {
+      recordHit(i + 1, '＞', '>');
+      appendOut('>');
+      i++;
+      continue;
+    }
+    if (c === 0xff1b) {
+      // NEVER replace full-width `；` with ASCII `;` (causes TRY_FAIL in `usecase-beta`)!
+      if (isStyleOrClassDef && i < lastNonWsNonSemiIdx) {
+        recordHit(i + 1, '；', ',');
+        appendOut(',');
+      } else {
+        recordHit(i + 1, '；', '');
+      }
+      i++;
+      continue;
+    }
+
+    appendOut(line.charAt(i));
+    i++;
+  }
+
+  if (firstHit === undefined) {
+    return undefined;
+  }
+
+  const candidate = !candidateOverflow ? out : undefined;
+  const suggestion = evaluateUsecasePatchedLine(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    candidate
+  ).suggestion;
+
+  let hint: string;
+  if (firstHit.isArrow) {
+    hint = `Full-width arrow '${truncateHintExcerpt(firstHit.raw, 16)}' detected on line ${lineNumber}. Replace it with ASCII '${firstHit.replacement}'.`;
+  } else if (firstHit.raw === '\u3000') {
+    hint = `Full-width space ('\\u3000') detected on line ${lineNumber}. Replace it with an ASCII space.`;
+  } else if (firstHit.raw === '；') {
+    hint =
+      firstHit.replacement === ','
+        ? `Full-width semicolon ('；') detected on line ${lineNumber}. Separate style properties with an ASCII comma (',').`
+        : `Full-width semicolon ('；') detected on line ${lineNumber}. Remove the trailing semicolon — statements in 'usecase-beta' are newline-delimited.`;
+  } else {
+    hint = `Full-width punctuation '${truncateHintExcerpt(firstHit.raw, 16)}' detected on line ${lineNumber}. Replace it with ASCII '${firstHit.replacement}'.`;
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: firstHit.col,
+    hint,
+    suggestion,
+  };
+};
+
+type UsecaseSuffixOrderError =
+  | {
+      kind: 'metaAfterSuffix';
+      earlierStart: number;
+      metaStart: number;
+      metaEnd: number;
+    }
+  | {
+      kind: 'stereoAfterClass';
+      classStart: number;
+      classEnd: number;
+      stereoStart: number;
+      stereoEnd: number;
+    };
+
+interface UsecaseTopLevelScanResult {
+  emptyStereotype?: { start: number; end: number };
+  inlinePipe?: {
+    arrowStart: number;
+    arrowEnd: number;
+    arrow: string;
+    pipeStart: number;
+    pipeEnd: number;
+    label: string;
+    trailingArrow?: string;
+    trailingArrowEnd?: number;
+  };
+  plantUmlDirArrow?: { start: number; end: number; raw: string };
+  dependencyArrow?: { start: number; end: number; dots: number };
+  dashedArrow?: { start: number; end: number };
+  unsupportedArrow?: { start: number; end: number; raw: string; replacement: string };
+  validArrows: { start: number; end: number; text: string }[];
+  topLevelCommaCol?: number;
+  suffixOrderError?: UsecaseSuffixOrderError;
+  metaEqualsCol?: number;
+  secondStmtKeyword?: { col: number; keyword: string };
+  firstNonAsciiId?: { start: number; end: number; text: string };
+  semicolons: number[];
+}
+
+const USECASE_STMT_START_KEYWORDS = new Set<string>([
+  'actor',
+  'systemBoundary',
+  'direction',
+  'note',
+  'json',
+  'classDef',
+  'class',
+  'style',
+  'end',
+]);
+
+const scanUsecaseBodyLineTopLevel = (line: string): UsecaseTopLevelScanResult => {
+  const result: UsecaseTopLevelScanResult = {
+    validArrows: [],
+    semicolons: [],
+  };
+  const len = line.length;
+  const isNonRelStmt = isUsecaseNonRelationshipStatementLine(line);
+  const { rest: afterDirRaw } = splitLeadingInlineDirectives(line.trimStart());
+  const isNoteForLine = /^note[\t ]+for(?:[\t ]|$)/i.test(afterDirRaw.trimStart());
+
+  let i = 0;
+  let tokenCount = 0;
+  let lastTokenWasArrow = false;
+  let entityStereo: { start: number; end: number } | undefined;
+  let entityClass: { start: number; end: number } | undefined;
+  let entityMetaSeen = false;
+  const resetEntitySuffixes = (): void => {
+    entityStereo = undefined;
+    entityClass = undefined;
+    entityMetaSeen = false;
+  };
+  const hasEntitySuffix = (): boolean =>
+    entityMetaSeen || entityStereo !== undefined || entityClass !== undefined;
+
+  let noMoreRBrace = false;
+  let noMoreStereoClose = false;
+  let noMoreRParen = false;
+  let noMoreRBracket = false;
+  let noMorePipe = false;
+  const edgeLabelSpan = isNonRelStmt ? undefined : findUsecaseAsciiEdgeLabelSpan(line);
+
+  while (i < len) {
+    if (edgeLabelSpan !== undefined && i === edgeLabelSpan.start) {
+      resetEntitySuffixes();
+      lastTokenWasArrow = true;
+      i = edgeLabelSpan.closeArrowEnd;
+      continue;
+    }
+    const c = line.charCodeAt(i);
+    if (isUsecaseHwsCode(c)) {
+      i++;
+      continue;
+    }
+    // Inline directive `%%{...}%%`
+    if (
+      c === 0x25 &&
+      i + 2 < len &&
+      line.charCodeAt(i + 1) === 0x25 &&
+      line.charCodeAt(i + 2) === 0x7b
+    ) {
+      const closeDir = line.indexOf('}%%', i + 3);
+      i = closeDir === -1 ? len : closeDir + 3;
+      continue;
+    }
+    // Markdown string `` "`...`" ``
+    if (c === 0x22 && i + 1 < len && line.charCodeAt(i + 1) === 0x60) {
+      if (hasEntitySuffix()) {
+        resetEntitySuffixes();
+      }
+      lastTokenWasArrow = false;
+      const closeMd = line.indexOf('`"', i + 2);
+      tokenCount++;
+      i = closeMd === -1 ? len : closeMd + 2;
+      continue;
+    }
+    // Plain string `"..."` / `'...'`
+    if (c === 0x22 || c === 0x27) {
+      if (hasEntitySuffix()) {
+        resetEntitySuffixes();
+      }
+      lastTokenWasArrow = false;
+      const closeQ = line.indexOf(c === 0x22 ? '"' : "'", i + 1);
+      tokenCount++;
+      i = closeQ === -1 ? len : closeQ + 1;
+      continue;
+    }
+    // Metadata block `@{...}`
+    if (c === 0x40 && i + 1 < len && line.charCodeAt(i + 1) === 0x7b) {
+      if (noMoreRBrace) {
+        i += 2;
+        continue;
+      }
+      let j = i + 2;
+      let closed = false;
+      let hitUnclosedQuote = false;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 0x22 || jc === 0x27) {
+          const qEnd = line.indexOf(jc === 0x22 ? '"' : "'", j + 1);
+          if (qEnd === -1) {
+            hitUnclosedQuote = true;
+            break;
+          }
+          j = qEnd + 1;
+          continue;
+        }
+        if (jc === 0x3d && result.metaEqualsCol === undefined) {
+          result.metaEqualsCol = j + 1;
+        }
+        if (jc === 0x7d) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        if (
+          result.suffixOrderError === undefined &&
+          (entityStereo !== undefined || entityClass !== undefined)
+        ) {
+          const earlierStart = Math.min(
+            entityStereo ? entityStereo.start : Number.POSITIVE_INFINITY,
+            entityClass ? entityClass.start : Number.POSITIVE_INFINITY
+          );
+          result.suffixOrderError = {
+            kind: 'metaAfterSuffix',
+            earlierStart,
+            metaStart: i,
+            metaEnd: j,
+          };
+        }
+        entityMetaSeen = true;
+        lastTokenWasArrow = false;
+        i = j;
+        continue;
+      }
+      if (hitUnclosedQuote) {
+        break;
+      }
+      noMoreRBrace = true;
+      i += 2;
+      continue;
+    }
+    // Stereotype `<<...>>`
+    if (c === 0x3c && i + 1 < len && line.charCodeAt(i + 1) === 0x3c) {
+      if (noMoreStereoClose) {
+        i += 2;
+        continue;
+      }
+      const closeSt = line.indexOf('>>', i + 2);
+      if (closeSt !== -1) {
+        const inner = line.slice(i + 2, closeSt);
+        if (inner.trim().length === 0 && result.emptyStereotype === undefined) {
+          result.emptyStereotype = { start: i, end: closeSt + 2 };
+        }
+        if (result.suffixOrderError === undefined && entityClass !== undefined) {
+          result.suffixOrderError = {
+            kind: 'stereoAfterClass',
+            classStart: entityClass.start,
+            classEnd: entityClass.end,
+            stereoStart: i,
+            stereoEnd: closeSt + 2,
+          };
+        }
+        entityStereo ??= { start: i, end: closeSt + 2 };
+        lastTokenWasArrow = false;
+        i = closeSt + 2;
+        continue;
+      }
+      noMoreStereoClose = true;
+      i += 2;
+      continue;
+    }
+    // Class suffix `:::id(,id)*`
+    if (
+      c === 0x3a &&
+      i + 2 < len &&
+      line.charCodeAt(i + 1) === 0x3a &&
+      line.charCodeAt(i + 2) === 0x3a
+    ) {
+      let j = i + 3;
+      while (j < len && isUsecaseWordCode(line.charCodeAt(j))) {
+        j++;
+      }
+      while (j < len && line.charCodeAt(j) === 0x2c) {
+        j++;
+        while (j < len && isUsecaseHwsCode(line.charCodeAt(j))) {
+          j++;
+        }
+        while (j < len && isUsecaseWordCode(line.charCodeAt(j))) {
+          j++;
+        }
+      }
+      if (j > i + 3) {
+        entityClass ??= { start: i, end: j };
+        lastTokenWasArrow = false;
+        i = j;
+        continue;
+      }
+      i += 3;
+      continue;
+    }
+    // Node label `(...)` / `[...]`
+    if (c === 0x28 || c === 0x5b) {
+      if (hasEntitySuffix()) {
+        resetEntitySuffixes();
+      }
+      const isParen = c === 0x28;
+      if ((isParen && noMoreRParen) || (!isParen && noMoreRBracket)) {
+        i++;
+        continue;
+      }
+      const closeCode = isParen ? 0x29 : 0x5d;
+      let j = i + 1;
+      let closed = false;
+      let hitUnclosedQuote = false;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 0x22 && j + 1 < len && line.charCodeAt(j + 1) === 0x60) {
+          const mdEnd = line.indexOf('`"', j + 2);
+          if (mdEnd === -1) {
+            hitUnclosedQuote = true;
+            break;
+          }
+          j = mdEnd + 2;
+          continue;
+        }
+        if (jc === 0x22 || jc === 0x27) {
+          const qEnd = line.indexOf(jc === 0x22 ? '"' : "'", j + 1);
+          if (qEnd === -1) {
+            hitUnclosedQuote = true;
+            break;
+          }
+          j = qEnd + 1;
+          continue;
+        }
+        if (jc === closeCode) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        tokenCount++;
+        lastTokenWasArrow = false;
+        i = j;
+        continue;
+      }
+      if (hitUnclosedQuote) {
+        break;
+      }
+      if (isParen) {
+        noMoreRParen = true;
+      } else {
+        noMoreRBracket = true;
+      }
+      i++;
+      continue;
+    }
+    // Semicolon
+    if (c === 0x3b) {
+      resetEntitySuffixes();
+      lastTokenWasArrow = false;
+      result.semicolons.push(i + 1);
+      i++;
+      continue;
+    }
+    // Top-level comma
+    if (c === 0x2c) {
+      resetEntitySuffixes();
+      lastTokenWasArrow = false;
+      result.topLevelCommaCol ??= i + 1;
+      i++;
+      continue;
+    }
+    // Arrow / pipe scanning is disabled on non-relationship statements (`style`, `classDef`, etc.)
+    // so CSS custom properties like `--pad:4px --gap:8px` are never misclassified as arrows.
+    if (!isNonRelStmt) {
+      // `..>` or `...>` dependency arrow
+      if (c === 0x2e && i + 1 < len && line.charCodeAt(i + 1) === 0x2e) {
+        let q = i + 2;
+        while (q < len && line.charCodeAt(q) === 0x2e) {
+          q++;
+        }
+        if (q < len && line.charCodeAt(q) === 0x3e) {
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          result.dependencyArrow ??= { start: i, end: q + 1, dots: q - i };
+          result.validArrows.push({ start: i, end: q + 1, text: line.slice(i, q + 1) });
+          tokenCount++;
+          i = q + 1;
+          continue;
+        }
+      }
+      // `==>` thick arrow
+      if (c === 0x3d && i + 2 < len && line.charCodeAt(i + 1) === 0x3d) {
+        let q = i + 2;
+        while (q < len && line.charCodeAt(q) === 0x3d) {
+          q++;
+        }
+        if (q < len && line.charCodeAt(q) === 0x3e) {
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          result.unsupportedArrow ??= {
+            start: i,
+            end: q + 1,
+            raw: line.slice(i, q + 1),
+            replacement: '-->',
+          };
+          tokenCount++;
+          i = q + 1;
+          continue;
+        }
+      }
+      // `<-->` / `<--` / `<-`
+      if (c === 0x3c && i + 1 < len && line.charCodeAt(i + 1) === 0x2d) {
+        let q = i + 2;
+        while (q < len && line.charCodeAt(q) === 0x2d) {
+          q++;
+        }
+        const dashCount = q - (i + 1);
+        if (q < len && line.charCodeAt(q) === 0x3e) {
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          result.unsupportedArrow ??= {
+            start: i,
+            end: q + 1,
+            raw: line.slice(i, q + 1),
+            replacement: '-->',
+          };
+          tokenCount++;
+          i = q + 1;
+          continue;
+        }
+        if (dashCount === 1) {
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          result.unsupportedArrow ??= { start: i, end: q, raw: '<-', replacement: '<--' };
+          tokenCount++;
+          i = q;
+          continue;
+        }
+        resetEntitySuffixes();
+        lastTokenWasArrow = true;
+        const arrowText = line.slice(i, q);
+        result.validArrows.push({ start: i, end: q, text: arrowText });
+        // Check pipe label immediately after `<--`: `<--|label|`
+        let p = q;
+        while (p < len && isUsecaseHwsCode(line.charCodeAt(p))) {
+          p++;
+        }
+        if (
+          !noMorePipe &&
+          p < len &&
+          line.charCodeAt(p) === 0x7c &&
+          result.inlinePipe === undefined
+        ) {
+          const closePipe = line.indexOf('|', p + 1);
+          if (closePipe === -1) {
+            noMorePipe = true;
+          } else {
+            let afterPipe = closePipe + 1;
+            while (afterPipe < len && isUsecaseHwsCode(line.charCodeAt(afterPipe))) {
+              afterPipe++;
+            }
+            let trailingArrow: string | undefined;
+            let trailingArrowEnd: number | undefined;
+            if (
+              afterPipe + 1 < len &&
+              line.charCodeAt(afterPipe) === 0x2d &&
+              line.charCodeAt(afterPipe + 1) === 0x2d
+            ) {
+              let te = afterPipe + 2;
+              while (te < len && line.charCodeAt(te) === 0x2d) {
+                te++;
+              }
+              trailingArrow = line.slice(afterPipe, te);
+              trailingArrowEnd = te;
+            }
+            result.inlinePipe = {
+              arrowStart: i,
+              arrowEnd: q,
+              arrow: arrowText,
+              pipeStart: p,
+              pipeEnd: closePipe + 1,
+              label: line.slice(p + 1, closePipe),
+              trailingArrow,
+              trailingArrowEnd,
+            };
+            tokenCount++;
+            i = trailingArrowEnd ?? closePipe + 1;
+            continue;
+          }
+        }
+        tokenCount++;
+        i = q;
+        continue;
+      }
+      // `o--` / `o---` / `x--` / `x---`
+      if (
+        (c === 0x6f || c === 0x78) &&
+        i + 2 < len &&
+        line.charCodeAt(i + 1) === 0x2d &&
+        line.charCodeAt(i + 2) === 0x2d &&
+        (i === 0 || !isUsecaseWordCode(line.charCodeAt(i - 1)))
+      ) {
+        let q = i + 3;
+        while (q < len && line.charCodeAt(q) === 0x2d) {
+          q++;
+        }
+        const dashCount = q - (i + 1);
+        resetEntitySuffixes();
+        lastTokenWasArrow = true;
+        if (dashCount >= 3) {
+          result.unsupportedArrow ??= {
+            start: i,
+            end: q,
+            raw: line.slice(i, q),
+            replacement: c === 0x6f ? 'o--' : 'x--',
+          };
+        } else {
+          result.validArrows.push({ start: i, end: q, text: line.slice(i, q) });
+        }
+        tokenCount++;
+        i = q;
+        continue;
+      }
+      // Dash-prefixed arrows: `-.->`, `-right->`, `->`, `--|>`, `---|>`, `--o`, `---o`, `--x`, `---x`, `-->`, `--`
+      if (c === 0x2d) {
+        // Flowchart dashed arrow `-.->` / `-..->`
+        if (i + 3 < len && line.charCodeAt(i + 1) === 0x2e) {
+          let q = i + 2;
+          while (q < len && line.charCodeAt(q) === 0x2e) {
+            q++;
+          }
+          if (q + 1 < len && line.charCodeAt(q) === 0x2d && line.charCodeAt(q + 1) === 0x3e) {
+            resetEntitySuffixes();
+            lastTokenWasArrow = true;
+            result.dashedArrow ??= { start: i, end: q + 2 };
+            result.unsupportedArrow ??= {
+              start: i,
+              end: q + 2,
+              raw: line.slice(i, q + 2),
+              replacement: '-->',
+            };
+            tokenCount++;
+            i = q + 2;
+            continue;
+          }
+        }
+        // PlantUML directional arrow `-right->`, `-left->`, `-up->`, `-down->`, `-r->`, `-l->`, `-u->`, `-d->`
+        const dirArrowMatch = /^-(?:right|left|up|down|[dlru])->/i.exec(line.slice(i, i + 10));
+        if (dirArrowMatch) {
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          result.plantUmlDirArrow ??= {
+            start: i,
+            end: i + dirArrowMatch[0].length,
+            raw: dirArrowMatch[0],
+          };
+          tokenCount++;
+          i += dirArrowMatch[0].length;
+          continue;
+        }
+        // Single-dash `->`
+        if (i + 1 < len && line.charCodeAt(i + 1) === 0x3e) {
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          result.unsupportedArrow ??= { start: i, end: i + 2, raw: '->', replacement: '-->' };
+          tokenCount++;
+          i += 2;
+          continue;
+        }
+        // Two or more dashes: `--|>`, `---|>`, `--o`, `---o`, `--x`, `---x`, `--+>`, `--+`
+        if (i + 1 < len && line.charCodeAt(i + 1) === 0x2d) {
+          let q = i + 2;
+          while (q < len && line.charCodeAt(q) === 0x2d) {
+            q++;
+          }
+          const dashCount = q - i;
+          if (q + 1 < len && line.charCodeAt(q) === 0x7c && line.charCodeAt(q + 1) === 0x3e) {
+            resetEntitySuffixes();
+            lastTokenWasArrow = true;
+            if (dashCount >= 3) {
+              result.unsupportedArrow ??= {
+                start: i,
+                end: q + 2,
+                raw: line.slice(i, q + 2),
+                replacement: '--|>',
+              };
+            } else {
+              result.validArrows.push({ start: i, end: q + 2, text: '--|>' });
+            }
+            tokenCount++;
+            i = q + 2;
+            continue;
+          }
+          if (
+            q < len &&
+            (line.charCodeAt(q) === 0x6f || line.charCodeAt(q) === 0x78) &&
+            (q + 1 >= len || !isUsecaseWordCode(line.charCodeAt(q + 1)))
+          ) {
+            const marker = line.charAt(q);
+            const arrowEnd = q + 1;
+            resetEntitySuffixes();
+            lastTokenWasArrow = true;
+            if (dashCount >= 3) {
+              result.unsupportedArrow ??= {
+                start: i,
+                end: arrowEnd,
+                raw: line.slice(i, arrowEnd),
+                replacement: `--${marker}`,
+              };
+              tokenCount++;
+              i = arrowEnd;
+              continue;
+            }
+            const arrowText = line.slice(i, arrowEnd);
+            result.validArrows.push({ start: i, end: arrowEnd, text: arrowText });
+            // Check `--o|label|` / `--x|label|`
+            let p = arrowEnd;
+            while (p < len && isUsecaseHwsCode(line.charCodeAt(p))) {
+              p++;
+            }
+            if (
+              !noMorePipe &&
+              p < len &&
+              line.charCodeAt(p) === 0x7c &&
+              result.inlinePipe === undefined
+            ) {
+              const closePipe = line.indexOf('|', p + 1);
+              if (closePipe === -1) {
+                noMorePipe = true;
+              } else {
+                result.inlinePipe = {
+                  arrowStart: i,
+                  arrowEnd,
+                  arrow: arrowText,
+                  pipeStart: p,
+                  pipeEnd: closePipe + 1,
+                  label: line.slice(p + 1, closePipe),
+                };
+                tokenCount++;
+                i = closePipe + 1;
+                continue;
+              }
+            }
+            tokenCount++;
+            i = arrowEnd;
+            continue;
+          }
+          let arrowEnd = q;
+          if (q < len && line.charCodeAt(q) === 0x3e) {
+            arrowEnd = q + 1;
+          }
+          resetEntitySuffixes();
+          lastTokenWasArrow = true;
+          const arrowText = line.slice(i, arrowEnd);
+          result.validArrows.push({ start: i, end: arrowEnd, text: arrowText });
+          // Check `-->|label|` or `--|label|-->`
+          let p = arrowEnd;
+          while (p < len && isUsecaseHwsCode(line.charCodeAt(p))) {
+            p++;
+          }
+          if (
+            !noMorePipe &&
+            p < len &&
+            line.charCodeAt(p) === 0x7c &&
+            result.inlinePipe === undefined
+          ) {
+            const closePipe = line.indexOf('|', p + 1);
+            if (closePipe === -1) {
+              noMorePipe = true;
+            } else {
+              let afterPipe = closePipe + 1;
+              while (afterPipe < len && isUsecaseHwsCode(line.charCodeAt(afterPipe))) {
+                afterPipe++;
+              }
+              let trailingArrow: string | undefined;
+              let trailingArrowEnd: number | undefined;
+              if (
+                afterPipe + 1 < len &&
+                line.charCodeAt(afterPipe) === 0x2d &&
+                line.charCodeAt(afterPipe + 1) === 0x2d
+              ) {
+                let te = afterPipe + 2;
+                while (te < len && line.charCodeAt(te) === 0x2d) {
+                  te++;
+                }
+                if (
+                  te < len &&
+                  (line.charCodeAt(te) === 0x3e ||
+                    line.charCodeAt(te) === 0x6f ||
+                    line.charCodeAt(te) === 0x78)
+                ) {
+                  te++;
+                }
+                trailingArrow = line.slice(afterPipe, te);
+                trailingArrowEnd = te;
+              }
+              result.inlinePipe = {
+                arrowStart: i,
+                arrowEnd,
+                arrow: arrowText,
+                pipeStart: p,
+                pipeEnd: closePipe + 1,
+                label: line.slice(p + 1, closePipe),
+                trailingArrow,
+                trailingArrowEnd,
+              };
+              tokenCount++;
+              i = trailingArrowEnd ?? closePipe + 1;
+              continue;
+            }
+          }
+          tokenCount++;
+          i = arrowEnd;
+          continue;
+        }
+      }
+    }
+    // ASCII word token: check for second statement keyword on same line (`actor A actor B`)
+    if (isUsecaseWordCode(c)) {
+      if (hasEntitySuffix()) {
+        resetEntitySuffixes();
+      }
+      let wEnd = i + 1;
+      while (wEnd < len && isUsecaseWordCode(line.charCodeAt(wEnd))) {
+        wEnd++;
+      }
+      const word = line.slice(i, wEnd);
+      if (
+        !lastTokenWasArrow &&
+        !isNoteForLine &&
+        tokenCount >= 2 &&
+        result.secondStmtKeyword === undefined &&
+        USECASE_STMT_START_KEYWORDS.has(word) &&
+        (wEnd >= len || isUsecaseHwsCode(line.charCodeAt(wEnd)))
+      ) {
+        result.secondStmtKeyword = { col: i + 1, keyword: word };
+      }
+      const lowerWord = word.toLowerCase();
+      lastTokenWasArrow = lastTokenWasArrow && (lowerWord === 'include' || lowerWord === 'extend');
+      tokenCount++;
+      i = wEnd;
+      continue;
+    }
+    // Bare non-ASCII identifier run (excluding full-width trigger punctuation)
+    if (c > 0x7e && !isUsecaseFullwidthTriggerCode(c)) {
+      if (hasEntitySuffix()) {
+        resetEntitySuffixes();
+      }
+      lastTokenWasArrow = false;
+      let q = i + 1;
+      while (
+        q < len &&
+        (isUsecaseWordCode(line.charCodeAt(q)) ||
+          (line.charCodeAt(q) > 0x7e && !isUsecaseFullwidthTriggerCode(line.charCodeAt(q))))
+      ) {
+        q++;
+      }
+      result.firstNonAsciiId ??= { start: i, end: q, text: line.slice(i, q) };
+      tokenCount++;
+      i = q;
+      continue;
+    }
+
+    i++;
+  }
+
+  return result;
+};
+
+const formatUsecaseLabelLiteral = (rawText: string): string => {
+  const clean = rawText.trim();
+  if (
+    (clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2) ||
+    (clean.startsWith("'") && clean.endsWith("'") && clean.length >= 2)
+  ) {
+    return clean;
+  }
+  if (!clean.includes('"')) {
+    return `"${clean}"`;
+  }
+  if (!clean.includes("'")) {
+    return `'${clean}'`;
+  }
+  return clean;
+};
+
+const buildUsecaseQuotedNonAsciiCandidate = (line: string): string | undefined => {
+  if (line.length === 0 || line.length > MAX_SUGGESTION_LENGTH * 2) {
+    return undefined;
+  }
+  const len = line.length;
+  const edgeLabelSpan = findUsecaseAsciiEdgeLabelSpan(line);
+  let out = '';
+  let changed = false;
+  let i = 0;
+
+  while (i < len && out.length <= MAX_SUGGESTION_LENGTH * 2) {
+    if (edgeLabelSpan !== undefined && i === edgeLabelSpan.start) {
+      out += line.slice(edgeLabelSpan.start, edgeLabelSpan.end);
+      i = edgeLabelSpan.end;
+      continue;
+    }
+    const c = line.charCodeAt(i);
+    if (c === 0x22 && i + 1 < len && line.charCodeAt(i + 1) === 0x60) {
+      const mdEnd = line.indexOf('`"', i + 2);
+      if (mdEnd === -1) {
+        return undefined;
+      }
+      out += line.slice(i, mdEnd + 2);
+      i = mdEnd + 2;
+      continue;
+    }
+    if (c === 0x22 || c === 0x27) {
+      const qEnd = line.indexOf(c === 0x22 ? '"' : "'", i + 1);
+      if (qEnd === -1) {
+        return undefined;
+      }
+      out += line.slice(i, qEnd + 1);
+      i = qEnd + 1;
+      continue;
+    }
+    if (c === 0x3c && i + 1 < len && line.charCodeAt(i + 1) === 0x3c) {
+      const stEnd = line.indexOf('>>', i + 2);
+      if (stEnd === -1) {
+        return undefined;
+      }
+      out += line.slice(i, stEnd + 2);
+      i = stEnd + 2;
+      continue;
+    }
+    if (c === 0x28 || c === 0x5b) {
+      const closeCode = c === 0x28 ? 0x29 : 0x5d;
+      let j = i + 1;
+      let closed = false;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 0x22 && j + 1 < len && line.charCodeAt(j + 1) === 0x60) {
+          const mdEnd = line.indexOf('`"', j + 2);
+          if (mdEnd === -1) {
+            return undefined;
+          }
+          j = mdEnd + 2;
+          continue;
+        }
+        if (jc === 0x22 || jc === 0x27) {
+          const qEnd = line.indexOf(jc === 0x22 ? '"' : "'", j + 1);
+          if (qEnd === -1) {
+            return undefined;
+          }
+          j = qEnd + 1;
+          continue;
+        }
+        if (jc === closeCode) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        return undefined;
+      }
+      out += line.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c > 0x7e && !isUsecaseFullwidthTriggerCode(c)) {
+      let q = i + 1;
+      while (
+        q < len &&
+        (isUsecaseWordCode(line.charCodeAt(q)) ||
+          (line.charCodeAt(q) > 0x7e && !isUsecaseFullwidthTriggerCode(line.charCodeAt(q))))
+      ) {
+        q++;
+      }
+      out += `"${line.slice(i, q)}"`;
+      changed = true;
+      i = q;
+      continue;
+    }
+    out += line.charAt(i);
+    i++;
+  }
+  return changed && out.length <= MAX_SUGGESTION_LENGTH ? out : undefined;
+};
+
+const detectUsecaseBodyLineMistake = (
+  rawLines: readonly string[],
+  lineNum: number,
+  headerIdx: number,
+  structure: UsecaseDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawLine = rawLines[lineNum - 1] ?? '';
+  if (rawLine.length === 0 || rawLine.length > 8192) {
+    return undefined;
+  }
+  const trimmedStart = rawLine.trimStart();
+  const indentLen = rawLine.length - trimmedStart.length;
+  const indent = rawLine.slice(0, indentLen);
+  const trimmed = trimmedStart.trimEnd();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const canBuildSuggestion = rawLine.length <= MAX_SUGGESTION_LENGTH * 2;
+  const ctx = structure.lineContexts[lineNum - 1];
+
+  // 1. Inline `%%` comment on a non-comment line (`usecase.tokens.ts:25-43` only accepts whole-line `%%`)
+  const inlineCommentCol = findUsecaseTopLevelInlineComment(rawLine);
+  if (inlineCommentCol !== undefined) {
+    const candidate = canBuildSuggestion
+      ? rawLine.slice(0, inlineCommentCol - 1).trimEnd()
+      : undefined;
+    return {
+      code: 'USECASE_COMMENT_OR_SEPARATOR_SYNTAX',
+      line: lineNum,
+      column: inlineCommentCol,
+      hint: `On line ${lineNum}, inline '%%' comments are not supported in 'usecase-beta'. Move the comment onto its own line.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 2. `//` or `#` comment line (`// actors`, `# actors`)
+  if (trimmed.startsWith('//') || trimmed.startsWith('#')) {
+    const commentPrefix = trimmed.startsWith('//') ? '//' : '#';
+    const body = trimmed.slice(commentPrefix.length).trimStart();
+    const candidate = canBuildSuggestion
+      ? `${indent}%%${body.length > 0 ? ` ${body}` : ''}`
+      : undefined;
+    return {
+      code: 'USECASE_COMMENT_OR_SEPARATOR_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, Use Case diagrams use '%%' for comments, not '${commentPrefix}'.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 3. Multiline metadata `=` instead of `:` (`inMetadataBlock === true`)
+  if (ctx?.inMetadataBlock) {
+    const metaEqMatch = /^((?:[A-Z_a-z]\w*|"[^\n\r"]*"|'[^\n\r']*')[\t ]*)=([\t ]*.+)$/.exec(
+      trimmed
+    );
+    if (metaEqMatch) {
+      const eqCol = indentLen + metaEqMatch[1].length + 1;
+      const candidate = canBuildSuggestion
+        ? `${indent}${metaEqMatch[1].trimEnd()}: ${metaEqMatch[2].trimStart()}`
+        : undefined;
+      return {
+        code: 'USECASE_METADATA_SYNTAX',
+        line: lineNum,
+        column: eqCol,
+        hint: `On line ${lineNum}, metadata properties inside '@{ ... }' use ':' instead of '=' (for example, 'type: hollow').`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  const scan = scanUsecaseBodyLineTopLevel(rawLine);
+
+  // 4. Empty or whitespace-only stereotype `<<>>` / `<<   >>`
+  if (scan.emptyStereotype !== undefined) {
+    const { start, end } = scan.emptyStereotype;
+    let candidate: string | undefined;
+    if (canBuildSuggestion) {
+      const before = rawLine.slice(0, start).trimEnd();
+      const after = rawLine.slice(end);
+      candidate = `${before}${after}`;
+    }
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: lineNum,
+      column: start + 1,
+      hint: `On line ${lineNum}, stereotypes ('<<...>>') cannot be empty. Provide a label (for example, '<<service>>') or remove the empty '<<>>'.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 5. `USECASE_PLANTUML_SYNTAX`
+  // 5a. `package "Auth" {`, `rectangle "Auth" {`, `boundary "Auth" {`
+  const plantUmlContainerMatch =
+    /^(package|rectangle)(?:[\t ]+|$)/i.exec(trimmed) ??
+    /^(boundary)[\t ]+(?:[^\s{]+|"[^\n\r"]*"|'[^\n\r']*')[\t ]*{/i.exec(trimmed) ??
+    /^(boundary)[\t ]+["'{]/i.exec(trimmed);
+  if (plantUmlContainerMatch) {
+    const kw = truncateHintExcerpt(plantUmlContainerMatch[1], 24);
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, PlantUML '${kw}' blocks are not supported in 'usecase-beta'. Use 'systemBoundary <id> ... end' instead (without '{ ... }' braces).`,
+    };
+  }
+
+  // 5b. `skinparam ...`, `allowmixing`, `newpage`
+  const plantUmlDirectiveMatch = /^(skinparam|allowmixing|newpage)(?:[\t ]|$)/i.exec(trimmed);
+  if (plantUmlDirectiveMatch) {
+    const kw = truncateHintExcerpt(plantUmlDirectiveMatch[1], 24);
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, PlantUML directive '${kw}' is not supported in 'usecase-beta'. Use Mermaid 'classDef', 'style', or YAML frontmatter config instead.`,
+    };
+  }
+
+  // 5c. `left to right direction` / `top to bottom direction`
+  const plantUmlDirMatch =
+    /^(left[\t ]+to[\t ]+right|top[\t ]+to[\t ]+bottom)[\t ]+direction$/i.exec(trimmed);
+  if (plantUmlDirMatch) {
+    const targetDir = plantUmlDirMatch[1].toLowerCase().startsWith('left') ? 'LR' : 'TB';
+    const candidate = canBuildSuggestion ? `${indent}direction ${targetDir}` : undefined;
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, PlantUML '${truncateHintExcerpt(plantUmlDirMatch[0], 24)}' is not valid in 'usecase-beta'. Use 'direction ${targetDir}' instead.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 5d. `usecase "Login" as UC1` / `usecase (Login) as UC1`
+  const plantUmlUsecaseAsMatch =
+    /^usecase[\t ]+(?:"([^\n\r"]+)"|'([^\n\r']+)'|\(([^\n\r)]+)\)|([_a-z]\w*))[\t ]+as[\t ]+(\w+)$/i.exec(
+      trimmed
+    );
+  if (plantUmlUsecaseAsMatch) {
+    const rawLabel =
+      plantUmlUsecaseAsMatch[1] ??
+      plantUmlUsecaseAsMatch[2] ??
+      plantUmlUsecaseAsMatch[3] ??
+      plantUmlUsecaseAsMatch[4] ??
+      '';
+    const aliasId = plantUmlUsecaseAsMatch[5];
+    const candidate = canBuildSuggestion
+      ? `${indent}${aliasId}(${formatUsecaseLabelLiteral(rawLabel)})`
+      : undefined;
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, PlantUML 'usecase ... as ${truncateHintExcerpt(aliasId, 24)}' syntax is not supported. Declare use cases directly as '${truncateHintExcerpt(aliasId, 24)}("Label")'.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+  if (/^usecase[\t ]+(?:"[^\n\r"]*"|'[^\n\r']*'|\([^\n\r)]*\))/i.test(trimmed)) {
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, 'usecase-beta' does not use a 'usecase' keyword prefix for declarations. Write '<id>("Label")' directly (for example, 'UC1("Login")').`,
+    };
+  }
+
+  // 5e. `actor User as U1` / `actor "Customer" as C1` (+ optional trailing relation)
+  const plantUmlActorAsMatch =
+    /^(actor[\t ]+(?:"([^\n\r"]+)"|'([^\n\r']+)'|(\w+))[\t ]+)(as)[\t ]+(\w+)([\t ]+.+)?$/i.exec(
+      trimmed
+    );
+  if (plantUmlActorAsMatch && trimmed.startsWith('actor')) {
+    const rawLabel =
+      plantUmlActorAsMatch[2] ?? plantUmlActorAsMatch[3] ?? plantUmlActorAsMatch[4] ?? '';
+    const aliasId = plantUmlActorAsMatch[6];
+    const tail = plantUmlActorAsMatch[7] ?? '';
+    const asCol = indentLen + plantUmlActorAsMatch[1].length + 1;
+    const candidate = canBuildSuggestion
+      ? `${indent}actor ${aliasId}(${formatUsecaseLabelLiteral(rawLabel)})${tail}`
+      : undefined;
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: asCol,
+      hint: `On line ${lineNum}, PlantUML 'as' alias syntax is not supported in 'usecase-beta'. Put the ID before the label (for example, 'actor ${truncateHintExcerpt(aliasId, 24)}("Label")').`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 5f. PlantUML `:Customer:` actor syntax (standalone or `:Customer: --> Checkout`)
+  const plantUmlColonActorMatch = /^:([^\n\r:]+):(?:[\t ]+(.+))?$/.exec(trimmed);
+  if (plantUmlColonActorMatch) {
+    const rawName = plantUmlColonActorMatch[1].trim();
+    const tail = plantUmlColonActorMatch[2]?.trim();
+    let suggestion: string | undefined;
+    if (canBuildSuggestion && rawName.length > 0) {
+      const isSimpleWord = /^\w+$/.test(rawName);
+      const actorExpr = isSimpleWord ? rawName : formatUsecaseLabelLiteral(rawName);
+      const candidates =
+        tail !== undefined && tail.length > 0
+          ? [`${indent}actor ${actorExpr} ${tail}`, `${indent}${actorExpr} ${tail}`]
+          : [`${indent}actor ${actorExpr}`];
+      for (const candidate of candidates) {
+        const evalRes = evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate);
+        if (evalRes.suggestion !== undefined) {
+          suggestion = evalRes.suggestion;
+          break;
+        }
+      }
+    }
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, PlantUML ':${truncateHintExcerpt(rawName, 24)}:' actor syntax is not supported in 'usecase-beta'. Declare actors with 'actor <id>' instead.`,
+      suggestion,
+    };
+  }
+
+  // 5g. PlantUML directional arrows (`A -right-> B`, `A -left-> B`, `A -up-> B`, `A -down-> B`, `-r->`, `-d->`)
+  if (scan.plantUmlDirArrow !== undefined) {
+    const { start, end, raw } = scan.plantUmlDirArrow;
+    const candidate = canBuildSuggestion
+      ? `${rawLine.slice(0, start)}-->${rawLine.slice(end)}`
+      : undefined;
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: start + 1,
+      hint: `On line ${lineNum}, PlantUML directional arrow '${truncateHintExcerpt(raw, 16)}' is not supported in 'usecase-beta'. Use '-->' (and set diagram layout via 'direction LR' / 'direction TB').`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 5h. PlantUML notes (`note left of Login : text`, `note right of Login "text"`, etc.)
+  const plantUmlNoteMatch =
+    /^(note[\t ]+)(left|right|top|bottom)[\t ]+of[\t ]+(\w+)(?:[\t ]*:[\t ]*|[\t ]+)(.+)$/i.exec(
+      trimmed
+    );
+  if (plantUmlNoteMatch) {
+    const dirCol = indentLen + plantUmlNoteMatch[1].length + 1;
+    const targetId = plantUmlNoteMatch[3];
+    const noteBody = plantUmlNoteMatch[4].trim();
+    let suggestion: string | undefined;
+    if (canBuildSuggestion && noteBody.length > 0) {
+      const candidate = `${indent}note for ${targetId} ${formatUsecaseLabelLiteral(noteBody)}`;
+      suggestion = evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion;
+    }
+    return {
+      code: 'USECASE_PLANTUML_SYNTAX',
+      line: lineNum,
+      column: dirCol,
+      hint: `On line ${lineNum}, PlantUML 'note ${truncateHintExcerpt(plantUmlNoteMatch[2], 12)} of ${truncateHintExcerpt(targetId, 24)}' is not supported. Use 'note for ${truncateHintExcerpt(targetId, 24)} "Note text"' instead.`,
+      suggestion,
+    };
+  }
+
+  // 6. `USECASE_INCLUDE_EXTEND_SYNTAX` (MUST precede `USECASE_ARROW_SYNTAX` so `-.->|include|` routes here!)
+  // 6a. Flowchart dashed pipe `Checkout -.->|include| Payment` / `Checkout -.->|<<extend>>| Payment`
+  if (scan.dashedArrow !== undefined) {
+    const afterDashed = rawLine.slice(scan.dashedArrow.end);
+    const pipeIncExt =
+      /^[\t ]*\|[\t ]*(?:(?:<<|«)[\t ]*)?(include|extend)(?:[\t ]*(?:>>|»))?[\t ]*\|[\t ]*(.+)$/i.exec(
+        afterDashed
+      );
+    if (pipeIncExt) {
+      const relWord = pipeIncExt[1].toLowerCase();
+      const targetRest = pipeIncExt[2].trim();
+      const beforeArrow = rawLine.slice(0, scan.dashedArrow.start).trimEnd();
+      const candidate = canBuildSuggestion
+        ? `${beforeArrow} ..> : ${relWord} ${targetRest}`
+        : undefined;
+      return {
+        code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+        line: lineNum,
+        column: scan.dashedArrow.start + 1,
+        hint: `On line ${lineNum}, use '..> : ${relWord} <target>' for '${relWord}' relationships instead of Flowchart '-.->|${relWord}|'.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+    const dashedColonIncExt =
+      /^([^\n\r:]+):[\t ]*(?:(?:<<|«)[\t ]*)?(include|extend)(?:[\t ]*(?:>>|»))?[\t ]*$/i.exec(
+        afterDashed
+      );
+    if (dashedColonIncExt) {
+      const targetExpr = dashedColonIncExt[1].trim();
+      const relWord = dashedColonIncExt[2].toLowerCase();
+      const beforeArrow = rawLine.slice(0, scan.dashedArrow.start).trimEnd();
+      const candidate = canBuildSuggestion
+        ? `${beforeArrow} ..> : ${relWord} ${targetExpr}`
+        : undefined;
+      return {
+        code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+        line: lineNum,
+        column: scan.dashedArrow.start + 1,
+        hint: `On line ${lineNum}, write '${relWord}' relationships as '<source> ..> : ${relWord} <target>'.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 6b. `..>` / `...>` include/extend errors (PlantUML suffix, missing `:`, extra `<<>>`, extra dots)
+  if (scan.dependencyArrow !== undefined) {
+    const dep = scan.dependencyArrow;
+    const beforeDep = rawLine.slice(0, dep.start).trimEnd();
+    const afterDep = rawLine.slice(dep.end);
+    const afterDepWs = afterDep.length - afterDep.trimStart().length;
+    const afterDepTrim = afterDep.trimStart();
+
+    // Extra dots: `Checkout ...> : include Payment` (or `Checkout ...> Payment : <<include>>`)
+    if (dep.dots >= 3) {
+      const validTail =
+        /^:[\t ]*(?:(?:<<|«)[\t ]*)?(include|extend)(?:[\t ]*(?:>>|»))?[\t ]+(.+)$/i.exec(
+          afterDepTrim
+        );
+      const plantTail =
+        /^([^\n\r:]+):[\t ]*(?:(?:<<|«)[\t ]*)?(include|extend)(?:[\t ]*(?:>>|»))?[\t ]*$/i.exec(
+          afterDepTrim
+        );
+      let candidate: string | undefined;
+      if (canBuildSuggestion) {
+        if (validTail) {
+          candidate = `${beforeDep} ..> : ${validTail[1].toLowerCase()} ${validTail[2].trim()}`;
+        } else if (plantTail) {
+          candidate = `${beforeDep} ..> : ${plantTail[2].toLowerCase()} ${plantTail[1].trim()}`;
+        } else {
+          candidate = `${beforeDep} ..>${afterDep}`;
+        }
+      }
+      return {
+        code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+        line: lineNum,
+        column: dep.start + 1,
+        hint: `On line ${lineNum}, dependency arrows use exactly two dots ('..>'), not '${truncateHintExcerpt(rawLine.slice(dep.start, dep.end), 12)}'.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Extra angle brackets: `Checkout ..> : <<include>> Payment`
+    const extraAnglesMatch =
+      /^(:[\t ]*)(<<|«)[\t ]*(include|extend)[\t ]*(?:>>|»)[\t ]+(.+)$/i.exec(afterDepTrim);
+    if (extraAnglesMatch) {
+      const relWord = extraAnglesMatch[3].toLowerCase();
+      const targetRest = extraAnglesMatch[4].trim();
+      const angleCol = dep.end + afterDepWs + extraAnglesMatch[1].length + 1;
+      const candidate = canBuildSuggestion
+        ? `${beforeDep} ..> : ${relWord} ${targetRest}`
+        : undefined;
+      return {
+        code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+        line: lineNum,
+        column: angleCol,
+        hint: `On line ${lineNum}, omit angle brackets around '${relWord}' — write '..> : ${relWord} ${truncateHintExcerpt(targetRest, 24)}'.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Missing colon: `Checkout ..> include Payment` / `Checkout ..> <<extend>> Payment`
+    const missingColonMatch =
+      /^(?:(<<|«)[\t ]*)?(include|extend)(?:[\t ]*(?:>>|»))?[\t ]+(.+)$/i.exec(afterDepTrim);
+    if (missingColonMatch) {
+      const relWord = missingColonMatch[2].toLowerCase();
+      const targetRest = missingColonMatch[3].trim();
+      const kwCol = dep.end + afterDepWs + 1;
+      const candidate = canBuildSuggestion
+        ? `${beforeDep} ..> : ${relWord} ${targetRest}`
+        : undefined;
+      return {
+        code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+        line: lineNum,
+        column: kwCol,
+        hint: `On line ${lineNum}, include/extend relationships require ':' after '..>' (for example, '..> : ${relWord} ${truncateHintExcerpt(targetRest, 24)}').`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // PlantUML trailing `: include` / `: <<include>>` / `: extend` / `: <<extend>>`
+    // Flagship #3: `Checkout ..> Payment : <<include>>` -> col 14 (`Payment`), `Try: Checkout ..> : include Payment`
+    const plantUmlIncExt =
+      /^([^\n\r:]+):[\t ]*(?:(?:<<|«)[\t ]*)?(include|extend)(?:[\t ]*(?:>>|»))?[\t ]*$/i.exec(
+        afterDepTrim
+      );
+    if (plantUmlIncExt) {
+      const targetExpr = plantUmlIncExt[1].trim();
+      const relWord = plantUmlIncExt[2].toLowerCase();
+      const targetCol = dep.end + afterDepWs + 1;
+      const candidate = canBuildSuggestion
+        ? `${beforeDep} ..> : ${relWord} ${targetExpr}`
+        : undefined;
+      return {
+        code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+        line: lineNum,
+        column: targetCol,
+        hint: `On line ${lineNum}, place ': ${relWord}' immediately after '..>' and before the target use case (Mermaid uses '<source> ..> : ${relWord} <target>', not PlantUML '<source> ..> <target> : <<${relWord}>>').`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 7. `USECASE_BOUNDARY_SYNTAX`: `systemBoundary [Title]` / `systemBoundary (Title)` (missing identifier)
+  const missingBoundaryIdMatch = /^(systemBoundary[\t ]+)([([])/.exec(trimmed);
+  if (missingBoundaryIdMatch) {
+    const delimCol = indentLen + missingBoundaryIdMatch[1].length + 1;
+    const openDelim = missingBoundaryIdMatch[2];
+    const closeDelim = openDelim === '[' ? ']' : ')';
+    let suggestion: string | undefined;
+    if (canBuildSuggestion) {
+      const labelStart = missingBoundaryIdMatch[1].length + 1;
+      const closeIdx = trimmed.indexOf(closeDelim, labelStart);
+      if (closeIdx !== -1) {
+        const innerLabel = trimmed.slice(labelStart, closeIdx).trim();
+        const restAfter = trimmed.slice(closeIdx + 1);
+        if (innerLabel.length > 0 && !innerLabel.includes('"')) {
+          const candidate = `${indent}systemBoundary "${innerLabel}"${restAfter}`;
+          suggestion = evaluateUsecasePatchedLine(
+            rawLines,
+            headerIdx,
+            lineNum,
+            candidate
+          ).suggestion;
+        }
+      }
+    }
+    return {
+      code: 'USECASE_BOUNDARY_SYNTAX',
+      line: lineNum,
+      column: delimCol,
+      hint: `On line ${lineNum}, 'systemBoundary' requires an identifier before optional '${openDelim}Title${closeDelim}' labels (for example, 'systemBoundary Store${openDelim}Title${closeDelim}' or 'systemBoundary "Title"').`,
+      suggestion,
+    };
+  }
+
+  // 8. `USECASE_METADATA_SYNTAX` (syntax-level: wrong suffix order & `=` inside `@{ ... }`)
+  if (scan.metaEqualsCol !== undefined) {
+    const eqIdx = scan.metaEqualsCol - 1;
+    const candidate = canBuildSuggestion
+      ? `${rawLine.slice(0, eqIdx)}:${rawLine.slice(eqIdx + 1)}`
+      : undefined;
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: lineNum,
+      column: scan.metaEqualsCol,
+      hint: `On line ${lineNum}, metadata properties inside '@{ ... }' use ':' instead of '=' (for example, 'type: hollow').`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  if (scan.suffixOrderError !== undefined) {
+    const orderErr = scan.suffixOrderError;
+    if (orderErr.kind === 'metaAfterSuffix') {
+      let suggestion: string | undefined;
+      if (canBuildSuggestion) {
+        const prefix = rawLine.slice(0, orderErr.earlierStart).trimEnd();
+        const metaText = rawLine.slice(orderErr.metaStart, orderErr.metaEnd);
+        const middle = rawLine.slice(orderErr.earlierStart, orderErr.metaStart).trim();
+        const tail = rawLine.slice(orderErr.metaEnd);
+        const sep = middle.startsWith(':::') ? '' : ' ';
+        const candidate = `${prefix}${metaText}${sep}${middle}${tail}`;
+        suggestion = evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion;
+      }
+      return {
+        code: 'USECASE_METADATA_SYNTAX',
+        line: lineNum,
+        column: orderErr.metaStart + 1,
+        hint: `On line ${lineNum}, '@{ ... }' metadata must appear before '<<stereotype>>' and ':::class' suffixes (strict order: '<name>@{ metadata } <<stereotype>>:::classes').`,
+        suggestion,
+      };
+    }
+
+    let suggestion: string | undefined;
+    if (canBuildSuggestion) {
+      const prefix = rawLine.slice(0, orderErr.classStart).trimEnd();
+      const classText = rawLine.slice(orderErr.classStart, orderErr.classEnd);
+      const stereoText = rawLine.slice(orderErr.stereoStart, orderErr.stereoEnd);
+      const tail = rawLine.slice(orderErr.stereoEnd);
+      const candidate = `${prefix} ${stereoText}${classText}${tail}`;
+      suggestion = evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion;
+    }
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: lineNum,
+      column: orderErr.stereoStart + 1,
+      hint: `On line ${lineNum}, '<<stereotype>>' must appear before ':::class' suffixes (strict order: '<name>@{ metadata } <<stereotype>>:::classes').`,
+      suggestion,
+    };
+  }
+
+  // 9. `USECASE_ARROW_SYNTAX`
+  // 9a. Flowchart pipe edge labels (`Customer -->|places order| Checkout`, `Customer --|places order|--> Checkout`)
+  if (scan.inlinePipe !== undefined) {
+    const pipe = scan.inlinePipe;
+    let suggestion: string | undefined;
+    if (canBuildSuggestion) {
+      const before = rawLine.slice(0, pipe.arrowStart).trimEnd();
+      const after = rawLine.slice(pipe.trailingArrowEnd ?? pipe.pipeEnd).trimStart();
+      const quotedLabel = formatUsecaseLabelLiteral(pipe.label);
+      let openArrow: string;
+      let closeArrow: string;
+      if (pipe.trailingArrow !== undefined) {
+        openArrow = pipe.arrow.startsWith('<--') ? '<--' : '--';
+        closeArrow = pipe.trailingArrow;
+      } else if (pipe.arrow.startsWith('<--')) {
+        openArrow = '<--';
+        closeArrow = '--';
+      } else if (pipe.arrow === '--o' || pipe.arrow === '--x') {
+        openArrow = '--';
+        closeArrow = pipe.arrow;
+      } else if (pipe.arrow.endsWith('>')) {
+        openArrow = '--';
+        closeArrow = pipe.arrow;
+      } else {
+        openArrow = '--';
+        closeArrow = '--';
+      }
+      const candidate = `${before} ${openArrow} ${quotedLabel} ${closeArrow} ${after}`;
+      suggestion = evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion;
+    }
+    return {
+      code: 'USECASE_ARROW_SYNTAX',
+      line: lineNum,
+      column: pipe.pipeStart + 1,
+      hint: `On line ${lineNum}, Use Case edge labels use inline arrow text ('A -- "label" --> B'), not Flowchart '|label|' pipes.`,
+      suggestion,
+    };
+  }
+
+  // 9b. Multi-actor inline relationship (`actor A, B --> C`)
+  if (
+    /^actor[\t ]+/.test(trimmed) &&
+    scan.topLevelCommaCol !== undefined &&
+    scan.validArrows.length > 0 &&
+    scan.topLevelCommaCol < scan.validArrows[0].start + 1
+  ) {
+    return {
+      code: 'USECASE_ARROW_SYNTAX',
+      line: lineNum,
+      column: scan.validArrows[0].start + 1,
+      hint: `On line ${lineNum}, comma-separated 'actor A, B' declarations cannot be combined inline with a relationship arrow. Declare the actors first, then put each relationship on its own line.`,
+    };
+  }
+
+  // 9c. Over-long opening dash on labeled arrow (`A --- "label" --> B` / `A <--- "label" -- B`)
+  // Checked strictly in O(1) via `scan.validArrows` BEFORE chained relationships!
+  if (scan.validArrows.length === 2) {
+    const firstArrow = scan.validArrows[0];
+    const secondArrow = scan.validArrows[1];
+    const betweenArrows = rawLine.slice(firstArrow.end, secondArrow.start).trim();
+    const isQuotedBetween =
+      (betweenArrows.startsWith('"') && betweenArrows.endsWith('"') && betweenArrows.length >= 2) ||
+      (betweenArrows.startsWith("'") && betweenArrows.endsWith("'") && betweenArrows.length >= 2);
+    const isOverLongForward =
+      /^-{3,}$/.test(firstArrow.text) &&
+      (/^--+>$/.test(secondArrow.text) ||
+        secondArrow.text === '--o' ||
+        secondArrow.text === '--x') &&
+      isQuotedBetween;
+    const isOverLongBackward =
+      /^<-{3,}$/.test(firstArrow.text) && /^--+$/.test(secondArrow.text) && isQuotedBetween;
+    if (isOverLongForward || isOverLongBackward) {
+      const fixedOp = isOverLongBackward ? '<--' : '--';
+      const candidate = canBuildSuggestion
+        ? `${rawLine.slice(0, firstArrow.start)}${fixedOp}${rawLine.slice(firstArrow.end)}`
+        : undefined;
+      return {
+        code: 'USECASE_ARROW_SYNTAX',
+        line: lineNum,
+        column: firstArrow.start + 1,
+        hint: `On line ${lineNum}, labeled arrows must open with exactly '${fixedOp}', not '${truncateHintExcerpt(firstArrow.text, 12)}'.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 9d. Chained relationships (`A --> B --> C`)
+  if (scan.validArrows.length >= 2) {
+    const secondArrow = scan.validArrows[1];
+    return {
+      code: 'USECASE_ARROW_SYNTAX',
+      line: lineNum,
+      column: secondArrow.start + 1,
+      hint: `On line ${lineNum}, chained relationships ('A --> B --> C') are not supported in 'usecase-beta'. Write each relationship on its own line.`,
+    };
+  }
+
+  // 9e. Single-dash (`->`, `<-`) and unsupported arrow styles (`-.->`, `==>`, `<-->`, `---o`, `---x`, `o---`, `x---`, `---|>`)
+  if (scan.unsupportedArrow !== undefined) {
+    const { start, end, raw, replacement } = scan.unsupportedArrow;
+    const candidate = canBuildSuggestion
+      ? `${rawLine.slice(0, start)}${replacement}${rawLine.slice(end)}`
+      : undefined;
+    const detail =
+      raw === '->' || raw === '<-'
+        ? `arrows require at least two dashes ('${replacement}')`
+        : `'${truncateHintExcerpt(raw, 12)}' is not a valid Use Case arrow (use '${replacement}')`;
+    return {
+      code: 'USECASE_ARROW_SYNTAX',
+      line: lineNum,
+      column: start + 1,
+      hint: `On line ${lineNum}, ${detail}.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 10. `USECASE_COMMENT_OR_SEPARATOR_SYNTAX`
+  // 10a. `style` / `classDef` semicolon separator (including `encodeEntities` `#hex;` -> `ﬂ°...¶ß`)
+  const { rest: trimmedAfterDir } = splitLeadingInlineDirectives(trimmed);
+  const isStyleOrClassDef = /^(?:style|classDef)[\t ]+/.test(trimmedAfterDir.trimStart());
+  if (
+    isStyleOrClassDef &&
+    (ctx?.entityMangledSemiCol !== undefined || scan.semicolons.length > 0)
+  ) {
+    const firstSemiCol = ctx?.entityMangledSemiCol ?? scan.semicolons[0];
+    let candidate: string | undefined;
+    if (canBuildSuggestion) {
+      let out = '';
+      let j = 0;
+      while (j < rawLine.length) {
+        const ch = rawLine.charAt(j);
+        if (ch === '"' || ch === "'") {
+          const qEnd = rawLine.indexOf(ch, j + 1);
+          if (qEnd === -1) {
+            out += rawLine.slice(j);
+            break;
+          }
+          out += rawLine.slice(j, qEnd + 1);
+          j = qEnd + 1;
+          continue;
+        }
+        if (ch === ';') {
+          let nextNonWs = j + 1;
+          while (nextNonWs < rawLine.length && isUsecaseHwsCode(rawLine.charCodeAt(nextNonWs))) {
+            nextNonWs++;
+          }
+          if (nextNonWs < rawLine.length) {
+            out += ', ';
+            j = nextNonWs;
+          } else {
+            j = rawLine.length;
+          }
+          continue;
+        }
+        out += ch;
+        j++;
+      }
+      candidate = out.trimEnd();
+    }
+    let lastNonWsSemiIdx = -1;
+    for (let k = rawLine.length - 1; k >= 0; k--) {
+      const kc = rawLine.charCodeAt(k);
+      if (kc !== 0x20 && kc !== 0x09 && kc !== 0x3b) {
+        lastNonWsSemiIdx = k;
+        break;
+      }
+    }
+    const hasInternalSemi = scan.semicolons.length > 0 && scan.semicolons[0] - 1 < lastNonWsSemiIdx;
+    return {
+      code: 'USECASE_COMMENT_OR_SEPARATOR_SYNTAX',
+      line: lineNum,
+      column: firstSemiCol,
+      hint: hasInternalSemi
+        ? `On line ${lineNum}, 'style' and 'classDef' separate CSS properties with commas (','), not semicolons (';', which also collides with '#hex;' entity encoding).`
+        : `On line ${lineNum}, remove the trailing semicolon (';') — 'style' and 'classDef' statements are newline-delimited.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 10b. Trailing `;` on normal statements (`actor User;`, `Customer --> Checkout;`)
+  if (scan.semicolons.length > 0) {
+    const lastSemiCol = scan.semicolons[scan.semicolons.length - 1];
+    if (rawLine.slice(lastSemiCol).trim().length === 0) {
+      const candidate = canBuildSuggestion
+        ? rawLine.slice(0, lastSemiCol - 1).trimEnd()
+        : undefined;
+      return {
+        code: 'USECASE_COMMENT_OR_SEPARATOR_SYNTAX',
+        line: lineNum,
+        column: lastSemiCol,
+        hint: `On line ${lineNum}, remove the trailing semicolon (';') — 'usecase-beta' statements are separated by newlines, not semicolons.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 10c. Multiple statements on one physical line (`actor A actor B`)
+  if (scan.secondStmtKeyword !== undefined) {
+    return {
+      code: 'USECASE_COMMENT_OR_SEPARATOR_SYNTAX',
+      line: lineNum,
+      column: scan.secondStmtKeyword.col,
+      hint: `On line ${lineNum}, unexpected '${truncateHintExcerpt(scan.secondStmtKeyword.keyword, 24)}' — 'usecase-beta' allows only one statement per line. Place each statement on its own line.`,
+    };
+  }
+
+  // 11. `USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT`: Unquoted non-ASCII / CJK identifier (`actor 客户`, `客户 --> 结账`, `结账`)
+  if (scan.firstNonAsciiId !== undefined) {
+    const badId = truncateHintExcerpt(scan.firstNonAsciiId.text, 24);
+    const candidate = buildUsecaseQuotedNonAsciiCandidate(rawLine);
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: lineNum,
+      column: scan.firstNonAsciiId.start + 1,
+      hint: `On line ${lineNum}, bare identifier '${badId}' contains non-ASCII characters. Bare IDs in 'usecase-beta' must be ASCII ([A-Za-z0-9_]+) — wrap the label in double quotes ('"${badId}"') or assign an explicit ASCII ID (for example, 'actor Customer("${badId}")').`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  return undefined;
+};
+
 const detectUsecaseSyntaxMistakes = (
   message: string,
   rawLines: readonly string[],
+  mappedLine: number,
   headerIdx: number,
   structure: UsecaseDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
@@ -74982,11 +77636,11 @@ const detectUsecaseSyntaxMistakes = (
   };
 
   if (structure.firstUnclosedDelimiter) {
-    consider(
-      'unclosedDelim',
-      structure.firstUnclosedDelimiter.line,
-      structure.firstUnclosedDelimiter.column
-    );
+    const delim = structure.firstUnclosedDelimiter;
+    const inlineColOnDelimLine = findUsecaseTopLevelInlineComment(rawLines[delim.line - 1] ?? '');
+    if (inlineColOnDelimLine === undefined || delim.column < inlineColOnDelimLine) {
+      consider('unclosedDelim', delim.line, delim.column);
+    }
   }
   if (structure.boundaryBraceError) {
     consider('boundaryBrace', structure.boundaryBraceError.line, structure.boundaryBraceError.col);
@@ -75087,6 +77741,12 @@ const detectUsecaseSyntaxMistakes = (
       column: open.col,
       hint: `Unclosed 'systemBoundary' '${truncateHintExcerpt(open.label, 24)}' opened on line ${open.line}. Add a matching 'end' on its own line to close the boundary.`,
     };
+  }
+
+  // P3: Top-8 Use Case body syntax diagnostics on the earliest failing body line
+  const targetLine = structure.firstError?.line ?? mappedLine;
+  if (targetLine > headerIdx + 1 && targetLine <= rawLines.length) {
+    return detectUsecaseBodyLineMistake(rawLines, targetLine, headerIdx, structure);
   }
 
   return undefined;
@@ -75927,7 +78587,13 @@ export function buildErrorDiagnostic(
   } else if (isVenn && vennStructure) {
     syntaxMistake = detectVennSyntaxMistakes(rawLines, baseLine, headerIdx, vennStructure);
   } else if (isUsecase && usecaseStructure) {
-    syntaxMistake = detectUsecaseSyntaxMistakes(message, rawLines, headerIdx, usecaseStructure);
+    syntaxMistake = detectUsecaseSyntaxMistakes(
+      message,
+      rawLines,
+      baseLine,
+      headerIdx,
+      usecaseStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
