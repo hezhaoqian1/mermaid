@@ -29,7 +29,7 @@ import { log } from './logger.js';
 import { detectType } from './diagram-api/detectType.js';
 import assignWithDepth from './assignWithDepth.js';
 import type { MermaidConfig } from './config.type.js';
-import { memoize, merge } from 'es-toolkit/compat';
+import { merge } from 'es-toolkit/compat';
 import { directiveRegex } from './diagram-api/regexes.js';
 import type { D3Element, Point, TextDimensionConfig, TextDimensions } from './types.js';
 
@@ -618,96 +618,644 @@ export const drawSimpleText = function (
   return textElem;
 };
 
-interface WrapLabelConfig {
+export interface WrapLabelConfig {
   fontSize: number;
   fontFamily: string;
   fontWeight: number;
   joinWith: string;
 }
 
-export const wrapLabel: (label: string, maxWidth: number, config: WrapLabelConfig) => string =
-  memoize(
-    (label: string, maxWidth: number, config: WrapLabelConfig): string => {
-      if (!label) {
-        return label;
+export interface MemoizedFunction<Args extends unknown[], Result> {
+  (...args: Args): Result;
+  cache: Map<string, Result>;
+}
+
+const TEXT_CACHE_MAX_SIZE = 2048;
+
+/**
+ * Creates a bounded LRU-memoized wrapper backed by a Map.
+ * Exposes `.cache` for test/caller compatibility (e.g. `.cache.clear()`).
+ */
+function createLruMemoize<Args extends unknown[], Result>(
+  fn: (...args: Args) => Result,
+  resolveKey: (...args: Args) => string,
+  maxSize: number = TEXT_CACHE_MAX_SIZE
+): MemoizedFunction<Args, Result> {
+  const cache = new Map<string, Result>();
+  const memoized = ((...args: Args): Result => {
+    const key = resolveKey(...args);
+    if (cache.has(key)) {
+      const cached = cache.get(key) as Result;
+      // Refresh recency for LRU ordering
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached;
+    }
+    const result = fn(...args);
+    if (cache.size >= maxSize) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
       }
-      config = Object.assign(
-        { fontSize: 12, fontWeight: 400, fontFamily: 'Arial', joinWith: '<br/>' },
-        config
-      );
-      if (common.hasBreaks(label)) {
-        return label;
+    }
+    cache.set(key, result);
+    return result;
+  }) as MemoizedFunction<Args, Result>;
+  memoized.cache = cache;
+  return memoized;
+}
+
+const BREAKABLE_SCRIPT_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\u3100-\u312F\u31A0-\u31BF\uFE10-\uFE1F\uFE30-\uFE6F\uFF01-\uFF60\uFF65-\uFF9F\uFFE0-\uFFE6\p{Extended_Pictographic}]/u;
+
+const LATIN_WORD_CHAR_RE = /^(?:[0-9]|[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])/u;
+
+const COMBINING_MARK_RE = /^\p{Mark}$/u;
+const REGIONAL_INDICATOR_RE = /^\p{Regional_Indicator}$/u;
+
+function isCombiningOrModifier(codePoint: string): boolean {
+  const cp = codePoint.codePointAt(0);
+  if (cp === undefined) {
+    return false;
+  }
+  return (
+    cp === 0xfe0e ||
+    cp === 0xfe0f ||
+    cp === 0x20e3 ||
+    (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+    (cp >= 0xe0020 && cp <= 0xe007f) ||
+    COMBINING_MARK_RE.test(codePoint)
+  );
+}
+
+// CJK line-breaking rules: closing punctuation prohibited at line start, opening at line end.
+const PROHIBITED_LINE_START_CHARS = new Set([
+  '。',
+  '，',
+  '、',
+  '；',
+  '：',
+  '！',
+  '？',
+  '）',
+  '》',
+  '】',
+  '」',
+  '』',
+  '〉',
+  '〕',
+  '〗',
+  '〙',
+  '〛',
+  '”',
+  '’',
+  '…',
+  '—',
+  '·',
+  '.',
+  ',',
+  ';',
+  ':',
+  '!',
+  '?',
+  ')',
+  ']',
+  '}',
+]);
+
+const PROHIBITED_LINE_END_CHARS = new Set([
+  '（',
+  '《',
+  '【',
+  '「',
+  '『',
+  '〈',
+  '〔',
+  '〖',
+  '〘',
+  '〚',
+  '“',
+  '‘',
+  '(',
+  '[',
+  '{',
+]);
+
+/**
+ * Splits a string into user-perceived grapheme clusters without tearing surrogate
+ * pairs, combining marks, skin-tone modifiers, flag pairs, or ZWJ emoji sequences.
+ */
+function splitGraphemes(text: string): string[] {
+  if (!text) {
+    return [];
+  }
+  const codePoints = [...text];
+  const clusters: string[] = [];
+  let i = 0;
+  while (i < codePoints.length) {
+    let cluster = codePoints[i];
+    i++;
+    if (
+      REGIONAL_INDICATOR_RE.test(cluster) &&
+      i < codePoints.length &&
+      REGIONAL_INDICATOR_RE.test(codePoints[i])
+    ) {
+      cluster += codePoints[i];
+      i++;
+    }
+    while (i < codePoints.length) {
+      const next = codePoints[i];
+      if (next === '\u200D') {
+        cluster += next;
+        i++;
+        if (i < codePoints.length) {
+          cluster += codePoints[i];
+          i++;
+        }
+      } else if (isCombiningOrModifier(next)) {
+        cluster += next;
+        i++;
+      } else {
+        break;
       }
+    }
+    clusters.push(cluster);
+  }
+  return clusters;
+}
+
+function isLatinWordChar(grapheme: string): boolean {
+  return LATIN_WORD_CHAR_RE.test(grapheme);
+}
+
+function isLatinRunGrapheme(grapheme: string): boolean {
+  return grapheme === '_' || isLatinWordChar(grapheme);
+}
+
+function shouldHyphenateBoundary(
+  leftGrapheme: string,
+  rightGrapheme: string,
+  hyphenCharacter: string
+): boolean {
+  return (
+    hyphenCharacter.length > 0 && isLatinWordChar(leftGrapheme) && isLatinWordChar(rightGrapheme)
+  );
+}
+
+/**
+ * Splits a non-space token into atomic wrapping units:
+ * contiguous Latin/alphanumeric runs stay together (e.g. `PaymentAPI`, `v2.0`, `user_id`),
+ * while CJK characters, emoji, and punctuation become individual grapheme units.
+ */
+function tokenizeForWrapping(word: string): string[] {
+  const graphemes = splitGraphemes(word);
+  const units: string[] = [];
+  let i = 0;
+  while (i < graphemes.length) {
+    if (isLatinRunGrapheme(graphemes[i])) {
+      let run = graphemes[i];
+      i++;
+      while (i < graphemes.length) {
+        if (isLatinRunGrapheme(graphemes[i])) {
+          run += graphemes[i];
+          i++;
+        } else if (
+          graphemes[i] === '.' &&
+          i + 1 < graphemes.length &&
+          isLatinWordChar(graphemes[i + 1])
+        ) {
+          run += graphemes[i];
+          i++;
+        } else {
+          break;
+        }
+      }
+      units.push(run);
+    } else {
+      units.push(graphemes[i]);
+      i++;
+    }
+  }
+  return units;
+}
+
+/**
+ * Finds the largest count `k` in `[0, maxCount]` satisfying `fits(k)` using
+ * exponential galloping + binary search in O(log k) probes.
+ */
+function findMaxFittingCount(maxCount: number, fits: (count: number) => boolean): number {
+  if (maxCount <= 0 || !fits(1)) {
+    return 0;
+  }
+  let lo = 1;
+  let step = 1;
+  let hi = maxCount;
+  while (lo + step <= maxCount) {
+    const probe = lo + step;
+    if (fits(probe)) {
+      lo = probe;
+      step *= 2;
+    } else {
+      hi = probe - 1;
+      break;
+    }
+  }
+  if (hi === maxCount && lo < maxCount && fits(maxCount)) {
+    return maxCount;
+  }
+  let right = hi === maxCount ? maxCount - 1 : hi;
+  while (lo < right) {
+    const mid = Math.ceil((lo + right) / 2);
+    if (fits(mid)) {
+      lo = mid;
+    } else {
+      right = mid - 1;
+    }
+  }
+  return lo;
+}
+
+/**
+ * Breaks a single oversized atomic unit (e.g. a very long Latin identifier) at
+ * grapheme boundaries using exponential + binary search, ensuring hyphenated lines
+ * never exceed `maxWidth` while guaranteeing forward progress of at least 1 grapheme.
+ */
+function breakOversizedUnit(
+  unit: string,
+  maxWidth: number,
+  hyphenCharacter: string,
+  config: WrapLabelConfig
+): { lines: string[]; tail: string } {
+  const graphemes = splitGraphemes(unit);
+  if (graphemes.length <= 1) {
+    return { lines: [], tail: unit };
+  }
+
+  const lines: string[] = [];
+  let pos = 0;
+
+  while (pos < graphemes.length) {
+    const remainingCount = graphemes.length - pos;
+    const remainingText = graphemes.slice(pos).join('');
+    if (calculateTextWidth(remainingText, config) <= maxWidth) {
+      return { lines, tail: remainingText };
+    }
+
+    if (remainingCount === 1) {
+      return { lines, tail: graphemes[pos] };
+    }
+
+    const maxPrefixLen = remainingCount - 1;
+    // Search with conservative hyphenated width so the predicate is strictly monotonic.
+    let take = findMaxFittingCount(maxPrefixLen, (count) => {
+      const candidate = graphemes.slice(pos, pos + count).join('');
+      const suffix = hyphenCharacter.length > 0 ? hyphenCharacter : '';
+      return calculateTextWidth(candidate + suffix, config) <= maxWidth;
+    });
+
+    // If breaking right at a non-hyphenated boundary (e.g. after `_` or `.`), one more
+    // grapheme may fit without a hyphen.
+    while (
+      take < maxPrefixLen &&
+      !shouldHyphenateBoundary(graphemes[pos + take], graphemes[pos + take + 1], hyphenCharacter) &&
+      calculateTextWidth(graphemes.slice(pos, pos + take + 1).join(''), config) <= maxWidth
+    ) {
+      take++;
+    }
+
+    if (take === 0) {
+      // Even 1 grapheme + hyphen exceeds maxWidth; take 1 grapheme without hyphen for progress.
+      lines.push(graphemes[pos]);
+      pos += 1;
+      continue;
+    }
+
+    const prefix = graphemes.slice(pos, pos + take).join('');
+    const useHyphen = shouldHyphenateBoundary(
+      graphemes[pos + take - 1],
+      graphemes[pos + take],
+      hyphenCharacter
+    );
+    lines.push(useHyphen ? `${prefix}${hyphenCharacter}` : prefix);
+    pos += take;
+  }
+
+  return { lines, tail: '' };
+}
+
+/**
+ * Packs wrapping units onto lines of width at most `maxWidth`, starting from an optional
+ * `initialLine` (joined with `initialSeparator` if non-empty), applying CJK line-breaking
+ * rules (avoiding closing punctuation at line start and opening punctuation at line end)
+ * and hyphenating only inside oversized Latin/alphanumeric words.
+ */
+function packUnits(
+  units: string[],
+  initialLine: string,
+  initialSeparator: string,
+  maxWidth: number,
+  hyphenCharacter: string,
+  config: WrapLabelConfig
+): { completedLines: string[]; currentLine: string } {
+  const completedLines: string[] = [];
+  let baseLine = initialLine;
+  let prefix = baseLine ? `${baseLine}${initialSeparator}` : '';
+  let start = 0;
+
+  while (start < units.length) {
+    const remaining = units.length - start;
+    const fitted = findMaxFittingCount(remaining, (count) => {
+      const candidate = prefix + units.slice(start, start + count).join('');
+      return calculateTextWidth(candidate, config) <= maxWidth;
+    });
+
+    if (fitted === 0) {
+      if (baseLine) {
+        completedLines.push(baseLine);
+        baseLine = '';
+        prefix = '';
+        continue;
+      }
+      const { lines, tail } = breakOversizedUnit(units[start], maxWidth, hyphenCharacter, config);
+      completedLines.push(...lines);
+      start += 1;
+      if (start < units.length) {
+        if (tail && calculateTextWidth(tail, config) > maxWidth) {
+          completedLines.push(tail);
+          baseLine = '';
+          prefix = '';
+        } else {
+          baseLine = tail;
+          prefix = tail;
+        }
+      } else {
+        return { completedLines, currentLine: tail };
+      }
+      continue;
+    }
+
+    if (start + fitted === units.length) {
+      return { completedLines, currentLine: prefix + units.slice(start).join('') };
+    }
+
+    // Apply CJK line-breaking rules: shift break point left by up to 2 units
+    // to avoid starting the next line with closing punctuation or ending this line with opening.
+    let take = fitted;
+    const minTake = baseLine ? 0 : 1;
+    let shifts = 0;
+    while (take > minTake && shifts < 2) {
+      const nextStartsForbidden = PROHIBITED_LINE_START_CHARS.has(units[start + take]);
+      const currEndsForbidden = take > 0 && PROHIBITED_LINE_END_CHARS.has(units[start + take - 1]);
+      if (!nextStartsForbidden && !currEndsForbidden) {
+        break;
+      }
+      take--;
+      shifts++;
+    }
+    if (take !== fitted) {
+      const stillBadStart = PROHIBITED_LINE_START_CHARS.has(units[start + take]);
+      const stillBadEnd = take > 0 && PROHIBITED_LINE_END_CHARS.has(units[start + take - 1]);
+      if (stillBadStart || stillBadEnd) {
+        take = fitted;
+      }
+    }
+
+    if (take === 0) {
+      completedLines.push(baseLine);
+      baseLine = '';
+      prefix = '';
+      continue;
+    }
+
+    completedLines.push(prefix + units.slice(start, start + take).join(''));
+    start += take;
+    baseLine = '';
+    prefix = '';
+  }
+
+  return { completedLines, currentLine: baseLine };
+}
+
+export const wrapLabel: MemoizedFunction<
+  [label: string, maxWidth: number, config: WrapLabelConfig],
+  string
+> = createLruMemoize(
+  (label: string, maxWidth: number, config: WrapLabelConfig): string => {
+    if (!label || Number.isNaN(maxWidth)) {
+      return label;
+    }
+    const normalizedConfig: WrapLabelConfig = Object.assign(
+      { fontSize: 12, fontWeight: 400, fontFamily: 'Arial', joinWith: '<br/>' },
+      config
+    );
+    if (common.hasBreaks(label)) {
+      return label;
+    }
+
+    return withMeasureScope(() => {
       const words = label.split(' ').filter(Boolean);
       const completedLines: string[] = [];
       let nextLine = '';
-      words.forEach((word, index) => {
-        const wordLength = calculateTextWidth(`${word} `, config);
-        const nextLineLength = calculateTextWidth(nextLine, config);
-        if (wordLength > maxWidth) {
-          const { hyphenatedStrings, remainingWord } = breakString(word, maxWidth, '-', config);
-          completedLines.push(nextLine, ...hyphenatedStrings);
-          nextLine = remainingWord;
-        } else if (nextLineLength + wordLength >= maxWidth) {
-          completedLines.push(nextLine);
-          nextLine = word;
-        } else {
-          nextLine = [nextLine, word].filter(Boolean).join(' ');
+
+      if (!BREAKABLE_SCRIPT_RE.test(label)) {
+        // Pure Latin / space-delimited text: preserve exact ASCII word-wrapping behavior.
+        words.forEach((word, index) => {
+          const wordLength = calculateTextWidth(`${word} `, normalizedConfig);
+          const nextLineLength = calculateTextWidth(nextLine, normalizedConfig);
+          if (wordLength > maxWidth) {
+            const { hyphenatedStrings, remainingWord } = breakString(
+              word,
+              maxWidth,
+              '-',
+              normalizedConfig
+            );
+            completedLines.push(nextLine, ...hyphenatedStrings);
+            nextLine = remainingWord;
+          } else if (nextLineLength + wordLength >= maxWidth) {
+            completedLines.push(nextLine);
+            nextLine = word;
+          } else {
+            nextLine = [nextLine, word].filter(Boolean).join(' ');
+          }
+          if (index + 1 === words.length) {
+            completedLines.push(nextLine);
+          }
+        });
+        return completedLines.filter((line) => line !== '').join(normalizedConfig.joinWith);
+      }
+
+      // CJK / Emoji / Mixed CJK+ASCII wrapping path.
+      for (const word of words) {
+        const candidate = nextLine ? `${nextLine} ${word}` : word;
+        if (calculateTextWidth(candidate, normalizedConfig) <= maxWidth) {
+          nextLine = candidate;
+          continue;
         }
-        const currentWord = index + 1;
-        const isLastWord = currentWord === words.length;
-        if (isLastWord) {
-          completedLines.push(nextLine);
+        if (!BREAKABLE_SCRIPT_RE.test(word)) {
+          if (nextLine && calculateTextWidth(word, normalizedConfig) <= maxWidth) {
+            completedLines.push(nextLine);
+            nextLine = word;
+          } else {
+            if (nextLine) {
+              completedLines.push(nextLine);
+              nextLine = '';
+            }
+            const { hyphenatedStrings, remainingWord } = breakString(
+              word,
+              maxWidth,
+              '-',
+              normalizedConfig
+            );
+            completedLines.push(...hyphenatedStrings);
+            nextLine = remainingWord;
+          }
+          continue;
         }
-      });
-      return completedLines.filter((line) => line !== '').join(config.joinWith);
-    },
-    (label, maxWidth, config) =>
-      `${label}${maxWidth}${config.fontSize}${config.fontWeight}${config.fontFamily}${config.joinWith}`
-  );
+        const units = tokenizeForWrapping(word);
+        const packed = packUnits(units, nextLine, ' ', maxWidth, '-', normalizedConfig);
+        completedLines.push(...packed.completedLines);
+        nextLine = packed.currentLine;
+      }
+
+      if (nextLine) {
+        completedLines.push(nextLine);
+      }
+      return completedLines.filter((line) => line !== '').join(normalizedConfig.joinWith);
+    });
+  },
+  (label, maxWidth, config) =>
+    `${label}\0${maxWidth}\0${config?.fontSize ?? 12}\0${config?.fontWeight ?? 400}\0${config?.fontFamily ?? 'Arial'}\0${config?.joinWith ?? '<br/>'}`
+);
 
 interface BreakStringOutput {
   hyphenatedStrings: string[];
   remainingWord: string;
 }
 
-const breakString: (
-  word: string,
-  maxWidth: number,
-  hyphenCharacter: string,
-  config: WrapLabelConfig
-) => BreakStringOutput = memoize(
+const breakString: MemoizedFunction<
+  [word: string, maxWidth: number, hyphenCharacter: string, config: WrapLabelConfig],
+  BreakStringOutput
+> = createLruMemoize(
   (
     word: string,
     maxWidth: number,
     hyphenCharacter = '-',
     config: WrapLabelConfig
   ): BreakStringOutput => {
-    config = Object.assign(
-      { fontSize: 12, fontWeight: 400, fontFamily: 'Arial', margin: 0 },
+    const normalizedConfig: WrapLabelConfig = Object.assign(
+      { fontSize: 12, fontWeight: 400, fontFamily: 'Arial', joinWith: '<br/>' },
       config
     );
-    const characters = [...word];
-    const lines: string[] = [];
-    let currentLine = '';
-    characters.forEach((character, index) => {
-      const nextLine = `${currentLine}${character}`;
-      const lineWidth = calculateTextWidth(nextLine, config);
-      if (lineWidth >= maxWidth) {
-        const currentCharacter = index + 1;
-        const isLastLine = characters.length === currentCharacter;
-        const hyphenatedNextLine = `${nextLine}${hyphenCharacter}`;
-        lines.push(isLastLine ? nextLine : hyphenatedNextLine);
-        currentLine = '';
-      } else {
-        currentLine = nextLine;
-      }
+    return withMeasureScope(() => {
+      const units = tokenizeForWrapping(word);
+      const { completedLines, currentLine } = packUnits(
+        units,
+        '',
+        '',
+        maxWidth,
+        hyphenCharacter,
+        normalizedConfig
+      );
+      return { hyphenatedStrings: completedLines, remainingWord: currentLine };
     });
-    return { hyphenatedStrings: lines, remainingWord: currentLine };
   },
   (word, maxWidth, hyphenCharacter = '-', config) =>
-    `${word}${maxWidth}${hyphenCharacter}${config.fontSize}${config.fontWeight}${config.fontFamily}`
+    `${word}\0${maxWidth}\0${hyphenCharacter}\0${config?.fontSize ?? 12}\0${config?.fontWeight ?? 400}\0${config?.fontFamily ?? 'Arial'}`
 );
+
+const clearWrapLabelCache = wrapLabel.cache.clear.bind(wrapLabel.cache);
+wrapLabel.cache.clear = (): void => {
+  clearWrapLabelCache();
+  breakString.cache.clear();
+};
+
+interface MeasurableTextNode {
+  getBBox: () => { width: number; height: number };
+}
+
+interface SelectionLike {
+  node?: () => MeasurableTextNode | null;
+  _groups?: MeasurableTextNode[][];
+  0?: { 0?: MeasurableTextNode };
+}
+
+interface TextMeasureContext {
+  svg: D3Element;
+  textElem: D3Element;
+  tspanElem: D3Element;
+  bboxNode: MeasurableTextNode | undefined;
+}
+
+let measureScopeDepth = 0;
+let activeMeasureContext: TextMeasureContext | null = null;
+
+function extractBBoxNode(selection: unknown): MeasurableTextNode | undefined {
+  const s = selection as SelectionLike;
+  if (typeof s.node === 'function') {
+    return s.node() ?? undefined;
+  }
+  return s._groups?.[0]?.[0] ?? s[0]?.[0];
+}
+
+function acquireMeasureContext(): TextMeasureContext | null {
+  if (activeMeasureContext) {
+    return activeMeasureContext;
+  }
+  const body = select('body');
+  // We don't want to leak DOM elements - if a removal operation isn't available
+  // for any reason, do not continue.
+  if (typeof body.remove !== 'function') {
+    return null;
+  }
+  const svg = body
+    .append('svg')
+    .attr('aria-hidden', 'true')
+    .style('position', 'absolute')
+    .style('visibility', 'hidden')
+    .style('left', '-9999px')
+    .style('top', '-9999px')
+    .style('pointer-events', 'none');
+  try {
+    const textElem = svg.append('text').attr('x', 0).attr('y', 0).style('text-anchor', 'start');
+    const tspanElem = textElem.append('tspan').attr('x', 0);
+    const ctx: TextMeasureContext = {
+      svg: svg as unknown as D3Element,
+      textElem: textElem as unknown as D3Element,
+      tspanElem: tspanElem as unknown as D3Element,
+      bboxNode: extractBBoxNode(textElem),
+    };
+    if (measureScopeDepth > 0) {
+      activeMeasureContext = ctx;
+    }
+    return ctx;
+  } catch (error) {
+    svg.remove();
+    throw error;
+  }
+}
+
+function withMeasureScope<T>(fn: () => T): T {
+  measureScopeDepth++;
+  try {
+    return fn();
+  } finally {
+    measureScopeDepth--;
+    if (measureScopeDepth === 0 && activeMeasureContext) {
+      const ctx = activeMeasureContext;
+      activeMeasureContext = null;
+      ctx.svg.remove();
+    }
+  }
+}
+
+function safeMaxDim(a: number, b: number): number {
+  const aValid = !Number.isNaN(a);
+  const bValid = !Number.isNaN(b);
+  if (aValid && bValid) {
+    return Math.max(a, b);
+  }
+  return aValid ? a : bValid ? b : 0;
+}
 
 /**
  * This calculates the text's height, taking into account the wrap breaks and both the statically
@@ -751,12 +1299,12 @@ export function calculateTextWidth(
  *   the resulting size
  * @returns The dimensions for the given text
  */
-export const calculateTextDimensions: (
-  text: string,
-  config: TextDimensionConfig
-) => TextDimensions = memoize(
+export const calculateTextDimensions: MemoizedFunction<
+  [text: string, config: TextDimensionConfig],
+  TextDimensions
+> = createLruMemoize(
   (text: string, config: TextDimensionConfig): TextDimensions => {
-    const { fontSize = 12, fontFamily = 'Arial', fontWeight = 400 } = config;
+    const { fontSize = 12, fontFamily = 'Arial', fontWeight = 400 } = config ?? {};
     if (!text) {
       return { width: 0, height: 0 };
     }
@@ -764,60 +1312,82 @@ export const calculateTextDimensions: (
     const [, _fontSizePx] = parseFontSize(fontSize);
 
     // We can't really know if the user supplied font family will render on the user agent;
-    // thus, we'll take the max width between the user supplied font family, and a default
+    // thus, we'll take the max dimensions between the user supplied font family and a default
     // of sans-serif.
-    const fontFamilies = ['sans-serif', fontFamily];
+    const fontFamilies = fontFamily === 'sans-serif' ? ['sans-serif'] : ['sans-serif', fontFamily];
     const lines = text.split(common.lineBreakRegex);
-    const dims = [];
 
-    const body = select('body');
-    // We don't want to leak DOM elements - if a removal operation isn't available
-    // for any reason, do not continue.
-    if (!body.remove) {
-      return { width: 0, height: 0, lineHeight: 0 };
-    }
-
-    const g = body.append('svg');
-
-    for (const fontFamily of fontFamilies) {
-      let cHeight = 0;
-      const dim = { width: 0, height: 0, lineHeight: 0 };
-      for (const line of lines) {
-        const textObj = getTextObj();
-        textObj.text = line || ZERO_WIDTH_SPACE;
-        // @ts-ignore TODO: Fix D3 types
-        const textElem = drawSimpleText(g, textObj)
-          // @ts-ignore TODO: Fix D3 types
-          .style('font-size', _fontSizePx)
-          .style('font-weight', fontWeight)
-          .style('font-family', fontFamily);
-
-        const bBox = (textElem._groups || textElem)[0][0].getBBox();
-        if (bBox.width === 0 && bBox.height === 0) {
-          throw new Error('svg element not in render tree');
-        }
-        dim.width = Math.round(Math.max(dim.width, bBox.width));
-        cHeight = Math.round(bBox.height);
-        dim.height += cHeight;
-        dim.lineHeight = Math.round(Math.max(dim.lineHeight, cHeight));
+    return withMeasureScope(() => {
+      const ctx = acquireMeasureContext();
+      if (!ctx?.bboxNode) {
+        return { width: 0, height: 0, lineHeight: 0 };
       }
-      dims.push(dim);
-    }
 
-    g.remove();
+      const dims: { width: number; height: number; lineHeight: number }[] = [];
+      ctx.textElem.style('font-size', _fontSizePx ?? null).style('font-weight', fontWeight);
 
-    const index =
-      isNaN(dims[1].height) ||
-      isNaN(dims[1].width) ||
-      isNaN(dims[1].lineHeight) ||
-      (dims[0].height > dims[1].height &&
+      for (const family of fontFamilies) {
+        let cHeight = 0;
+        const dim = { width: 0, height: 0, lineHeight: 0 };
+        ctx.textElem.style('font-family', family);
+        for (const line of lines) {
+          ctx.tspanElem.text(line || ZERO_WIDTH_SPACE);
+          const bBox = ctx.bboxNode.getBBox();
+          if (bBox.width === 0 && bBox.height === 0) {
+            throw new Error('svg element not in render tree');
+          }
+          dim.width = Math.round(Math.max(dim.width, bBox.width));
+          cHeight = Math.round(bBox.height);
+          dim.height += cHeight;
+          dim.lineHeight = Math.round(Math.max(dim.lineHeight, cHeight));
+        }
+        dims.push(dim);
+      }
+
+      if (dims.length === 1) {
+        return {
+          width: Number.isNaN(dims[0].width) ? 0 : dims[0].width,
+          height: Number.isNaN(dims[0].height) ? 0 : dims[0].height,
+          lineHeight: Number.isNaN(dims[0].lineHeight) ? 0 : dims[0].lineHeight,
+        };
+      }
+
+      if (BREAKABLE_SCRIPT_RE.test(text)) {
+        return {
+          width: safeMaxDim(dims[0].width, dims[1].width),
+          height: safeMaxDim(dims[0].height, dims[1].height),
+          lineHeight: safeMaxDim(dims[0].lineHeight, dims[1].lineHeight),
+        };
+      }
+
+      const hasNaNDim = (d: { width: number; height: number; lineHeight: number }): boolean =>
+        Number.isNaN(d.width) || Number.isNaN(d.height) || Number.isNaN(d.lineHeight);
+
+      if (hasNaNDim(dims[1]) && !hasNaNDim(dims[0])) {
+        return dims[0];
+      }
+      if (hasNaNDim(dims[0]) && !hasNaNDim(dims[1])) {
+        return dims[1];
+      }
+      if (hasNaNDim(dims[0]) && hasNaNDim(dims[1])) {
+        return {
+          width: safeMaxDim(dims[0].width, dims[1].width),
+          height: safeMaxDim(dims[0].height, dims[1].height),
+          lineHeight: safeMaxDim(dims[0].lineHeight, dims[1].lineHeight),
+        };
+      }
+
+      const index =
+        dims[0].height > dims[1].height &&
         dims[0].width > dims[1].width &&
-        dims[0].lineHeight > dims[1].lineHeight)
-        ? 0
-        : 1;
-    return dims[index];
+        dims[0].lineHeight > dims[1].lineHeight
+          ? 0
+          : 1;
+      return dims[index];
+    });
   },
-  (text, config) => `${text}${config.fontSize}${config.fontWeight}${config.fontFamily}`
+  (text, config) =>
+    `${text}\0${config?.fontSize ?? 12}\0${config?.fontWeight ?? 400}\0${config?.fontFamily ?? 'Arial'}`
 );
 
 export class InitIDGenerator {

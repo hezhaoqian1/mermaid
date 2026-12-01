@@ -377,8 +377,8 @@ export const fixLifeLineHeights = (diagram, actors, actorKeys, conf) => {
   actorKeys.forEach((actorKey) => {
     const actor = actors.get(actorKey);
     const actorDOM = diagram.select('#actor' + actor.actorCnt);
-    if (!conf.mirrorActors && actor.stopy) {
-      actorDOM.attr('y2', actor.stopy + actor.height / 2);
+    if (!conf.mirrorActors && actor.stopy !== undefined) {
+      actorDOM.attr('y2', actor.destroyed ? actor.stopy + actor.height / 2 : actor.stopy);
     } else if (conf.mirrorActors) {
       actorDOM.attr('y2', actor.stopy);
     }
@@ -1544,18 +1544,38 @@ export const drawLoop = async function (elem, loopModel, labelText, conf, msg) {
       .attr('y2', stopy)
       .attr('class', 'loopLine');
   };
-  drawLoopLine(loopModel.startx, loopModel.starty, loopModel.stopx, loopModel.starty);
-  drawLoopLine(loopModel.stopx, loopModel.starty, loopModel.stopx, loopModel.stopy);
-  drawLoopLine(loopModel.startx, loopModel.stopy, loopModel.stopx, loopModel.stopy);
+  const topLine = drawLoopLine(
+    loopModel.startx,
+    loopModel.starty,
+    loopModel.stopx,
+    loopModel.starty
+  );
+  const rightLine = drawLoopLine(
+    loopModel.stopx,
+    loopModel.starty,
+    loopModel.stopx,
+    loopModel.stopy
+  );
+  const bottomLine = drawLoopLine(
+    loopModel.startx,
+    loopModel.stopy,
+    loopModel.stopx,
+    loopModel.stopy
+  );
   drawLoopLine(loopModel.startx, loopModel.starty, loopModel.startx, loopModel.stopy);
+  const sectionLines = [];
   if (loopModel.sections !== undefined) {
     loopModel.sections.forEach(function (item) {
-      drawLoopLine(loopModel.startx, item.y, loopModel.stopx, item.y).style(
-        'stroke-dasharray',
-        '3, 3'
+      sectionLines.push(
+        drawLoopLine(loopModel.startx, item.y, loopModel.stopx, item.y).style(
+          'stroke-dasharray',
+          '3, 3'
+        )
       );
     });
   }
+
+  const effectiveLabelBoxWidth = Math.max(labelBoxWidth ?? 0, 50);
 
   let txt = svgDrawCommon.getTextObj();
   txt.text = labelText;
@@ -1567,7 +1587,7 @@ export const drawLoop = async function (elem, loopModel, labelText, conf, msg) {
   txt.anchor = 'middle';
   txt.valign = 'middle';
   txt.tspan = false;
-  txt.width = Math.max(labelBoxWidth ?? 0, 50);
+  txt.width = effectiveLabelBoxWidth;
   txt.height = labelBoxHeight + (conf.look === 'neo' ? 15 : 0) || 20;
   txt.textMargin = boxTextMargin;
   txt.class = 'labelText';
@@ -1575,7 +1595,7 @@ export const drawLoop = async function (elem, loopModel, labelText, conf, msg) {
   drawLabel(g, txt);
   txt = getTextObj();
   txt.text = loopModel.title;
-  txt.x = loopModel.startx + labelBoxWidth / 2 + (loopModel.stopx - loopModel.startx) / 2;
+  txt.x = loopModel.startx + effectiveLabelBoxWidth / 2 + (loopModel.stopx - loopModel.startx) / 2;
   txt.y = loopModel.starty + boxMargin + boxTextMargin;
   txt.anchor = 'middle';
   txt.valign = 'middle';
@@ -1587,6 +1607,46 @@ export const drawLoop = async function (elem, loopModel, labelText, conf, msg) {
   txt.wrap = true;
 
   let textElem = hasKatex(txt.text) ? await drawKatex(g, txt, loopModel) : drawText(g, txt);
+
+  if (txt.text && !hasKatex(txt.text) && Array.isArray(textElem) && textElem.length > 0) {
+    let maxLineWidth = 0;
+    for (const te of textElem) {
+      const node = typeof te.node === 'function' ? te.node() : (te._groups ?? te)?.[0]?.[0];
+      if (typeof node?.getBBox === 'function') {
+        const lineWidth = node.getBBox().width;
+        if (Number.isFinite(lineWidth) && lineWidth > maxLineWidth) {
+          maxLineWidth = lineWidth;
+        }
+      }
+    }
+    let titleCenterX = txt.x;
+    const minLeftX = loopModel.startx + effectiveLabelBoxWidth + boxTextMargin;
+    if (maxLineWidth > 0 && titleCenterX - maxLineWidth / 2 < minLeftX) {
+      titleCenterX = Math.round(minLeftX + maxLineWidth / 2);
+      for (const te of textElem) {
+        te.attr('x', titleCenterX);
+        if (typeof te.selectAll === 'function') {
+          te.selectAll('tspan').attr('x', titleCenterX);
+        } else if (Array.isArray(te.__children)) {
+          for (const child of te.__children) {
+            if (child.__name === 'tspan') {
+              child.attr('x', titleCenterX);
+            }
+          }
+        }
+      }
+    }
+    const requiredStopX = Math.round(titleCenterX + maxLineWidth / 2 + boxTextMargin);
+    if (maxLineWidth > 0 && requiredStopX > loopModel.stopx) {
+      loopModel.stopx = requiredStopX;
+      topLine.attr('x2', loopModel.stopx);
+      rightLine.attr('x1', loopModel.stopx).attr('x2', loopModel.stopx);
+      bottomLine.attr('x2', loopModel.stopx);
+      for (const secLine of sectionLines) {
+        secLine.attr('x2', loopModel.stopx);
+      }
+    }
+  }
 
   if (loopModel.sectionTitles !== undefined) {
     for (const [idx, item] of Object.entries(loopModel.sectionTitles)) {
@@ -1603,16 +1663,14 @@ export const drawLoop = async function (elem, loopModel, labelText, conf, msg) {
         txt.fontWeight = fontWeight;
         txt.wrap = loopModel.wrap;
 
-        if (hasKatex(txt.text)) {
-          loopModel.starty = loopModel.sections[idx].y;
-          await drawKatex(g, txt, loopModel);
-        } else {
-          drawText(g, txt);
-        }
+        const sectionTextElem = hasKatex(txt.text)
+          ? await drawKatex(g, txt, { ...loopModel, starty: loopModel.sections[idx].y })
+          : drawText(g, txt);
+        const measuredElems = sectionTextElem.length ? sectionTextElem : textElem;
         let sectionHeight = Math.round(
-          textElem
+          measuredElems
             .map((te) => (te._groups || te)[0][0].getBBox().height)
-            .reduce((acc, curr) => acc + curr)
+            .reduce((acc, curr) => acc + curr, 0)
         );
         loopModel.sections[idx].height += sectionHeight - (boxMargin + boxTextMargin);
       }
