@@ -58,25 +58,30 @@ const extractConciseErrorSummary = (message: string): string => {
   return lines[0] ?? cleaned;
 };
 
+const isAsciiSpaceOrControl = (code: number): boolean =>
+  code === 0x20 ||
+  code === 0x09 ||
+  code === 0x0a ||
+  code === 0x0d ||
+  code === 0x0b ||
+  code === 0x0c;
+
 /**
  * Wraps diagnostic prose using CJK visual column widths so neither Latin nor CJK hints
  * overflow the SVG viewBox while keeping words intact across line breaks.
+ * Short-circuits as soon as `maxLines + 1` lines are accumulated (strictly bounded on huge strings).
  */
 const wrapDiagnosticText = (
   text: string,
   maxWidth = DIAGNOSTIC_MAX_VISUAL_WIDTH,
   maxLines = DIAGNOSTIC_MAX_SECTION_LINES
 ): string[] => {
-  const normalized = sanitizeSvgText(text).replace(/\s+/g, ' ').trim();
-  if (!normalized) {
-    return [];
-  }
-
+  const safeText = sanitizeSvgText(text);
   const lines: string[] = [];
   let current = '';
   let currentWidth = 0;
 
-  const pushWrappedToken = (token: string) => {
+  const pushWrappedToken = (token: string): boolean => {
     const tokenWidth = getVisualColumnWidth(token);
     if (tokenWidth <= maxWidth) {
       if (current === '') {
@@ -89,8 +94,11 @@ const wrapDiagnosticText = (
         lines.push(current);
         current = token;
         currentWidth = tokenWidth;
+        if (lines.length > maxLines) {
+          return true;
+        }
       }
-      return;
+      return false;
     }
 
     // Token itself exceeds maxWidth (e.g. long CJK run or URL): wrap on code points
@@ -100,19 +108,37 @@ const wrapDiagnosticText = (
         lines.push(current);
         current = ch;
         currentWidth = chWidth;
+        if (lines.length > maxLines) {
+          return true;
+        }
       } else {
         current += ch;
         currentWidth += chWidth;
       }
     }
+    return false;
   };
 
-  for (const token of normalized.split(' ')) {
-    if (token.length > 0) {
-      pushWrappedToken(token);
+  const len = safeText.length;
+  let pos = 0;
+  let overflowed = false;
+  while (pos < len) {
+    while (pos < len && isAsciiSpaceOrControl(safeText.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= len) {
+      break;
+    }
+    const tokenStart = pos;
+    while (pos < len && !isAsciiSpaceOrControl(safeText.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pushWrappedToken(safeText.slice(tokenStart, pos))) {
+      overflowed = true;
+      break;
     }
   }
-  if (current) {
+  if (!overflowed && current) {
     lines.push(current);
   }
 
@@ -144,14 +170,22 @@ const windowSourceSnippet = (
     return { snippet: safeLine, caretVisualColumn: Math.max(1, visualColumn) };
   }
 
-  const chars = [...safeLine];
-  const prefixWidths: number[] = [0];
-  for (const ch of chars) {
-    prefixWidths.push(prefixWidths[prefixWidths.length - 1] + getVisualColumnWidth(ch));
-  }
-
   const targetCol = Math.max(1, Math.min(visualColumn, totalWidth + 1));
   const desiredLeftWidth = Math.max(0, targetCol - Math.floor(maxWidth / 2));
+  const stopWidth = desiredLeftWidth + maxWidth + 4;
+
+  const chars: string[] = [];
+  const prefixWidths: number[] = [0];
+  let reachedEnd = true;
+  for (const ch of safeLine) {
+    const nextWidth = prefixWidths[prefixWidths.length - 1] + getVisualColumnWidth(ch);
+    chars.push(ch);
+    prefixWidths.push(nextWidth);
+    if (nextWidth > stopWidth) {
+      reachedEnd = false;
+      break;
+    }
+  }
 
   let startIdx = 0;
   while (startIdx < chars.length && prefixWidths[startIdx] < desiredLeftWidth) {
@@ -167,7 +201,7 @@ const windowSourceSnippet = (
   ) {
     endIdx++;
   }
-  const hasRightEllipsis = endIdx < chars.length;
+  const hasRightEllipsis = !reachedEnd || endIdx < chars.length;
 
   const snippet =
     (hasLeftEllipsis ? '...' : '') +
@@ -182,22 +216,55 @@ const windowSourceSnippet = (
  *
  * Whitespace is normalized, words longer than a line are hard-wrapped, and a
  * message that does not fit is capped at {@link MAX_LINES} lines with a
- * trailing ellipsis.
+ * trailing ellipsis. Short-circuits immediately once `MAX_LINES + 1` lines are built.
  *
  * @param message - The error message to wrap.
  * @returns The wrapped lines, or an empty array for an empty message.
  */
 export const wrapErrorMessage = (message: string): string[] => {
   const safeMessage = sanitizeSvgText(message);
-  const words: string[] = [];
-  for (const token of safeMessage.split(/\s+/)) {
-    if (!token) {
-      continue;
+  const lines: string[] = [];
+  let current = '';
+  let currentWidth = 0;
+
+  const pushWord = (word: string, wordWidth: number): boolean => {
+    if (current === '') {
+      current = word;
+      currentWidth = wordWidth;
+      return false;
     }
-    // Handle the token as code points using visual column width, so surrogate
-    // pairs (emoji = width 1) are never split and CJK wide chars (width 2) wrap cleanly.
-    if (getVisualColumnWidth(token) <= MAX_LINE_LENGTH) {
-      words.push(token);
+    if (currentWidth + 1 + wordWidth <= MAX_LINE_LENGTH) {
+      current = `${current} ${word}`;
+      currentWidth += 1 + wordWidth;
+      return false;
+    }
+    lines.push(current);
+    current = word;
+    currentWidth = wordWidth;
+    return lines.length > MAX_LINES;
+  };
+
+  const len = safeMessage.length;
+  let pos = 0;
+  let overflowed = false;
+  while (pos < len && !overflowed) {
+    while (pos < len && /\s/.test(safeMessage.charAt(pos))) {
+      pos++;
+    }
+    if (pos >= len) {
+      break;
+    }
+    const tokenStart = pos;
+    while (pos < len && !/\s/.test(safeMessage.charAt(pos))) {
+      pos++;
+    }
+    const token = safeMessage.slice(tokenStart, pos);
+    const tokenWidth = getVisualColumnWidth(token);
+    if (tokenWidth <= MAX_LINE_LENGTH) {
+      if (pushWord(token, tokenWidth)) {
+        overflowed = true;
+        break;
+      }
       continue;
     }
     let chunk = '';
@@ -205,7 +272,10 @@ export const wrapErrorMessage = (message: string): string[] => {
     for (const ch of token) {
       const chWidth = getVisualColumnWidth(ch);
       if (chunk !== '' && chunkWidth + chWidth > MAX_LINE_LENGTH) {
-        words.push(chunk);
+        if (pushWord(chunk, chunkWidth)) {
+          overflowed = true;
+          break;
+        }
         chunk = ch;
         chunkWidth = chWidth;
       } else {
@@ -213,23 +283,12 @@ export const wrapErrorMessage = (message: string): string[] => {
         chunkWidth += chWidth;
       }
     }
-    if (chunk) {
-      words.push(chunk);
+    if (!overflowed && chunk && pushWord(chunk, chunkWidth)) {
+      overflowed = true;
+      break;
     }
   }
-
-  const lines: string[] = [];
-  let current = '';
-  for (const word of words) {
-    const candidate = current ? `${current} ${word}` : word;
-    if (current !== '' && getVisualColumnWidth(candidate) > MAX_LINE_LENGTH) {
-      lines.push(current);
-      current = word;
-    } else {
-      current = candidate;
-    }
-  }
-  if (current) {
+  if (!overflowed && current) {
     lines.push(current);
   }
 

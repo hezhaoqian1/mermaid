@@ -17472,6 +17472,8 @@ const normalizeSuggestion = (
   return normalized;
 };
 
+const MAX_DIAGNOSTIC_SOURCE_LINE_LENGTH = 4_096;
+
 const finalizeDiagnostic = (params: {
   code?: string;
   message: string;
@@ -17487,9 +17489,42 @@ const finalizeDiagnostic = (params: {
 }): MermaidErrorDiagnostic => {
   const safeLine = clampPositiveInt(params.line, Math.max(1, params.rawLines.length));
   const rawSourceLine = params.rawLines[safeLine - 1] ?? '';
-  const sourceLine = stripXmlControlChars(rawSourceLine);
-  const safeColumn = clampPositiveInt(params.column, sourceLine.length + 1);
-  const visualColumn = computeVisualColumn(sourceLine, safeColumn);
+  const safeColumn = clampPositiveInt(params.column, rawSourceLine.length + 1);
+  let sourceLine: string;
+  let pointerColumn: number;
+  if (rawSourceLine.length <= MAX_DIAGNOSTIC_SOURCE_LINE_LENGTH) {
+    sourceLine = stripXmlControlChars(rawSourceLine);
+    pointerColumn = clampPositiveInt(safeColumn, sourceLine.length + 1);
+  } else {
+    // P2-1 memory bound: window ultra-long single lines around `safeColumn` to prevent
+    // multi-megabyte `sourceLine`/`pointer`/`formatted` allocations on single error objects.
+    const halfWindow = MAX_DIAGNOSTIC_SOURCE_LINE_LENGTH / 2;
+    const focusIdx = Math.max(0, Math.min(safeColumn - 1, rawSourceLine.length));
+    let windowStart = Math.max(0, focusIdx - halfWindow);
+    let windowEnd = Math.min(rawSourceLine.length, windowStart + MAX_DIAGNOSTIC_SOURCE_LINE_LENGTH);
+    if (windowStart > 0 && windowStart < rawSourceLine.length) {
+      const startCode = rawSourceLine.charCodeAt(windowStart);
+      if (startCode >= 0xdc00 && startCode <= 0xdfff) {
+        windowStart++;
+      }
+    }
+    if (windowEnd > windowStart && windowEnd < rawSourceLine.length) {
+      const endPrevCode = rawSourceLine.charCodeAt(windowEnd - 1);
+      if (endPrevCode >= 0xd800 && endPrevCode <= 0xdbff) {
+        windowEnd--;
+      }
+    }
+    const prefix = windowStart > 0 ? '...' : '';
+    const suffix = windowEnd < rawSourceLine.length ? '...' : '';
+    sourceLine = stripXmlControlChars(
+      `${prefix}${rawSourceLine.slice(windowStart, windowEnd)}${suffix}`
+    );
+    pointerColumn = clampPositiveInt(
+      prefix.length + (safeColumn - windowStart),
+      sourceLine.length + 1
+    );
+  }
+  const visualColumn = computeVisualColumn(sourceLine, pointerColumn);
   const pointer = buildPointer(visualColumn);
   const suggestion = normalizeSuggestion(params.suggestion, params.preserveSuggestionIndent);
 
@@ -58645,9 +58680,20 @@ export function attachFrontmatterYamlDiagnostic<T>(
     if (target.diagnostic) {
       return error;
     }
-    const normalizedRaw = normalizeNewlines(rawText ?? '');
-    const rawLines = normalizedRaw.split('\n');
+    const safeRaw = rawText ?? '';
     const message = extractRawErrorMessage(error);
+    if (safeRaw.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH) {
+      const head = safeRaw.slice(0, 512);
+      const firstNl = head.indexOf('\n');
+      const firstCr = head.indexOf('\r');
+      const firstBreak =
+        firstNl === -1 ? firstCr : firstCr === -1 ? firstNl : Math.min(firstNl, firstCr);
+      const firstLine = firstBreak === -1 ? head : head.slice(0, firstBreak);
+      target.diagnostic = buildFrontmatterYamlDiagnostic(message, [firstLine], 1, 1);
+      return error;
+    }
+    const normalizedRaw = normalizeNewlines(safeRaw);
+    const rawLines = normalizedRaw.split('\n');
     const diagnostic = buildFrontmatterYamlDiagnostic(message, rawLines, line, column);
     target.diagnostic = diagnostic;
   } catch {
