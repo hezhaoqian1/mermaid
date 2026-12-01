@@ -275,12 +275,82 @@ describe('createCommonLayoutRenderer', () => {
       'core',
       'paint',
       'after',
+      'clearNodes',
+      'clearEdges',
+      'clearClusters',
+      'clearGraphlib',
     ]);
     for (const context of seenContexts) {
       expect(context.element).toBe(element);
       expect(context.options).toBe(options);
       expect(context.preparedLayout).toBe(preparedLayout);
     }
+  });
+
+  it('clears layout render state in finally even when a phase throws', async () => {
+    const { createCommonLayoutRenderer } = await import('./index.js');
+    const data = layout();
+    const element = { name: 'root-g' };
+    const svg = { select: vi.fn().mockReturnValue(element) };
+
+    const render = createCommonLayoutRenderer({
+      measureLayout: () => Promise.resolve(measure()),
+      runLayoutCore: () => {
+        throw new Error('layout exploded');
+      },
+    });
+
+    await expect(render(data, svg as never)).rejects.toThrow('layout exploded');
+    expect(mocks.clearNodes).toHaveBeenCalledTimes(2);
+    expect(mocks.clearEdges).toHaveBeenCalledTimes(2);
+    expect(mocks.clearClusters).toHaveBeenCalledTimes(2);
+    expect(mocks.clearGraphlib).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers clearing shared maps while overlapping concurrent renders are in flight', async () => {
+    const { createCommonLayoutRenderer } = await import('./index.js');
+    const data = layout();
+    const element = { name: 'root-g' };
+    const svg = { select: vi.fn().mockReturnValue(element) };
+
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+
+    const slowRender = createCommonLayoutRenderer({
+      measureLayout: async () => {
+        await secondGate;
+        return measure();
+      },
+      runLayoutCore: () => 'slow-core',
+      paintLayout: () => undefined,
+    });
+    const fastFailingRender = createCommonLayoutRenderer({
+      measureLayout: () => Promise.resolve(measure()),
+      runLayoutCore: () => {
+        throw new Error('concurrent boom');
+      },
+    });
+
+    // Start first render (clears once on entry: count = 1, activeLayoutRenders = 1).
+    const slowPromise = slowRender(data, svg as never);
+    expect(mocks.clearNodes).toHaveBeenCalledTimes(1);
+
+    // Start overlapping failing render: must NOT clear on entry OR when it rejects.
+    await expect(fastFailingRender(data, svg as never)).rejects.toThrow('concurrent boom');
+    expect(mocks.clearNodes).toHaveBeenCalledTimes(1);
+    expect(mocks.clearEdges).toHaveBeenCalledTimes(1);
+    expect(mocks.clearClusters).toHaveBeenCalledTimes(1);
+    expect(mocks.clearGraphlib).toHaveBeenCalledTimes(1);
+
+    // Release the remaining in-flight render: clears once it settles (count = 2).
+    releaseSecond();
+    await slowPromise;
+    expect(mocks.clearNodes).toHaveBeenCalledTimes(2);
+    expect(mocks.clearEdges).toHaveBeenCalledTimes(2);
+    expect(mocks.clearClusters).toHaveBeenCalledTimes(2);
+    expect(mocks.clearGraphlib).toHaveBeenCalledTimes(2);
   });
 
   it('passes custom measure results to custom paint hooks', async () => {

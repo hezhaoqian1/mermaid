@@ -314,7 +314,7 @@ const measureDagreGraph = async ({
           graph.setParent(v, parentCluster.id, data);
         }
       }
-      log.info('(Insert) Node XXX' + v + ': ' + JSON.stringify(graph.node(v)));
+      log.info('(Insert) Node XXX', v, graph.node(v));
       if (node?.clusterNode) {
         // const children = graph.children(v);
         log.info('Cluster identified XBX', v, node.width, graph.node(v));
@@ -366,8 +366,9 @@ const measureDagreGraph = async ({
             'Graph:',
             graph
           );
-          log.trace(findNonClusterChild(node.id, graph));
-          clusterDb.set(node.id, { id: findNonClusterChild(node.id, graph), node });
+          const anchorId = findNonClusterChild(node.id, graph);
+          log.trace(anchorId);
+          clusterDb.set(node.id, { id: anchorId, node });
           // insertCluster(clusters, graph.node(v));
         } else {
           log.trace('Node - the non recursive path XAX', v, nodes, graph.node(v), dir);
@@ -380,8 +381,7 @@ const measureDagreGraph = async ({
   const processEdges = async () => {
     const edgePromises = graph.edges().map(async function (e) {
       const edge = graph.edge(e.v, e.w, e.name);
-      log.info('Edge ' + e.v + ' -> ' + e.w + ': ' + JSON.stringify(e));
-      log.info('Edge ' + e.v + ' -> ' + e.w + ': ', e, ' ', JSON.stringify(graph.edge(e)));
+      log.info('Edge', e.v, '->', e.w, e, edge);
 
       // Check if link is either from or to a cluster
       log.info(
@@ -460,16 +460,22 @@ const DEFAULT_LR_TITLE_CLEARANCE_GAP = 12;
 const ARROWHEAD_TITLE_CLEARANCE = 7;
 
 /**
- * Shared eligibility predicate for clusters that paint a top-overlay title via `rect` or
- * `flowGroup`. Other cluster shapes (`roundedWithTitle` in stateDiagram-v2,
- * `usecaseSystemBoundary`, `kanbanSection`, `swimlane`, `divider`, `noteGroup`) manage
- * their own header/frame geometry and must not receive flowchart title spacers.
+ * Shared eligibility predicate for clusters that paint a top-overlay title via `rect`,
+ * `squareRect`, or `flowGroup`. Other cluster shapes (`roundedWithTitle` in
+ * stateDiagram-v2, `usecaseSystemBoundary`, `kanbanSection`, `swimlane`, `divider`,
+ * `noteGroup`) manage their own header/frame geometry and must not receive flowchart
+ * title spacers.
  */
 const isTopOverlayTitleCluster = (node) => {
   if (!node) {
     return false;
   }
-  if (node.shape && node.shape !== 'rect' && node.shape !== 'flowGroup') {
+  if (
+    node.shape &&
+    node.shape !== 'rect' &&
+    node.shape !== 'squareRect' &&
+    node.shape !== 'flowGroup'
+  ) {
     return false;
   }
   const rawLabel = Array.isArray(node.label) ? node.label[0] : node.label;
@@ -609,7 +615,12 @@ const prepareVerticalClusterTitleSpacers = (graph, subGraphTitleMargins, isRever
       continue;
     }
     const labelBBox = node.labelBBox;
-    if (!labelBBox || (labelBBox.width <= 0 && labelBBox.height <= 0)) {
+    if (
+      !labelBBox ||
+      !Number.isFinite(labelBBox.width) ||
+      !Number.isFinite(labelBBox.height) ||
+      (labelBBox.width <= 0 && labelBBox.height <= 0)
+    ) {
       continue;
     }
 
@@ -923,7 +934,12 @@ const adjustHorizontalClusterTitleBounds = (graph, subGraphTitleMargins) => {
 
     if (isTopOverlayTitleCluster(node)) {
       const labelBBox = node.labelBBox;
-      if (labelBBox && (labelBBox.height > 0 || labelBBox.width > 0)) {
+      if (
+        labelBBox &&
+        Number.isFinite(labelBBox.width) &&
+        Number.isFinite(labelBBox.height) &&
+        (labelBBox.height > 0 || labelBBox.width > 0)
+      ) {
         const titleGap = Math.max(DEFAULT_LR_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
         const requiredTopGap = labelBBox.height + subGraphTitleTopMargin + titleGap;
         const currentTopGap = minChildTop - clusterTop + subGraphTitleTotalMargin;
@@ -1211,7 +1227,7 @@ const paintDagreLayoutCore = async ({
   const edgesToRender = getEdgesToRender(graph, edgeOffsetY, { mergeSelfLoops });
 
   edgesToRender.forEach(function ({ edge, start, end }) {
-    log.info('Edge ' + start + ' -> ' + end + ': ' + JSON.stringify(edge), edge);
+    log.info('Edge', start, '->', end, edge);
 
     edge.points.forEach((point) => (point.y += edgeOffsetY));
     const startNode = graph.node(start);

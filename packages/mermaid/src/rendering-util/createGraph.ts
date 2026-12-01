@@ -2,9 +2,12 @@ import type { Selection } from 'd3';
 import * as graphlib from 'dagre-d3-es/src/graphlib/index.js';
 import type { ClusterNode, LayoutData, NonClusterNode, ShapeRenderOptions } from './types.js';
 import { getConfig } from '../diagram-api/diagramAPI.js';
+import { evaluate } from '../config.js';
 import { hasEdgeLabel, insertEdgeLabel } from './rendering-elements/edges.js';
 import { insertNode } from './rendering-elements/nodes.js';
 import { labelHelper } from './rendering-elements/shapes/util.js';
+import { hasKnownNodeBounds } from './rendering-elements/shapes/knownBounds.js';
+import fastdom from './fastdom.js';
 
 // Update type:
 type D3Selection<T extends SVGElement = SVGElement> = Selection<
@@ -64,7 +67,38 @@ export async function insertMeasuredNode(
   renderOptions: ShapeRenderOptions
 ): Promise<D3Selection<SVGElement | SVGGElement>> {
   const childNodeEl = await insertNode(nodesGroup, node, renderOptions);
-  const boundingBox = childNodeEl.node()?.getBBox() ?? { width: 0, height: 0 };
+  // Shapes that passed exact analytical `knownBounds` to `updateNodeBounds` (such as
+  // non-handDrawn `drawRect` and `folder`) already populated exact `width`/`height`
+  // equal to `childNodeEl.getBBox()` for HTML labels; skip the synchronous reflow
+  // completely. For SVG `<text>` labels (`htmlLabels: false`) or C4 stereotype nodes
+  // (`node.stereotype !== undefined`, which `labelHelper` delegates to `c4LabelHelper`
+  // as pure SVG `<text>`), always run batched `fastdom.measure(() => domNode.getBBox())`
+  // so SVG text geometry parity is preserved.
+  const configHtmlLabels =
+    renderOptions.config?.htmlLabels ??
+    renderOptions.config?.flowchart?.htmlLabels ??
+    getConfig()?.htmlLabels ??
+    getConfig()?.flowchart?.htmlLabels;
+  const isHtmlLabel = node.useHtmlLabels ?? evaluate(configHtmlLabels);
+  if (
+    isHtmlLabel &&
+    node.stereotype === undefined &&
+    hasKnownNodeBounds(node) &&
+    typeof node.width === 'number' &&
+    typeof node.height === 'number' &&
+    Number.isFinite(node.width) &&
+    Number.isFinite(node.height) &&
+    node.width > 0 &&
+    node.height > 0
+  ) {
+    return childNodeEl as D3Selection<SVGElement | SVGGElement>;
+  }
+  // Batch DOM `getBBox()` across `Promise.all` nodes via `fastdom.measure` so all
+  // non-rect shapes flush in a single reflow instead of one per node.
+  const domNode = childNodeEl.node();
+  const boundingBox = domNode
+    ? ((await fastdom.measure(() => domNode.getBBox())) ?? { width: 0, height: 0 })
+    : { width: 0, height: 0 };
   node.width = boundingBox.width;
   node.height = boundingBox.height;
   return childNodeEl as D3Selection<SVGElement | SVGGElement>;
@@ -184,16 +218,24 @@ export async function createGraphWithElements(
       }
     })
   );
-  // Add edges to the graph.
+  // Measure edge labels concurrently so `fastdom.measure` batches all label reflows
+  // into a single flush while preserving deterministic SVG child order (`insertEdgeLabel`
+  // appends its `<g class="edgeLabel">` synchronously before its first `await`).
+  if (hasDom) {
+    await Promise.all(
+      edgesToProcess.map((edge) =>
+        hasEdgeLabel(edge) ? insertEdgeLabel(edgeLabels, edge) : undefined
+      )
+    );
+  }
 
+  // Add edges to the graph in deterministic order.
+  const existingEdgeIds = new Set(data4Layout.edges.map((existingEdge) => existingEdge.id));
   for (const edge of edgesToProcess) {
-    if (hasDom && hasEdgeLabel(edge)) {
-      await insertEdgeLabel(edgeLabels, edge);
-    }
     graph.setEdge(edge.start!, edge.end!, { ...edge }, edge.id);
-    const edgeExists = data4Layout.edges.some((existingEdge) => existingEdge.id === edge.id);
-    if (!edgeExists) {
+    if (!existingEdgeIds.has(edge.id)) {
       data4Layout.edges.push(edge);
+      existingEdgeIds.add(edge.id);
     }
   }
 

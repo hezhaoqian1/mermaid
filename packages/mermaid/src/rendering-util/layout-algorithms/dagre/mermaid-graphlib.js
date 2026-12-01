@@ -13,13 +13,14 @@ export const clear = () => {
 };
 
 const isDescendant = (id, ancestorId) => {
-  const ancestorDescendants = descendants.get(ancestorId) || [];
-  log.trace('In isDescendant', ancestorId, ' ', id, ' = ', ancestorDescendants.includes(id));
-  return ancestorDescendants.includes(id);
+  const ancestorDescendants = descendants.get(ancestorId);
+  const found = ancestorDescendants ? ancestorDescendants.has(id) : false;
+  log.trace('In isDescendant', ancestorId, ' ', id, ' = ', found);
+  return found;
 };
 
 const edgeInCluster = (edge, clusterId) => {
-  const clusterDescendants = descendants.get(clusterId) || [];
+  const clusterDescendants = descendants.get(clusterId);
   log.info('Descendants of ', clusterId, ' is ', clusterDescendants);
   log.info('Edge is ', edge);
   if (edge.v === clusterId || edge.w === clusterId) {
@@ -31,12 +32,7 @@ const edgeInCluster = (edge, clusterId) => {
     return false;
   }
 
-  return (
-    clusterDescendants.includes(edge.v) ||
-    isDescendant(edge.v, clusterId) ||
-    isDescendant(edge.w, clusterId) ||
-    clusterDescendants.includes(edge.w)
-  );
+  return clusterDescendants.has(edge.v) || clusterDescendants.has(edge.w);
 };
 
 const copy = (clusterId, graph, newGraph, rootId) => {
@@ -116,15 +112,18 @@ const copy = (clusterId, graph, newGraph, rootId) => {
   });
 };
 
-export const extractDescendants = (id, graph) => {
+const collectDescendants = (id, graph, out) => {
   const children = graph.children(id);
-  let res = [...children];
-
   for (const child of children) {
     parents.set(child, id);
-    res = [...res, ...extractDescendants(child, graph)];
+    out.push(child);
+    collectDescendants(child, graph, out);
   }
+};
 
+export const extractDescendants = (id, graph) => {
+  const res = [];
+  collectDescendants(id, graph, res);
   return res;
 };
 
@@ -145,18 +144,20 @@ export const validate = (graph) => {
 };
 
 const findCommonEdges = (graph, id1, id2) => {
-  const edges1 = graph.edges().filter((edge) => edge.v === id1 || edge.w === id1);
-  const edges2 = graph.edges().filter((edge) => edge.v === id2 || edge.w === id2);
-  const edges1Prim = edges1.map((edge) => {
-    return { v: edge.v === id1 ? id2 : edge.v, w: edge.w === id1 ? id1 : edge.w };
-  });
-  const edges2Prim = edges2.map((edge) => {
-    return { v: edge.v, w: edge.w };
-  });
-  const result = edges1Prim.filter((edgeIn1) => {
-    return edges2Prim.some((edge) => edgeIn1.v === edge.v && edgeIn1.w === edge.w);
-  });
-
+  const edges1 = graph.nodeEdges(id1) ?? [];
+  const edges2 = graph.nodeEdges(id2) ?? [];
+  if (edges1.length === 0 || edges2.length === 0) {
+    return [];
+  }
+  const edges2Pairs = new Set(edges2.map((edge) => `${edge.v}\0${edge.w}`));
+  const result = [];
+  for (const edge of edges1) {
+    const v = edge.v === id1 ? id2 : edge.v;
+    const w = edge.w === id1 ? id1 : edge.w;
+    if (edges2Pairs.has(`${v}\0${w}`)) {
+      result.push({ v, w });
+    }
+  }
   return result;
 };
 
@@ -205,41 +206,48 @@ export const adjustClustersAndEdges = (graph, depth) => {
     log.debug('Opting in, graph ');
   }
 
-  graph.nodes().forEach(function (id) {
+  for (const id of graph.nodes()) {
     const children = graph.children(id);
     if (children.length > 0) {
-      log.debug(
-        'Cluster identified',
-        id,
-        ' Replacement id in edges: ',
-        findNonClusterChild(id, graph, id)
-      );
-      descendants.set(id, extractDescendants(id, graph));
-      clusterDb.set(id, { id: findNonClusterChild(id, graph, id), clusterData: graph.node(id) });
+      const replacementId = findNonClusterChild(id, graph, id);
+      log.debug('Cluster identified', id, ' Replacement id in edges: ', replacementId);
+      descendants.set(id, new Set(extractDescendants(id, graph)));
+      clusterDb.set(id, { id: replacementId, clusterData: graph.node(id) });
     }
-  });
+  }
 
-  graph.nodes().forEach(function (id) {
-    const children = graph.children(id);
-    const edges = graph.edges();
-    if (children.length > 0) {
-      log.debug('Cluster identified', id, descendants);
-      edges.forEach((edge) => {
-        const d1 = isDescendant(edge.v, id);
-        const d2 = isDescendant(edge.w, id);
-
-        if (d1 ^ d2) {
-          log.debug('Edge: ', edge, ' leaves cluster ', id);
-          log.debug('Descendants of XXX ', id, ': ', descendants.get(id));
-          clusterDb.get(id).externalConnections = true;
+  // Mark every cluster crossed by an edge in O(E * depth) by walking parent chains
+  // instead of scanning all edges for every node/cluster in O(N * E + C * E * N).
+  const edges = graph.edges();
+  const ancestorsV = new Set();
+  for (const edge of edges) {
+    ancestorsV.clear();
+    let curV = graph.parent(edge.v);
+    while (curV !== undefined) {
+      ancestorsV.add(curV);
+      curV = graph.parent(curV);
+    }
+    let curW = graph.parent(edge.w);
+    while (curW !== undefined) {
+      if (ancestorsV.has(curW)) {
+        ancestorsV.delete(curW);
+      } else {
+        const entry = clusterDb.get(curW);
+        if (entry) {
+          entry.externalConnections = true;
         }
-      });
-    } else {
-      log.debug('Not a cluster ', id, descendants);
+      }
+      curW = graph.parent(curW);
     }
-  });
+    for (const anc of ancestorsV) {
+      const entry = clusterDb.get(anc);
+      if (entry) {
+        entry.externalConnections = true;
+      }
+    }
+  }
 
-  for (let id of clusterDb.keys()) {
+  for (const id of clusterDb.keys()) {
     const nonClusterChild = clusterDb.get(id).id;
     const parent = graph.parent(nonClusterChild);
 
@@ -250,7 +258,7 @@ export const adjustClustersAndEdges = (graph, depth) => {
     // a sibling subgraph that will be extracted (collapsed into a clusterNode), the
     // anchor will disappear by render time and the edge endpoint becomes undefined.
     // Re-anchor onto a node that survives extraction.
-    const hasDirectOutgoingEdge = graph.edges().some((edge) => edge.v === id);
+    const hasDirectOutgoingEdge = (graph.outEdges(id)?.length ?? 0) > 0;
     if (
       nonClusterChild &&
       clusterDb.get(id)?.externalConnections &&
@@ -264,10 +272,9 @@ export const adjustClustersAndEdges = (graph, depth) => {
     }
   }
 
-  graph.edges().forEach(function (e) {
+  edges.forEach(function (e) {
     const edge = graph.edge(e);
-    log.debug('Edge ' + e.v + ' -> ' + e.w + ': ' + JSON.stringify(e));
-    log.debug('Edge ' + e.v + ' -> ' + e.w + ': ' + JSON.stringify(graph.edge(e)));
+    log.debug('Edge', e.v, '->', e.w, e, edge);
 
     let v = e.v;
     let w = e.w;
@@ -415,21 +422,26 @@ export const extractor = (graph, depth) => {
   }
 };
 
-const sorter = (graph, nodes) => {
+const collectSortedHierarchy = (graph, nodes, result) => {
   if (nodes.length === 0) {
-    return [];
+    return;
   }
-  let result = Object.assign([], nodes);
-  nodes.forEach((node) => {
+  for (const node of nodes) {
+    result.push(node);
+  }
+  for (const node of nodes) {
     const children = graph.children(node);
-    const sorted = sorter(graph, children);
-    result = [...result, ...sorted];
-  });
-
-  return result;
+    if (children.length > 0) {
+      collectSortedHierarchy(graph, children, result);
+    }
+  }
 };
 
-export const sortNodesByHierarchy = (graph) => sorter(graph, graph.children());
+export const sortNodesByHierarchy = (graph) => {
+  const result = [];
+  collectSortedHierarchy(graph, graph.children(), result);
+  return result;
+};
 
 /** Checks if a node is inside a cluster that will be extracted (has no external connections). */
 const isNodeInExtractableCluster = (graph, node, rootId) => {
