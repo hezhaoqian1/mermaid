@@ -493,6 +493,29 @@ describe('PR-R3 large-graph latency and memory optimizations', () => {
       expect(fastdomMeasureSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(svgTextRectNode.width).toBe(90);
       expect(svgTextRectNode.height).toBe(54);
+
+      // C4 nodes with `stereotype !== undefined` render via SVG <text> (c4LabelHelper) even when
+      // htmlLabels is true, so they must also take the batched fastdom.measure(getBBox) path.
+      fastdomMeasureSpy.mockClear();
+      getBBoxSpy.mockClear();
+      setConfig({ htmlLabels: true, flowchart: { htmlLabels: true } });
+      const c4StereotypeRectNode: NonClusterNode = {
+        id: 'rect-c4-stereotype',
+        domId: 'rect-c4-stereotype',
+        isGroup: false,
+        label: 'Payment System',
+        stereotype: '<<system>>',
+        shape: 'squareRect',
+        look: 'classic',
+        padding: 15,
+      };
+      await insertMeasuredNode(select(nodesG), c4StereotypeRectNode, {
+        config: { htmlLabels: true },
+      });
+      expect(getBBoxSpy).toHaveBeenCalled();
+      expect(fastdomMeasureSpy).toHaveBeenCalled();
+      expect(c4StereotypeRectNode.width).toBe(90);
+      expect(c4StereotypeRectNode.height).toBe(54);
     } finally {
       setConfig({ htmlLabels: true, flowchart: { htmlLabels: true } });
       rectSpy.mockRestore();

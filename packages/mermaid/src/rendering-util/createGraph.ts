@@ -70,8 +70,10 @@ export async function insertMeasuredNode(
   // Shapes that passed exact analytical `knownBounds` to `updateNodeBounds` (such as
   // non-handDrawn `drawRect` and `folder`) already populated exact `width`/`height`
   // equal to `childNodeEl.getBBox()` for HTML labels; skip the synchronous reflow
-  // completely. For SVG `<text>` labels (`htmlLabels: false`), always run batched
-  // `fastdom.measure(() => domNode.getBBox())` so SVG text geometry parity is preserved.
+  // completely. For SVG `<text>` labels (`htmlLabels: false`) or C4 stereotype nodes
+  // (`node.stereotype !== undefined`, which `labelHelper` delegates to `c4LabelHelper`
+  // as pure SVG `<text>`), always run batched `fastdom.measure(() => domNode.getBBox())`
+  // so SVG text geometry parity is preserved.
   const configHtmlLabels =
     renderOptions.config?.htmlLabels ??
     renderOptions.config?.flowchart?.htmlLabels ??
@@ -80,6 +82,7 @@ export async function insertMeasuredNode(
   const isHtmlLabel = node.useHtmlLabels ?? evaluate(configHtmlLabels);
   if (
     isHtmlLabel &&
+    node.stereotype === undefined &&
     hasKnownNodeBounds(node) &&
     typeof node.width === 'number' &&
     typeof node.height === 'number' &&

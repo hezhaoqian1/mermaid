@@ -1526,8 +1526,28 @@ export function collectDescendantIds(elkNode: any, into = new Set<string>()): Se
  * on the group is added, never the edge's other points: those belong to the
  * layout outside the frame.
  */
+interface ElkTreeNode {
+  id?: string;
+  isGroup?: boolean;
+  children?: readonly ElkTreeNode[];
+}
+
+interface ElkEdgeSection {
+  startPoint?: P;
+  endPoint?: P;
+  bendPoints?: readonly (P | undefined)[];
+}
+
+interface ElkGroupEdge {
+  sources?: readonly string[];
+  targets?: readonly string[];
+  start?: string;
+  end?: string;
+  sections?: readonly ElkEdgeSection[];
+}
+
 interface GroupEdgeEntry {
-  edge: any;
+  edge: ElkGroupEdge;
   source: string;
   target: string;
   isInternal: boolean;
@@ -1540,12 +1560,12 @@ interface GroupEdgeEntry {
  * so `evenGroupFrames` does not rescan all edges and descendants per group.
  */
 function buildGroupEdgeIndex(
-  elkNodes: any[],
+  elkNodes: readonly ElkTreeNode[],
   graph: ElkLayoutResult
 ): Map<string, GroupEdgeEntry[]> {
   const treeParent = new Map<string, string>();
   const groupIds = new Set<string>();
-  const walk = (nodes: any[], parentId?: string) => {
+  const walk = (nodes: readonly ElkTreeNode[], parentId?: string) => {
     for (const node of nodes) {
       if (!node?.id) {
         continue;
@@ -1574,9 +1594,10 @@ function buildGroupEdgeIndex(
   };
 
   const sourceAncestors = new Set<string>();
-  for (const edge of graph.edges ?? []) {
-    const source: string = edge.sources?.[0] ?? edge.start;
-    const target: string = edge.targets?.[0] ?? edge.end;
+  const rawEdges: readonly ElkGroupEdge[] = graph.edges ?? [];
+  for (const edge of rawEdges) {
+    const source = edge.sources?.[0] ?? edge.start ?? '';
+    const target = edge.targets?.[0] ?? edge.end ?? '';
 
     const sourceIsGroup = groupIds.has(source);
     const targetIsGroup = groupIds.has(target);
