@@ -4688,6 +4688,15 @@ const scanLineForFullwidth = (
   if (options.isPacket) {
     return undefined;
   }
+  if (options.isRadar && options.radarStructure) {
+    return scanRadarLineForFullwidth(
+      options.radarRawLines ?? [],
+      line,
+      lineNumber,
+      options.radarStructure.headerIdx,
+      options.radarStructure
+    );
+  }
   if (options.isRadar) {
     return undefined;
   }
@@ -60259,7 +60268,1921 @@ const detectRadarSyntaxMistakes = (
     }
   }
 
+  // P3: Focused Top-6(+1) body syntax mistakes on candidate failing lines
+  const candidateLines: number[] = [];
+  if (structure.firstError && structure.firstError.line > headerLineNumber) {
+    candidateLines.push(structure.firstError.line);
+  }
+  const primaryLine = Math.max(headerLineNumber, Math.min(_mappedLine, rawLines.length));
+  if (primaryLine > headerLineNumber && !candidateLines.includes(primaryLine)) {
+    candidateLines.push(primaryLine);
+  }
+  if (primaryLine - 1 > headerLineNumber && !candidateLines.includes(primaryLine - 1)) {
+    candidateLines.push(primaryLine - 1);
+  }
+
+  for (const lineNum of candidateLines) {
+    const ctx = structure.lineContexts[lineNum - 1];
+    if (
+      ctx?.inDirective ||
+      ctx?.isComment ||
+      ctx?.inAccDescr ||
+      ctx?.inString ||
+      structure.validStatementLines.has(lineNum)
+    ) {
+      continue;
+    }
+    const hit = detectRadarBodyLineMistake(rawLines, lineNum, headerIdx, structure);
+    if (hit) {
+      return hit;
+    }
+  }
+
   return undefined;
+};
+
+const RADAR_STRUCTURAL_FULLWIDTH_MAP = new Map<string, string>([
+  ['，', ','],
+  ['：', ':'],
+  ['【', '['],
+  ['［', '['],
+  ['】', ']'],
+  ['］', ']'],
+  ['｛', '{'],
+  ['｝', '}'],
+  ['\u3000', ' '],
+]);
+
+const hasAnyRadarFullwidthChar = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (
+      (code >= 0xff01 && code <= 0xff5e) ||
+      code === 0x3000 ||
+      code === 0x3010 ||
+      code === 0x3011 ||
+      code === 0x201c ||
+      code === 0x201d ||
+      code === 0x2018 ||
+      code === 0x2019
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const scanRadarLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: RadarDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1 || !hasAnyRadarFullwidthChar(line)) {
+    return undefined;
+  }
+  // P0 DoS guard: if an earlier line already failed syntax, patching any later line can never
+  // fix the diagram; skip immediately in O(1) so Step 8 `detectFullwidthInBody` stays strictly O(N).
+  if (
+    structure.firstError !== undefined &&
+    lineNumber !== structure.firstError.line &&
+    lineNumber !== structure.swallowedStringLine?.openLine
+  ) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (
+    ctx?.inDirective ||
+    ctx?.isComment ||
+    ctx?.inAccDescr ||
+    ctx?.inString ||
+    structure.validStatementLines.has(lineNumber)
+  ) {
+    return undefined;
+  }
+
+  const trimmedStart = line.trimStart();
+  if (
+    trimmedStart.length === 0 ||
+    trimmedStart.startsWith('%%') ||
+    /^title(?:$|[\t ])/.test(trimmedStart)
+  ) {
+    return undefined;
+  }
+
+  // 1. Full-width colon on `accTitle：` / `accDescr：` (preserve all CJK text after colon verbatim!)
+  const accFwColonMatch = /^([\t ]*)(accTitle|accDescr)([\t ]*)：/.exec(line);
+  if (accFwColonMatch) {
+    const colonIdx =
+      accFwColonMatch[1].length + accFwColonMatch[2].length + accFwColonMatch[3].length;
+    const fixed = `${line.slice(0, colonIdx)}:${line.slice(colonIdx + 1)}`;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: colonIdx + 1,
+      hint: `On line ${lineNumber}, full-width '：' after '${accFwColonMatch[2]}' breaks Radar syntax. Use ASCII ':'.`,
+      suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNumber, fixed, true),
+    };
+  }
+
+  // 2. Scan structural tokens outside ASCII `"..."`/`'...'`, inline `%%{...}%%`, and trailing `%%` comments
+  const lastAsciiDouble = line.lastIndexOf('"');
+  const lastAsciiSingle = line.lastIndexOf("'");
+  const { code: lineCodeOnly } = splitRadarTrailingComment(line);
+  let lastNonTrailingSemiIdx = lineCodeOnly.length - 1;
+  while (lastNonTrailingSemiIdx >= 0) {
+    const c = lineCodeOnly.charAt(lastNonTrailingSemiIdx);
+    if (c === ' ' || c === '\t' || c === '；') {
+      lastNonTrailingSemiIdx--;
+    } else {
+      break;
+    }
+  }
+
+  let fixed = '';
+  let firstBadIdx = -1;
+  let firstBadChar = '';
+  let firstReplacement = '';
+  let inDoubleQuote = false;
+  let inSingleQuote = false;
+  let inCurlyQuote: 'double' | 'single' | undefined;
+  let lastNonWsOut = '';
+
+  const recordIssue = (idx: number, badChar: string, replacement: string): void => {
+    if (firstBadIdx === -1) {
+      firstBadIdx = idx;
+      firstBadChar = badChar;
+      firstReplacement = replacement;
+    }
+  };
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inDoubleQuote) {
+      if (ch === '\\' && i + 1 < line.length) {
+        fixed += line.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = false;
+        fixed += ch;
+        lastNonWsOut = '"';
+        continue;
+      }
+      // Mismatched closing curly quote `”` before `]`/`】`/`］` when no remaining ASCII `"` exists (O(1) precomputed check)
+      if (ch === '”' && lastAsciiDouble <= i) {
+        let j = i + 1;
+        while (j < line.length && (line.charAt(j) === ' ' || line.charAt(j) === '\t')) {
+          j++;
+        }
+        const nextCh = line.charAt(j);
+        if (nextCh === ']' || nextCh === '】' || nextCh === '］') {
+          recordIssue(i, ch, '"');
+          fixed += '"';
+          inDoubleQuote = false;
+          lastNonWsOut = '"';
+          continue;
+        }
+      }
+      fixed += ch;
+      continue;
+    }
+
+    if (inSingleQuote) {
+      if (ch === '\\' && i + 1 < line.length) {
+        fixed += line.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = false;
+        fixed += ch;
+        lastNonWsOut = "'";
+        continue;
+      }
+      if (ch === '’' && lastAsciiSingle <= i) {
+        let j = i + 1;
+        while (j < line.length && (line.charAt(j) === ' ' || line.charAt(j) === '\t')) {
+          j++;
+        }
+        const nextCh = line.charAt(j);
+        if (nextCh === ']' || nextCh === '】' || nextCh === '］') {
+          recordIssue(i, ch, "'");
+          fixed += "'";
+          inSingleQuote = false;
+          lastNonWsOut = "'";
+          continue;
+        }
+      }
+      fixed += ch;
+      continue;
+    }
+
+    if (inCurlyQuote !== undefined) {
+      if (inCurlyQuote === 'double' && (ch === '”' || ch === '“' || ch === '"')) {
+        if (ch !== '"') {
+          recordIssue(i, ch, '"');
+        }
+        fixed += '"';
+        inCurlyQuote = undefined;
+        lastNonWsOut = '"';
+        continue;
+      }
+      if (inCurlyQuote === 'single' && (ch === '’' || ch === '‘' || ch === "'")) {
+        if (ch !== "'") {
+          recordIssue(i, ch, "'");
+        }
+        fixed += "'";
+        inCurlyQuote = undefined;
+        lastNonWsOut = "'";
+        continue;
+      }
+      fixed += ch;
+      continue;
+    }
+
+    // Outside quotes: skip inline `%%{...}%%` directives and preserve trailing `%%` comments verbatim
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          fixed += line.slice(i, closeDir + 3);
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      fixed += line.slice(i);
+      break;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      fixed += ch;
+      lastNonWsOut = '"';
+      continue;
+    }
+    if (ch === "'") {
+      inSingleQuote = true;
+      fixed += ch;
+      lastNonWsOut = "'";
+      continue;
+    }
+
+    // Curly quotes right after `[` / `【` / `［` open a quoted label (preserve inner CJK punctuation!)
+    if ((ch === '“' || ch === '”') && lastNonWsOut === '[') {
+      recordIssue(i, ch, '"');
+      fixed += '"';
+      inCurlyQuote = 'double';
+      lastNonWsOut = '"';
+      continue;
+    }
+    if ((ch === '‘' || ch === '’') && lastNonWsOut === '[') {
+      recordIssue(i, ch, "'");
+      fixed += "'";
+      inCurlyQuote = 'single';
+      lastNonWsOut = "'";
+      continue;
+    }
+
+    // Full-width trailing semicolon `；` right before EOL or `%%` comment (O(1) precomputed check)
+    if (ch === '；' && i > lastNonTrailingSemiIdx) {
+      recordIssue(i, ch, '');
+      continue;
+    }
+
+    const mapped = RADAR_STRUCTURAL_FULLWIDTH_MAP.get(ch);
+    if (mapped !== undefined) {
+      recordIssue(i, ch, mapped);
+      if (
+        ch === '，' &&
+        i + 1 < line.length &&
+        line.charAt(i + 1) !== ' ' &&
+        line.charAt(i + 1) !== '\t' &&
+        line.charAt(i + 1) !== '\u3000'
+      ) {
+        fixed += ', ';
+      } else {
+        fixed += mapped;
+      }
+      if (mapped !== ' ') {
+        lastNonWsOut = mapped;
+      }
+      continue;
+    }
+
+    const code = ch.charCodeAt(0);
+    if (code >= 0xff01 && code <= 0xff5e) {
+      const ascii = String.fromCharCode(code - 0xfee0);
+      recordIssue(i, ch, ascii);
+      fixed += ascii;
+      lastNonWsOut = ascii;
+      continue;
+    }
+
+    fixed += ch;
+    if (ch !== ' ' && ch !== '\t') {
+      lastNonWsOut = ch;
+    }
+  }
+
+  if (firstBadIdx === -1 || fixed === line) {
+    return undefined;
+  }
+
+  const patched = [...rawLines];
+  patched[lineNumber - 1] = fixed;
+  const patchedStruct = scanRadarStructure(patched, headerIdx);
+  const resolvedLine =
+    patchedStruct.syntaxValid ||
+    (patchedStruct.firstError !== undefined && patchedStruct.firstError.line > lineNumber);
+  if (!resolvedLine) {
+    return undefined;
+  }
+
+  const verifiedSuggestion =
+    patchedStruct.valid && fixed.length <= MAX_SUGGESTION_LENGTH ? fixed.trim() : undefined;
+  const hint =
+    firstBadChar === '\u3000'
+      ? `On line ${lineNumber}, full-width space ('\\u3000') breaks Radar syntax. Use an ASCII space instead.`
+      : firstReplacement.length === 0
+        ? `On line ${lineNumber}, remove trailing full-width '${firstBadChar}' — Radar statements do not end with semicolons.`
+        : `On line ${lineNumber}, full-width '${firstBadChar}' breaks Radar syntax. Use ASCII '${firstReplacement}' instead.`;
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: firstBadIdx + 1,
+    hint,
+    suggestion: verifiedSuggestion,
+  };
+};
+
+const RADAR_RESERVED_EXACT_IDS = new Set([
+  'axis',
+  'curve',
+  'showLegend',
+  'ticks',
+  'max',
+  'min',
+  'graticule',
+  'radar-beta',
+]);
+
+const RADAR_PREFIX_STEALING_TERMINALS: readonly { prefix: string; kind: string }[] = [
+  { prefix: 'circle', kind: "graticule keyword 'circle'" },
+  { prefix: 'polygon', kind: "graticule keyword 'polygon'" },
+  { prefix: 'true', kind: "boolean literal 'true'" },
+  { prefix: 'false', kind: "boolean literal 'false'" },
+  { prefix: 'title', kind: "directive keyword 'title'" },
+];
+
+const splitRadarTrailingComment = (line: string): { code: string; comment: string } => {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '%' && line.charAt(i + 1) === '%') {
+      if (line.charAt(i + 2) === '{') {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      return { code: line.slice(0, i), comment: line.slice(i) };
+    }
+  }
+  return { code: line, comment: '' };
+};
+
+const findRadarBracesOutsideQuotes = (
+  code: string
+): {
+  firstOpen: number;
+  firstCloseAfterOpen: number;
+  emptyBraceOpen: number;
+  trailingCommaBeforeBrace: number;
+  hasAnyStructDelim: boolean;
+} => {
+  let inDouble = false;
+  let inSingle = false;
+  let firstOpen = -1;
+  let firstCloseAfterOpen = -1;
+  let emptyBraceOpen = -1;
+  let trailingCommaBeforeBrace = -1;
+  let hasAnyStructDelim = false;
+  let pendingEmptyOpen = -1;
+  let lastNonWsIdx = -1;
+  let lastNonWsCh = '';
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+        lastNonWsIdx = i;
+        lastNonWsCh = '"';
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+        lastNonWsIdx = i;
+        lastNonWsCh = "'";
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      pendingEmptyOpen = -1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      pendingEmptyOpen = -1;
+      continue;
+    }
+    if (ch === '{') {
+      hasAnyStructDelim = true;
+      if (firstOpen === -1) {
+        firstOpen = i;
+      }
+      pendingEmptyOpen = i;
+      lastNonWsIdx = i;
+      lastNonWsCh = '{';
+      continue;
+    }
+    if (ch === '}') {
+      hasAnyStructDelim = true;
+      if (firstOpen !== -1 && firstCloseAfterOpen === -1) {
+        firstCloseAfterOpen = i;
+      }
+      if (pendingEmptyOpen !== -1 && emptyBraceOpen === -1) {
+        emptyBraceOpen = pendingEmptyOpen;
+      }
+      if (lastNonWsCh === ',' && trailingCommaBeforeBrace === -1) {
+        trailingCommaBeforeBrace = lastNonWsIdx;
+      }
+      pendingEmptyOpen = -1;
+      lastNonWsIdx = i;
+      lastNonWsCh = '}';
+      continue;
+    }
+    if (ch === '[' || ch === ']') {
+      hasAnyStructDelim = true;
+      pendingEmptyOpen = -1;
+      lastNonWsIdx = i;
+      lastNonWsCh = ch;
+      continue;
+    }
+    if (ch !== ' ' && ch !== '\t') {
+      pendingEmptyOpen = -1;
+      lastNonWsIdx = i;
+      lastNonWsCh = ch;
+    }
+  }
+
+  return {
+    firstOpen,
+    firstCloseAfterOpen,
+    emptyBraceOpen,
+    trailingCommaBeforeBrace,
+    hasAnyStructDelim,
+  };
+};
+
+const isRadarInsideUnclosedBrace = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  structure: RadarDiagramStructure
+): boolean => {
+  let depth = 0;
+  for (let ln = headerIdx + 1; ln < targetLine; ln++) {
+    const ctx = structure.lineContexts[ln - 1];
+    if (ctx?.inAccDescr || ctx?.inString || ctx?.inDirective || ctx?.isComment) {
+      continue;
+    }
+    const raw = rawLines[ln - 1] ?? '';
+    const { code } = splitRadarTrailingComment(raw);
+    if (/^\s*(?:title(?:$|[\t ])|accTitle[\t ]*:|accDescr(?:[\t ]*:|\s*{))/.test(code)) {
+      continue;
+    }
+    let inDouble = false;
+    let inSingle = false;
+    for (let i = 0; i < code.length; i++) {
+      const ch = code.charAt(i);
+      if (inDouble) {
+        if (ch === '\\') {
+          i++;
+        } else if (ch === '"') {
+          inDouble = false;
+        }
+        continue;
+      }
+      if (inSingle) {
+        if (ch === '\\') {
+          i++;
+        } else if (ch === "'") {
+          inSingle = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "'") {
+        inSingle = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}' && depth > 0) {
+        depth--;
+      }
+    }
+  }
+  return depth > 0;
+};
+
+const detectRadarNegativeNumber = (
+  code: string,
+  lineNum: number
+): DiagnosticMistakeMatch | undefined => {
+  let inDouble = false;
+  let inSingle = false;
+  let bracketDepth = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      continue;
+    }
+    if (bracketDepth > 0 || ch !== '-') {
+      continue;
+    }
+    const nextCode = i + 1 < code.length ? code.charCodeAt(i + 1) : 0;
+    if (nextCode < 0x30 || nextCode > 0x39) {
+      continue;
+    }
+    // Never treat hyphen run inside an identifier (`foo-1`, `foo--1`, `my-2`) as a negative number
+    let beforeHyphens = i - 1;
+    while (beforeHyphens >= 0 && code.charCodeAt(beforeHyphens) === 0x2d) {
+      beforeHyphens--;
+    }
+    if (beforeHyphens >= 0 && isAsciiWordCharCode(code.charCodeAt(beforeHyphens))) {
+      continue;
+    }
+    // O(1) backward check: NOT immediately after `axis` or `curve` keyword (zero slicing!)
+    let prevEnd = i - 1;
+    while (
+      prevEnd >= 0 &&
+      (code.charCodeAt(prevEnd) === 0x20 || code.charCodeAt(prevEnd) === 0x09)
+    ) {
+      prevEnd--;
+    }
+    if (prevEnd >= 3) {
+      const isAxisKw =
+        code.startsWith('axis', prevEnd - 3) &&
+        (prevEnd === 3 ||
+          code.charCodeAt(prevEnd - 4) === 0x20 ||
+          code.charCodeAt(prevEnd - 4) === 0x09);
+      const isCurveKw =
+        prevEnd >= 4 &&
+        code.startsWith('curve', prevEnd - 4) &&
+        (prevEnd === 4 ||
+          code.charCodeAt(prevEnd - 5) === 0x20 ||
+          code.charCodeAt(prevEnd - 5) === 0x09);
+      if (isAxisKw || isCurveKw) {
+        continue;
+      }
+    }
+    let end = i + 1;
+    while (end < code.length && code.charCodeAt(end) >= 0x30 && code.charCodeAt(end) <= 0x39) {
+      end++;
+    }
+    if (
+      end < code.length &&
+      code.charCodeAt(end) === 0x2e &&
+      end + 1 < code.length &&
+      code.charCodeAt(end + 1) >= 0x30 &&
+      code.charCodeAt(end + 1) <= 0x39
+    ) {
+      end++;
+      while (end < code.length && code.charCodeAt(end) >= 0x30 && code.charCodeAt(end) <= 0x39) {
+        end++;
+      }
+    }
+    // Reject if followed directly by word char (`-1st`)
+    if (end < code.length && isAsciiWordCharCode(code.charCodeAt(end))) {
+      continue;
+    }
+    const negLiteral = code.slice(i, end);
+    return {
+      code: 'RADAR_NEGATIVE_NUMBER',
+      line: lineNum,
+      column: i + 1,
+      hint: `On line ${lineNum}, negative value '${truncateHintExcerpt(negLiteral, 20)}' is not supported by radar-beta (numbers must be >= 0). Shift your scale and values to non-negative numbers.`,
+    };
+  }
+  return undefined;
+};
+
+const RADAR_OPTION_CANONICAL_MAP = new Map<
+  string,
+  'showLegend' | 'ticks' | 'max' | 'min' | 'graticule'
+>([
+  ['show' + 'legend', 'showLegend'],
+  ['show_legend', 'showLegend'],
+  ['show-legend', 'showLegend'],
+  ['ticks', 'ticks'],
+  ['max', 'max'],
+  ['min', 'min'],
+  ['graticule', 'graticule'],
+]);
+
+const normalizeRadarOptionSegment = (
+  seg: string,
+  segColOffset: number
+):
+  | {
+      fixed: string;
+      errCol: number;
+      reason: string;
+      valid: boolean;
+    }
+  | undefined => {
+  const leadLen = seg.length - seg.trimStart().length;
+  const body = seg.trim();
+  if (body.length === 0) {
+    return undefined;
+  }
+  const m = /^([A-Z_a-z-]+)([\t ]*[:=][\t ]*|[\t ]+)([\S\s]+)$/.exec(body);
+  if (!m) {
+    return undefined;
+  }
+  const rawKey = m[1];
+  const sep = m[2];
+  const rawVal = m[3].trim();
+  const canonical = RADAR_OPTION_CANONICAL_MAP.get(rawKey.toLowerCase());
+  if (!canonical) {
+    return undefined;
+  }
+
+  const keyStartCol = segColOffset + leadLen + 1;
+  const sepIdxInBody = rawKey.length;
+  const valStartCol = keyStartCol + rawKey.length + sep.length;
+
+  const hasSeparatorSymbol = sep.includes(':') || sep.includes('=');
+  const sepChar = sep.includes(':') ? ':' : '=';
+  const wrongKey = rawKey !== canonical;
+
+  const strippedVal =
+    (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) ||
+    (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2)
+      ? rawVal.slice(1, -1).trim()
+      : rawVal;
+  const wasQuoted = strippedVal !== rawVal;
+  const valLower = strippedVal.toLowerCase();
+
+  let fixedVal: string | undefined;
+  let invalidValReason: string | undefined;
+
+  if (canonical === 'graticule') {
+    if (valLower === 'circle' || valLower === 'polygon') {
+      fixedVal = valLower;
+    } else {
+      invalidValReason = `invalid graticule value '${truncateHintExcerpt(rawVal, 24)}' (expected 'circle' or 'polygon')`;
+    }
+  } else if (canonical === 'showLegend') {
+    if (valLower === 'true' || valLower === 'yes' || valLower === '1') {
+      fixedVal = 'true';
+    } else if (valLower === 'false' || valLower === 'no' || valLower === '0') {
+      fixedVal = 'false';
+    } else {
+      invalidValReason = `invalid showLegend value '${truncateHintExcerpt(rawVal, 24)}' (expected 'true' or 'false')`;
+    }
+  } else {
+    // Numeric option (`ticks`, `max`, `min`) — linear `/^0\d+$/` (zero ReDoS) + `stripLeadingZerosInt`
+    const numCleaned = strippedVal.endsWith('%') ? strippedVal.slice(0, -1).trim() : strippedVal;
+    if (/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(numCleaned) || /^\d+\.\d+$/.test(numCleaned)) {
+      fixedVal = numCleaned;
+    } else if (/^0\d+$/.test(numCleaned)) {
+      fixedVal = stripLeadingZerosInt(numCleaned);
+    } else {
+      invalidValReason = `invalid numeric value '${truncateHintExcerpt(rawVal, 24)}' for '${canonical}' (expected a non-negative number)`;
+    }
+  }
+
+  if (invalidValReason !== undefined) {
+    return {
+      fixed: `${seg.slice(0, leadLen)}${canonical} ${strippedVal}`,
+      errCol: valStartCol,
+      reason: invalidValReason,
+      valid: false,
+    };
+  }
+
+  const fixed = `${seg.slice(0, leadLen)}${canonical} ${fixedVal}`;
+  if (!hasSeparatorSymbol && !wrongKey && !wasQuoted && strippedVal === fixedVal) {
+    return undefined;
+  }
+
+  const displayFixedVal = truncateHintExcerpt(fixedVal ?? '', 20);
+  let errCol = keyStartCol;
+  let reason: string;
+  if (hasSeparatorSymbol) {
+    errCol = keyStartCol + sepIdxInBody + sep.indexOf(sepChar);
+    reason = `Radar option '${canonical}' is space-separated and does not use '${sepChar}'${wasQuoted ? ' or quotes' : ''}`;
+  } else if (wrongKey) {
+    errCol = keyStartCol;
+    reason = `Radar option '${truncateHintExcerpt(rawKey, 24)}' is case-sensitive — use '${canonical}'`;
+  } else if (wasQuoted) {
+    errCol = valStartCol;
+    reason = `Radar option '${canonical}' takes an unquoted value ('${displayFixedVal}')`;
+  } else if (canonical === 'showLegend') {
+    errCol = valStartCol;
+    reason = `Radar option 'showLegend' expects boolean literal '${displayFixedVal}' (lowercase 'true' or 'false')`;
+  } else if (canonical === 'graticule') {
+    errCol = valStartCol;
+    reason = `Radar option 'graticule' requires lowercase '${displayFixedVal}'`;
+  } else {
+    errCol = valStartCol;
+    reason = `Radar option '${canonical}' requires a plain non-negative number ('${displayFixedVal}') without '%' or leading zeros`;
+  }
+
+  return { fixed, errCol, reason, valid: true };
+};
+
+const detectRadarUnquotedLabels = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const trimmed = code.trimStart();
+  const isAxis = /^axis(?:[\t ]|$)/.test(trimmed);
+  const isCurve = /^curve(?:[\t ]|$)/.test(trimmed);
+  if (!isAxis && !isCurve) {
+    return undefined;
+  }
+  const braces = findRadarBracesOutsideQuotes(code);
+  // For `curve`, require `{` outside quotes so `curve a[1, 2]` routes to `RADAR_CURVE_ENTRIES_SYNTAX`
+  if (isCurve && braces.firstOpen === -1) {
+    return undefined;
+  }
+
+  let inDouble = false;
+  let inSingle = false;
+  let inBrace = false;
+  let noMoreCloseBracket = false;
+  let fixed = '';
+  let firstCol = -1;
+  let firstInner = '';
+  let count = 0;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < code.length) {
+        fixed += code.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      fixed += ch;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\' && i + 1 < code.length) {
+        fixed += code.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = false;
+      }
+      fixed += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      fixed += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      fixed += ch;
+      continue;
+    }
+    if (ch === '{') {
+      inBrace = true;
+      fixed += ch;
+      continue;
+    }
+    if (ch === '}') {
+      inBrace = false;
+      fixed += ch;
+      continue;
+    }
+    if (!inBrace && !noMoreCloseBracket && ch === '[') {
+      // Skip whitespace after `[`; if a quote starts the label (`["Foo]Bar"]` or `["Unclosed]`),
+      // let the quote state machine consume it instead of slicing at a `]` inside the string!
+      let peekIdx = i + 1;
+      while (
+        peekIdx < code.length &&
+        (code.charAt(peekIdx) === ' ' || code.charAt(peekIdx) === '\t')
+      ) {
+        peekIdx++;
+      }
+      const nextAfterOpen = code.charAt(peekIdx);
+      const startsQuoted =
+        nextAfterOpen === '"' ||
+        nextAfterOpen === "'" ||
+        nextAfterOpen === '“' ||
+        nextAfterOpen === '”' ||
+        nextAfterOpen === '‘' ||
+        nextAfterOpen === '’';
+      if (!startsQuoted) {
+        const closeIdx = code.indexOf(']', i + 1);
+        if (closeIdx === -1) {
+          noMoreCloseBracket = true;
+        } else {
+          const inner = code.slice(i + 1, closeIdx);
+          const trimmedInner = inner.trim();
+          if (trimmedInner.length > 0 && !trimmedInner.includes('[')) {
+            if (firstCol === -1) {
+              firstCol = i + 2;
+              firstInner = trimmedInner;
+            }
+            count++;
+            const escaped = trimmedInner.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+            fixed += `["${escaped}"]`;
+            i = closeIdx;
+            continue;
+          }
+        }
+      }
+    }
+    fixed += ch;
+  }
+
+  if (count === 0) {
+    return undefined;
+  }
+  const candidate = `${fixed}${comment}`;
+  return {
+    code: 'RADAR_UNQUOTED_LABEL',
+    line: lineNum,
+    column: firstCol,
+    hint: `On line ${lineNum}, bracketed Radar label '[${truncateHintExcerpt(firstInner, 28)}]' must be a quoted string (e.g. '["${truncateHintExcerpt(firstInner, 24)}"]').`,
+    suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+  };
+};
+
+const detectRadarCurveEntriesMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number,
+  structure: RadarDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const trimmed = code.trimStart();
+  const leadLen = code.length - trimmed.length;
+  const braces = findRadarBracesOutsideQuotes(code);
+
+  // 1. Empty `{}` curve entries outside quotes (single-line `curve a{}` or multiline `curve a {\n}`)
+  if (braces.emptyBraceOpen !== -1 && /^curve(?:[\t ]|$)/.test(trimmed)) {
+    return {
+      code: 'RADAR_CURVE_ENTRIES_SYNTAX',
+      line: lineNum,
+      column: braces.emptyBraceOpen + 1,
+      hint: `On line ${lineNum}, curve entry block '{}' cannot be empty. Provide at least one numeric value (e.g. '{ 1, 2, 3 }') or keyed entry (e.g. '{ A: 1, B: 2 }').`,
+    };
+  }
+  if (
+    /^curve(?:[\t ]|$)/.test(trimmed) &&
+    code.trimEnd().endsWith('{') &&
+    braces.firstOpen !== -1
+  ) {
+    const openIdx = code.lastIndexOf('{');
+    for (let nextLn = lineNum + 1; nextLn <= rawLines.length; nextLn++) {
+      const nextTrimmed = splitRadarTrailingComment(rawLines[nextLn - 1] ?? '').code.trim();
+      if (nextTrimmed.length === 0) {
+        continue;
+      }
+      if (nextTrimmed.startsWith('}')) {
+        return {
+          code: 'RADAR_CURVE_ENTRIES_SYNTAX',
+          line: lineNum,
+          column: openIdx + 1,
+          hint: `On line ${lineNum}, curve entry block '{ ... }' cannot be empty. Provide at least one numeric value or keyed entry.`,
+        };
+      }
+      break;
+    }
+  }
+  if (
+    trimmed.startsWith('}') &&
+    isRadarInsideUnclosedBrace(rawLines, headerIdx, lineNum, structure)
+  ) {
+    for (let prevLn = lineNum - 1; prevLn > headerIdx; prevLn--) {
+      const prevCode = splitRadarTrailingComment(rawLines[prevLn - 1] ?? '').code;
+      const prevTrimmed = prevCode.trim();
+      if (prevTrimmed.length === 0) {
+        continue;
+      }
+      if (prevTrimmed.endsWith('{')) {
+        return {
+          code: 'RADAR_CURVE_ENTRIES_SYNTAX',
+          line: prevLn,
+          column: prevCode.lastIndexOf('{') + 1,
+          hint: `On line ${prevLn}, curve entry block '{ ... }' cannot be empty. Provide at least one numeric value or keyed entry.`,
+        };
+      }
+      break;
+    }
+  }
+
+  if (!/^curve(?:[\t ]|$)/.test(trimmed)) {
+    return undefined;
+  }
+
+  // 2. Wrong brackets for curve entries: `curve a[1, 2, 3]`, `curve a(1, 2, 3)`, `curve a["A"](1, 2)`
+  if (braces.firstOpen === -1) {
+    const wrongBracketMatch =
+      /^(curve[\t ]+[A-Z_a-z][\w-]*(?:[\t ]*\[(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')])?[\t ]*)([([])([^()[\]]+)([)\]])$/.exec(
+        trimmed.trimEnd()
+      );
+    if (wrongBracketMatch) {
+      const openBr = wrongBracketMatch[2];
+      const inner = wrongBracketMatch[3].trim();
+      const closeBr = wrongBracketMatch[4];
+      const matchedPair =
+        (openBr === '[' && closeBr === ']') || (openBr === '(' && closeBr === ')');
+      const looksLikeEntries =
+        inner.length > 0 &&
+        (openBr === '(' ||
+          inner.includes(',') ||
+          inner.includes(':') ||
+          /^\d+(?:\.\d+)?$/.test(inner));
+      if (matchedPair && looksLikeEntries) {
+        const candidate = `${code.slice(0, leadLen)}${wrongBracketMatch[1]}{${wrongBracketMatch[3]}}${comment}`;
+        const col = leadLen + wrongBracketMatch[1].length + 1;
+        return {
+          code: 'RADAR_CURVE_ENTRIES_SYNTAX',
+          line: lineNum,
+          column: col,
+          hint: `On line ${lineNum}, Radar curve values must be wrapped in curly braces '{ ... }' instead of '${openBr}...${closeBr}'.`,
+          suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+    }
+
+    // 3. Missing `{ ... }` block on curve declaration (`curve a` or `curve a["Alice"]`)
+    if (
+      /^curve[\t ]+[A-Z_a-z][\w-]*(?:[\t ]*\[(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')])?[\t ]*$/.test(
+        trimmed
+      )
+    ) {
+      return {
+        code: 'RADAR_CURVE_ENTRIES_SYNTAX',
+        line: lineNum,
+        column: code.trimEnd().length + 1,
+        hint: `On line ${lineNum}, 'curve' declaration is missing its '{ ... }' data entries (e.g. '${truncateHintExcerpt(trimmed.trim(), 28)}{ 1, 2, 3 }').`,
+      };
+    }
+  }
+
+  // 4. Mixing positional and keyed entries inside `{ ... }` outside quotes (`curve a { 1, B: 2 }`)
+  if (braces.firstOpen !== -1 && braces.firstCloseAfterOpen !== -1) {
+    const inner = code.slice(braces.firstOpen + 1, braces.firstCloseAfterOpen);
+    const items = inner.split(',');
+    let firstKind: 'number' | 'detailed' | undefined;
+    let offset = braces.firstOpen + 1;
+    for (const rawItem of items) {
+      const itemLead = rawItem.length - rawItem.trimStart().length;
+      const item = rawItem.trim();
+      const itemCol = offset + itemLead + 1;
+      offset += rawItem.length + 1;
+      if (item.length === 0) {
+        continue;
+      }
+      let kind: 'number' | 'detailed' | undefined;
+      if (/^(?:\d+\.\d+|0|[1-9]\d*)$/.test(item)) {
+        kind = 'number';
+      } else if (/^[A-Z_a-z][\w-]*(?:[\t ]*:[\t ]*|[\t ]+)(?:\d+\.\d+|0|[1-9]\d*)$/.test(item)) {
+        kind = 'detailed';
+      }
+      if (kind !== undefined) {
+        if (firstKind === undefined) {
+          firstKind = kind;
+        } else if (firstKind !== kind) {
+          return {
+            code: 'RADAR_CURVE_ENTRIES_SYNTAX',
+            line: lineNum,
+            column: itemCol,
+            hint: `On line ${lineNum}, curve entries cannot mix positional numbers and 'axis: value' entries. Use all positional numbers (e.g. '{ 1, 2 }') or all keyed entries (e.g. '{ A: 1, B: 2 }').`,
+          };
+        }
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const detectRadarInvalidIdentifier = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const trimmed = code.trimStart();
+  const leadLen = code.length - trimmed.length;
+  const kwMatch = /^(axis|curve)([\t ]+)([\S\s]+)$/.exec(trimmed);
+  if (!kwMatch) {
+    return undefined;
+  }
+  const kw = kwMatch[1];
+  const bodyStart = leadLen + kwMatch[1].length + kwMatch[2].length;
+
+  // Walk top-level ID positions (right after `axis`/`curve` and after each top-level `,`)
+  let pos = bodyStart;
+  let inDouble = false;
+  let inSingle = false;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let expectId = true;
+
+  while (pos < code.length) {
+    const ch = code.charAt(pos);
+    if (inDouble) {
+      if (ch === '\\') {
+        pos += 2;
+      } else {
+        if (ch === '"') {
+          inDouble = false;
+        }
+        pos++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        pos += 2;
+      } else {
+        if (ch === "'") {
+          inSingle = false;
+        }
+        pos++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      pos++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      pos++;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      pos++;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      pos++;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      pos++;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      pos++;
+      continue;
+    }
+    if (bracketDepth > 0 || braceDepth > 0) {
+      pos++;
+      continue;
+    }
+    if (ch === ',') {
+      expectId = true;
+      pos++;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      pos++;
+      continue;
+    }
+    if (!expectId) {
+      pos++;
+      continue;
+    }
+
+    // Read candidate identifier token up to whitespace or structural delimiter
+    const tokStart = pos;
+    while (pos < code.length) {
+      const c = code.charAt(pos);
+      if (
+        c === ' ' ||
+        c === '\t' ||
+        c === ',' ||
+        c === '[' ||
+        c === '{' ||
+        c === ';' ||
+        c === ':'
+      ) {
+        break;
+      }
+      pos++;
+    }
+    const tok = code.slice(tokStart, pos);
+    expectId = false;
+    if (tok.length === 0) {
+      continue;
+    }
+
+    const col = tokStart + 1;
+    const prefixId = kw === 'axis' ? 'a_' : 'c_';
+    const buildSafeReplacement = (safeId: string): string => {
+      let nextNonWs = pos;
+      while (
+        nextNonWs < code.length &&
+        (code.charCodeAt(nextNonWs) === 0x20 || code.charCodeAt(nextNonWs) === 0x09)
+      ) {
+        nextNonWs++;
+      }
+      const hasFollowingLabel = code.charAt(nextNonWs) === '[';
+      return hasFollowingLabel
+        ? `${code.slice(0, tokStart)}${safeId}${code.slice(pos)}${comment}`
+        : `${code.slice(0, tokStart)}${safeId}["${tok}"]${code.slice(pos)}${comment}`;
+    };
+
+    // 1. Non-ASCII / CJK bare identifier (e.g. `axis 速度`, `curve 方案A{1, 2}`)
+    let hasNonAscii = false;
+    for (let k = 0; k < tok.length; k++) {
+      if (tok.charCodeAt(k) > 0x7f) {
+        hasNonAscii = true;
+        break;
+      }
+    }
+    if (hasNonAscii) {
+      return {
+        code: 'RADAR_INVALID_IDENTIFIER',
+        line: lineNum,
+        column: col,
+        hint: `On line ${lineNum}, ${kw} ID '${truncateHintExcerpt(tok, 24)}' contains non-ASCII characters. Radar IDs must be ASCII ([A-Za-z_][A-Za-z0-9_-]*); put display text in brackets (e.g. '${kw} ${kw === 'axis' ? 'speed' : 'c1'}["${truncateHintExcerpt(tok, 20)}"]').`,
+      };
+    }
+
+    // 2. Digit-leading identifier (`axis 2024`, `axis 1st`, `curve 1a{1, 2}`)
+    const firstCode = tok.charCodeAt(0);
+    if (firstCode >= 0x30 && firstCode <= 0x39) {
+      const candidate = buildSafeReplacement(`_${tok}`);
+      return {
+        code: 'RADAR_INVALID_IDENTIFIER',
+        line: lineNum,
+        column: col,
+        hint: `On line ${lineNum}, ${kw} ID '${truncateHintExcerpt(tok, 24)}' cannot start with a digit (parsed as a number). Prefix with a letter or '_' and put display text in brackets (e.g. '_${truncateHintExcerpt(tok, 20)}["${truncateHintExcerpt(tok, 20)}"]').`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // 3. Leading or trailing hyphen (`axis -foo`, `axis foo-`)
+    if (tok.startsWith('-') || tok.endsWith('-')) {
+      return {
+        code: 'RADAR_INVALID_IDENTIFIER',
+        line: lineNum,
+        column: col,
+        hint: `On line ${lineNum}, ${kw} ID '${truncateHintExcerpt(tok, 24)}' cannot start or end with '-'. Hyphens are only allowed inside ASCII identifiers (e.g. 'my-axis').`,
+      };
+    }
+
+    // 4. Exact reserved Radar keyword (`axis min`, `axis max`, `axis ticks`, `axis showLegend`, `axis radar-beta`)
+    const nextCharAfterTok = code.charAt(pos);
+    if (
+      RADAR_RESERVED_EXACT_IDS.has(tok) &&
+      !(
+        tok === 'radar-beta' &&
+        (nextCharAfterTok === ',' || nextCharAfterTok === '[' || nextCharAfterTok === '{')
+      )
+    ) {
+      const candidate = buildSafeReplacement(`${prefixId}${tok.replace(/-/g, '_')}`);
+      return {
+        code: 'RADAR_INVALID_IDENTIFIER',
+        line: lineNum,
+        column: col,
+        hint: `On line ${lineNum}, '${tok}' is a reserved Radar keyword and cannot be used as a bare ${kw} ID. Rename the ID and keep '${tok}' as a quoted label (e.g. '${prefixId}${tok.replace(/-/g, '_')}["${tok}"]').`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // 5. Chevrotain prefix-stealing terminals (`circle_x`, `polygon1`, `true_pos`, `false_val`, `title_x`)
+    for (const term of RADAR_PREFIX_STEALING_TERMINALS) {
+      if (tok.startsWith(term.prefix)) {
+        const candidate = buildSafeReplacement(`${prefixId}${tok}`);
+        return {
+          code: 'RADAR_INVALID_IDENTIFIER',
+          line: lineNum,
+          column: col,
+          hint: `On line ${lineNum}, ${kw} ID '${truncateHintExcerpt(tok, 24)}' starts with reserved ${term.kind}, which splits the identifier during lexing. Use an unreserved ID with a quoted label (e.g. '${prefixId}${truncateHintExcerpt(tok, 20)}["${truncateHintExcerpt(tok, 20)}"]').`,
+          suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const detectRadarNumberSyntax = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  // Scan outside quotes and `[...]` labels for malformed numeric tokens (`85%`, `.5`, `5.`, `+5`, `05`)
+  let inDouble = false;
+  let inSingle = false;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      continue;
+    }
+    if (bracketDepth > 0) {
+      continue;
+    }
+
+    const code0 = ch.charCodeAt(0);
+    const isDigit = code0 >= 0x30 && code0 <= 0x39;
+    if (!isDigit && ch !== '+' && ch !== '.') {
+      continue;
+    }
+
+    const prevCode = i > 0 ? code.charCodeAt(i - 1) : 0;
+    if (isAsciiWordCharCode(prevCode) || prevCode === 0x2d) {
+      continue;
+    }
+
+    // Bound token span cleanly in O(tokenLen) without slicing the remainder of a long line
+    let tokEnd = i + 1;
+    while (tokEnd < code.length) {
+      const c = code.charCodeAt(tokEnd);
+      if ((c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x25) {
+        tokEnd++;
+      } else {
+        break;
+      }
+    }
+    const token = code.slice(i, tokEnd);
+    const nextAfterTok = tokEnd < code.length ? code.charAt(tokEnd) : '';
+    const boundaryAfter =
+      nextAfterTok.length === 0 ||
+      nextAfterTok === ' ' ||
+      nextAfterTok === '\t' ||
+      nextAfterTok === ',' ||
+      nextAfterTok === ';' ||
+      nextAfterTok === '}';
+
+    // 1. Percentage suffix (`85%`, `12.5%`)
+    const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(token);
+    if (pctMatch) {
+      const candidate = `${code.slice(0, i)}${pctMatch[1]}${code.slice(tokEnd)}${comment}`;
+      return {
+        code: 'RADAR_NUMBER_SYNTAX',
+        line: lineNum,
+        column: i + pctMatch[1].length + 1,
+        hint: `On line ${lineNum}, '%' suffix in '${truncateHintExcerpt(pctMatch[0], 20)}' is not supported in radar-beta numbers. Use plain number '${truncateHintExcerpt(pctMatch[1], 20)}'.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // 2. Explicit unary plus (`+5`, `+12.5`)
+    const plusMatch = boundaryAfter ? /^\+(\d+(?:\.\d+)?)$/.exec(token) : null;
+    if (plusMatch) {
+      const candidate = `${code.slice(0, i)}${plusMatch[1]}${code.slice(tokEnd)}${comment}`;
+      return {
+        code: 'RADAR_NUMBER_SYNTAX',
+        line: lineNum,
+        column: i + 1,
+        hint: `On line ${lineNum}, leading '+' in '${truncateHintExcerpt(plusMatch[0], 20)}' is not valid in radar-beta numbers. Use '${truncateHintExcerpt(plusMatch[1], 20)}'.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // 3. Leading-dot decimal (`.5`)
+    const leadDotMatch = boundaryAfter ? /^\.(\d+)$/.exec(token) : null;
+    if (leadDotMatch && prevCode !== 0x2e) {
+      const candidate = `${code.slice(0, i)}0.${leadDotMatch[1]}${code.slice(tokEnd)}${comment}`;
+      return {
+        code: 'RADAR_NUMBER_SYNTAX',
+        line: lineNum,
+        column: i + 1,
+        hint: `On line ${lineNum}, decimal '${truncateHintExcerpt(leadDotMatch[0], 20)}' must include a leading zero ('0.${truncateHintExcerpt(leadDotMatch[1], 18)}').`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // 4. Trailing-dot decimal (`5.`)
+    const trailDotMatch = boundaryAfter ? /^(\d+)\.$/.exec(token) : null;
+    if (trailDotMatch) {
+      const candidate = `${code.slice(0, i)}${trailDotMatch[1]}${code.slice(tokEnd)}${comment}`;
+      return {
+        code: 'RADAR_NUMBER_SYNTAX',
+        line: lineNum,
+        column: i + trailDotMatch[1].length + 1,
+        hint: `On line ${lineNum}, trailing decimal point in '${truncateHintExcerpt(trailDotMatch[0], 20)}' is not valid. Use '${truncateHintExcerpt(trailDotMatch[1], 20)}' or '${truncateHintExcerpt(trailDotMatch[1], 18)}.0'.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    // 5. Leading-zero integer (`05`, `00`) — floats like `00.5` are valid!
+    const leadZeroMatch = boundaryAfter ? /^0(\d+)$/.exec(token) : null;
+    if (leadZeroMatch && prevCode !== 0x2e) {
+      const normalized = stripLeadingZerosInt(leadZeroMatch[0]);
+      const candidate = `${code.slice(0, i)}${normalized}${code.slice(tokEnd)}${comment}`;
+      return {
+        code: 'RADAR_NUMBER_SYNTAX',
+        line: lineNum,
+        column: i + 1,
+        hint: `On line ${lineNum}, leading-zero integer '${truncateHintExcerpt(leadZeroMatch[0], 20)}' is not valid in radar-beta. Use '${truncateHintExcerpt(normalized, 20)}'.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+
+    i = tokEnd - 1;
+  }
+
+  return undefined;
+};
+
+const evaluateRadarPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidate: string
+): { resolved: boolean; suggestion: string | undefined } => {
+  const patched = [...rawLines];
+  patched[targetLine - 1] = candidate;
+  const patchedStruct = scanRadarStructure(patched, headerIdx);
+  const resolved =
+    patchedStruct.syntaxValid ||
+    (patchedStruct.firstError !== undefined && patchedStruct.firstError.line > targetLine);
+  const orig = rawLines[targetLine - 1] ?? '';
+  const suggestion =
+    patchedStruct.valid && candidate !== orig && candidate.length <= MAX_SUGGESTION_LENGTH
+      ? candidate.trim()
+      : undefined;
+  return { resolved, suggestion };
+};
+
+const detectRadarCommaAndDelimiterMistake = (
+  rawLines: readonly string[],
+  code: string,
+  comment: string,
+  lineNum: number,
+  headerIdx: number,
+  structure: RadarDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const trimmedEnd = code.trimEnd();
+  const trimmed = trimmedEnd.trimStart();
+  const leadLen = trimmedEnd.length - trimmed.length;
+  const braces = findRadarBracesOutsideQuotes(trimmedEnd);
+
+  // 1. Trailing semicolon `;` on a Radar body statement
+  if (trimmedEnd.endsWith(';')) {
+    let stripEnd = trimmedEnd.length;
+    while (stripEnd > 0 && trimmedEnd.charAt(stripEnd - 1) === ';') {
+      stripEnd--;
+    }
+    const candidate = `${trimmedEnd.slice(0, stripEnd).trimEnd()}${comment}`;
+    const check = evaluateRadarPatchedLine(rawLines, headerIdx, lineNum, candidate);
+    if (check.resolved) {
+      return {
+        code: 'RADAR_TRAILING_SEMICOLON',
+        line: lineNum,
+        column: stripEnd + 1,
+        hint: `On line ${lineNum}, Radar statements do not end with ';'. Remove the trailing ';'.`,
+        suggestion: check.suggestion,
+      };
+    }
+  }
+
+  // 2. Trailing comma right before `}` outside quotes on same line (`curve a { 1, 2, }`)
+  if (braces.trailingCommaBeforeBrace !== -1) {
+    const commaIdx = braces.trailingCommaBeforeBrace;
+    const candidate = `${trimmedEnd.slice(0, commaIdx)}${trimmedEnd.slice(commaIdx + 1)}${comment}`;
+    const check = evaluateRadarPatchedLine(rawLines, headerIdx, lineNum, candidate);
+    if (check.resolved) {
+      return {
+        code: 'RADAR_COMMA_SYNTAX',
+        line: lineNum,
+        column: commaIdx + 1,
+        hint: `On line ${lineNum}, remove the trailing ',' before '}' — Radar does not allow trailing commas.`,
+        suggestion: check.suggestion,
+      };
+    }
+  }
+
+  // 3. Trailing comma at end of line (`axis A, B,` or multiline entry right before `}`)
+  if (trimmedEnd.endsWith(',')) {
+    const commaCol = trimmedEnd.length;
+    const candidate = `${trimmedEnd.slice(0, -1).trimEnd()}${comment}`;
+    const check = evaluateRadarPatchedLine(rawLines, headerIdx, lineNum, candidate);
+    if (check.resolved) {
+      return {
+        code: 'RADAR_COMMA_SYNTAX',
+        line: lineNum,
+        column: commaCol,
+        hint: `On line ${lineNum}, remove the trailing ',' — Radar lists do not allow trailing commas (or continue items on the same line).`,
+        suggestion: check.suggestion,
+      };
+    }
+  }
+
+  // 4. Closing `}` on lineNum preceded by trailing comma on previous non-blank line inside `{ ... }`
+  if (
+    trimmed.startsWith('}') &&
+    isRadarInsideUnclosedBrace(rawLines, headerIdx, lineNum, structure)
+  ) {
+    for (let prevLn = lineNum - 1; prevLn > headerIdx; prevLn--) {
+      const prevParts = splitRadarTrailingComment(rawLines[prevLn - 1] ?? '');
+      const prevTrimmedEnd = prevParts.code.trimEnd();
+      if (prevTrimmedEnd.trim().length === 0) {
+        continue;
+      }
+      if (prevTrimmedEnd.endsWith(',')) {
+        const candidate = `${prevTrimmedEnd.slice(0, -1).trimEnd()}${prevParts.comment}`;
+        const verified = formatRadarSuggestion(rawLines, headerIdx, prevLn, candidate, true);
+        return {
+          code: 'RADAR_COMMA_SYNTAX',
+          line: prevLn,
+          column: prevTrimmedEnd.length,
+          hint: `On line ${prevLn}, remove the trailing ',' before '}' on line ${lineNum} — Radar does not allow trailing commas.`,
+          suggestion: verified,
+        };
+      }
+      break;
+    }
+  }
+
+  // 5. Leading comma on a new line inside `{ ... }` (`{\n  1\n  , 2\n}`)
+  if (
+    trimmed.startsWith(',') &&
+    isRadarInsideUnclosedBrace(rawLines, headerIdx, lineNum, structure)
+  ) {
+    return {
+      code: 'RADAR_COMMA_SYNTAX',
+      line: lineNum,
+      column: leadLen + 1,
+      hint: `On line ${lineNum}, a comma cannot start a new line inside '{ ... }'. Move ',' to the end of the previous entry line.`,
+    };
+  }
+
+  // 6. Missing comma at end of previous line inside multiline `{ ... }` (`{\n  A: 1\n  B: 2\n}`)
+  if (
+    !trimmed.startsWith('}') &&
+    trimmed.length > 0 &&
+    isRadarInsideUnclosedBrace(rawLines, headerIdx, lineNum, structure)
+  ) {
+    for (let prevLn = lineNum - 1; prevLn > headerIdx; prevLn--) {
+      const prevParts = splitRadarTrailingComment(rawLines[prevLn - 1] ?? '');
+      const prevTrimmedEnd = prevParts.code.trimEnd();
+      const prevTrimmed = prevTrimmedEnd.trim();
+      if (prevTrimmed.length === 0) {
+        continue;
+      }
+      if (!prevTrimmed.endsWith(',') && !prevTrimmed.endsWith('{')) {
+        const candidate = `${prevTrimmedEnd},${prevParts.comment}`;
+        const patched = [...rawLines];
+        patched[prevLn - 1] = candidate;
+        const patchedStruct = scanRadarStructure(patched, headerIdx);
+        const fixesOrAdvances =
+          patchedStruct.syntaxValid ||
+          (patchedStruct.firstError !== undefined && patchedStruct.firstError.line > lineNum);
+        if (fixesOrAdvances) {
+          return {
+            code: 'RADAR_COMMA_SYNTAX',
+            line: prevLn,
+            column: prevTrimmedEnd.length + 1,
+            hint: `On line ${prevLn}, curve entries must be separated by ',' even across newlines. Add ',' at the end of line ${prevLn}.`,
+            suggestion:
+              patchedStruct.valid && candidate.length <= MAX_SUGGESTION_LENGTH
+                ? candidate.trim()
+                : undefined,
+          };
+        }
+      }
+      break;
+    }
+  }
+
+  // 7. Missing comma between items on an `axis` line (`axis A B`, `axis A["A"] B["B"]`)
+  if (/^axis[\t ]+/.test(trimmed)) {
+    const axisBodyStart = leadLen + 4;
+    let pos = axisBodyStart;
+    const itemEnds: number[] = [];
+    const nextStarts: number[] = [];
+    let failed = false;
+    while (pos < trimmedEnd.length) {
+      while (pos < trimmedEnd.length && (trimmedEnd[pos] === ' ' || trimmedEnd[pos] === '\t')) {
+        pos++;
+      }
+      if (pos >= trimmedEnd.length) {
+        break;
+      }
+      const idLen = matchRadarIdLen(trimmedEnd, pos);
+      if (idLen === 0) {
+        failed = true;
+        break;
+      }
+      const itemStart = pos;
+      pos += idLen;
+      let itemEnd = pos;
+      while (pos < trimmedEnd.length && (trimmedEnd[pos] === ' ' || trimmedEnd[pos] === '\t')) {
+        pos++;
+      }
+      if (trimmedEnd[pos] === '[') {
+        const quoteCh = trimmedEnd[pos + 1];
+        if (quoteCh !== '"' && quoteCh !== "'") {
+          failed = true;
+          break;
+        }
+        let q = pos + 2;
+        while (q < trimmedEnd.length) {
+          if (trimmedEnd[q] === '\\') {
+            q += 2;
+            continue;
+          }
+          if (trimmedEnd[q] === quoteCh) {
+            q++;
+            break;
+          }
+          q++;
+        }
+        if (trimmedEnd[q] !== ']') {
+          failed = true;
+          break;
+        }
+        pos = q + 1;
+        itemEnd = pos;
+      }
+      while (pos < trimmedEnd.length && (trimmedEnd[pos] === ' ' || trimmedEnd[pos] === '\t')) {
+        pos++;
+      }
+      if (trimmedEnd[pos] === ',') {
+        pos++;
+      } else if (pos < trimmedEnd.length) {
+        const peekIdLen = matchRadarIdLen(trimmedEnd, pos);
+        const peekWord = trimmedEnd.slice(pos, pos + peekIdLen);
+        // Stop before a valid chained statement keyword (`curve`, `axis`, option)
+        if (
+          peekIdLen === 0 ||
+          RADAR_KEYWORDS_LONGER_ALT.has(peekWord) ||
+          peekWord === 'title' ||
+          peekWord === 'accTitle' ||
+          peekWord === 'accDescr'
+        ) {
+          failed = true;
+          break;
+        }
+        itemEnds.push(itemEnd);
+        nextStarts.push(pos);
+      }
+      if (itemStart === pos) {
+        break;
+      }
+    }
+    if (!failed && itemEnds.length > 0) {
+      let fixed = '';
+      let prev = 0;
+      for (const endIdx of itemEnds) {
+        fixed += `${trimmedEnd.slice(prev, endIdx)},`;
+        prev = endIdx;
+      }
+      fixed += `${trimmedEnd.slice(prev)}${comment}`;
+      const check = evaluateRadarPatchedLine(rawLines, headerIdx, lineNum, fixed);
+      if (check.resolved) {
+        return {
+          code: 'RADAR_COMMA_SYNTAX',
+          line: lineNum,
+          column: nextStarts[0] + 1,
+          hint: `On line ${lineNum}, separate multiple axes on the same 'axis' line with ',' (e.g. 'axis A, B').`,
+          suggestion: check.suggestion,
+        };
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const splitRadarTopLevelCommaSegments = (text: string): { text: string; offset: number }[] => {
+  const segments: { text: string; offset: number }[] = [];
+  let inDouble = false;
+  let inSingle = false;
+  let segStart = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inDouble) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === ',') {
+      segments.push({ text: text.slice(segStart, i), offset: segStart });
+      segStart = i + 1;
+    }
+  }
+  segments.push({ text: text.slice(segStart), offset: segStart });
+  return segments;
+};
+
+const detectRadarBodyLineMistake = (
+  rawLines: readonly string[],
+  lineNum: number,
+  headerIdx: number,
+  structure: RadarDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawLine = rawLines[lineNum - 1] ?? '';
+  const { code, comment } = splitRadarTrailingComment(rawLine);
+  const trimmed = code.trimStart();
+  const leadLen = code.length - trimmed.length;
+  const indent = code.slice(0, leadLen);
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // 1. Companion #7: `title: ...`, wrong-case `Title ...`, or `accTitle`/`accDescr` colon/case mistakes
+  const titleColonMatch = /^title:([\S\s]*)$/.exec(trimmed);
+  if (titleColonMatch) {
+    const restText = titleColonMatch[1].trimStart();
+    const candidate = `${indent}title${restText.length > 0 ? ` ${restText}` : ''}${comment}`;
+    return {
+      code: 'RADAR_TITLE_COLON',
+      line: lineNum,
+      column: leadLen + 6,
+      hint: `On line ${lineNum}, 'title' in Radar diagrams does not take a colon right after 'title'. Use 'title ${truncateHintExcerpt(restText || 'My Radar Chart', 28)}'.`,
+      suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+  const wrongCaseTitleMatch = /^(title)(?:[\t ]+([\S\s]*)|:([\S\s]*))$/i.exec(trimmed);
+  if (wrongCaseTitleMatch && wrongCaseTitleMatch[1] !== 'title') {
+    const restText = (wrongCaseTitleMatch[2] ?? wrongCaseTitleMatch[3] ?? '').trimStart();
+    const candidate = `${indent}title${restText.length > 0 ? ` ${restText}` : ''}${comment}`;
+    return {
+      code: 'RADAR_HEADER_SYNTAX',
+      line: lineNum,
+      column: leadLen + 1,
+      hint: `On line ${lineNum}, '${wrongCaseTitleMatch[1]}' is case-sensitive in Radar diagrams. Use lowercase 'title'.`,
+      suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+    };
+  }
+  const accDirectiveMatch =
+    /^(acctitle|accdescr)(?:[\t ]*(:)[\S\s]*|[\t ]+([^\s:{][\S\s]*))?$/i.exec(trimmed);
+  if (accDirectiveMatch) {
+    const rawKw = accDirectiveMatch[1];
+    const canonicalKw = rawKw.toLowerCase() === 'acctitle' ? 'accTitle' : 'accDescr';
+    const hasColon = accDirectiveMatch[2] === ':';
+    const restAfterSpace = accDirectiveMatch[3];
+    if (rawKw !== canonicalKw || (!hasColon && restAfterSpace !== undefined)) {
+      const restText = hasColon
+        ? trimmed.slice(rawKw.length).replace(/^[\t ]*:[\t ]*/, '')
+        : (restAfterSpace ?? '');
+      const candidate = `${indent}${canonicalKw}: ${restText}${comment}`;
+      return {
+        code: 'RADAR_HEADER_SYNTAX',
+        line: lineNum,
+        column: hasColon ? leadLen + 1 : leadLen + rawKw.length + 1,
+        hint: !hasColon
+          ? `On line ${lineNum}, '${canonicalKw}' requires a colon (':'). Use '${canonicalKw}: ...'.`
+          : `On line ${lineNum}, '${rawKw}' is case-sensitive. Use '${canonicalKw}:'.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+  }
+
+  // 2. Category #3: Negative numbers (`min -10`, `curve a{-5, 2}`, `temp: -2`) — checked BEFORE option syntax!
+  const negHit = detectRadarNegativeNumber(code, lineNum);
+  if (negHit) {
+    return negHit;
+  }
+
+  // 3. Category #2: Option syntax (`max: 100`, `min = 0`, `graticule: "polygon"`, `show_legend false`, `graticule square`)
+  // Strictly gated to standalone option lines outside braces/brackets/curves/axes to prevent hijacking labels or curve bodies.
+  const lineBraces = findRadarBracesOutsideQuotes(code);
+  const startsNonOptionStmt = /^(?:axis|curve|title|acctitle|accdescr)(?:$|[\t :;[{])/i.test(
+    trimmed
+  );
+  if (
+    !startsNonOptionStmt &&
+    !lineBraces.hasAnyStructDelim &&
+    !isRadarInsideUnclosedBrace(rawLines, headerIdx, lineNum, structure)
+  ) {
+    const trimmedCodeEnd = code.trimEnd();
+    let semiEnd = trimmedCodeEnd.length;
+    while (semiEnd > 0 && trimmedCodeEnd.charAt(semiEnd - 1) === ';') {
+      semiEnd--;
+    }
+    const trimmedNoSemi = trimmedCodeEnd.slice(0, semiEnd);
+    const parts = splitRadarTopLevelCommaSegments(trimmedNoSemi);
+    let firstErr: { col: number; reason: string } | undefined;
+    let allSegmentsAreOptions = true;
+    let anyOptionSegment = false;
+    let allValidOptionFixes = true;
+    const rebuiltParts: string[] = [];
+
+    for (const part of parts) {
+      const partBody = part.text.trim();
+      if (partBody.length === 0) {
+        rebuiltParts.push(part.text);
+        continue;
+      }
+      const keyHead = /^([A-Z_a-z-]+)(?:$|[\t :=])/.exec(partBody);
+      if (!keyHead || !RADAR_OPTION_CANONICAL_MAP.has(keyHead[1].toLowerCase())) {
+        allSegmentsAreOptions = false;
+        break;
+      }
+      const norm = normalizeRadarOptionSegment(part.text, part.offset);
+      if (norm) {
+        anyOptionSegment = true;
+        firstErr ??= { col: norm.errCol, reason: norm.reason };
+        if (!norm.valid) {
+          allValidOptionFixes = false;
+        }
+        rebuiltParts.push(norm.fixed);
+      } else {
+        rebuiltParts.push(part.text);
+      }
+    }
+    if (allSegmentsAreOptions && anyOptionSegment && firstErr) {
+      const candidate = allValidOptionFixes ? `${rebuiltParts.join(',')}${comment}` : undefined;
+      return {
+        code: 'RADAR_OPTION_SYNTAX',
+        line: lineNum,
+        column: firstErr.col,
+        hint: `On line ${lineNum}, ${firstErr.reason}.`,
+        suggestion: formatRadarSuggestion(rawLines, headerIdx, lineNum, candidate, true),
+      };
+    }
+  }
+
+  // 4. Category #5: Curve entries syntax (`curve a{}`, `curve a[1, 2]`, `curve a(1, 2)`, missing `{}`, mixed entries)
+  const curveEntriesHit = detectRadarCurveEntriesMistake(
+    rawLines,
+    code,
+    comment,
+    lineNum,
+    headerIdx,
+    structure
+  );
+  if (curveEntriesHit) {
+    return curveEntriesHit;
+  }
+
+  // 5. Category #1: Unquoted `[Label]` on `axis` or `curve` (`axis food[Food Quality]`, `curve a[Alice]{1, 2}`)
+  const unquotedLabelHit = detectRadarUnquotedLabels(rawLines, code, comment, lineNum, headerIdx);
+  if (unquotedLabelHit) {
+    return unquotedLabelHit;
+  }
+
+  // 6. Category #6: Invalid bare `axis`/`curve` identifier (CJK, digit-leading, reserved keyword, prefix-stealing `circle_x`/`true_pos`/`title_x`, hyphen edges)
+  const badIdHit = detectRadarInvalidIdentifier(rawLines, code, comment, lineNum, headerIdx);
+  if (badIdHit) {
+    return badIdHit;
+  }
+
+  // 7. Malformed numbers (`85%`, `.5`, `5.`, `+5`, `05`)
+  const numHit = detectRadarNumberSyntax(rawLines, code, comment, lineNum, headerIdx);
+  if (numHit) {
+    return numHit;
+  }
+
+  // 8. Category #4: Comma & delimiter syntax (trailing `;`, trailing `,`, leading `,`, missing `,` across newlines or between axes)
+  return detectRadarCommaAndDelimiterMistake(
+    rawLines,
+    code,
+    comment,
+    lineNum,
+    headerIdx,
+    structure
+  );
 };
 
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;

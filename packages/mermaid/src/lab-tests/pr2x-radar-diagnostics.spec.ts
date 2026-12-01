@@ -1,4 +1,4 @@
-// cspell:ignore fullwidth acctitle accdescr servce radarscope radargram radarman radarmen
+// cspell:ignore fullwidth acctitle accdescr servce radarscope radargram radarman radarmen showlegend
 import { describe, it, expect, beforeAll } from 'vitest';
 import mermaidAPI from '../mermaidAPI.js';
 import {
@@ -419,6 +419,544 @@ describe('PR #2X-1: #19 radar-beta Infrastructure & Runtime Semantic Foundation'
       expect(errDup.diagnostic?.code).toBe('RADAR_NO_AXES_FOR_CURVE');
       expect(errDup.diagnostic?.hint).toContain("'axis A'");
       expect(errDup.diagnostic?.hint).not.toContain('A, A');
+    });
+  });
+
+  describe('7. PR #2X-2: Focused Top-6(+1) Body Mistakes & O(N) Zero-FP CJK Fullwidth Scanner', () => {
+    it('1. RADAR_UNQUOTED_LABEL: diagnoses unquoted axis/curve [Label] with verified Try: (compare-95 scenario)', async () => {
+      const axisCode = [
+        'radar-beta',
+        '  axis food[Food Quality], service[Service]',
+        '  curve a{4, 3}',
+      ].join('\n');
+      const err1 = await captureParseError(axisCode);
+      expect(err1.diagnostic?.code).toBe('RADAR_UNQUOTED_LABEL');
+      expect(err1.diagnostic?.line).toBe(2);
+      expect(err1.diagnostic?.column).toBe(axisCode.split('\n')[1].indexOf('Food Quality') + 1);
+      expect(err1.diagnostic?.suggestion).toBe('axis food["Food Quality"], service["Service"]');
+      await applySuggestionAndParse(axisCode, 2, err1.diagnostic!.suggestion!);
+
+      const curveCode = ['radar-beta', '  axis A, B', '  curve a[Alice]{4, 3}'].join('\n');
+      const err2 = await captureParseError(curveCode);
+      expect(err2.diagnostic?.code).toBe('RADAR_UNQUOTED_LABEL');
+      expect(err2.diagnostic?.line).toBe(3);
+      expect(err2.diagnostic?.suggestion).toBe('curve a["Alice"]{4, 3}');
+      await applySuggestionAndParse(curveCode, 3, err2.diagnostic!.suggestion!);
+    });
+
+    it('2. RADAR_OPTION_SYNTAX: diagnoses colon, equals, quotes, wrong casing, and invalid option values (compare-94 scenario)', async () => {
+      const fixableCases: { line: string; expected: string; colChar: string }[] = [
+        { line: '  graticule: "polygon"', expected: 'graticule polygon', colChar: ':' },
+        { line: "  graticule = 'circle'", expected: 'graticule circle', colChar: '=' },
+        { line: '  graticule "polygon"', expected: 'graticule polygon', colChar: '"' },
+        { line: '  graticule Polygon', expected: 'graticule polygon', colChar: 'P' },
+        { line: '  max: 100', expected: 'max 100', colChar: ':' },
+        { line: '  min = 0', expected: 'min 0', colChar: '=' },
+        { line: '  showlegend false', expected: 'showLegend false', colChar: 's' },
+        { line: '  show_legend: True', expected: 'showLegend true', colChar: ':' },
+        { line: '  max: 100, min: 0', expected: 'max 100, min 0', colChar: ':' },
+      ];
+      for (const tc of fixableCases) {
+        const code = ['radar-beta', '  axis A, B', '  curve c1{1, 2}', tc.line].join('\n');
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.code, tc.line).toBe('RADAR_OPTION_SYNTAX');
+        expect(err.diagnostic?.line, tc.line).toBe(4);
+        expect(err.diagnostic?.column, tc.line).toBe(tc.line.indexOf(tc.colChar) + 1);
+        expect(err.diagnostic?.suggestion, tc.line).toBe(tc.expected);
+        await applySuggestionAndParse(code, 4, err.diagnostic!.suggestion!);
+      }
+
+      const invalidGraticule = 'radar-beta\n  axis A, B\n  graticule square';
+      const errBad = await captureParseError(invalidGraticule);
+      expect(errBad.diagnostic?.code).toBe('RADAR_OPTION_SYNTAX');
+      expect(errBad.diagnostic?.hint).toContain("'circle' or 'polygon'");
+      expect(errBad.diagnostic?.suggestion).toBeUndefined();
+    });
+
+    it('3. RADAR_NEGATIVE_NUMBER: diagnoses negative numbers in options & curves without false-firing on hyphenated IDs', async () => {
+      const negCases = [
+        { code: 'radar-beta\n  axis A, B\n  min -10', line: 3 },
+        { code: 'radar-beta\n  axis A, B\n  curve a{-5, 2}', line: 3 },
+        { code: 'radar-beta\n  axis temp, hum\n  curve a{ temp: -2, hum: 3 }', line: 3 },
+      ];
+      for (const tc of negCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('RADAR_NEGATIVE_NUMBER');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBeUndefined();
+      }
+
+      // Hyphenated IDs MUST parse cleanly (zero false positive!)
+      const validHyphen = 'radar-beta\n  axis foo-1, bar-2\n  curve my-1{ foo-1: 1, bar-2: 2 }';
+      await expect(mermaidAPI.parse(validHyphen)).resolves.toBeTruthy();
+    });
+
+    it('4. RADAR_COMMA_SYNTAX & RADAR_TRAILING_SEMICOLON: diagnoses trailing/leading/missing commas and trailing semicolons', async () => {
+      const fixable: { code: string; line: number; expectedCode: string; expectedSug: string }[] = [
+        {
+          code: 'radar-beta\n  axis A, B,\n  curve c1{1, 2}',
+          line: 2,
+          expectedCode: 'RADAR_COMMA_SYNTAX',
+          expectedSug: 'axis A, B',
+        },
+        {
+          code: 'radar-beta\n  axis A, B\n  curve c1{ 1, 2, }',
+          line: 3,
+          expectedCode: 'RADAR_COMMA_SYNTAX',
+          expectedSug: 'curve c1{ 1, 2 }',
+        },
+        {
+          code: 'radar-beta\n  axis A B\n  curve c1{1, 2}',
+          line: 2,
+          expectedCode: 'RADAR_COMMA_SYNTAX',
+          expectedSug: 'axis A, B',
+        },
+        {
+          code: 'radar-beta\n  axis A, B\n  curve c1 {\n    A: 1\n    B: 2\n  }',
+          line: 4,
+          expectedCode: 'RADAR_COMMA_SYNTAX',
+          expectedSug: 'A: 1,',
+        },
+        {
+          code: 'radar-beta\n  axis A, B\n  curve c1 {\n    A: 1,\n    B: 2,\n  }',
+          line: 5,
+          expectedCode: 'RADAR_COMMA_SYNTAX',
+          expectedSug: 'B: 2',
+        },
+        {
+          code: 'radar-beta\n  axis A, B;\n  curve c1{1, 2}',
+          line: 2,
+          expectedCode: 'RADAR_TRAILING_SEMICOLON',
+          expectedSug: 'axis A, B',
+        },
+        {
+          code: 'radar-beta\n  axis A, B\n  max 100;',
+          line: 3,
+          expectedCode: 'RADAR_TRAILING_SEMICOLON',
+          expectedSug: 'max 100',
+        },
+      ];
+      for (const tc of fixable) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe(tc.expectedCode);
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+
+      const leadingComma = 'radar-beta\n  axis A, B\n  curve c1 {\n    1\n    , 2\n  }';
+      const errLead = await captureParseError(leadingComma);
+      expect(errLead.diagnostic?.code).toBe('RADAR_COMMA_SYNTAX');
+      expect(errLead.diagnostic?.line).toBe(5);
+    });
+
+    it('5. RADAR_CURVE_ENTRIES_SYNTAX: diagnoses empty {}, wrong []/() brackets, missing {}, and mixed entries', async () => {
+      const empty1 = 'radar-beta\n  axis A, B\n  curve c1{}';
+      const errEmpty1 = await captureParseError(empty1);
+      expect(errEmpty1.diagnostic?.code).toBe('RADAR_CURVE_ENTRIES_SYNTAX');
+      expect(errEmpty1.diagnostic?.line).toBe(3);
+
+      const emptyMulti = 'radar-beta\n  axis A, B\n  curve c1 {\n  }';
+      const errEmptyMulti = await captureParseError(emptyMulti);
+      expect(errEmptyMulti.diagnostic?.code).toBe('RADAR_CURVE_ENTRIES_SYNTAX');
+      expect(errEmptyMulti.diagnostic?.line).toBe(3);
+
+      for (const wrongBr of [
+        { code: 'radar-beta\n  axis A, B\n  curve c1[1, 2]', sug: 'curve c1{1, 2}' },
+        { code: 'radar-beta\n  axis A, B\n  curve c1(1, 2)', sug: 'curve c1{1, 2}' },
+        { code: 'radar-beta\n  axis A, B\n  curve c1["One"](1, 2)', sug: 'curve c1["One"]{1, 2}' },
+      ]) {
+        const err = await captureParseError(wrongBr.code);
+        expect(err.diagnostic?.code, wrongBr.code).toBe('RADAR_CURVE_ENTRIES_SYNTAX');
+        expect(err.diagnostic?.suggestion, wrongBr.code).toBe(wrongBr.sug);
+        await applySuggestionAndParse(wrongBr.code, 3, err.diagnostic!.suggestion!);
+      }
+
+      const missingBlock = 'radar-beta\n  axis A, B\n  curve c1["Alpha"]';
+      const errMissing = await captureParseError(missingBlock);
+      expect(errMissing.diagnostic?.code).toBe('RADAR_CURVE_ENTRIES_SYNTAX');
+      expect(errMissing.diagnostic?.line).toBe(3);
+
+      const mixed = 'radar-beta\n  axis A, B\n  curve c1{ 1, B: 2 }';
+      const errMixed = await captureParseError(mixed);
+      expect(errMixed.diagnostic?.code).toBe('RADAR_CURVE_ENTRIES_SYNTAX');
+      expect(errMixed.diagnostic?.line).toBe(3);
+    });
+
+    it('6. RADAR_INVALID_IDENTIFIER: diagnoses CJK, digit-leading, reserved keyword, prefix-stealing, and hyphen-edge IDs', async () => {
+      const cjkBare = 'radar-beta\n  axis 速度, 力量\n  curve c1{1, 2}';
+      const errCjk = await captureParseError(cjkBare);
+      expect(errCjk.diagnostic?.code).toBe('RADAR_INVALID_IDENTIFIER');
+      expect(errCjk.diagnostic?.line).toBe(2);
+      expect(errCjk.diagnostic?.hint).toContain('ASCII');
+
+      const fixableIds: { code: string; line: number; expectedSug: string }[] = [
+        {
+          code: 'radar-beta\n  axis 2024, b\n  curve c1{1, 2}',
+          line: 2,
+          expectedSug: 'axis _2024["2024"], b',
+        },
+        {
+          code: 'radar-beta\n  axis min, b\n  curve c1{1, 2}',
+          line: 2,
+          expectedSug: 'axis a_min["min"], b',
+        },
+        {
+          code: 'radar-beta\n  axis circle_x, b\n  curve c1{1, 2}',
+          line: 2,
+          expectedSug: 'axis a_circle_x["circle_x"], b',
+        },
+        {
+          code: 'radar-beta\n  axis true_pos, b\n  curve c1{1, 2}',
+          line: 2,
+          expectedSug: 'axis a_true_pos["true_pos"], b',
+        },
+        {
+          code: 'radar-beta\n  axis title_x, b\n  curve c1{1, 2}',
+          line: 2,
+          expectedSug: 'axis a_title_x["title_x"], b',
+        },
+      ];
+      for (const tc of fixableIds) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('RADAR_INVALID_IDENTIFIER');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+
+      const trailingHyphen = 'radar-beta\n  axis foo-, bar\n  curve c1{1, 2}';
+      const errHyphen = await captureParseError(trailingHyphen);
+      expect(errHyphen.diagnostic?.code).toBe('RADAR_INVALID_IDENTIFIER');
+      expect(errHyphen.diagnostic?.line).toBe(2);
+    });
+
+    it('7. RADAR_TITLE_COLON & RADAR_NUMBER_SYNTAX: diagnoses title: colon and malformed numbers (85%, .5, 5., +5, 05)', async () => {
+      const titleColon = 'radar-beta\n  title: My Radar Chart\n  axis A, B\n  curve c1{1, 2}';
+      const errTitle = await captureParseError(titleColon);
+      expect(errTitle.diagnostic?.code).toBe('RADAR_TITLE_COLON');
+      expect(errTitle.diagnostic?.line).toBe(2);
+      expect(errTitle.diagnostic?.suggestion).toBe('title My Radar Chart');
+      await applySuggestionAndParse(titleColon, 2, errTitle.diagnostic!.suggestion!);
+
+      const numCases = [
+        { code: 'radar-beta\n  axis A, B\n  curve c1{ 85%, 90 }', sug: 'curve c1{ 85, 90 }' },
+        { code: 'radar-beta\n  axis A, B\n  curve c1{ .5, 1 }', sug: 'curve c1{ 0.5, 1 }' },
+        { code: 'radar-beta\n  axis A, B\n  curve c1{ 5., 1 }', sug: 'curve c1{ 5, 1 }' },
+        { code: 'radar-beta\n  axis A, B\n  curve c1{ +5, 1 }', sug: 'curve c1{ 5, 1 }' },
+        { code: 'radar-beta\n  axis A, B\n  curve c1{ 05, 1 }', sug: 'curve c1{ 5, 1 }' },
+      ];
+      for (const tc of numCases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('RADAR_NUMBER_SYNTAX');
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.sug);
+        await applySuggestionAndParse(tc.code, 3, err.diagnostic!.suggestion!);
+      }
+    });
+
+    it('8. Zero-FP CJK Fullwidth Scanner: pinpoints structural fullwidth chars while preserving valid inner CJK & comments (compare-96 scenario)', async () => {
+      // Flagship compare-96: fullwidth comma inside curve entries, valid CJK labels preserved
+      const compare96 = [
+        'radar-beta',
+        '  axis speed["速度（ms）"], mem["内存（MB）"]',
+        '  curve v2["版本二"]{ 85，92 }',
+      ].join('\n');
+      const err96 = await captureParseError(compare96);
+      expect(err96.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(err96.diagnostic?.line).toBe(3);
+      expect(err96.diagnostic?.column).toBe(compare96.split('\n')[2].indexOf('，') + 1);
+      expect(err96.diagnostic?.suggestion).toBe('curve v2["版本二"]{ 85, 92 }');
+      await applySuggestionAndParse(compare96, 3, err96.diagnostic!.suggestion!);
+
+      // Curly quotes + fullwidth brackets preserving inner Chinese punctuation & trailing comment
+      const curlyLabel = [
+        'radar-beta',
+        '  axis speed【“速度（核心）：ms”】，mem["内存"] %% 注释（一）：保留',
+        '  curve v1{ 80, 90 }',
+      ].join('\n');
+      const errCurly = await captureParseError(curlyLabel);
+      expect(errCurly.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errCurly.diagnostic?.line).toBe(2);
+      expect(errCurly.diagnostic?.suggestion).toBe(
+        'axis speed["速度（核心）：ms"], mem["内存"] %% 注释（一）：保留'
+      );
+      await applySuggestionAndParse(curlyLabel, 2, errCurly.diagnostic!.suggestion!);
+
+      // Fullwidth colon on accTitle： preserving Chinese text
+      const fwAcc = 'radar-beta\n  accTitle：性能对比（核心）\n  axis A, B\n  curve c1{1, 2}';
+      const errAcc = await captureParseError(fwAcc);
+      expect(errAcc.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errAcc.diagnostic?.line).toBe(2);
+      expect(errAcc.diagnostic?.suggestion).toBe('accTitle:性能对比（核心）');
+      await applySuggestionAndParse(fwAcc, 2, errAcc.diagnostic!.suggestion!);
+
+      // Fullwidth ideographic space `\u3000` explicit hint
+      const fwSpaceBody = 'radar-beta\n  axis\u3000A, B\n  curve c1{1, 2}';
+      const errSpace = await captureParseError(fwSpaceBody);
+      expect(errSpace.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errSpace.diagnostic?.hint).toContain('\\u3000');
+      expect(errSpace.diagnostic?.suggestion).toBe('axis A, B');
+      await applySuggestionAndParse(fwSpaceBody, 2, errSpace.diagnostic!.suggestion!);
+
+      // Zero TRY_FAIL when another semantic error exists on a different line
+      const semanticConflict = ['radar-beta', '  axis A, B', '  curve c1{ A：1 }'].join('\n');
+      const errConflict = await captureParseError(semanticConflict);
+      expect(errConflict.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(errConflict.diagnostic?.suggestion).toBeUndefined();
+    });
+
+    it('9. P0 O(1) DoS guard: survives 45KB fullwidth flood after an earlier syntax error in < 150ms', () => {
+      const flood = `radar-beta\n  bad_stmt\n${'  curve c1{ 1，2 }\n'.repeat(2_500)}`;
+      const t0 = performance.now();
+      const diag = buildErrorDiagnostic(new Error('Parse error on line 2'), flood, {
+        diagramType: 'radar',
+      });
+      const elapsed = performance.now() - t0;
+      expect(diag.line).toBe(2);
+      expect(elapsed).toBeLessThan(150);
+    });
+  });
+
+  describe('8. PR #2X-2 Audit Regression Suite (ReDoS/O(L^2), Non-Hijack, Hyphen IDs, Quote Context, accDirectives & Polish)', () => {
+    it('P0 #1: ReDoS and all 5 O(L^2) adversarial inputs complete in strictly linear time', () => {
+      const probes: { name: string; input: string; errMsg: string; budgetMs: number }[] = [
+        {
+          name: 'max: 000...000! (ex-ReDoS)',
+          input: `radar-beta\n  axis A, B\n  max: ${'0'.repeat(40_000)}!`,
+          errMsg: 'Parse error on line 3',
+          budgetMs: 150,
+        },
+        {
+          name: 'unclosed double quote + 40K curly quotes',
+          input: `radar-beta\n  axis a["${'\u201d'.repeat(40_000)}x`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: '40K fullwidth semicolons',
+          input: `radar-beta\n  ${'\uff1b'.repeat(40_000)}x`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: '15K negative-word-token flood in curve',
+          input: `radar-beta\n  axis A, B\n  curve a{ ${'-1a '.repeat(15_000)} }`,
+          errMsg: 'Parse error on line 3',
+          budgetMs: 200,
+        },
+        {
+          name: '40K unclosed brackets on axis',
+          input: `radar-beta\n  axis ${'['.repeat(40_000)}`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 150,
+        },
+        {
+          name: '10K valid axis identifiers with trailing semicolon',
+          input: `radar-beta\n  axis ${Array.from({ length: 10_000 }, (_, i) => `a${i}`).join(',')};`,
+          errMsg: 'Parse error on line 2',
+          budgetMs: 200,
+        },
+      ];
+
+      for (const probe of probes) {
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error(probe.errMsg), probe.input, {
+          diagramType: 'radar',
+        });
+        const elapsed = performance.now() - t0;
+        expect(diag.line, probe.name).toBeGreaterThanOrEqual(2);
+        expect(elapsed, `${probe.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(probe.budgetMs);
+      }
+    });
+
+    it('P0 #2: RADAR_OPTION_SYNTAX never hijacks labels, curves, multiline curve bodies, or axis lines', async () => {
+      const labelInCurve = ['radar-beta', '  axis A', '  curve a["min: 5, max: 10"]{ 1, }'].join(
+        '\n'
+      );
+      const err1 = await captureParseError(labelInCurve);
+      expect(err1.diagnostic?.code).toBe('RADAR_COMMA_SYNTAX');
+      expect(err1.diagnostic?.suggestion).toBe('curve a["min: 5, max: 10"]{ 1 }');
+      await applySuggestionAndParse(labelInCurve, 3, err1.diagnostic!.suggestion!);
+
+      const labelInAxis = [
+        'radar-beta',
+        '  axis a["Foo, max: 100"], b,',
+        '  curve c1{ 1, 2 }',
+      ].join('\n');
+      const err2 = await captureParseError(labelInAxis);
+      expect(err2.diagnostic?.code).toBe('RADAR_COMMA_SYNTAX');
+      expect(err2.diagnostic?.suggestion).toBe('axis a["Foo, max: 100"], b');
+      await applySuggestionAndParse(labelInAxis, 2, err2.diagnostic!.suggestion!);
+
+      const curveBodyOptionKey = [
+        'radar-beta',
+        '  axis A, B',
+        '  curve c1 {',
+        '    A: 1,',
+        '    ticks: 5',
+        '  }',
+      ].join('\n');
+      const err3 = await captureParseError(curveBodyOptionKey);
+      expect(err3.diagnostic?.code).not.toBe('RADAR_OPTION_SYNTAX');
+
+      const axisLineOptionKey = ['radar-beta', '  axis A, max: 100', '  curve c1{ 1, 2 }'].join(
+        '\n'
+      );
+      const err4 = await captureParseError(axisLineOptionKey);
+      expect(err4.diagnostic?.code).not.toBe('RADAR_OPTION_SYNTAX');
+    });
+
+    it('P0 #3: valid hyphenated IDs (a-05, foo--1) never false-fire number or negative-number diagnostics', async () => {
+      const hyphenLeadingZero = ['radar-beta', '  axis a-05, b;', '  curve c1{ 1, 2 }'].join('\n');
+      const err1 = await captureParseError(hyphenLeadingZero);
+      expect(err1.diagnostic?.code).toBe('RADAR_TRAILING_SEMICOLON');
+      expect(err1.diagnostic?.suggestion).toBe('axis a-05, b');
+      await applySuggestionAndParse(hyphenLeadingZero, 2, err1.diagnostic!.suggestion!);
+
+      const doubleHyphenId = [
+        'radar-beta',
+        '  axis foo--1, bar',
+        '  curve c1{ foo--1: 1, bar: 2 };',
+      ].join('\n');
+      const err2 = await captureParseError(doubleHyphenId);
+      expect(err2.diagnostic?.code).toBe('RADAR_TRAILING_SEMICOLON');
+      expect(err2.diagnostic?.suggestion).toBe('curve c1{ foo--1: 1, bar: 2 }');
+      await applySuggestionAndParse(doubleHyphenId, 3, err2.diagnostic!.suggestion!);
+    });
+
+    it('P0 #4: quote-aware and accDescr-aware scans avoid false hits on brackets/braces inside strings and comments', async () => {
+      // Quoted label containing `]`
+      const quotedCloseBracket = ['radar-beta', '  axis a["Foo]Bar"];', '  curve c1{ 1 }'].join(
+        '\n'
+      );
+      const err1 = await captureParseError(quotedCloseBracket);
+      expect(err1.diagnostic?.code).toBe('RADAR_TRAILING_SEMICOLON');
+      expect(err1.diagnostic?.suggestion).toBe('axis a["Foo]Bar"]');
+      await applySuggestionAndParse(quotedCloseBracket, 2, err1.diagnostic!.suggestion!);
+
+      // Unclosed string inside `[` routes to RADAR_UNCLOSED_STRING, NOT RADAR_UNQUOTED_LABEL
+      const unclosedInBracket = ['radar-beta', '  axis a["Unclosed]', '  curve c1{ 1 }'].join('\n');
+      const err2 = await captureParseError(unclosedInBracket);
+      expect(err2.diagnostic?.code).toBe('RADAR_UNCLOSED_STRING');
+
+      // Quoted `"{}"` does NOT fool empty-brace or wrong-bracket detection
+      const quotedEmptyBracesParens = ['radar-beta', '  axis A, B', '  curve a["{}"](1, 2)'].join(
+        '\n'
+      );
+      const err3 = await captureParseError(quotedEmptyBracesParens);
+      expect(err3.diagnostic?.code).toBe('RADAR_CURVE_ENTRIES_SYNTAX');
+      expect(err3.diagnostic?.suggestion).toBe('curve a["{}"]{1, 2}');
+      await applySuggestionAndParse(quotedEmptyBracesParens, 3, err3.diagnostic!.suggestion!);
+
+      const quotedEmptyBracesTrailingComma = [
+        'radar-beta',
+        '  axis A',
+        '  curve a["{}"]{ 1, }',
+      ].join('\n');
+      const err4 = await captureParseError(quotedEmptyBracesTrailingComma);
+      expect(err4.diagnostic?.code).toBe('RADAR_COMMA_SYNTAX');
+      expect(err4.diagnostic?.suggestion).toBe('curve a["{}"]{ 1 }');
+      await applySuggestionAndParse(
+        quotedEmptyBracesTrailingComma,
+        3,
+        err4.diagnostic!.suggestion!
+      );
+
+      const quotedCommaBrace = ['radar-beta', '  axis A, B', '  curve a["Foo, }"]{ 1, 2, }'].join(
+        '\n'
+      );
+      const err5 = await captureParseError(quotedCommaBrace);
+      expect(err5.diagnostic?.code).toBe('RADAR_COMMA_SYNTAX');
+      expect(err5.diagnostic?.suggestion).toBe('curve a["Foo, }"]{ 1, 2 }');
+      await applySuggestionAndParse(quotedCommaBrace, 3, err5.diagnostic!.suggestion!);
+
+      // Multiline `accDescr { ... }` containing `{` must NOT poison brace depth for later option lines
+      const accDescrBrace = [
+        'radar-beta',
+        '  accDescr {',
+        '    note with { brace',
+        '  }',
+        '  axis A, B',
+        '  curve c1{ 1, 2 }',
+        '  max: 100',
+      ].join('\n');
+      const err6 = await captureParseError(accDescrBrace);
+      expect(err6.diagnostic?.code).toBe('RADAR_OPTION_SYNTAX');
+      expect(err6.diagnostic?.line).toBe(7);
+      expect(err6.diagnostic?.suggestion).toBe('max 100');
+      await applySuggestionAndParse(accDescrBrace, 7, err6.diagnostic!.suggestion!);
+    });
+
+    it('Blocking #5: accDirectiveMatch catches wrong-case acctitle:/accdescr: and missing colon on accTitle', async () => {
+      const cases: { code: string; line: number; expectedSug: string }[] = [
+        {
+          code: 'radar-beta\n  acctitle: My Radar\n  axis A, B\n  curve c1{ 1, 2 }',
+          line: 2,
+          expectedSug: 'accTitle: My Radar',
+        },
+        {
+          code: 'radar-beta\n  accdescr: My Desc\n  axis A, B\n  curve c1{ 1, 2 }',
+          line: 2,
+          expectedSug: 'accDescr: My Desc',
+        },
+        {
+          code: 'radar-beta\n  accTitle Missing Colon\n  axis A, B\n  curve c1{ 1, 2 }',
+          line: 2,
+          expectedSug: 'accTitle: Missing Colon',
+        },
+      ];
+      for (const tc of cases) {
+        const err = await captureParseError(tc.code);
+        expect(err.diagnostic?.code, tc.code).toBe('RADAR_HEADER_SYNTAX');
+        expect(err.diagnostic?.line, tc.code).toBe(tc.line);
+        expect(err.diagnostic?.suggestion, tc.code).toBe(tc.expectedSug);
+        await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+      }
+    });
+
+    it('Blocking #6 & Polish: bounded option hints, accurate numeric/boolean wording, no Infinity on huge leading-zero int, and valid curve radar-beta{ 1 }', async () => {
+      // Huge quoted numeric value -> hint strictly bounded
+      const hugeQuoted = `radar-beta\n  axis A, B\n  curve c1{ 1, 2 }\n  max "${'9'.repeat(10_000)}"`;
+      const errHuge = await captureParseError(hugeQuoted);
+      expect(errHuge.diagnostic?.code).toBe('RADAR_OPTION_SYNTAX');
+      expect(errHuge.diagnostic?.hint).toBeDefined();
+      expect(errHuge.diagnostic!.hint!.length).toBeLessThanOrEqual(220);
+
+      // Numeric options (`max 05`, `max 100%`) and boolean (`showLegend yes`) emit accurate non-misleading hints
+      const max05 = 'radar-beta\n  axis A, B\n  curve c1{ 1, 2 }\n  max 05';
+      const errMax05 = await captureParseError(max05);
+      expect(errMax05.diagnostic?.code).toBe('RADAR_OPTION_SYNTAX');
+      expect(errMax05.diagnostic?.hint).not.toContain('requires lowercase');
+      expect(errMax05.diagnostic?.suggestion).toBe('max 5');
+      await applySuggestionAndParse(max05, 4, errMax05.diagnostic!.suggestion!);
+
+      const maxPct = 'radar-beta\n  axis A, B\n  curve c1{ 1, 2 }\n  max 100%';
+      const errMaxPct = await captureParseError(maxPct);
+      expect(errMaxPct.diagnostic?.code).toBe('RADAR_OPTION_SYNTAX');
+      expect(errMaxPct.diagnostic?.hint).not.toContain('requires lowercase');
+      expect(errMaxPct.diagnostic?.suggestion).toBe('max 100');
+      await applySuggestionAndParse(maxPct, 4, errMaxPct.diagnostic!.suggestion!);
+
+      const showYes = 'radar-beta\n  axis A, B\n  curve c1{ 1, 2 }\n  showLegend yes';
+      const errShowYes = await captureParseError(showYes);
+      expect(errShowYes.diagnostic?.code).toBe('RADAR_OPTION_SYNTAX');
+      expect(errShowYes.diagnostic?.hint).toContain('boolean literal');
+      expect(errShowYes.diagnostic?.suggestion).toBe('showLegend true');
+      await applySuggestionAndParse(showYes, 4, errShowYes.diagnostic!.suggestion!);
+
+      // Huge leading-zero integer (`000...0001` with 400 zeros) never emits `Infinity`
+      const hugeLeadingZero = `radar-beta\n  axis A, B\n  curve c1{ ${'0'.repeat(400)}1, 2 }`;
+      const errHugeZero = await captureParseError(hugeLeadingZero);
+      expect(errHugeZero.diagnostic?.code).toBe('RADAR_NUMBER_SYNTAX');
+      expect(errHugeZero.diagnostic?.hint).not.toContain('Infinity');
+      expect(errHugeZero.diagnostic?.suggestion).toBe('curve c1{ 1, 2 }');
+      await applySuggestionAndParse(hugeLeadingZero, 3, errHugeZero.diagnostic!.suggestion!);
+
+      // Valid `curve radar-beta{ 1 }` parses cleanly in live parser AND scanner
+      const validCurveKeywordId = 'radar-beta\n  axis A\n  curve radar-beta{ 1 }';
+      await expect(mermaidAPI.parse(validCurveKeywordId)).resolves.toBeTruthy();
+      const scanned = scanRadarStructure(validCurveKeywordId.split('\n'), 0);
+      expect(scanned.firstError).toBeUndefined();
     });
   });
 });
