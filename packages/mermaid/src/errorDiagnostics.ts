@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unput unquoted varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1253,6 +1253,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'radar-beta',
   'treemap-beta',
   'treemap',
+  'venn-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2130,6 +2131,44 @@ const TREEMAP_EXCLUDED_HEADER_WORD_RE =
   /^(?:treemap(?:ping|ped|per)|treetop|treeman|treemen|freeman|freemen)s?\b/i;
 const TREEMAP_HEADER_ALIAS_TOKEN_RE =
   /^(?:treemap(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|tree[_-]map(?:[_-]?(?:beta|diagram|chart))?|treemaps)$/i;
+const VENN_EXCLUDED_HEADER_WORD_RE =
+  /^(?:vend(?:or|ing|ed)?|vent(?:ed|ing)?|venue|venom(?:ous)?|venus|when|then|even(?:ly|t)?|venn(?:er|ing|ed))s?\b/i;
+const VENN_HEADER_ALIAS_TOKEN_RE = /^(?:venn(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|venns)$/i;
+
+const normalizeVennHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  const afterLeadingSep = /^[:;：；]+[\t ]*(.+)$/.exec(trimmed)?.[1]?.trim() ?? trimmed;
+  if (/^(?:title\s|set\b|union\b|text\b|style\b)/i.test(afterLeadingSep)) {
+    const probe = scanVennStructure([`venn-beta ${afterLeadingSep}`], 0);
+    if (probe.valid) {
+      return ` ${afterLeadingSep}`;
+    }
+  }
+  const noiseMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?alpha|-?v?\d+|-?diagram|-?chart)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]+([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (noiseMatch) {
+    const comment = noiseMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
 
 const normalizeTreemapHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2778,6 +2817,22 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
         };
       }
+      if (
+        !VENN_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+        VENN_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+      ) {
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizeVennHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Venn diagram header '${displayToken}'. Use ASCII 'venn-beta'.`,
+          suggestion: normalizedRest !== undefined ? `venn-beta${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -2977,6 +3032,24 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Catch spaced Venn headers (`venn beta`, `venn diagram`, `venn chart`, `venn v2`, `venn alpha`) BEFORE case/fuzzy
+  if (lowerToken === 'venn' && headerRest !== undefined) {
+    const spacedVenn = /^[\t ]+(?:beta|diagram|chart|v\d+|alpha)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedVenn) {
+      const afterSpaced = headerRest.slice(spacedVenn[0].length);
+      const normalizedRest = normalizeVennHeaderRest(afterSpaced);
+      return {
+        code: 'VENN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Venn diagram header '${displayToken}${truncateHintExcerpt(spacedVenn[0], 24)}'. Use 'venn-beta' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `venn-beta${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -3031,7 +3104,9 @@ const detectUnknownDiagramHeader = (
                                             : canonical === 'treemap' ||
                                                 canonical === 'treemap-beta'
                                               ? normalizeTreemapHeaderRest(headerRest)
-                                              : headerRest;
+                                              : canonical === 'venn-beta'
+                                                ? normalizeVennHeaderRest(headerRest)
+                                                : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -3231,6 +3306,22 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Venn aliases checked BEFORE fuzzy Levenshtein (`venn`, `Venn`, `venn_beta`, `vennBeta`, `vennDiagram`, `venn-diagram`, `venn-chart`, `venns`)
+  if (
+    !VENN_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'venn-beta' &&
+    VENN_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeVennHeaderRest(headerRest);
+    return {
+      code: 'VENN_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Venn diagram header '${displayToken}'. Venn diagrams currently require the '-beta' suffix — use 'venn-beta' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `venn-beta${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -3258,6 +3349,9 @@ const detectUnknownDiagramHeader = (
         (canonical === 'treemap' || canonical === 'treemap-beta') &&
         TREEMAP_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
       ) {
+        continue;
+      }
+      if (canonical === 'venn-beta' && VENN_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -3314,7 +3408,9 @@ const detectUnknownDiagramHeader = (
                                             : bestKeyword === 'treemap' ||
                                                 bestKeyword === 'treemap-beta'
                                               ? normalizeTreemapHeaderRest(headerRest)
-                                              : headerRest;
+                                              : bestKeyword === 'venn-beta'
+                                                ? normalizeVennHeaderRest(headerRest)
+                                                : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -3861,6 +3957,35 @@ export function isTreemapDiagram(diagramType?: string, headerLine?: string): boo
   return dt === 'treemap' || dt === 'treemap-beta';
 }
 
+const VENN_HEADER_FALLBACK_RE =
+  /^venn(?:-beta(?:$|[\s:;_：；]|(?=%%)|\w)|(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Venn diagram (`venn-beta`). Guards strictly against `diagramType === 'error'`,
+ * other known diagram types, and colliding English words (`vendor`, `vent`, `venue`,
+ * `venom`, `venus`, `when`, `then`, `even`, `event`, `venner`, `venning`, `venned`,
+ * `vending`, `vend`, etc.).
+ */
+export function isVennDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'venn' && dt !== 'venn-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (VENN_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return VENN_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'venn' || dt === 'venn-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -3957,6 +4082,9 @@ interface FullwidthScanOptions {
   isTreemap?: boolean;
   treemapStructure?: TreemapDiagramStructure;
   treemapRawLines?: readonly string[];
+  isVenn?: boolean;
+  vennStructure?: VennDiagramStructure;
+  vennRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -4865,6 +4993,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isTreemap) {
+    return undefined;
+  }
+  if (options.isVenn) {
     return undefined;
   }
   if (
@@ -65180,6 +65311,2485 @@ const detectTreemapBodyLineMistake = (
   return detectTreemapUnquotedLabelMistake(rawLines, code, comment, lineNum, headerIdx);
 };
 
+export interface VennLineContext {
+  /** Line is inside or completely consumed by a `%%{ ... }%%` directive */
+  inDirective: boolean;
+  /** Line is a full-line `%%...` comment stripped by `cleanupComments` (trimmed length exceeding 2) */
+  isComment: boolean;
+  /** Line starts inside a multi-line `"..."` string literal */
+  inString: boolean;
+  /** Line starts inside a multi-line `[...]` bracket label */
+  inBracket: boolean;
+  /** 1-based raw column of `;` on this line that caused `#\w+;` mangling in `encodeEntities`, if any */
+  entityMangledSemiCol?: number;
+  /** 1-based raw column of `#` on this line that started a `#\w+;` mangled entity, if any */
+  entityMangledHashCol?: number;
+  /** Whether `indentMode` was active at the start of this line */
+  indentModeAtStart: boolean;
+}
+
+export interface VennSingleUnionError {
+  /** 1-based raw line of the `union` keyword */
+  line: number;
+  /** 1-based raw column of the `union` keyword */
+  col: number;
+  /** Normalized single set identifier passed to `union` */
+  identifier: string;
+  /** Raw token text of the single identifier (preserving quotes if quoted) */
+  idRaw: string;
+  /** 1-based raw line of the identifier */
+  idLine: number;
+  /** 1-based raw column of the identifier */
+  idCol: number;
+  /** Whether `identifier` was already declared via `set` prior to this `union` */
+  alreadyDeclared: boolean;
+}
+
+export interface VennUnknownUnionSetError {
+  /** 1-based raw line of the first unknown identifier in `union` */
+  line: number;
+  /** 1-based raw column of the first unknown identifier in `union` */
+  col: number;
+  /** 1-based raw line of the `union` keyword */
+  unionLine: number;
+  /** 1-based raw column of the `union` keyword */
+  unionCol: number;
+  /** Normalized name of the first unknown set identifier */
+  firstUnknownId: string;
+  /** Raw token text of the first unknown identifier (preserving quotes if quoted) */
+  firstUnknownRaw: string;
+  /** All unknown normalized set identifiers in this `union` in source order */
+  unknownIds: string[];
+  /** Canonical casing of an already-declared set differing only by case, if unambiguous */
+  caseMatch?: string;
+  /** Closest already-declared set within Levenshtein distance at most 2 (not already in this union), if unique */
+  fuzzyMatch?: string;
+  /** Already-declared set ID whose bracket label matched `firstUnknownId`, if unambiguous */
+  labelMatch?: string;
+  /** 1-based raw line where `firstUnknownId` is declared via `set` AFTER this `union`, if any */
+  declaredLaterLine?: number;
+  /** 1-based raw line where `firstUnknownId` was declared via `text`, if any */
+  textNodeLine?: number;
+  /** 1-based raw line of a bare `title` that swallowed `set <firstUnknownId>` on the next line, if any */
+  swallowedByTitleLine?: number;
+  /** 1-based raw line of the swallowed `set <firstUnknownId>` line, if any */
+  swallowedSetLine?: number;
+  /** Unclosed multiline delimiter that swallowed `set <firstUnknownId>` on an earlier line, if any */
+  swallowedByDelim?: VennUnclosedDelimiterInfo;
+}
+
+export interface VennSwallowedTitleInfo {
+  /** 1-based raw line of the bare `title` keyword */
+  titleLine: number;
+  /** 1-based raw column of the bare `title` keyword */
+  titleCol: number;
+  /** 1-based raw line swallowed as title text */
+  swallowedLine: number;
+  /** Raw text swallowed from `swallowedLine` */
+  swallowedText: string;
+  /** Normalized set ID if the swallowed line looks like `set <id>...`, otherwise undefined */
+  swallowedSetId?: string;
+}
+
+export interface VennUnclosedDelimiterInfo {
+  kind: '"' | '[';
+  /** 1-based raw line of the opening `"` or `[` */
+  line: number;
+  /** 1-based raw column of the opening `"` or `[` */
+  column: number;
+  /** True when the opening delimiter closed on a later line by swallowing a newline */
+  swallowedNewline: boolean;
+  /** 1-based raw line where the swallowed delimiter eventually closed (when `swallowedNewline` is true) */
+  closeLine?: number;
+  /** True when opened with `["` (quoted bracket label) */
+  isQuotedBracket?: boolean;
+}
+
+export interface VennStyleColorEntry {
+  /** 1-based raw line of the style value */
+  line: number;
+  /** 1-based raw column of the style value */
+  col: number;
+  /** Style property name (e.g. `fill`, `stroke`, `color`) */
+  prop: string;
+  /** Normalized style value (quotes stripped + trimmed, matching `vennDB.ts`) */
+  value: string;
+  /** Raw style value token text */
+  rawValue: string;
+}
+
+export interface VennNegativeSizeEntry {
+  /** 1-based raw line of the numeric size token */
+  line: number;
+  /** 1-based raw column of the numeric size token */
+  col: number;
+  /** Parsed numeric value (`< 0`) */
+  size: number;
+  /** Raw numeric token text (e.g. `"-5"`) */
+  raw: string;
+  kind: 'set' | 'union';
+}
+
+export interface VennDiagramStructure {
+  /** 0-based index of the header line in `rawLines` */
+  headerIdx: number;
+  /** True when `venn-beta` header token matched cleanly (case-sensitive detector parity) */
+  headerValid: boolean;
+  /** True when at least one valid statement began on the header line (e.g. `venn-beta set A`) */
+  headerLineHasBodyItem: boolean;
+  /** Trailing junk immediately after `venn-beta` on `headerIdx` (when no valid inline statement started) */
+  headerTrailingError?: { col: number; rest: string };
+  /** Per-line metadata indexed by 0-based raw line index */
+  lineContexts: VennLineContext[];
+  /** Declared set IDs (case-sensitive normalized) mapped to their first 1-based raw line */
+  knownSets: Map<string, number>;
+  /** All declared set IDs across the entire file (including after semantic errors) for forward-ref detection */
+  allDeclaredSets: Map<string, number>;
+  /** Declared text node IDs mapped to their first 1-based raw line */
+  knownTextNodes: Map<string, number>;
+  /** Number of `set` declarations encountered */
+  setCount: number;
+  /** First `union` statement with fewer than 2 identifiers (`union requires multiple identifiers`) */
+  firstSingleUnion?: VennSingleUnionError;
+  /** First `union` statement referencing an undeclared set identifier (`unknown set identifier: ...`) */
+  firstUnknownUnionSet?: VennUnknownUnionSetError;
+  /** First `INDENT_TEXT` with no active `currentSets` (`text requires set`) */
+  firstTextRequiresSet?: { line: number; col: number };
+  /** First bare `title` that swallowed the following line across a newline */
+  swallowedTitleLine?: VennSwallowedTitleInfo;
+  /** First unclosed `"` or `[` (at EOF or swallowing a newline into an error) */
+  firstUnclosedDelimiter?: VennUnclosedDelimiterInfo;
+  /** First parser syntax error (unexpected token) */
+  firstSyntaxError?: { line: number; col: number; token: string; text: string };
+  /** First lexer error (unrecognized character/sequence) */
+  firstLexError?: { line: number; col: number; ch: string };
+  /** Earliest structural/lexical/semantic error position for P0-1 O(1) DoS gating */
+  firstError?: { line: number; col: number };
+  /** 1-based raw lines whose statement parsed cleanly without error (for Step 2 zero-FP CJK scanner) */
+  validStatementLines: Set<number>;
+  /** Recorded style color properties for render-time `Unsupported color format` diagnostics */
+  styleColorEntries: VennStyleColorEntry[];
+  /** Recorded negative set/union size entries for render-time `Initial bisect points` diagnostics */
+  negativeSizeEntries: VennNegativeSizeEntry[];
+  /** True when header + all statements lexed and parsed syntactically without syntax/lex errors */
+  syntaxValid: boolean;
+  /** True when `headerValid && syntaxValid` and all parse-time semantic checks passed (live `mermaid.parse()` parity) */
+  valid: boolean;
+}
+
+const isVennAsciiLetter = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+
+const isVennAsciiDigit = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const isVennWordChar = (code: number): boolean =>
+  isVennAsciiLetter(code) || isVennAsciiDigit(code) || code === 0x5f;
+
+const isVennIdStart = (code: number): boolean => isVennAsciiLetter(code) || code === 0x5f;
+
+const isVennIdPart = (code: number): boolean => isVennWordChar(code) || code === 0x2d;
+
+const isVennHexDigit = (code: number): boolean =>
+  isVennAsciiDigit(code) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+
+const isVennSpaceOrTab = (code: number): boolean => code === 0x20 || code === 0x09;
+
+const isVennNewline = (code: number): boolean => code === 0x0a || code === 0x0d;
+
+const matchesAsciiInsensitiveAt = (str: string, pos: number, lowerLit: string): boolean => {
+  const k = lowerLit.length;
+  if (pos + k > str.length) {
+    return false;
+  }
+  for (let i = 0; i < k; i++) {
+    let c = str.charCodeAt(pos + i);
+    if (c >= 0x41 && c <= 0x5a) {
+      c += 0x20;
+    }
+    if (c !== lowerLit.charCodeAt(i)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const normalizeVennText = (text: string): string => {
+  const trimmed = text.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+};
+
+const VENN_RESERVED_KEYWORD_RE = /^(?:(?:venn-beta|set|union|text|style)(?:$|-)|title$)/i;
+
+const formatVennIdForReplace = (canonicalId: string, originalRaw: string): string => {
+  const isBareValidId =
+    /^[A-Z_a-z][\w-]*$/.test(canonicalId) && !VENN_RESERVED_KEYWORD_RE.test(canonicalId);
+  if (!isBareValidId) {
+    return `"${canonicalId}"`;
+  }
+  if (originalRaw.startsWith('"') && originalRaw.endsWith('"')) {
+    return `"${canonicalId}"`;
+  }
+  return canonicalId;
+};
+
+const extractVennSwallowedSetId = (text: string): string | undefined => {
+  const trimmed = text.trimStart();
+  if (trimmed.length < 4 || !matchesAsciiInsensitiveAt(trimmed, 0, 'set')) {
+    return undefined;
+  }
+  const c3 = trimmed.charCodeAt(3);
+  if (c3 !== 0x20 && c3 !== 0x09) {
+    return undefined;
+  }
+  let pos = 4;
+  while (pos < trimmed.length && isVennSpaceOrTab(trimmed.charCodeAt(pos))) {
+    pos++;
+  }
+  if (pos >= trimmed.length) {
+    return undefined;
+  }
+  if (trimmed.charCodeAt(pos) === 0x22) {
+    const closeQ = trimmed.indexOf('"', pos + 1);
+    if (closeQ === -1) {
+      return undefined;
+    }
+    return trimmed.slice(pos + 1, closeQ);
+  }
+  if (isVennIdStart(trimmed.charCodeAt(pos))) {
+    let end = pos + 1;
+    while (end < trimmed.length && isVennIdPart(trimmed.charCodeAt(end))) {
+      end++;
+    }
+    return trimmed.slice(pos, end);
+  }
+  return undefined;
+};
+
+const stripVennTrailingStyleSemiPass = (
+  text: string,
+  lines: Int32Array,
+  cols: Int32Array,
+  len: number,
+  keyword: string
+): { str: string; lines: Int32Array; cols: Int32Array; len: number } => {
+  let kwIdx = text.indexOf(keyword);
+  if (kwIdx === -1 || kwIdx >= len) {
+    return { str: text, lines, cols, len };
+  }
+  const kwLen = keyword.length;
+  if (!text.includes(';', kwIdx + kwLen)) {
+    return { str: text, lines, cols, len };
+  }
+  const strippedIndices = new Set<number>();
+  while (kwIdx !== -1 && kwIdx < len) {
+    let i = kwIdx + kwLen;
+    let inColonToken = false;
+    let hasColonHash = false;
+    let lastSemi = -1;
+    for (; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (isTreemapLineTerminatorCode(code)) {
+        break;
+      }
+      if (hasColonHash) {
+        if (code === 0x3b) {
+          lastSemi = i;
+        }
+      } else if (code === 0x3a) {
+        inColonToken = true;
+      } else if (code === 0x23) {
+        if (inColonToken) {
+          hasColonHash = true;
+        }
+      } else if (inColonToken && isTreemapWsChar(text.charAt(i))) {
+        inColonToken = false;
+      }
+    }
+    if (lastSemi !== -1) {
+      strippedIndices.add(lastSemi);
+    }
+    kwIdx = text.indexOf(keyword, i);
+  }
+  if (strippedIndices.size === 0) {
+    return { str: text, lines, cols, len };
+  }
+  const parts: string[] = [];
+  const outLines = new Int32Array(len - strippedIndices.size);
+  const outCols = new Int32Array(len - strippedIndices.size);
+  let outLen = 0;
+  let segStart = 0;
+  for (let i = 0; i < len; i++) {
+    if (strippedIndices.has(i)) {
+      if (i > segStart) {
+        parts.push(text.slice(segStart, i));
+      }
+      segStart = i + 1;
+      continue;
+    }
+    outLines[outLen] = lines[i];
+    outCols[outLen] = cols[i];
+    outLen++;
+  }
+  if (segStart < len) {
+    parts.push(text.slice(segStart, len));
+  }
+  return { str: parts.join(''), lines: outLines, cols: outCols, len: outLen };
+};
+
+const matchVennRgbAt = (str: string, pos: number, len: number, expectedArgs: 3 | 4): number => {
+  let q = pos + (expectedArgs === 4 ? 5 : 4);
+  for (let arg = 0; arg < expectedArgs; arg++) {
+    while (q < len && isTreemapWsChar(str.charAt(q))) {
+      q++;
+    }
+    const numStart = q;
+    while (q < len) {
+      const c = str.charCodeAt(q);
+      if ((c >= 0x30 && c <= 0x39) || c === 0x2e) {
+        q++;
+      } else {
+        break;
+      }
+    }
+    if (q === numStart) {
+      return 0;
+    }
+    while (q < len && isTreemapWsChar(str.charAt(q))) {
+      q++;
+    }
+    if (arg < expectedArgs - 1) {
+      if (q >= len || str.charCodeAt(q) !== 0x2c) {
+        return 0;
+      }
+      q++;
+    }
+  }
+  if (q >= len || str.charCodeAt(q) !== 0x29) {
+    return 0;
+  }
+  return q + 1 - pos;
+};
+
+type VennTokenKind =
+  | 'NEWLINE'
+  | 'EOF'
+  | 'TITLE'
+  | 'VENN'
+  | 'SET'
+  | 'UNION'
+  | 'TEXT'
+  | 'INDENT_TEXT'
+  | 'STYLE'
+  | 'BRACKET_LABEL'
+  | 'NUMERIC'
+  | 'HEXCOLOR'
+  | 'RGBACOLOR'
+  | 'RGBCOLOR'
+  | 'IDENTIFIER'
+  | 'STRING'
+  | 'COMMA'
+  | 'COLON'
+  | 'LEX_ERROR';
+
+interface VennLexToken {
+  kind: VennTokenKind;
+  text: string;
+  /** Parsed label payload for `BRACKET_LABEL` */
+  labelValue?: string;
+  line: number;
+  col: number;
+  endLine: number;
+}
+
+/**
+ * Strictly O(N) live-parity structural & semantic scanner for Mermaid Venn (`venn-beta`).
+ * Mirrors `preprocessDiagram` (`normalizeHtmlTagQuotes` 1:1 + `removeDirectives` + `cleanupComments`),
+ * `encodeEntities` (`stripTrailingStyleSemicolon` + `/#\w+;/g` entity mangling with raw column tracking),
+ * `venn.jison`'s `%s bol` inclusive start-condition lexer (exact `jison-lex` first-match rule order
+ * without `%options flex`, including `\b` on quoted keywords), and `vennDB.ts`'s exact grammar + semantic rules.
+ */
+export function scanVennStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): VennDiagramStructure {
+  const lineContexts: VennLineContext[] = rawLines.map(() => ({
+    inDirective: false,
+    isComment: false,
+    inString: false,
+    inBracket: false,
+    indentModeAtStart: false,
+  }));
+  const knownSets = new Map<string, number>();
+  const allDeclaredSets = new Map<string, number>();
+  const knownTextNodes = new Map<string, number>();
+  const validStatementLines = new Set<number>();
+  const styleColorEntries: VennStyleColorEntry[] = [];
+  const negativeSizeEntries: VennNegativeSizeEntry[] = [];
+
+  if (headerIdx < 0 || headerIdx >= rawLines.length) {
+    return {
+      headerIdx,
+      headerValid: false,
+      headerLineHasBodyItem: false,
+      lineContexts,
+      knownSets,
+      allDeclaredSets,
+      knownTextNodes,
+      setCount: 0,
+      validStatementLines,
+      styleColorEntries,
+      negativeSizeEntries,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  // Step A: Join from `headerIdx`, apply strictly 1:1-length HTML attribute quote normalization,
+  // and strip `%%{ ... }%%` directives in strict O(N) while recording exact 1-based raw `(line, col)`.
+  let rawSrc = rawLines.slice(headerIdx).join('\n');
+  if (rawSrc.includes('<') && rawSrc.includes('="')) {
+    rawSrc = normalizeTreemapHtmlTagQuotes1To1(rawSrc);
+  }
+  const rawLen = rawSrc.length;
+  const step1Parts: string[] = [];
+  const step1Lines = new Int32Array(rawLen);
+  const step1Cols = new Int32Array(rawLen);
+  let step1Len = 0;
+
+  let rPos = 0;
+  let rLine = headerIdx + 1;
+  let rCol = 1;
+  let noMoreDirectiveClose = false;
+
+  while (rPos < rawLen) {
+    if (
+      !noMoreDirectiveClose &&
+      rawSrc.charCodeAt(rPos) === 0x25 &&
+      rPos + 2 < rawLen &&
+      rawSrc.charCodeAt(rPos + 1) === 0x25 &&
+      rawSrc.charCodeAt(rPos + 2) === 0x7b
+    ) {
+      const closeIdx = rawSrc.indexOf('}%%', rPos + 3);
+      if (closeIdx !== -1) {
+        const endPos = closeIdx + 3;
+        while (rPos < endPos) {
+          const ctx = lineContexts[rLine - 1];
+          if (ctx) {
+            ctx.inDirective = true;
+          }
+          if (rawSrc.charCodeAt(rPos) === 0x0a) {
+            rLine++;
+            rCol = 1;
+          } else {
+            rCol++;
+          }
+          rPos++;
+        }
+        continue;
+      }
+      noMoreDirectiveClose = true;
+    }
+    const segStart = rPos;
+    while (rPos < rawLen) {
+      if (
+        !noMoreDirectiveClose &&
+        rawSrc.charCodeAt(rPos) === 0x25 &&
+        rPos + 2 < rawLen &&
+        rawSrc.charCodeAt(rPos + 1) === 0x25 &&
+        rawSrc.charCodeAt(rPos + 2) === 0x7b
+      ) {
+        break;
+      }
+      step1Lines[step1Len] = rLine;
+      step1Cols[step1Len] = rCol;
+      step1Len++;
+      if (rawSrc.charCodeAt(rPos) === 0x0a) {
+        rLine++;
+        rCol = 1;
+      } else {
+        rCol++;
+      }
+      rPos++;
+    }
+    if (rPos > segStart) {
+      step1Parts.push(rawSrc.slice(segStart, rPos));
+    }
+  }
+  const step1Str = step1Parts.join('');
+
+  // Step B: Mirror `cleanupComments` (`packages/mermaid/src/diagram-api/comments.ts:23-68`)
+  // verbatim in O(N): full-line `%%...` with trimmed length > 2 are removed (marked `isComment`),
+  // bare `%%` lines remain, and leading whitespace is trimmed (`.trimStart()`).
+  let step2Str = step1Str;
+  let step2Lines = step1Lines;
+  let step2Cols = step1Cols;
+  let step2Len = step1Len;
+
+  if (step1Str.includes('%%')) {
+    const cleanParts: string[] = [];
+    const nextLines = new Int32Array(step1Len);
+    const nextCols = new Int32Array(step1Len);
+    let outLen = 0;
+    let cPos = 0;
+
+    while (cPos < step1Len) {
+      let wsEnd = cPos;
+      while (wsEnd < step1Len && isTreemapWsChar(step1Str.charAt(wsEnd))) {
+        wsEnd++;
+      }
+      if (
+        wsEnd + 2 < step1Len &&
+        step1Str.charCodeAt(wsEnd) === 0x25 &&
+        step1Str.charCodeAt(wsEnd + 1) === 0x25 &&
+        step1Str.charCodeAt(wsEnd + 2) !== 0x7b &&
+        !isTreemapLineTerminatorCode(step1Str.charCodeAt(wsEnd + 2))
+      ) {
+        const commentRawLine = step1Lines[wsEnd];
+        const ctx = lineContexts[commentRawLine - 1];
+        if (ctx) {
+          ctx.isComment = true;
+        }
+        let commentEnd = wsEnd + 2;
+        while (
+          commentEnd < step1Len &&
+          !isTreemapLineTerminatorCode(step1Str.charCodeAt(commentEnd))
+        ) {
+          commentEnd++;
+        }
+        if (commentEnd < step1Len) {
+          commentEnd =
+            step1Str.charCodeAt(commentEnd) === 0x0d &&
+            commentEnd + 1 < step1Len &&
+            step1Str.charCodeAt(commentEnd + 1) === 0x0a
+              ? commentEnd + 2
+              : commentEnd + 1;
+        }
+        cPos = commentEnd;
+        continue;
+      }
+      if (wsEnd >= step1Len) {
+        cleanParts.push(step1Str.slice(cPos));
+        for (let k = cPos; k < step1Len; k++) {
+          nextLines[outLen] = step1Lines[k];
+          nextCols[outLen] = step1Cols[k];
+          outLen++;
+        }
+        break;
+      }
+      let lineEnd = wsEnd;
+      while (lineEnd < step1Len && !isTreemapLineTerminatorCode(step1Str.charCodeAt(lineEnd))) {
+        lineEnd++;
+      }
+      const nextPos =
+        lineEnd >= step1Len
+          ? step1Len
+          : step1Str.charCodeAt(lineEnd) === 0x0d &&
+              lineEnd + 1 < step1Len &&
+              step1Str.charCodeAt(lineEnd + 1) === 0x0a
+            ? lineEnd + 2
+            : lineEnd + 1;
+      cleanParts.push(step1Str.slice(cPos, nextPos));
+      for (let k = cPos; k < nextPos; k++) {
+        nextLines[outLen] = step1Lines[k];
+        nextCols[outLen] = step1Cols[k];
+        outLen++;
+      }
+      cPos = nextPos;
+    }
+    step2Str = cleanParts.join('');
+    step2Lines = nextLines;
+    step2Cols = nextCols;
+    step2Len = outLen;
+  }
+
+  // Mirror `.trimStart()` from `cleanupComments`
+  let trimLead = 0;
+  while (trimLead < step2Len && isTreemapWsChar(step2Str.charAt(trimLead))) {
+    trimLead++;
+  }
+  if (trimLead > 0) {
+    step2Str = step2Str.slice(trimLead, step2Len);
+    step2Lines = step2Lines.subarray(trimLead, step2Len);
+    step2Cols = step2Cols.subarray(trimLead, step2Len);
+    step2Len -= trimLead;
+  }
+
+  // Step C: Mirror `encodeEntities(source) + '\n'` (`Diagram.ts:81`, `utils.ts:998-1069`) in O(N),
+  // preserving exact 1-based raw `(line, col)` and recording `entityMangledSemiCol`.
+  let s3 = stripVennTrailingStyleSemiPass(step2Str, step2Lines, step2Cols, step2Len, 'style');
+  s3 = stripVennTrailingStyleSemiPass(s3.str, s3.lines, s3.cols, s3.len, 'classDef');
+
+  const lastRawLine = s3.len > 0 ? s3.lines[s3.len - 1] : headerIdx + 1;
+  const lastRawCol = s3.len > 0 ? s3.cols[s3.len - 1] + 1 : 1;
+
+  let cleanStr: string;
+  let cleanLines: Int32Array;
+  let cleanCols: Int32Array;
+  let cleanLen: number;
+
+  if (s3.str.includes('#') && s3.str.includes(';')) {
+    const outParts: string[] = [];
+    const outLines = new Int32Array(s3.len * 2 + 2);
+    const outCols = new Int32Array(s3.len * 2 + 2);
+    let outLen = 0;
+    let i = 0;
+    while (i < s3.len) {
+      if (s3.str.charCodeAt(i) === 0x23) {
+        let j = i + 1;
+        let allDigits = true;
+        while (j < s3.len && isVennWordChar(s3.str.charCodeAt(j))) {
+          if (!isVennAsciiDigit(s3.str.charCodeAt(j))) {
+            allDigits = false;
+          }
+          j++;
+        }
+        if (j > i + 1 && j < s3.len && s3.str.charCodeAt(j) === 0x3b) {
+          const hashLine = s3.lines[i];
+          const hashCol = s3.cols[i];
+          const semiCol = s3.cols[j];
+          const ctx = lineContexts[hashLine - 1];
+          if (ctx) {
+            ctx.entityMangledHashCol ??= hashCol;
+            ctx.entityMangledSemiCol ??= semiCol;
+          }
+          const prefix = allDigits ? 'ﬂ°°' : 'ﬂ°';
+          const inner = s3.str.slice(i + 1, j);
+          outParts.push(`${prefix}${inner}¶ß`);
+          outLines.fill(hashLine, outLen, outLen + prefix.length);
+          outCols.fill(hashCol, outLen, outLen + prefix.length);
+          outLen += prefix.length;
+          for (let k = i + 1; k < j; k++) {
+            outLines[outLen] = s3.lines[k];
+            outCols[outLen] = s3.cols[k];
+            outLen++;
+          }
+          outLines[outLen] = s3.lines[j];
+          outCols[outLen] = semiCol;
+          outLen++;
+          outLines[outLen] = s3.lines[j];
+          outCols[outLen] = semiCol;
+          outLen++;
+          i = j + 1;
+          continue;
+        }
+      }
+      const segStart = i;
+      outLines[outLen] = s3.lines[i];
+      outCols[outLen] = s3.cols[i];
+      outLen++;
+      i++;
+      while (i < s3.len && s3.str.charCodeAt(i) !== 0x23) {
+        outLines[outLen] = s3.lines[i];
+        outCols[outLen] = s3.cols[i];
+        outLen++;
+        i++;
+      }
+      outParts.push(s3.str.slice(segStart, i));
+    }
+    outParts.push('\n');
+    outLines[outLen] = lastRawLine;
+    outCols[outLen] = lastRawCol;
+    outLen++;
+    cleanStr = outParts.join('');
+    cleanLines = outLines;
+    cleanCols = outCols;
+    cleanLen = outLen;
+  } else {
+    cleanStr = `${s3.str}\n`;
+    cleanLines = new Int32Array(s3.len + 1);
+    cleanCols = new Int32Array(s3.len + 1);
+    cleanLines.set(s3.lines.subarray(0, s3.len), 0);
+    cleanCols.set(s3.cols.subarray(0, s3.len), 0);
+    cleanLines[s3.len] = lastRawLine;
+    cleanCols[s3.len] = lastRawCol;
+    cleanLen = s3.len + 1;
+  }
+
+  // Step D: Pull-based O(N) `venn.jison` lexer (`%s bol` + exact `jison-lex` first-match rule order)
+  // + exact grammar & semantic replay.
+  const headerLineNum = headerIdx + 1;
+  let p = 0;
+  let inBol = false;
+  let indentMode = false;
+  let consumeIndentText = false;
+  let currentSets: string[] | undefined;
+  let setCount = 0;
+
+  let headerValid = false;
+  let headerLineHasBodyItem = false;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+  let firstSingleUnion: VennSingleUnionError | undefined;
+  let firstUnknownUnionSet: VennUnknownUnionSetError | undefined;
+  let firstUnknownUnionIdsInStmt: Set<string> | undefined;
+  let firstUnknownKnownSetsSnapshot: Map<string, number> | undefined;
+  let firstUnknownLowerSnapshot: Map<string, string> | undefined;
+  let firstUnknownLabelSnapshot: Map<string, string> | undefined;
+  let firstTextRequiresSet: { line: number; col: number } | undefined;
+  let swallowedTitleLine: VennSwallowedTitleInfo | undefined;
+  let firstUnclosedDelimiter: VennUnclosedDelimiterInfo | undefined;
+  let lastMultilineDelim: VennUnclosedDelimiterInfo | undefined;
+  const swallowedSetByDelim = new Map<string, VennUnclosedDelimiterInfo>();
+  let firstSyntaxError: { line: number; col: number; token: string; text: string } | undefined;
+  let firstLexError: { line: number; col: number; ch: string } | undefined;
+  let firstError: { line: number; col: number } | undefined;
+  let syntaxValid = true;
+  let semanticValid = true;
+  const errorLines = new Set<number>();
+
+  const knownSetsLower = new Map<string, string>();
+  const knownSetByLabel = new Map<string, string>();
+
+  // Strictly monotonic O(N) caches for `"`, `]`, `"]`, and `\n` lookaheads across the entire input
+  let cachedNextQuote = -2;
+  let cachedNextCloseBracket = -2;
+  let cachedNextQuoteCloseBracket = -2;
+  let cachedNextNewline = -2;
+  let markedUnclosedStringToEof = false;
+  let markedUnclosedBracketToEof = false;
+
+  const findNextQuoteFrom = (from: number): number => {
+    if (cachedNextQuote === -1) {
+      return -1;
+    }
+    if (cachedNextQuote >= from) {
+      return cachedNextQuote;
+    }
+    cachedNextQuote = cleanStr.indexOf('"', from);
+    return cachedNextQuote;
+  };
+
+  const findNextCloseBracketFrom = (from: number): number => {
+    if (cachedNextCloseBracket === -1) {
+      return -1;
+    }
+    if (cachedNextCloseBracket >= from) {
+      return cachedNextCloseBracket;
+    }
+    cachedNextCloseBracket = cleanStr.indexOf(']', from);
+    return cachedNextCloseBracket;
+  };
+
+  const findNextQuoteCloseBracketFrom = (from: number): number => {
+    if (cachedNextQuoteCloseBracket === -1) {
+      return -1;
+    }
+    if (cachedNextQuoteCloseBracket >= from) {
+      return cachedNextQuoteCloseBracket;
+    }
+    cachedNextQuoteCloseBracket = cleanStr.indexOf('"]', from);
+    return cachedNextQuoteCloseBracket;
+  };
+
+  const findNextNewlineFrom = (from: number): number => {
+    if (cachedNextNewline === -1) {
+      return -1;
+    }
+    if (cachedNextNewline >= from) {
+      return cachedNextNewline;
+    }
+    cachedNextNewline = cleanStr.indexOf('\n', from);
+    return cachedNextNewline;
+  };
+
+  const recordError = (errLine: number, errCol: number, isSyntaxOrLex: boolean): void => {
+    errorLines.add(errLine);
+    validStatementLines.delete(errLine);
+    if (isSyntaxOrLex) {
+      syntaxValid = false;
+    } else {
+      semanticValid = false;
+    }
+    if (firstError === undefined) {
+      firstError = { line: errLine, col: errCol };
+      if (
+        isSyntaxOrLex &&
+        lastMultilineDelim !== undefined &&
+        lastMultilineDelim.closeLine === errLine &&
+        firstUnclosedDelimiter === undefined
+      ) {
+        firstUnclosedDelimiter = { ...lastMultilineDelim };
+      }
+    }
+  };
+
+  const markLineRangeValid = (startLine: number, endLine: number): void => {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      if (!errorLines.has(ln)) {
+        validStatementLines.add(ln);
+      }
+    }
+  };
+
+  const recordSwallowedSetsInMultiline = (
+    rawText: string,
+    delimInfo: VennUnclosedDelimiterInfo
+  ): void => {
+    let nlIdx = rawText.indexOf('\n');
+    while (nlIdx !== -1) {
+      const nextNl = rawText.indexOf('\n', nlIdx + 1);
+      const seg = nextNl === -1 ? rawText.slice(nlIdx + 1) : rawText.slice(nlIdx + 1, nextNl);
+      const swallowedId = extractVennSwallowedSetId(seg);
+      if (swallowedId !== undefined && !swallowedSetByDelim.has(swallowedId)) {
+        swallowedSetByDelim.set(swallowedId, delimInfo);
+      }
+      nlIdx = nextNl;
+    }
+  };
+
+  const readNextToken = (): VennLexToken => {
+    while (p < cleanLen) {
+      const c0 = cleanStr.charCodeAt(p);
+      const startPos = p;
+      const startLine = cleanLines[startPos];
+      const startCol = cleanCols[startPos];
+
+      // Rule 0 (line 7): `%%(?!\{)[^\n]*`
+      if (
+        c0 === 0x25 &&
+        p + 1 < cleanLen &&
+        cleanStr.charCodeAt(p + 1) === 0x25 &&
+        (p + 2 >= cleanLen || cleanStr.charCodeAt(p + 2) !== 0x7b)
+      ) {
+        let q = p + 2;
+        while (q < cleanLen && cleanStr.charCodeAt(q) !== 0x0a) {
+          q++;
+        }
+        p = q;
+        continue;
+      }
+
+      // Rule 1 (line 8): `[^}]%%[^\n]*` (note `[^}]` also matches `\n` before bare `%%`)
+      if (
+        c0 !== 0x7d &&
+        p + 2 < cleanLen &&
+        cleanStr.charCodeAt(p + 1) === 0x25 &&
+        cleanStr.charCodeAt(p + 2) === 0x25
+      ) {
+        let q = p + 3;
+        while (q < cleanLen && cleanStr.charCodeAt(q) !== 0x0a) {
+          q++;
+        }
+        p = q;
+        continue;
+      }
+
+      // Inclusive `<bol>` rules (Rules 2–5, lines 10–19) fire BEFORE Rules 6–25 in `jison-lex` first-match
+      if (inBol) {
+        if (isVennSpaceOrTab(c0)) {
+          let wsEnd = p + 1;
+          while (wsEnd < cleanLen && isVennSpaceOrTab(cleanStr.charCodeAt(wsEnd))) {
+            wsEnd++;
+          }
+          // Rule 2 (line 10): `<bol>[ \t]+(?=[\n\r])`
+          if (wsEnd < cleanLen && isVennNewline(cleanStr.charCodeAt(wsEnd))) {
+            p = wsEnd;
+            continue;
+          }
+          // Rule 3 (line 11): `<bol>[ \t]+(?=text\b)`
+          if (
+            matchesAsciiInsensitiveAt(cleanStr, wsEnd, 'text') &&
+            (wsEnd + 4 >= cleanLen || !isVennWordChar(cleanStr.charCodeAt(wsEnd + 4)))
+          ) {
+            p = wsEnd;
+            if (indentMode) {
+              consumeIndentText = true;
+              inBol = false;
+              return {
+                kind: 'INDENT_TEXT',
+                text: cleanStr.slice(startPos, wsEnd),
+                line: startLine,
+                col: startCol,
+                endLine: cleanLines[wsEnd - 1],
+              };
+            }
+            continue;
+          }
+          // Rule 4 (line 18): `<bol>[ \t]+`
+          p = wsEnd;
+          continue;
+        }
+        // Rule 5 (line 19): `<bol>[^ \t\n\r]` -> clear `indentMode`, leave `<bol>`, `unput` char at `p`
+        if (!isVennNewline(c0)) {
+          indentMode = false;
+          inBol = false;
+          continue;
+        }
+      }
+
+      // Rule 6 (line 21): `[\n\r]+`
+      if (isVennNewline(c0)) {
+        let q = p + 1;
+        while (q < cleanLen && isVennNewline(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        p = q;
+        inBol = true;
+        return {
+          kind: 'NEWLINE',
+          text: '\n',
+          line: startLine,
+          col: startCol,
+          endLine: cleanLines[q - 1],
+        };
+      }
+
+      // Rule 7 (line 22): `%%[^\n]*`
+      if (c0 === 0x25 && p + 1 < cleanLen && cleanStr.charCodeAt(p + 1) === 0x25) {
+        let q = p + 2;
+        while (q < cleanLen && cleanStr.charCodeAt(q) !== 0x0a) {
+          q++;
+        }
+        p = q;
+        continue;
+      }
+
+      // Rule 8 (line 23): `[ \t]+`
+      if (isVennSpaceOrTab(c0)) {
+        let q = p + 1;
+        while (q < cleanLen && isVennSpaceOrTab(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        p = q;
+        continue;
+      }
+
+      // Rule 10 (line 26): `"title"\s[^#\n;]+`
+      if (
+        (c0 === 0x74 || c0 === 0x54) &&
+        matchesAsciiInsensitiveAt(cleanStr, p, 'title') &&
+        p + 6 < cleanLen &&
+        isTreemapWsChar(cleanStr.charAt(p + 5))
+      ) {
+        let q = p + 6;
+        while (q < cleanLen) {
+          const cq = cleanStr.charCodeAt(q);
+          if (cq === 0x23 || cq === 0x0a || cq === 0x3b) {
+            break;
+          }
+          q++;
+        }
+        if (q > p + 6) {
+          const text = cleanStr.slice(startPos, q);
+          const endLine = cleanLines[q - 1];
+          p = q;
+          if (cleanStr.charCodeAt(startPos + 5) === 0x0a && swallowedTitleLine === undefined) {
+            const swallowedText = text.slice(6);
+            swallowedTitleLine = {
+              titleLine: startLine,
+              titleCol: startCol,
+              swallowedLine: endLine,
+              swallowedText,
+              swallowedSetId: extractVennSwallowedSetId(swallowedText),
+            };
+          }
+          return { kind: 'TITLE', text, line: startLine, col: startCol, endLine };
+        }
+      }
+
+      // Rule 11 (line 27): `"venn-beta"` (compiled by `jison-lex` with trailing `\b`)
+      if (
+        (c0 === 0x76 || c0 === 0x56) &&
+        matchesAsciiInsensitiveAt(cleanStr, p, 'venn-beta') &&
+        (p + 9 >= cleanLen || !isVennWordChar(cleanStr.charCodeAt(p + 9)))
+      ) {
+        const text = cleanStr.slice(startPos, startPos + 9);
+        const endLine = cleanLines[startPos + 8];
+        p = startPos + 9;
+        return { kind: 'VENN', text, line: startLine, col: startCol, endLine };
+      }
+
+      // Rule 12 (line 28): `"set"` (`\b`)
+      if (
+        (c0 === 0x73 || c0 === 0x53) &&
+        matchesAsciiInsensitiveAt(cleanStr, p, 'set') &&
+        (p + 3 >= cleanLen || !isVennWordChar(cleanStr.charCodeAt(p + 3)))
+      ) {
+        const text = cleanStr.slice(startPos, startPos + 3);
+        const endLine = cleanLines[startPos + 2];
+        p = startPos + 3;
+        return { kind: 'SET', text, line: startLine, col: startCol, endLine };
+      }
+
+      // Rule 13 (line 29): `"union"` (`\b`)
+      if (
+        (c0 === 0x75 || c0 === 0x55) &&
+        matchesAsciiInsensitiveAt(cleanStr, p, 'union') &&
+        (p + 5 >= cleanLen || !isVennWordChar(cleanStr.charCodeAt(p + 5)))
+      ) {
+        const text = cleanStr.slice(startPos, startPos + 5);
+        const endLine = cleanLines[startPos + 4];
+        p = startPos + 5;
+        return { kind: 'UNION', text, line: startLine, col: startCol, endLine };
+      }
+
+      // Rule 14 (line 30): `"text"` (`\b`)
+      if (
+        (c0 === 0x74 || c0 === 0x54) &&
+        matchesAsciiInsensitiveAt(cleanStr, p, 'text') &&
+        (p + 4 >= cleanLen || !isVennWordChar(cleanStr.charCodeAt(p + 4)))
+      ) {
+        p = startPos + 4;
+        if (consumeIndentText) {
+          consumeIndentText = false;
+          continue;
+        }
+        return {
+          kind: 'TEXT',
+          text: cleanStr.slice(startPos, startPos + 4),
+          line: startLine,
+          col: startCol,
+          endLine: cleanLines[startPos + 3],
+        };
+      }
+
+      // Rule 15 (line 31): `"style"` (`\b`)
+      if (
+        (c0 === 0x73 || c0 === 0x53) &&
+        matchesAsciiInsensitiveAt(cleanStr, p, 'style') &&
+        (p + 5 >= cleanLen || !isVennWordChar(cleanStr.charCodeAt(p + 5)))
+      ) {
+        const text = cleanStr.slice(startPos, startPos + 5);
+        const endLine = cleanLines[startPos + 4];
+        p = startPos + 5;
+        return { kind: 'STYLE', text, line: startLine, col: startCol, endLine };
+      }
+
+      // Rule 16 (line 33): `\["[^"]*"\]` and Rule 17 (line 34): `\[[^\]"]+\]`
+      if (c0 === 0x5b && p + 1 < cleanLen) {
+        const c1 = cleanStr.charCodeAt(p + 1);
+        if (c1 === 0x22) {
+          const closeQ = findNextQuoteFrom(p + 2);
+          if (closeQ !== -1 && closeQ + 1 < cleanLen && cleanStr.charCodeAt(closeQ + 1) === 0x5d) {
+            const endPos = closeQ + 2;
+            const text = cleanStr.slice(startPos, endPos);
+            const endLine = cleanLines[endPos - 1];
+            p = endPos;
+            if (endLine > startLine) {
+              for (let ln = startLine + 1; ln <= endLine; ln++) {
+                const ctx = lineContexts[ln - 1];
+                if (ctx) {
+                  ctx.inBracket = true;
+                }
+              }
+              const info: VennUnclosedDelimiterInfo = {
+                kind: '[',
+                line: startLine,
+                column: startCol,
+                swallowedNewline: true,
+                closeLine: endLine,
+                isQuotedBracket: true,
+              };
+              lastMultilineDelim = info;
+              recordSwallowedSetsInMultiline(text, info);
+            }
+            return {
+              kind: 'BRACKET_LABEL',
+              text,
+              labelValue: text.slice(2, -2),
+              line: startLine,
+              col: startCol,
+              endLine,
+            };
+          }
+        } else if (c1 !== 0x5d) {
+          const closeB = findNextCloseBracketFrom(p + 1);
+          const nextQ = findNextQuoteFrom(p + 1);
+          if (closeB !== -1 && closeB > p + 1 && (nextQ === -1 || nextQ > closeB)) {
+            const endPos = closeB + 1;
+            const text = cleanStr.slice(startPos, endPos);
+            const endLine = cleanLines[endPos - 1];
+            p = endPos;
+            if (endLine > startLine) {
+              for (let ln = startLine + 1; ln <= endLine; ln++) {
+                const ctx = lineContexts[ln - 1];
+                if (ctx) {
+                  ctx.inBracket = true;
+                }
+              }
+              const info: VennUnclosedDelimiterInfo = {
+                kind: '[',
+                line: startLine,
+                column: startCol,
+                swallowedNewline: true,
+                closeLine: endLine,
+                isQuotedBracket: false,
+              };
+              lastMultilineDelim = info;
+              recordSwallowedSetsInMultiline(text, info);
+            }
+            return {
+              kind: 'BRACKET_LABEL',
+              text,
+              labelValue: text.slice(1, -1).trim(),
+              line: startLine,
+              col: startCol,
+              endLine,
+            };
+          }
+        }
+      }
+
+      // Rule 18 (line 36): `[+-]?(\d+(\.\d+)?|\.\d+)`
+      if (c0 === 0x2b || c0 === 0x2d || isVennAsciiDigit(c0) || c0 === 0x2e) {
+        let q = p;
+        if (c0 === 0x2b || c0 === 0x2d) {
+          q++;
+        }
+        let matchedNum = false;
+        if (q < cleanLen && isVennAsciiDigit(cleanStr.charCodeAt(q))) {
+          while (q < cleanLen && isVennAsciiDigit(cleanStr.charCodeAt(q))) {
+            q++;
+          }
+          if (
+            q + 1 < cleanLen &&
+            cleanStr.charCodeAt(q) === 0x2e &&
+            isVennAsciiDigit(cleanStr.charCodeAt(q + 1))
+          ) {
+            q += 2;
+            while (q < cleanLen && isVennAsciiDigit(cleanStr.charCodeAt(q))) {
+              q++;
+            }
+          }
+          matchedNum = true;
+        } else if (
+          q + 1 < cleanLen &&
+          cleanStr.charCodeAt(q) === 0x2e &&
+          isVennAsciiDigit(cleanStr.charCodeAt(q + 1))
+        ) {
+          q += 2;
+          while (q < cleanLen && isVennAsciiDigit(cleanStr.charCodeAt(q))) {
+            q++;
+          }
+          matchedNum = true;
+        }
+        if (matchedNum) {
+          const text = cleanStr.slice(startPos, q);
+          const endLine = cleanLines[q - 1];
+          p = q;
+          return { kind: 'NUMERIC', text, line: startLine, col: startCol, endLine };
+        }
+      }
+
+      // Rule 19 (line 37): `#[0-9a-fA-F]{3,8}`
+      if (c0 === 0x23) {
+        let q = p + 1;
+        while (q < cleanLen && q - (p + 1) < 8 && isVennHexDigit(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        if (q - (p + 1) >= 3) {
+          const text = cleanStr.slice(startPos, q);
+          const endLine = cleanLines[q - 1];
+          p = q;
+          return { kind: 'HEXCOLOR', text, line: startLine, col: startCol, endLine };
+        }
+      }
+
+      // Rule 20 (line 38): `rgba(...)` & Rule 21 (line 39): `rgb(...)`
+      if (c0 === 0x72 || c0 === 0x52) {
+        if (matchesAsciiInsensitiveAt(cleanStr, p, 'rgba(')) {
+          const mLen = matchVennRgbAt(cleanStr, p, cleanLen, 4);
+          if (mLen > 0) {
+            const endPos = startPos + mLen;
+            const text = cleanStr.slice(startPos, endPos);
+            const endLine = cleanLines[endPos - 1];
+            p = endPos;
+            return { kind: 'RGBACOLOR', text, line: startLine, col: startCol, endLine };
+          }
+        } else if (matchesAsciiInsensitiveAt(cleanStr, p, 'rgb(')) {
+          const mLen = matchVennRgbAt(cleanStr, p, cleanLen, 3);
+          if (mLen > 0) {
+            const endPos = startPos + mLen;
+            const text = cleanStr.slice(startPos, endPos);
+            const endLine = cleanLines[endPos - 1];
+            p = endPos;
+            return { kind: 'RGBCOLOR', text, line: startLine, col: startCol, endLine };
+          }
+        }
+      }
+
+      // Rule 22 (line 40): `[A-Za-z_][A-Za-z0-9\-_]*`
+      if (isVennIdStart(c0)) {
+        let q = p + 1;
+        while (q < cleanLen && isVennIdPart(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        const text = cleanStr.slice(startPos, q);
+        const endLine = cleanLines[q - 1];
+        p = q;
+        return { kind: 'IDENTIFIER', text, line: startLine, col: startCol, endLine };
+      }
+
+      // Rule 23 (line 41): `"[^"]*"`
+      if (c0 === 0x22) {
+        const closeQ = findNextQuoteFrom(p + 1);
+        if (closeQ !== -1) {
+          const endPos = closeQ + 1;
+          const text = cleanStr.slice(startPos, endPos);
+          const endLine = cleanLines[endPos - 1];
+          p = endPos;
+          if (endLine > startLine) {
+            for (let ln = startLine + 1; ln <= endLine; ln++) {
+              const ctx = lineContexts[ln - 1];
+              if (ctx) {
+                ctx.inString = true;
+              }
+            }
+            const info: VennUnclosedDelimiterInfo = {
+              kind: '"',
+              line: startLine,
+              column: startCol,
+              swallowedNewline: true,
+              closeLine: endLine,
+            };
+            lastMultilineDelim = info;
+            recordSwallowedSetsInMultiline(text, info);
+          }
+          return { kind: 'STRING', text, line: startLine, col: startCol, endLine };
+        }
+      }
+
+      // Rule 24 (line 43): `,`
+      if (c0 === 0x2c) {
+        p = startPos + 1;
+        return { kind: 'COMMA', text: ',', line: startLine, col: startCol, endLine: startLine };
+      }
+
+      // Rule 25 (line 44): `:`
+      if (c0 === 0x3a) {
+        p = startPos + 1;
+        return { kind: 'COLON', text: ':', line: startLine, col: startCol, endLine: startLine };
+      }
+
+      // No rule matched -> lexical error at `p`
+      const ch = cleanStr.charAt(p);
+      firstLexError ??= { line: startLine, col: startCol, ch };
+      if (c0 === 0x22) {
+        if (!markedUnclosedStringToEof) {
+          markedUnclosedStringToEof = true;
+          for (let ln = startLine + 1; ln <= rawLines.length; ln++) {
+            const ctx = lineContexts[ln - 1];
+            if (ctx) {
+              ctx.inString = true;
+            }
+          }
+        }
+        firstUnclosedDelimiter ??= {
+          kind: '"',
+          line: startLine,
+          column: startCol,
+          swallowedNewline: false,
+        };
+      } else if (c0 === 0x5b) {
+        const isEmptyPair = p + 1 < cleanLen && cleanStr.charCodeAt(p + 1) === 0x5d;
+        if (!isEmptyPair) {
+          const isQuotedBracket = p + 1 < cleanLen && cleanStr.charCodeAt(p + 1) === 0x22;
+          const lineEnd = findNextNewlineFrom(p + 1);
+          const sameLineCloser = isQuotedBracket
+            ? findNextQuoteCloseBracketFrom(p + 2)
+            : findNextCloseBracketFrom(p + 1);
+          const closedOnSameLine =
+            sameLineCloser !== -1 && (lineEnd === -1 || sameLineCloser < lineEnd);
+          if (!closedOnSameLine) {
+            if (!markedUnclosedBracketToEof) {
+              markedUnclosedBracketToEof = true;
+              for (let ln = startLine + 1; ln <= rawLines.length; ln++) {
+                const ctx = lineContexts[ln - 1];
+                if (ctx) {
+                  ctx.inBracket = true;
+                }
+              }
+            }
+            firstUnclosedDelimiter ??= {
+              kind: '[',
+              line: startLine,
+              column: startCol,
+              swallowedNewline: false,
+              isQuotedBracket,
+            };
+          }
+        }
+      }
+      recordError(startLine, startCol, true);
+      p = startPos + 1;
+      return { kind: 'LEX_ERROR', text: ch, line: startLine, col: startCol, endLine: startLine };
+    }
+    return { kind: 'EOF', text: '', line: lastRawLine, col: lastRawCol, endLine: lastRawLine };
+  };
+
+  let bufferedToken: VennLexToken | undefined;
+  const peek = (): VennLexToken => {
+    bufferedToken ??= readNextToken();
+    return bufferedToken;
+  };
+  const consume = (): VennLexToken => {
+    const tok = peek();
+    bufferedToken = undefined;
+    return tok;
+  };
+
+  const skipToNextLine = (): void => {
+    if (bufferedToken?.kind === 'NEWLINE' || bufferedToken?.kind === 'EOF') {
+      bufferedToken = undefined;
+      return;
+    }
+    bufferedToken = undefined;
+    while (p < cleanLen && cleanStr.charCodeAt(p) !== 0x0a) {
+      p++;
+    }
+    if (p < cleanLen && cleanStr.charCodeAt(p) === 0x0a) {
+      p++;
+      inBol = true;
+    }
+  };
+
+  const recordSyntaxErr = (tok: VennLexToken): void => {
+    if (tok.kind !== 'LEX_ERROR' && firstSyntaxError === undefined) {
+      firstSyntaxError = { line: tok.line, col: tok.col, token: tok.kind, text: tok.text };
+    }
+    recordError(tok.line, tok.col, true);
+  };
+
+  const parseIdentifier = ():
+    | { raw: string; norm: string; line: number; col: number; endLine: number }
+    | undefined => {
+    const tok = peek();
+    if (tok.kind === 'IDENTIFIER' || tok.kind === 'STRING') {
+      consume();
+      return {
+        raw: tok.text,
+        norm: normalizeVennText(tok.text),
+        line: tok.line,
+        col: tok.col,
+        endLine: tok.endLine,
+      };
+    }
+    recordSyntaxErr(tok);
+    return undefined;
+  };
+
+  const parseIdentifierList = ():
+    | { raw: string; norm: string; line: number; col: number; endLine: number }[]
+    | undefined => {
+    const first = parseIdentifier();
+    if (!first) {
+      return undefined;
+    }
+    const list = [first];
+    while (peek().kind === 'COMMA') {
+      consume();
+      const next = parseIdentifier();
+      if (!next) {
+        return undefined;
+      }
+      list.push(next);
+    }
+    return list;
+  };
+
+  const isStyleValueToken = (kind: VennTokenKind): boolean =>
+    kind === 'IDENTIFIER' ||
+    kind === 'NUMERIC' ||
+    kind === 'HEXCOLOR' ||
+    kind === 'RGBCOLOR' ||
+    kind === 'RGBACOLOR';
+
+  // Step E1: `optNewlines VENN` (case-sensitive `'venn-beta'` matches `vennDetector.ts`)
+  while (peek().kind === 'NEWLINE') {
+    consume();
+  }
+  const headerTok = peek();
+  if (headerTok.kind === 'VENN' && headerTok.text === 'venn-beta') {
+    consume();
+    headerValid = true;
+    markLineRangeValid(headerTok.line, headerTok.endLine);
+  } else {
+    recordSyntaxErr(headerTok);
+    return {
+      headerIdx,
+      headerValid: false,
+      headerLineHasBodyItem: false,
+      lineContexts,
+      knownSets,
+      allDeclaredSets,
+      knownTextNodes,
+      setCount: 0,
+      firstSyntaxError,
+      firstLexError,
+      firstError,
+      validStatementLines,
+      styleColorEntries,
+      negativeSizeEntries,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  // Step E2: `document` loop
+  while (true) {
+    const tok = peek();
+    if (tok.kind === 'EOF') {
+      break;
+    }
+    if (tok.kind === 'NEWLINE') {
+      consume();
+      if (p < cleanLen) {
+        const nextLn = cleanLines[p];
+        const ctx = lineContexts[nextLn - 1];
+        if (ctx) {
+          ctx.indentModeAtStart = indentMode;
+        }
+      }
+      continue;
+    }
+
+    if (tok.kind === 'TITLE') {
+      consume();
+      if (tok.line === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
+      markLineRangeValid(tok.line, tok.endLine);
+      continue;
+    }
+
+    if (tok.kind === 'SET') {
+      const stmtStart = consume();
+      if (stmtStart.line === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
+      const id = parseIdentifier();
+      if (!id) {
+        skipToNextLine();
+        continue;
+      }
+      let endLine = id.endLine;
+      let labelVal: string | undefined;
+      if (peek().kind === 'BRACKET_LABEL') {
+        const lbl = consume();
+        labelVal = lbl.labelValue !== undefined ? normalizeVennText(lbl.labelValue) : undefined;
+        endLine = lbl.endLine;
+      }
+      let sizeNum: number | undefined;
+      let sizeTok: VennLexToken | undefined;
+      if (peek().kind === 'COLON') {
+        consume();
+        const numTok = peek();
+        if (numTok.kind !== 'NUMERIC') {
+          recordSyntaxErr(numTok);
+          skipToNextLine();
+          continue;
+        }
+        sizeTok = consume();
+        sizeNum = parseFloat(sizeTok.text);
+        endLine = sizeTok.endLine;
+      }
+      // Execute `SET` semantic action
+      if (!knownSets.has(id.norm)) {
+        knownSets.set(id.norm, id.line);
+      }
+      if (!allDeclaredSets.has(id.norm)) {
+        allDeclaredSets.set(id.norm, id.line);
+      }
+      const idLower = id.norm.toLowerCase();
+      const existingLower = knownSetsLower.get(idLower);
+      if (existingLower === undefined) {
+        knownSetsLower.set(idLower, id.norm);
+      } else if (existingLower !== id.norm) {
+        knownSetsLower.set(idLower, '');
+      }
+      if (labelVal !== undefined && labelVal.length > 0 && labelVal !== id.norm) {
+        const existingLbl = knownSetByLabel.get(labelVal);
+        if (existingLbl === undefined) {
+          knownSetByLabel.set(labelVal, id.norm);
+        } else if (existingLbl !== id.norm) {
+          knownSetByLabel.set(labelVal, '');
+        }
+      }
+      currentSets = [id.norm];
+      setCount++;
+      indentMode = true;
+      if (sizeNum !== undefined && sizeNum < 0 && sizeTok !== undefined) {
+        negativeSizeEntries.push({
+          line: sizeTok.line,
+          col: sizeTok.col,
+          size: sizeNum,
+          raw: sizeTok.text,
+          kind: 'set',
+        });
+      }
+      markLineRangeValid(stmtStart.line, endLine);
+      continue;
+    }
+
+    if (tok.kind === 'UNION') {
+      const unionTok = consume();
+      if (unionTok.line === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
+      const idList = parseIdentifierList();
+      if (!idList) {
+        skipToNextLine();
+        continue;
+      }
+      let endLine = idList[idList.length - 1].endLine;
+      if (peek().kind === 'BRACKET_LABEL') {
+        const lbl = consume();
+        endLine = lbl.endLine;
+      }
+      let sizeNum: number | undefined;
+      let sizeTok: VennLexToken | undefined;
+      if (peek().kind === 'COLON') {
+        consume();
+        const numTok = peek();
+        if (numTok.kind !== 'NUMERIC') {
+          recordSyntaxErr(numTok);
+          skipToNextLine();
+          continue;
+        }
+        sizeTok = consume();
+        sizeNum = parseFloat(sizeTok.text);
+        endLine = sizeTok.endLine;
+      }
+      // Semantic check 1: `union requires multiple identifiers`
+      if (idList.length < 2) {
+        const only = idList[0];
+        firstSingleUnion ??= {
+          line: unionTok.line,
+          col: unionTok.col,
+          identifier: only.norm,
+          idRaw: only.raw,
+          idLine: only.line,
+          idCol: only.col,
+          alreadyDeclared: knownSets.has(only.norm),
+        };
+        recordError(unionTok.line, unionTok.col, false);
+        continue;
+      }
+      // Semantic check 2: `validateUnionIdentifiers`
+      const unknownEntries = idList.filter((entry) => !knownSets.has(entry.norm));
+      if (unknownEntries.length > 0) {
+        const firstUnk = unknownEntries[0];
+        if (firstUnknownUnionSet === undefined) {
+          firstUnknownUnionSet = {
+            line: firstUnk.line,
+            col: firstUnk.col,
+            unionLine: unionTok.line,
+            unionCol: unionTok.col,
+            firstUnknownId: firstUnk.norm,
+            firstUnknownRaw: firstUnk.raw,
+            unknownIds: unknownEntries.map((e) => e.norm),
+          };
+          firstUnknownUnionIdsInStmt = new Set(idList.map((e) => e.norm));
+          firstUnknownKnownSetsSnapshot = new Map(knownSets);
+          firstUnknownLowerSnapshot = new Map(knownSetsLower);
+          firstUnknownLabelSnapshot = new Map(knownSetByLabel);
+        }
+        recordError(firstUnk.line, firstUnk.col, false);
+        continue;
+      }
+      currentSets = idList.map((e) => e.norm).sort();
+      indentMode = true;
+      if (sizeNum !== undefined && sizeNum < 0 && sizeTok !== undefined) {
+        negativeSizeEntries.push({
+          line: sizeTok.line,
+          col: sizeTok.col,
+          size: sizeNum,
+          raw: sizeTok.text,
+          kind: 'union',
+        });
+      }
+      markLineRangeValid(unionTok.line, endLine);
+      continue;
+    }
+
+    if (tok.kind === 'TEXT') {
+      const textTok = consume();
+      if (textTok.line === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
+      const targets = parseIdentifierList();
+      if (!targets) {
+        skipToNextLine();
+        continue;
+      }
+      const idTok = peek();
+      if (idTok.kind !== 'IDENTIFIER' && idTok.kind !== 'STRING' && idTok.kind !== 'NUMERIC') {
+        recordSyntaxErr(idTok);
+        skipToNextLine();
+        continue;
+      }
+      consume();
+      let endLine = idTok.endLine;
+      if (idTok.kind !== 'NUMERIC' && peek().kind === 'BRACKET_LABEL') {
+        const lbl = consume();
+        endLine = lbl.endLine;
+      }
+      const normTextId = normalizeVennText(idTok.text);
+      if (!knownTextNodes.has(normTextId)) {
+        knownTextNodes.set(normTextId, idTok.line);
+      }
+      markLineRangeValid(textTok.line, endLine);
+      continue;
+    }
+
+    if (tok.kind === 'INDENT_TEXT') {
+      const indTok = consume();
+      const idTok = peek();
+      if (idTok.kind !== 'IDENTIFIER' && idTok.kind !== 'STRING' && idTok.kind !== 'NUMERIC') {
+        recordSyntaxErr(idTok);
+        skipToNextLine();
+        continue;
+      }
+      consume();
+      let endLine = idTok.endLine;
+      if (idTok.kind !== 'NUMERIC' && peek().kind === 'BRACKET_LABEL') {
+        const lbl = consume();
+        endLine = lbl.endLine;
+      }
+      if (!currentSets) {
+        firstTextRequiresSet ??= { line: indTok.line, col: indTok.col };
+        recordError(indTok.line, indTok.col, false);
+        continue;
+      }
+      const normTextId = normalizeVennText(idTok.text);
+      if (!knownTextNodes.has(normTextId)) {
+        knownTextNodes.set(normTextId, idTok.line);
+      }
+      markLineRangeValid(indTok.line, endLine);
+      continue;
+    }
+
+    if (tok.kind === 'STYLE') {
+      const styleTok = consume();
+      if (styleTok.line === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
+      const targets = parseIdentifierList();
+      if (!targets) {
+        skipToNextLine();
+        continue;
+      }
+      let endLine = targets[targets.length - 1].endLine;
+      let styleOk = true;
+      while (true) {
+        const keyTok = peek();
+        if (keyTok.kind !== 'IDENTIFIER') {
+          recordSyntaxErr(keyTok);
+          styleOk = false;
+          break;
+        }
+        consume();
+        const colonTok = peek();
+        if (colonTok.kind !== 'COLON') {
+          recordSyntaxErr(colonTok);
+          styleOk = false;
+          break;
+        }
+        consume();
+        const firstVal = peek();
+        let valLine = firstVal.line;
+        let valCol = firstVal.col;
+        let rawValText = '';
+        let normVal = '';
+        if (firstVal.kind === 'STRING') {
+          consume();
+          rawValText = firstVal.text;
+          normVal = normalizeVennText(firstVal.text);
+          endLine = firstVal.endLine;
+        } else if (isStyleValueToken(firstVal.kind)) {
+          const valParts: string[] = [];
+          while (isStyleValueToken(peek().kind)) {
+            const vt = consume();
+            valParts.push(vt.text);
+            endLine = vt.endLine;
+          }
+          rawValText = valParts.join(' ');
+          normVal = normalizeVennText(rawValText);
+          valLine = firstVal.line;
+          valCol = firstVal.col;
+        } else {
+          recordSyntaxErr(firstVal);
+          styleOk = false;
+          break;
+        }
+        styleColorEntries.push({
+          line: valLine,
+          col: valCol,
+          prop: keyTok.text,
+          value: normVal,
+          rawValue: rawValText,
+        });
+        if (peek().kind === 'COMMA') {
+          consume();
+          continue;
+        }
+        break;
+      }
+      if (!styleOk) {
+        skipToNextLine();
+        continue;
+      }
+      markLineRangeValid(styleTok.line, endLine);
+      continue;
+    }
+
+    // Unexpected token at statement boundary
+    if (tok.line === headerLineNum && !headerLineHasBodyItem && headerTrailingError === undefined) {
+      headerTrailingError = {
+        col: tok.col,
+        rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, tok.col - 1)),
+      };
+    }
+    recordSyntaxErr(tok);
+    skipToNextLine();
+  }
+
+  // Enrich `firstUnknownUnionSet` with swallowed-title, swallowed-delim, forward-ref, text-node,
+  // case-match, fuzzy-match (Levenshtein <= 2), and label-match intelligence (strictly bounded O(1)/O(K)).
+  if (firstUnknownUnionSet !== undefined) {
+    const badId = firstUnknownUnionSet.firstUnknownId;
+    if (swallowedTitleLine !== undefined && swallowedTitleLine.swallowedSetId === badId) {
+      firstUnknownUnionSet.swallowedByTitleLine = swallowedTitleLine.titleLine;
+      firstUnknownUnionSet.swallowedSetLine = swallowedTitleLine.swallowedLine;
+    }
+    const swallowedDelim = swallowedSetByDelim.get(badId);
+    if (swallowedDelim !== undefined && swallowedDelim.line < firstUnknownUnionSet.unionLine) {
+      firstUnknownUnionSet.swallowedByDelim = swallowedDelim;
+    }
+    const laterLine = allDeclaredSets.get(badId);
+    if (laterLine !== undefined && laterLine > firstUnknownUnionSet.unionLine) {
+      firstUnknownUnionSet.declaredLaterLine = laterLine;
+    }
+    const textLn = knownTextNodes.get(badId);
+    if (textLn !== undefined) {
+      firstUnknownUnionSet.textNodeLine = textLn;
+    }
+    const caseCandidate = firstUnknownLowerSnapshot?.get(badId.toLowerCase());
+    if (
+      caseCandidate !== undefined &&
+      caseCandidate.length > 0 &&
+      caseCandidate !== badId &&
+      !firstUnknownUnionIdsInStmt?.has(caseCandidate)
+    ) {
+      firstUnknownUnionSet.caseMatch = caseCandidate;
+    }
+    const labelCandidate = firstUnknownLabelSnapshot?.get(badId);
+    if (
+      labelCandidate !== undefined &&
+      labelCandidate.length > 0 &&
+      labelCandidate !== badId &&
+      !firstUnknownUnionIdsInStmt?.has(labelCandidate)
+    ) {
+      firstUnknownUnionSet.labelMatch = labelCandidate;
+    }
+    if (
+      firstUnknownUnionSet.caseMatch === undefined &&
+      badId.length >= 3 &&
+      badId.length <= 64 &&
+      firstUnknownKnownSetsSnapshot !== undefined
+    ) {
+      const badLower = badId.toLowerCase();
+      let bestCandidate: string | undefined;
+      let bestDist = 3;
+      let tied = false;
+      let comparisons = 0;
+      for (const candidate of firstUnknownKnownSetsSnapshot.keys()) {
+        if (comparisons >= 64) {
+          break;
+        }
+        if (
+          candidate.length < 3 ||
+          candidate.length > 64 ||
+          firstUnknownUnionIdsInStmt?.has(candidate) ||
+          Math.abs(candidate.length - badId.length) > 2
+        ) {
+          continue;
+        }
+        comparisons++;
+        const maxAllowed = Math.max(candidate.length, badId.length) <= 4 ? 1 : 2;
+        const dist = levenshteinDistance(badLower, candidate.toLowerCase());
+        if (dist > 0 && dist <= maxAllowed) {
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestCandidate = candidate;
+            tied = false;
+          } else if (dist === bestDist) {
+            tied = true;
+          }
+        }
+      }
+      if (bestCandidate !== undefined && !tied) {
+        firstUnknownUnionSet.fuzzyMatch = bestCandidate;
+      }
+    }
+  }
+
+  return {
+    headerIdx,
+    headerValid,
+    headerLineHasBodyItem,
+    headerTrailingError,
+    lineContexts,
+    knownSets,
+    allDeclaredSets,
+    knownTextNodes,
+    setCount,
+    firstSingleUnion,
+    firstUnknownUnionSet,
+    firstTextRequiresSet,
+    swallowedTitleLine,
+    firstUnclosedDelimiter,
+    firstSyntaxError,
+    firstLexError,
+    firstError,
+    validStatementLines,
+    styleColorEntries,
+    negativeSizeEntries,
+    syntaxValid,
+    valid: headerValid && syntaxValid && semanticValid,
+  };
+}
+
+/**
+ * Evaluates a patched single Venn line via `scanVennStructure` and returns both whether the
+ * target line's error was resolved and the verified full-diagram suggestion (only emitted when
+ * the patched diagram passes `scanVennStructure(...).valid === true`, guaranteeing 0% `TRY_FAIL`).
+ */
+const evaluateVennPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  const check = scanVennStructure(patched, headerIdx);
+  const resolved =
+    check.valid || (check.firstError !== undefined && check.firstError.line > targetLine);
+  return {
+    resolved,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+/**
+ * Strictly O(L) backward suffix helper locating `: <NUMERIC>` at the end of a Venn line so
+ * unclosed delimiter fixes (`set A[Frontend: 10` into `set A[Frontend]: 10`) close cleanly
+ * before the size suffix with zero regex backtracking.
+ */
+const findVennTrailingColonNumberStart = (line: string, minPos: number): number => {
+  let pos = line.length;
+  const numEnd = pos;
+  let seenDigit = false;
+  let seenDot = false;
+  while (pos > minPos) {
+    const c = line.charCodeAt(pos - 1);
+    if (isVennAsciiDigit(c)) {
+      seenDigit = true;
+      pos--;
+    } else if (c === 0x2e && !seenDot) {
+      seenDot = true;
+      pos--;
+    } else {
+      break;
+    }
+  }
+  if (!seenDigit || pos === numEnd) {
+    return -1;
+  }
+  if (pos > minPos && (line.charCodeAt(pos - 1) === 0x2b || line.charCodeAt(pos - 1) === 0x2d)) {
+    pos--;
+  }
+  while (pos > minPos && isVennSpaceOrTab(line.charCodeAt(pos - 1))) {
+    pos--;
+  }
+  if (pos <= minPos || line.charCodeAt(pos - 1) !== 0x3a) {
+    return -1;
+  }
+  pos--;
+  while (pos > minPos && isVennSpaceOrTab(line.charCodeAt(pos - 1))) {
+    pos--;
+  }
+  return pos > minPos ? pos : -1;
+};
+
+const buildVennUnclosedDelimiterCandidates = (
+  openRaw: string,
+  delim: VennUnclosedDelimiterInfo
+): string[] => {
+  const trimmedOpen = openRaw.trimEnd();
+  const openIdx = Math.max(0, delim.column - 1);
+  const minContentEnd = openIdx + (delim.isQuotedBracket ? 2 : 1);
+  const closeStr = delim.kind === '"' ? '"' : delim.isQuotedBracket ? '"]' : ']';
+  const candidates = new Set<string>();
+
+  if (delim.isQuotedBracket) {
+    // Missing `"` before existing `]` (e.g. `set A["Frontend]` -> `set A["Frontend"]`)
+    const existingCloseB = trimmedOpen.indexOf(']', minContentEnd);
+    if (existingCloseB !== -1) {
+      candidates.add(
+        `${trimmedOpen.slice(0, existingCloseB)}"${trimmedOpen.slice(existingCloseB)}`
+      );
+    }
+    // Missing `]` after existing closing `"` (e.g. `set A["Frontend"` -> `set A["Frontend"]`)
+    const existingCloseQ = trimmedOpen.indexOf('"', minContentEnd);
+    if (existingCloseQ !== -1) {
+      candidates.add(
+        `${trimmedOpen.slice(0, existingCloseQ + 1)}]${trimmedOpen.slice(existingCloseQ + 1)}`
+      );
+    }
+  }
+
+  // Close before trailing `: <NUMERIC>` (e.g. `set A[Frontend: 10` -> `set A[Frontend]: 10`)
+  const sizeSplit = findVennTrailingColonNumberStart(trimmedOpen, minContentEnd);
+  if (sizeSplit !== -1) {
+    candidates.add(`${trimmedOpen.slice(0, sizeSplit)}${closeStr}${trimmedOpen.slice(sizeSplit)}`);
+  }
+
+  // Unclosed quoted set ID followed by `[Label]` (e.g. `set "Alpha[Label]` -> `set "Alpha"[Label]`)
+  if (delim.kind === '"') {
+    const bracketIdx = trimmedOpen.indexOf('[', minContentEnd);
+    if (bracketIdx !== -1) {
+      candidates.add(`${trimmedOpen.slice(0, bracketIdx)}"${trimmedOpen.slice(bracketIdx)}`);
+    }
+  }
+
+  // Close before inline `%%` comment if present after the opening delimiter
+  const commentIdx = trimmedOpen.indexOf('%%', minContentEnd);
+  if (commentIdx !== -1) {
+    const beforeComment = trimmedOpen.slice(0, commentIdx).trimEnd();
+    if (beforeComment.length >= minContentEnd) {
+      candidates.add(`${beforeComment}${closeStr}${trimmedOpen.slice(beforeComment.length)}`);
+    }
+  }
+
+  // Close at end of line
+  candidates.add(`${trimmedOpen}${closeStr}`);
+
+  return [...candidates];
+};
+
+const evaluateVennUnclosedDelimiter = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  delim: VennUnclosedDelimiterInfo,
+  minResolvedAfterLine?: number
+): { resolved: boolean; suggestion: string | undefined } => {
+  const openRaw = rawLines[delim.line - 1] ?? '';
+  const candidates = buildVennUnclosedDelimiterCandidates(openRaw, delim);
+  let anyResolved = false;
+  for (const candidate of candidates) {
+    const clean = candidate.trimEnd();
+    if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH || clean === openRaw) {
+      continue;
+    }
+    const patched = [...rawLines];
+    patched[delim.line - 1] = clean;
+    const check = scanVennStructure(patched, headerIdx);
+    if (check.valid) {
+      return { resolved: true, suggestion: clean };
+    }
+    const threshold = minResolvedAfterLine ?? delim.closeLine ?? delim.line;
+    if (check.firstError !== undefined && check.firstError.line > threshold) {
+      anyResolved = true;
+    }
+  }
+  return { resolved: anyResolved, suggestion: undefined };
+};
+
+const buildVennUnclosedDelimiterDiagnostic = (
+  delim: VennUnclosedDelimiterInfo,
+  suggestion: string | undefined
+): DiagnosticMistakeMatch => {
+  let hint: string;
+  if (delim.kind === '"') {
+    hint =
+      delim.swallowedNewline && delim.closeLine !== undefined
+        ? `On line ${delim.line}, unclosed double quote (") swallowed text across lines up to line ${delim.closeLine}. Add the matching closing '"' on line ${delim.line}.`
+        : `On line ${delim.line}, unclosed double quote ("). Add the matching closing '"'.`;
+  } else if (delim.isQuotedBracket) {
+    hint =
+      delim.swallowedNewline && delim.closeLine !== undefined
+        ? `On line ${delim.line}, unclosed quoted bracket label '["...' swallowed text across lines up to line ${delim.closeLine}. Close it with '"]' on line ${delim.line}.`
+        : `On line ${delim.line}, unclosed quoted bracket label '["...'. Close it with '"]'.`;
+  } else {
+    hint =
+      delim.swallowedNewline && delim.closeLine !== undefined
+        ? `On line ${delim.line}, unclosed bracket label '[...' swallowed text across lines up to line ${delim.closeLine}. Add the closing ']' on line ${delim.line}.`
+        : `On line ${delim.line}, unclosed bracket label '[...'. Add the matching closing ']'.`;
+  }
+  return {
+    code: 'VENN_UNCLOSED_DELIMITER',
+    line: delim.line,
+    column: delim.column,
+    hint,
+    suggestion,
+  };
+};
+
+const VENN_UNKNOWN_SET_MSG_RE = /^unknown set identifier:\s*(.+)$/i;
+const VENN_UNSUPPORTED_COLOR_MSG_RE = /unsupported color format(?::\s*["']?([^\n"']+)["']?)?/i;
+const VENN_BARE_HEX_COLOR_RE = /^(?:[\dA-Fa-f]{3}|[\dA-Fa-f]{4}|[\dA-Fa-f]{6}|[\dA-Fa-f]{8})$/;
+
+const detectVennDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  mappedColumn: number,
+  headerIdx: number,
+  hasExplicitPosition: boolean,
+  structure: VennDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. Parse-time semantic error: `unknown set identifier: <ids>` (`vennDB.ts:84`)
+  const unknownMatch = VENN_UNKNOWN_SET_MSG_RE.exec(message);
+  if (unknownMatch) {
+    const target = structure.firstUnknownUnionSet;
+    if (target) {
+      // Check O(1) whether an earlier unclosed multiline `[` or `"` swallowed `set <badId>`
+      if (target.swallowedByDelim) {
+        const delimEval = evaluateVennUnclosedDelimiter(
+          rawLines,
+          headerIdx,
+          target.swallowedByDelim,
+          target.unionLine
+        );
+        if (delimEval.resolved) {
+          return buildVennUnclosedDelimiterDiagnostic(
+            target.swallowedByDelim,
+            delimEval.suggestion
+          );
+        }
+      }
+
+      const line = target.line;
+      const column = target.col;
+      const badId = target.firstUnknownId;
+      const displayBad = truncateHintExcerpt(badId, 32);
+      const origLine = rawLines[line - 1] ?? '';
+
+      const buildReplaceCandidate = (canonicalId: string): string | undefined => {
+        if (
+          origLine.slice(column - 1, column - 1 + target.firstUnknownRaw.length) !==
+          target.firstUnknownRaw
+        ) {
+          return undefined;
+        }
+        const replacement = formatVennIdForReplace(canonicalId, target.firstUnknownRaw);
+        return `${origLine.slice(0, column - 1)}${replacement}${origLine.slice(column - 1 + target.firstUnknownRaw.length)}`;
+      };
+
+      if (target.swallowedByTitleLine !== undefined) {
+        const swLine = target.swallowedSetLine ?? target.swallowedByTitleLine + 1;
+        return {
+          code: 'VENN_UNKNOWN_SET',
+          line,
+          column,
+          hint: `On line ${line}, unknown set identifier '${displayBad}' in 'union'. A bare 'title' on line ${target.swallowedByTitleLine} swallowed 'set ${displayBad}' on line ${swLine} as title text — add title text on line ${target.swallowedByTitleLine} (e.g. 'title My Venn Diagram') or remove the bare 'title' line.`,
+        };
+      }
+
+      if (target.declaredLaterLine !== undefined) {
+        return {
+          code: 'VENN_UNKNOWN_SET',
+          line,
+          column,
+          hint: `On line ${line}, set '${displayBad}' is referenced in 'union' before it is declared (found on line ${target.declaredLaterLine}). Declare 'set ${displayBad}' before line ${target.unionLine}.`,
+        };
+      }
+
+      if (target.textNodeLine !== undefined) {
+        return {
+          code: 'VENN_UNKNOWN_SET',
+          line,
+          column,
+          hint: `On line ${line}, '${displayBad}' is a 'text' node (declared on line ${target.textNodeLine}), not a 'set'. 'union' can only combine identifiers declared with 'set'.`,
+        };
+      }
+
+      if (target.caseMatch !== undefined) {
+        const candidate = buildReplaceCandidate(target.caseMatch);
+        const evalRes = evaluateVennPatchedLine(rawLines, headerIdx, line, candidate);
+        return {
+          code: 'VENN_UNKNOWN_SET',
+          line,
+          column,
+          hint: `On line ${line}, unknown set '${displayBad}' in 'union' (set IDs are case-sensitive). Did you mean '${truncateHintExcerpt(target.caseMatch, 32)}'?`,
+          suggestion: evalRes.suggestion,
+        };
+      }
+
+      if (target.fuzzyMatch !== undefined) {
+        const candidate = buildReplaceCandidate(target.fuzzyMatch);
+        const evalRes = evaluateVennPatchedLine(rawLines, headerIdx, line, candidate);
+        return {
+          code: 'VENN_UNKNOWN_SET',
+          line,
+          column,
+          hint: `On line ${line}, unknown set '${displayBad}' in 'union'. Did you mean declared set '${truncateHintExcerpt(target.fuzzyMatch, 32)}'?`,
+          suggestion: evalRes.suggestion,
+        };
+      }
+
+      if (target.labelMatch !== undefined) {
+        const candidate = buildReplaceCandidate(target.labelMatch);
+        const evalRes = evaluateVennPatchedLine(rawLines, headerIdx, line, candidate);
+        return {
+          code: 'VENN_UNKNOWN_SET',
+          line,
+          column,
+          hint: `On line ${line}, '${displayBad}' is a set label rather than a set ID. Reference set ID '${truncateHintExcerpt(target.labelMatch, 32)}' in 'union' instead.`,
+          suggestion: evalRes.suggestion,
+        };
+      }
+
+      return {
+        code: 'VENN_UNKNOWN_SET',
+        line,
+        column,
+        hint: `On line ${line}, unknown set identifier '${displayBad}' in 'union'. Declare 'set ${displayBad}' before referencing it in a 'union' statement.`,
+      };
+    }
+
+    const msgIds = truncateHintExcerpt(unknownMatch[1].trim(), 40);
+    return {
+      code: 'VENN_UNKNOWN_SET',
+      line: hasExplicitPosition ? mappedLine : headerIdx + 1,
+      column: hasExplicitPosition ? mappedColumn : 1,
+      hint: `Unknown set identifier '${msgIds}' in 'union'. Declare each set with 'set <id>' before combining them in a 'union' statement.`,
+    };
+  }
+
+  // 2. Parse-time semantic error: `union requires multiple identifiers` (`venn.jison:77-80`)
+  if (/union requires multiple identifiers/i.test(message)) {
+    const target = structure.firstSingleUnion;
+    const line = target?.line ?? (hasExplicitPosition ? mappedLine : headerIdx + 1);
+    const column = target?.col ?? (hasExplicitPosition ? mappedColumn : 1);
+    let suggestion: string | undefined;
+    if (target !== undefined && !target.alreadyDeclared) {
+      const origLine = rawLines[line - 1] ?? '';
+      if (origLine.slice(column - 1, column - 1 + 5).toLowerCase() === 'union') {
+        const candidate = `${origLine.slice(0, column - 1)}set${origLine.slice(column - 1 + 5)}`;
+        suggestion = evaluateVennPatchedLine(rawLines, headerIdx, line, candidate).suggestion;
+      }
+    }
+    return {
+      code: 'VENN_UNION_SYNTAX',
+      line,
+      column,
+      hint: `On line ${line}, 'union' requires at least two comma-separated set identifiers (for example, 'union A, B'). Use 'set' to declare a single set.`,
+      suggestion,
+    };
+  }
+
+  // 3. Parse-time semantic error (defensive): `text requires set` (`venn.jison:91-95`)
+  if (/text requires set/i.test(message)) {
+    let line = structure.firstTextRequiresSet?.line;
+    let column = structure.firstTextRequiresSet?.col;
+    if (line === undefined) {
+      for (let i = headerIdx + 1; i < rawLines.length; i++) {
+        const m = /^([\t ]+)text\b/i.exec(rawLines[i] ?? '');
+        if (m) {
+          line = i + 1;
+          column = m[1].length + 1;
+          break;
+        }
+      }
+    }
+    const resolvedLine = line ?? (hasExplicitPosition ? mappedLine : headerIdx + 1);
+    const resolvedCol = column ?? (hasExplicitPosition ? mappedColumn : 1);
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: resolvedLine,
+      column: resolvedCol,
+      hint: `On line ${resolvedLine}, indented 'text' requires a preceding 'set' or 'union' declaration. Add a 'set <id>' line above it, or specify target set IDs explicitly (e.g. 'text A item1').`,
+    };
+  }
+
+  // 4. Render-time error: empty diagram (0 sets -> `Cannot read properties of undefined (reading 'set')`)
+  if (
+    structure.setCount === 0 &&
+    (/reading ["']set["']/i.test(message) ||
+      /mostoverlapped/i.test(message) ||
+      /cannot read properties of undefined/i.test(message) ||
+      /empty.*venn|no sets/i.test(message))
+  ) {
+    const headerRaw = rawLines[headerIdx] ?? '';
+    const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+      splitLeadingInlineDirectives(headerRaw);
+    const leadWs = headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length;
+    return {
+      code: 'VENN_EMPTY_DIAGRAM',
+      line: headerIdx + 1,
+      column: leadingDirPrefix.length + leadWs + 1,
+      hint: "Venn diagram has no 'set' declarations. Add at least one set (for example, 'set A[\"Group A\"]: 10') after 'venn-beta'.",
+    };
+  }
+
+  // 5. Render-time error: negative or geometrically invalid sizes (`Initial bisect points must have opposite signs`)
+  if (/initial bisect points must have opposite signs/i.test(message)) {
+    const negEntry = structure.negativeSizeEntries[0];
+    if (negEntry) {
+      let suggestion: string | undefined;
+      const origLine = rawLines[negEntry.line - 1] ?? '';
+      if (
+        negEntry.raw.startsWith('-') &&
+        origLine.slice(negEntry.col - 1, negEntry.col - 1 + negEntry.raw.length) === negEntry.raw
+      ) {
+        const candidate = `${origLine.slice(0, negEntry.col - 1)}${negEntry.raw.slice(1)}${origLine.slice(negEntry.col - 1 + negEntry.raw.length)}`;
+        const clean = candidate.trimEnd();
+        if (clean.length <= MAX_SUGGESTION_LENGTH && clean !== origLine) {
+          const patched = [...rawLines];
+          patched[negEntry.line - 1] = clean;
+          const patchedCheck = scanVennStructure(patched, headerIdx);
+          if (patchedCheck.valid && patchedCheck.negativeSizeEntries.length === 0) {
+            suggestion = clean;
+          }
+        }
+      }
+      return {
+        code: 'VENN_INVALID_SIZE',
+        line: negEntry.line,
+        column: negEntry.col,
+        hint: `On line ${negEntry.line}, ${negEntry.kind} size '${negEntry.raw}' cannot be negative. Use a positive number (> 0).`,
+        suggestion,
+      };
+    }
+    return {
+      code: 'VENN_INVALID_SIZE',
+      line: hasExplicitPosition ? mappedLine : headerIdx + 1,
+      column: hasExplicitPosition ? mappedColumn : 1,
+      hint: 'Invalid set or union sizes in Venn diagram layout. Ensure all sizes are positive numbers and no union size exceeds its constituent sets.',
+    };
+  }
+
+  // 6. Render-time error: invalid style color (`Unsupported color format: "..."`)
+  const colorMatch = VENN_UNSUPPORTED_COLOR_MSG_RE.exec(message);
+  if (colorMatch) {
+    const badColor = colorMatch[1]?.trim();
+    const matchedEntry =
+      (badColor !== undefined
+        ? structure.styleColorEntries.find((e) => e.value === badColor)
+        : undefined) ??
+      structure.styleColorEntries.find((e) => e.prop.toLowerCase() === 'fill') ??
+      structure.styleColorEntries[0];
+    const line = matchedEntry?.line ?? (hasExplicitPosition ? mappedLine : headerIdx + 1);
+    const column = matchedEntry?.col ?? (hasExplicitPosition ? mappedColumn : 1);
+    let suggestion: string | undefined;
+    if (matchedEntry && badColor && VENN_BARE_HEX_COLOR_RE.test(badColor)) {
+      const origLine = rawLines[line - 1] ?? '';
+      if (
+        origLine.slice(column - 1, column - 1 + matchedEntry.rawValue.length) ===
+        matchedEntry.rawValue
+      ) {
+        const replacement =
+          matchedEntry.rawValue.startsWith('"') && matchedEntry.rawValue.endsWith('"')
+            ? `"#${badColor}"`
+            : `#${badColor}`;
+        const candidate = `${origLine.slice(0, column - 1)}${replacement}${origLine.slice(column - 1 + matchedEntry.rawValue.length)}`;
+        suggestion = evaluateVennPatchedLine(rawLines, headerIdx, line, candidate).suggestion;
+      }
+    }
+    const hint =
+      matchedEntry && badColor
+        ? `On line ${line}, unsupported color format '${truncateHintExcerpt(badColor, 32)}' for style property '${truncateHintExcerpt(matchedEntry.prop, 24)}'. Use a valid CSS hex color (e.g. '#ff6b6b'), 'rgb(...)', 'rgba(...)', or standard CSS color name.`
+        : "Unsupported color format in Venn 'style' rule. Use a valid CSS hex color (e.g. '#ff6b6b'), 'rgb(...)', 'rgba(...)', or standard CSS color name.";
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line,
+      column,
+      hint,
+      suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+const detectVennSyntaxMistakes = (
+  rawLines: readonly string[],
+  _mappedLine: number,
+  headerIdx: number,
+  structure: VennDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const indent = headerNoLeadingDir.slice(
+    0,
+    headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
+  );
+
+  // P0: Header syntax errors when `vennDetector.ts` (`/^\s*venn-beta/`) routed the diagram to Venn
+  if (!structure.headerValid) {
+    const tokenMatch = /^([\t ]*)(\S+)/.exec(headerNoLeadingDir);
+    if (tokenMatch) {
+      const token = tokenMatch[2];
+      const displayToken = truncateHintExcerpt(token, 40);
+      const col = leadingDirPrefix.length + tokenMatch[1].length + 1;
+      const headerRest =
+        headerLine.length <= MAX_SUGGESTION_LENGTH
+          ? headerNoLeadingDir.slice(tokenMatch[0].length)
+          : undefined;
+
+      // 1. Full-width characters attached to `venn-beta`
+      let firstFwIdx = -1;
+      let asciiToken = '';
+      for (let i = 0; i < token.length; i++) {
+        const code = token.charCodeAt(i);
+        if (code >= 0xff01 && code <= 0xff5e) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += String.fromCharCode(code - 0xfee0);
+        } else if (code === 0x2013 || code === 0x2014) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += '-';
+        } else {
+          asciiToken += token.charAt(i);
+        }
+      }
+      if (firstFwIdx !== -1) {
+        const strippedToken = stripTrailingColonsOrSemis(asciiToken);
+        const strippedLower = strippedToken.toLowerCase();
+        if (
+          !VENN_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+          VENN_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+        ) {
+          const trailingPunctuation = asciiToken.slice(strippedToken.length);
+          const combinedRest =
+            headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+          const normalizedRest = normalizeVennHeaderRest(combinedRest);
+          const candidate =
+            !hasMidLineDir && normalizedRest !== undefined
+              ? `${leadingDirPrefix}${indent}venn-beta${normalizedRest}`
+              : undefined;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: col + firstFwIdx,
+            hint: `Full-width characters detected in Venn diagram header '${displayToken}'. Use ASCII 'venn-beta'.`,
+            suggestion: evaluateVennPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+              .suggestion,
+          };
+        }
+      }
+
+      // 2. Glued stray suffix on `venn-beta` (`venn-beta2`, `venn-beta_v2`, `venn-beta-diagram`, `venn-beta:`, `venn-beta;`)
+      const gluedMatch = /^venn-beta(.+)$/i.exec(token);
+      if (gluedMatch && !VENN_EXCLUDED_HEADER_WORD_RE.test(token.toLowerCase())) {
+        const suffix = gluedMatch[1];
+        const suffixCol = col + 9;
+        const normalizedRest = normalizeVennHeaderRest(headerRest);
+        const candidate =
+          !hasMidLineDir && normalizedRest !== undefined
+            ? `${leadingDirPrefix}${indent}venn-beta${normalizedRest}`
+            : undefined;
+        const isTrailingSep = /^[:;]+$/.test(suffix);
+        return {
+          code: 'VENN_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: suffixCol,
+          hint: isTrailingSep
+            ? `Remove the trailing '${suffix.charAt(0)}' after 'venn-beta' — use 'venn-beta' on its own line.`
+            : `Invalid Venn diagram header '${displayToken}' — unexpected suffix '${truncateHintExcerpt(suffix, 24)}'. Use 'venn-beta' on its own line.`,
+          suggestion: evaluateVennPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
+    }
+  } else if (structure.headerTrailingError) {
+    const trailing = structure.headerTrailingError;
+    const rawRest = trailing.rest;
+    const firstChar = rawRest.charAt(0);
+    const firstCode = rawRest.charCodeAt(0);
+    if (
+      firstChar === '\u3000' ||
+      firstChar === '：' ||
+      firstChar === '；' ||
+      firstCode === 0x2013 ||
+      firstCode === 0x2014 ||
+      (firstCode >= 0xff01 && firstCode <= 0xff5e)
+    ) {
+      const restAfter = rawRest.slice(1);
+      const normalizedRest = normalizeVennHeaderRest(restAfter);
+      const candidate =
+        !hasMidLineDir && normalizedRest !== undefined
+          ? `${leadingDirPrefix}${indent}venn-beta${normalizedRest}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint:
+          firstChar === '\u3000'
+            ? "Full-width space ('\\u3000') detected after 'venn-beta'. Use an ASCII space or newline instead."
+            : `Full-width '${firstChar}' detected after 'venn-beta'. Use 'venn-beta' on its own line.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+    if (/^[:;]+/.test(rawRest)) {
+      const normalizedRest = normalizeVennHeaderRest(rawRest);
+      const candidate =
+        !hasMidLineDir && normalizedRest !== undefined
+          ? `${leadingDirPrefix}${indent}venn-beta${normalizedRest}`
+          : undefined;
+      return {
+        code: 'VENN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: `Remove the trailing '${firstChar}' after 'venn-beta' — use 'venn-beta' on its own line.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+    const normalizedRest = normalizeVennHeaderRest(rawRest);
+    const candidate =
+      !hasMidLineDir && normalizedRest !== undefined
+        ? `${leadingDirPrefix}${indent}venn-beta${normalizedRest}`
+        : undefined;
+    return {
+      code: 'VENN_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailing.col,
+      hint: `Unexpected trailing text '${truncateHintExcerpt(rawRest.trim(), 32)}' on the 'venn-beta' header line. Use 'venn-beta' on its own line.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
+  // P1: Unclosed `"` or `[` delimiter (at EOF or cross-line swallow causing error on close line)
+  if (structure.firstUnclosedDelimiter) {
+    const delim = structure.firstUnclosedDelimiter;
+    const evalRes = evaluateVennUnclosedDelimiter(rawLines, headerIdx, delim);
+    if (!delim.swallowedNewline || evalRes.resolved) {
+      return buildVennUnclosedDelimiterDiagnostic(delim, evalRes.suggestion);
+    }
+  }
+
+  return undefined;
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -65303,6 +67913,7 @@ export function buildErrorDiagnostic(
   const isPacket = isPacketDiagram(options?.diagramType, headerLine);
   const isRadar = isRadarDiagram(options?.diagramType, headerLine);
   const isTreemap = isTreemapDiagram(options?.diagramType, headerLine);
+  const isVenn = isVennDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -65317,6 +67928,7 @@ export function buildErrorDiagnostic(
   const blockJisonHash = isBlock ? extractJisonHash(error) : undefined;
   const c4JisonHash = isC4 ? extractJisonHash(error) : undefined;
   const kanbanJisonHash = isKanban ? extractJisonHash(error) : undefined;
+  const vennJisonHash = isVenn ? extractJisonHash(error) : undefined;
   const rawSequenceToken = sequenceJisonHash?.token;
   const rawSequenceTextHasNewline =
     typeof sequenceJisonHash?.text === 'string' && /[\n\r]/.test(sequenceJisonHash.text);
@@ -65329,6 +67941,8 @@ export function buildErrorDiagnostic(
   const rawC4Token = c4JisonHash?.token;
   const rawC4TextHasNewline =
     typeof c4JisonHash?.text === 'string' && /[\n\r]/.test(c4JisonHash.text);
+  const rawVennTextHasNewline =
+    typeof vennJisonHash?.text === 'string' && /[\n\r]/.test(vennJisonHash.text);
   const isSequenceStatementBoundary =
     Array.isArray(sequenceJisonHash?.expected) &&
     sequenceJisonHash.expected.includes("'NEWLINE'") &&
@@ -65377,6 +67991,11 @@ export function buildErrorDiagnostic(
       (c4JisonHash.expected.length === 1 && c4JisonHash.expected[0] === "'EOF'"));
   const isKanbanStatementBoundary =
     Array.isArray(kanbanJisonHash?.expected) && kanbanJisonHash.expected.includes("'NODE_ID'");
+  const isVennStatementBoundary =
+    Array.isArray(vennJisonHash?.expected) &&
+    vennJisonHash.expected.includes("'SET'") &&
+    vennJisonHash.expected.includes("'UNION'") &&
+    vennJisonHash.expected.includes("'STYLE'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -65395,7 +68014,8 @@ export function buildErrorDiagnostic(
     (isRequirement && isRequirementStatementBoundary) ||
     (isBlock && isBlockStatementBoundary && !rawBlockTextHasNewline) ||
     (isC4 && isC4StatementBoundary && !rawC4TextHasNewline) ||
-    (isKanban && isKanbanStatementBoundary);
+    (isKanban && isKanbanStatementBoundary) ||
+    (isVenn && isVennStatementBoundary && !rawVennTextHasNewline);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
@@ -65558,6 +68178,7 @@ export function buildErrorDiagnostic(
   const packetStructure = isPacket ? scanPacketStructure(rawLines, headerIdx) : undefined;
   const radarStructure = isRadar ? scanRadarStructure(rawLines, headerIdx) : undefined;
   const treemapStructure = isTreemap ? scanTreemapStructure(rawLines, headerIdx) : undefined;
+  const vennStructure = isVenn ? scanVennStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -65639,6 +68260,9 @@ export function buildErrorDiagnostic(
     isTreemap,
     treemapStructure,
     treemapRawLines: rawLines,
+    isVenn,
+    vennStructure,
+    vennRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -65785,6 +68409,17 @@ export function buildErrorDiagnostic(
           parsedPos.hasExplicitPosition,
           radarStructure
         )
+      : undefined) ??
+    (isVenn && vennStructure
+      ? detectVennDomainErrors(
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          parsedPos.hasExplicitPosition,
+          vennStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -65797,7 +68432,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
       diagramType: options?.diagramType,
     });
   }
@@ -65818,7 +68453,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
       diagramType: options?.diagramType,
     });
   }
@@ -65946,6 +68581,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectRadarSyntaxMistakes(rawLines, baseLine, headerIdx, radarStructure);
   } else if (isTreemap && treemapStructure) {
     syntaxMistake = detectTreemapSyntaxMistakes(rawLines, baseLine, headerIdx, treemapStructure);
+  } else if (isVenn && vennStructure) {
+    syntaxMistake = detectVennSyntaxMistakes(rawLines, baseLine, headerIdx, vennStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -65958,7 +68595,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
       diagramType: options?.diagramType,
     });
   }
@@ -65979,7 +68616,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
       diagramType: options?.diagramType,
     });
   }
