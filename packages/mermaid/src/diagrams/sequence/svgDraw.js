@@ -1669,7 +1669,15 @@ export const drawLoop = async function (elem, loopModel, labelText, conf, msg) {
         const measuredElems = sectionTextElem.length ? sectionTextElem : textElem;
         let sectionHeight = Math.round(
           measuredElems
-            .map((te) => (te._groups || te)[0][0].getBBox().height)
+            .map((te) => {
+              const teNode =
+                typeof te?.node === 'function' ? te.node() : (te?._groups ?? te)?.[0]?.[0];
+              if (typeof teNode?.getBBox === 'function') {
+                const lineHeight = teNode.getBBox().height;
+                return Number.isFinite(lineHeight) ? lineHeight : 0;
+              }
+              return 0;
+            })
             .reduce((acc, curr) => acc + curr, 0)
         );
         loopModel.sections[idx].height += sectionHeight - (boxMargin + boxTextMargin);

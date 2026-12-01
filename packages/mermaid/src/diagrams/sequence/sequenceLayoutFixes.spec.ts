@@ -132,11 +132,13 @@ const parseViewBox = (doc: Document): { x: number; y: number; width: number; hei
 const renderSequence = async (
   id: string,
   source: string,
-  sequenceConf: Record<string, unknown> = {}
+  sequenceConf: Record<string, unknown> = {},
+  topConf: Record<string, unknown> = {}
 ): Promise<Document> => {
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
+    ...topConf,
     sequence: {
       mirrorActors: true,
       wrap: false,
@@ -391,5 +393,80 @@ describe('sequence diagram layout and memory fixes', () => {
 
     expect(sequenceRenderer.bounds.activations).toHaveLength(0);
     expect(sequenceRenderer.bounds.sequenceItems).toHaveLength(0);
+  });
+
+  it('handles prototype-named participants (toString, constructor) in non-adjacent long CJK messages without NaN', async () => {
+    const longMsg =
+      '调用PaymentAPI验证原型属性命名参与者之间的非相邻长消息间距并确保所有坐标完全有限正常';
+    const doc = await renderSequence(
+      'seq-proto-participants',
+      `sequenceDiagram
+        participant toString as 客户端
+        participant constructor as 网关
+        participant valueOf as 订单服务
+        participant D as 支付系统
+        toString->>D: ${longMsg}
+        constructor->>valueOf: 内部转发
+      `
+    );
+
+    const svgStr = doc.documentElement.outerHTML;
+    expect(svgStr).not.toContain('NaN');
+    const vb = parseViewBox(doc);
+    expect(Number.isFinite(vb.x) && Number.isFinite(vb.y)).toBe(true);
+    expect(Number.isFinite(vb.width) && Number.isFinite(vb.height)).toBe(true);
+
+    const lifelines = [...doc.querySelectorAll('line[data-et="life-line"]')];
+    const byId = new Map(lifelines.map((l) => [l.getAttribute('data-id')!, num(l, 'x1')]));
+    const span = byId.get('D')! - byId.get('toString')!;
+    expect(Number.isFinite(span)).toBe(true);
+    expect(span).toBeGreaterThanOrEqual(measureText(longMsg));
+  });
+
+  it('deduplicates repeated non-adjacent (A, D) messages by retaining the maximum message width', async () => {
+    const shortMsg = '短消息';
+    const maxMsg = '重复相同非相邻参与者对之间的最长消息用于验证去重后依然按照最大宽度扩展中间间隔';
+    const doc = await renderSequence(
+      'seq-dedup-non-adjacent',
+      `sequenceDiagram
+        participant A
+        participant B
+        participant C
+        participant D
+        A->>D: ${shortMsg}
+        D-->>A: ${maxMsg}
+        A->>D: ${shortMsg}
+        A->>D: 中等长度确认消息
+      `
+    );
+
+    const lifelines = [...doc.querySelectorAll('line[data-et="life-line"]')];
+    const byId = new Map(lifelines.map((l) => [l.getAttribute('data-id')!, num(l, 'x1')]));
+    const spanAD = byId.get('D')! - byId.get('A')!;
+    expect(Number.isFinite(spanAD)).toBe(true);
+    expect(spanAD).toBeGreaterThanOrEqual(measureText(maxMsg));
+  });
+
+  it('keeps both top and bottom edges of a padded box inside viewBox under look: classic', async () => {
+    const doc = await renderSequence(
+      'seq-classic-box-bottom',
+      `sequenceDiagram
+        box rgb(230, 240, 255) 经典样式分组
+          participant A as 订单服务
+          participant B as 支付服务
+        end
+        A->>B: 扣款请求
+      `,
+      { diagramMarginY: 2, boxMargin: 15, bottomMarginAdj: 1 },
+      { look: 'classic' }
+    );
+
+    const vb = parseViewBox(doc);
+    const boxRect = doc.querySelector('rect.rect')!;
+    const boxY = num(boxRect, 'y');
+    const boxH = num(boxRect, 'height');
+
+    expect(boxY).toBeGreaterThanOrEqual(vb.y);
+    expect(boxY + boxH).toBeLessThanOrEqual(vb.y + vb.height);
   });
 });

@@ -1510,15 +1510,20 @@ export const draw = async function (_text: string, id: string, _version: string,
     const extraVertForTitle = title ? 40 : 0;
     const extraHeightForNeoActors = actors.size && look === 'neo' ? 30 : 0;
     const baseViewStartY = -(conf.diagramMarginY + extraVertForTitle);
+    const baseViewHeight = height + extraVertForTitle + extraHeightForNeoActors;
+    const baseViewStopY = baseViewStartY + baseViewHeight;
     let viewStartY = baseViewStartY;
-    let viewHeight = height + extraVertForTitle + extraHeightForNeoActors;
+    let viewStopY = baseViewStopY;
     for (const modelBox of bounds.models.boxes) {
       if (modelBox.starty !== undefined && modelBox.starty < viewStartY) {
-        viewHeight += viewStartY - modelBox.starty;
         viewStartY = modelBox.starty;
       }
+      if (modelBox.stopy !== undefined && modelBox.stopy > viewStopY) {
+        viewStopY = modelBox.stopy;
+      }
     }
-    const configuredHeight = height + (baseViewStartY - viewStartY);
+    const viewHeight = viewStopY - viewStartY;
+    const configuredHeight = height + (baseViewStartY - viewStartY) + (viewStopY - baseViewStopY);
 
     configureSvgSize(diagram, configuredHeight, width, conf.useMaxWidth);
 
@@ -1559,10 +1564,20 @@ async function getMaxMessageWidthPerActor(
   diagObj: Diagram,
   activeActorKeys?: string[]
 ): Promise<Record<string, number>> {
-  const maxMessageWidthPerActor: Record<string, number> = {};
+  const maxMessageWidthPerActor: Record<string, number> = Object.create(null) as Record<
+    string,
+    number
+  >;
+  const getExistingWidth = (key: string): number => {
+    const val = maxMessageWidthPerActor[key];
+    return typeof val === 'number' ? val : 0;
+  };
   const actorOrder = activeActorKeys ?? [...actors.keys()];
   const actorIndex = new Map(actorOrder.map((key, idx) => [key, idx]));
-  const nonAdjacentMessages: { leftIdx: number; rightIdx: number; messageWidth: number }[] = [];
+  const nonAdjacentBySpan = new Map<
+    string,
+    { leftIdx: number; rightIdx: number; messageWidth: number }
+  >();
 
   for (const msg of messages) {
     if (actors.get(msg.to) && actors.get(msg.from)) {
@@ -1616,52 +1631,42 @@ async function getMaxMessageWidthPerActor(
        *     margin
        */
       if (isMessage && fromIdx === toIdx + 1) {
-        maxMessageWidthPerActor[msg.to] = common.getMax(
-          maxMessageWidthPerActor[msg.to] ?? 0,
-          messageWidth
-        );
+        maxMessageWidthPerActor[msg.to] = common.getMax(getExistingWidth(msg.to), messageWidth);
       } else if (isMessage && fromIdx === toIdx - 1) {
-        maxMessageWidthPerActor[msg.from] = common.getMax(
-          maxMessageWidthPerActor[msg.from] ?? 0,
-          messageWidth
-        );
+        maxMessageWidthPerActor[msg.from] = common.getMax(getExistingWidth(msg.from), messageWidth);
       } else if (isMessage && fromIdx === toIdx) {
         maxMessageWidthPerActor[msg.from] = common.getMax(
-          maxMessageWidthPerActor[msg.from] ?? 0,
+          getExistingWidth(msg.from),
           messageWidth / 2
         );
 
-        maxMessageWidthPerActor[msg.to] = common.getMax(
-          maxMessageWidthPerActor[msg.to] ?? 0,
-          messageWidth / 2
-        );
+        maxMessageWidthPerActor[msg.to] = common.getMax(getExistingWidth(msg.to), messageWidth / 2);
       } else if (isMessage && Math.abs(toIdx - fromIdx) >= 2) {
-        nonAdjacentMessages.push({
-          leftIdx: Math.min(fromIdx, toIdx),
-          rightIdx: Math.max(fromIdx, toIdx),
-          messageWidth,
-        });
+        const leftIdx = Math.min(fromIdx, toIdx);
+        const rightIdx = Math.max(fromIdx, toIdx);
+        const spanKey = `${leftIdx}:${rightIdx}`;
+        const existingSpan = nonAdjacentBySpan.get(spanKey);
+        if (!existingSpan || messageWidth > existingSpan.messageWidth) {
+          nonAdjacentBySpan.set(spanKey, { leftIdx, rightIdx, messageWidth });
+        }
       } else if (msg.placement === diagObj.db.PLACEMENT.RIGHTOF) {
-        maxMessageWidthPerActor[msg.from] = common.getMax(
-          maxMessageWidthPerActor[msg.from] ?? 0,
-          messageWidth
-        );
+        maxMessageWidthPerActor[msg.from] = common.getMax(getExistingWidth(msg.from), messageWidth);
       } else if (msg.placement === diagObj.db.PLACEMENT.LEFTOF && prevActiveActor) {
         maxMessageWidthPerActor[prevActiveActor] = common.getMax(
-          maxMessageWidthPerActor[prevActiveActor] ?? 0,
+          getExistingWidth(prevActiveActor),
           messageWidth
         );
       } else if (msg.placement === diagObj.db.PLACEMENT.OVER) {
         if (prevActiveActor) {
           maxMessageWidthPerActor[prevActiveActor] = common.getMax(
-            maxMessageWidthPerActor[prevActiveActor] ?? 0,
+            getExistingWidth(prevActiveActor),
             messageWidth / 2
           );
         }
 
         if (nextActiveActor) {
           maxMessageWidthPerActor[msg.from] = common.getMax(
-            maxMessageWidthPerActor[msg.from] ?? 0,
+            getExistingWidth(msg.from),
             messageWidth / 2
           );
         }
@@ -1669,15 +1674,14 @@ async function getMaxMessageWidthPerActor(
     }
   }
 
-  if (nonAdjacentMessages.length > 0) {
+  if (nonAdjacentBySpan.size > 0) {
     // Process tighter spans before wider spans so outer messages observe inner expansions.
-    nonAdjacentMessages.sort((a, b) => a.rightIdx - a.leftIdx - (b.rightIdx - b.leftIdx));
-    const estimatedActorWidths = new Map<string, number>();
-    const getEstimatedActorWidth = async (actorKey: string): Promise<number> => {
-      const cached = estimatedActorWidths.get(actorKey);
-      if (cached !== undefined) {
-        return cached;
-      }
+    const nonAdjacentMessages = [...nonAdjacentBySpan.values()].sort(
+      (a, b) => a.rightIdx - a.leftIdx - (b.rightIdx - b.leftIdx)
+    );
+    // Precompute estimated actor widths once in O(A) so the span loop stays synchronous.
+    const estimatedActorWidths: number[] = [];
+    for (const actorKey of actorOrder) {
       const act = actors.get(actorKey);
       let width = conf.width;
       if (act && !act.wrap) {
@@ -1686,21 +1690,21 @@ async function getMaxMessageWidthPerActor(
           : utils.calculateTextDimensions(act.description, actorFont(conf));
         width = common.getMax(conf.width, actDims.width + 2 * conf.wrapPadding);
       }
-      estimatedActorWidths.set(actorKey, width);
-      return width;
-    };
+      estimatedActorWidths.push(width);
+    }
 
     for (const { leftIdx, rightIdx, messageWidth } of nonAdjacentMessages) {
       let currentSpan = 0;
       const intervalSpans: number[] = [];
       for (let j = leftIdx; j < rightIdx; j++) {
         const leftKey = actorOrder[j];
-        const rightKey = actorOrder[j + 1];
-        const leftWidth = await getEstimatedActorWidth(leftKey);
-        const rightWidth = await getEstimatedActorWidth(rightKey);
-        const existingMsgWidth = maxMessageWidthPerActor[leftKey];
+        const leftWidth = estimatedActorWidths[j];
+        const rightWidth = estimatedActorWidths[j + 1];
+        const existingMsgWidth = Object.hasOwn(maxMessageWidthPerActor, leftKey)
+          ? maxMessageWidthPerActor[leftKey]
+          : undefined;
         const margin =
-          existingMsgWidth !== undefined
+          typeof existingMsgWidth === 'number'
             ? common.getMax(
                 existingMsgWidth + conf.actorMargin - leftWidth / 2 - rightWidth / 2,
                 conf.actorMargin
@@ -1717,7 +1721,7 @@ async function getMaxMessageWidthPerActor(
           const leftKey = actorOrder[j];
           const requiredMsgWidth = intervalSpans[j - leftIdx] + extraPerInterval - conf.actorMargin;
           maxMessageWidthPerActor[leftKey] = common.getMax(
-            maxMessageWidthPerActor[leftKey] ?? 0,
+            getExistingWidth(leftKey),
             requiredMsgWidth
           );
         }
@@ -2200,7 +2204,13 @@ export const adjustValueByDirection = (msg, actors, value) => {
 };
 
 const calculateLoopBounds = async function (messages, actors, _maxWidthPerActor, diagObj) {
-  const loops = {};
+  const loops: Record<
+    string,
+    { id: string; msg: string; from: number; to: number; rawWidth: number; width: number }
+  > = Object.create(null) as Record<
+    string,
+    { id: string; msg: string; from: number; to: number; rawWidth: number; width: number }
+  >;
   const stack = [];
   let current, noteModel, msgModel;
   const effectiveLabelBoxWidth = Math.max(conf.labelBoxWidth ?? 0, 50);
