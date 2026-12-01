@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unquoted varbinary varchar verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1252,6 +1252,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'architecture-beta',
   'radar-beta',
   'treemap-beta',
+  'treemap',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2125,6 +2126,47 @@ const PACKET_HEADER_ALIAS_TOKEN_RE =
 const RADAR_EXCLUDED_HEADER_WORD_RE = /^radar(?:scope|gram|man|men)\b/i;
 const RADAR_HEADER_ALIAS_TOKEN_RE =
   /^(?:radar(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|radars)$/i;
+const TREEMAP_EXCLUDED_HEADER_WORD_RE =
+  /^(?:treemap(?:ping|ped|per)|treetop|treeman|treemen|freeman|freemen)s?\b/i;
+const TREEMAP_HEADER_ALIAS_TOKEN_RE =
+  /^(?:treemap(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|tree[_-]map(?:[_-]?(?:beta|diagram|chart))?|treemaps)$/i;
+
+const normalizeTreemapHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  // Attach inline directives and comments with NO leading space so Treemap's non-hidden
+  // `INDENTATION` token never collides with an indented next row or dangles at EOF.
+  // Require ZERO surviving whitespace between directives (`length === 0`, not `.trim().length === 0`)
+  // so multi-directive headers like `%%{...}%%   %%{...}%%` never leave dangling `INDENTATION` (`TRY_FAIL`).
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).length === 0) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return trimmed;
+  }
+  // `TITLE`, `ACC_TITLE`, and `ACC_DESCR` consume leading `[\t ]*` in Treemap's lexer.
+  if (
+    /^title(?:$|[\t ]|(?=%%))/.test(trimmed) ||
+    /^accTitle[\t ]*:/.test(trimmed) ||
+    /^accDescr[\t ]*:/.test(trimmed)
+  ) {
+    return ` ${trimmed}`;
+  }
+  const noiseMatch =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+(?:tb|bt|rl|lr|td)|lr|tb|bt|td|rl|-?beta|-?alpha|-?v\d+|diagram|chart)(?:[\t ]*[:;：；])?([\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    ) ?? /^[:;：；]([\t ]*%%(?!{).*)?$/.exec(trimmed);
+  if (noiseMatch) {
+    const comment = noiseMatch[1]?.trim();
+    return comment ? comment : '';
+  }
+  return undefined;
+};
 
 const normalizeRadarHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2719,6 +2761,23 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `radar-beta${normalizedRest}` : undefined,
         };
       }
+      if (
+        !TREEMAP_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+        TREEMAP_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+      ) {
+        const canonical = strippedLower.includes('beta') ? 'treemap-beta' : 'treemap';
+        const trailingPunctuation = asciiToken.slice(strippedToken.length);
+        const combinedRest =
+          headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+        const normalizedRest = normalizeTreemapHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Treemap diagram header '${displayToken}'. Use ASCII '${canonical}'.`,
+          suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -2883,6 +2942,41 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Catch spaced Treemap headers (`treemap beta`, `treemap diagram`, `treemap chart`, `tree map`, `tree map beta`) BEFORE case/fuzzy
+  if (lowerToken === 'treemap' && headerRest !== undefined) {
+    const spacedTreemap = /^[\t ]+(?:beta|diagram|chart|v\d+|alpha)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedTreemap) {
+      const canonical = /^[\t ]+beta$/i.test(spacedTreemap[0]) ? 'treemap-beta' : 'treemap';
+      const afterSpaced = headerRest.slice(spacedTreemap[0].length);
+      const normalizedRest = normalizeTreemapHeaderRest(afterSpaced);
+      return {
+        code: 'TREEMAP_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Treemap diagram header '${displayToken}${truncateHintExcerpt(spacedTreemap[0], 24)}'. Use '${canonical}' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+      };
+    }
+  }
+  if (lowerToken === 'tree' && headerRest !== undefined) {
+    const spacedTreeMap =
+      /^[\t ]+map(?:[\t ]+(?:beta|diagram|chart|v\d+|alpha))?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedTreeMap) {
+      const canonical = /\bbeta\b/i.test(spacedTreeMap[0]) ? 'treemap-beta' : 'treemap';
+      const afterSpaced = headerRest.slice(spacedTreeMap[0].length);
+      const normalizedRest = normalizeTreemapHeaderRest(afterSpaced);
+      return {
+        code: 'TREEMAP_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Treemap diagram header '${displayToken}${truncateHintExcerpt(spacedTreeMap[0], 24)}'. Use '${canonical}' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -2934,7 +3028,10 @@ const detectUnknownDiagramHeader = (
                                           ? normalizePacketHeaderRest(headerRest)
                                           : canonical === 'radar-beta'
                                             ? normalizeRadarHeaderRest(headerRest)
-                                            : headerRest;
+                                            : canonical === 'treemap' ||
+                                                canonical === 'treemap-beta'
+                                              ? normalizeTreemapHeaderRest(headerRest)
+                                              : headerRest;
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -3116,6 +3213,24 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Treemap aliases checked BEFORE fuzzy Levenshtein (`treemap_beta`, `treemapBeta`, `treemapDiagram`, `treemap-chart`, `tree-map`, `treemaps`)
+  if (
+    !TREEMAP_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'treemap' &&
+    lowerToken !== 'treemap-beta' &&
+    TREEMAP_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const canonical = lowerToken.includes('beta') ? 'treemap-beta' : 'treemap';
+    const normalizedRest = normalizeTreemapHeaderRest(headerRest);
+    return {
+      code: 'TREEMAP_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Treemap diagram header '${displayToken}'. Use '${canonical}' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -3137,6 +3252,12 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'radar-beta' && RADAR_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (
+        (canonical === 'treemap' || canonical === 'treemap-beta') &&
+        TREEMAP_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
+      ) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -3190,7 +3311,10 @@ const detectUnknownDiagramHeader = (
                                           ? normalizePacketHeaderRest(headerRest)
                                           : bestKeyword === 'radar-beta'
                                             ? normalizeRadarHeaderRest(headerRest)
-                                            : headerRest;
+                                            : bestKeyword === 'treemap' ||
+                                                bestKeyword === 'treemap-beta'
+                                              ? normalizeTreemapHeaderRest(headerRest)
+                                              : headerRest;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -3709,6 +3833,34 @@ export function isRadarDiagram(diagramType?: string, headerLine?: string): boole
   return dt === 'radar' || dt === 'radar-beta';
 }
 
+const TREEMAP_HEADER_FALLBACK_RE =
+  /^treemap(?:-beta(?:$|[\s:;_：；]|(?=%%)|\w)|$|[\s:;：；]|(?=%%)|(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)\b)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Treemap diagram (`treemap-beta` or `treemap`). Guards strictly against
+ * `diagramType === 'error'` and unrelated English words starting with `treemap`
+ * (`treemapping`, `treemapped`, `treemapper`, etc.).
+ */
+export function isTreemapDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error') {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const cleaned = headerLine.includes('%%{')
+      ? stripInlineDirectivesLinear(headerLine).trimStart()
+      : headerLine.trimStart();
+    if (TREEMAP_EXCLUDED_HEADER_WORD_RE.test(cleaned)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return TREEMAP_HEADER_FALLBACK_RE.test(cleaned);
+    }
+  }
+  return dt === 'treemap' || dt === 'treemap-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -3802,6 +3954,9 @@ interface FullwidthScanOptions {
   isRadar?: boolean;
   radarStructure?: RadarDiagramStructure;
   radarRawLines?: readonly string[];
+  isTreemap?: boolean;
+  treemapStructure?: TreemapDiagramStructure;
+  treemapRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -4698,6 +4853,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isRadar) {
+    return undefined;
+  }
+  if (options.isTreemap) {
     return undefined;
   }
   if (
@@ -62185,6 +62343,1416 @@ const detectRadarBodyLineMistake = (
   );
 };
 
+// ============================================================================
+// #20 Treemap (`treemap-beta` / `treemap`) Diagnostics (PR #2Y)
+// ============================================================================
+
+export interface TreemapLineContext {
+  inAccDescr: boolean;
+  inString: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+}
+
+export interface TreemapDanglingIndentError {
+  /** 1-based raw line where the offending indentation/trailing whitespace begins */
+  line: number;
+  /** 1-based raw column where the offending indentation/trailing whitespace begins */
+  col: number;
+  /** Raw whitespace text */
+  text: string;
+  kind: 'after-header' | 'trailing-ws' | 'inline-comment-ws' | 'blank-ws-line' | 'leading-indent';
+  /** 1-based line where a second `INDENTATION` or `TitleAndAccessibilities` collided with this whitespace */
+  collisionLine?: number;
+}
+
+export interface TreemapDiagramStructure {
+  headerIdx: number;
+  headerValid: boolean;
+  headerKeyword?: 'treemap-beta' | 'treemap';
+  headerTrailingError?: { col: number; rest: string };
+  unclosedAccDescr?: { openLine: number; openCol: number };
+  unclosedString?: { openLine: number; openCol: number; quote: '"' | "'" };
+  swallowedStringLine?: { openLine: number; openCol: number; closeLine: number; quote: '"' | "'" };
+  danglingIndentError?: TreemapDanglingIndentError;
+  firstError?: { line: number; col: number };
+  lineContexts: TreemapLineContext[];
+  validStatementLines: Set<number>;
+  syntaxValid: boolean;
+  valid: boolean;
+}
+
+const isTreemapLineTerminatorCode = (code: number): boolean =>
+  code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+
+const isTreemapWsChar = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return c === 0x20 || (c >= 0x09 && c <= 0x0d) || (c >= 0xa0 && ch.trim().length === 0);
+};
+
+const isTreemapIdStartCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+
+const isTreemapIdPartCode = (code: number): boolean =>
+  isTreemapIdStartCode(code) || (code >= 0x30 && code <= 0x39);
+
+const isTreemapNumberStartCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) || code === 0x2e;
+
+const isTreemapNumberPartCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) || code === 0x5f || code === 0x2e || code === 0x2c;
+
+/**
+ * Strictly 1:1-length O(N) mirror of `normalizeHtmlTagQuotes` for `scanTreemapStructure`:
+ * converts `<tag attr="value">` double-quoted attributes to single quotes while mapping any
+ * embedded `'` to a single non-quote character (`a`) instead of 5-char `&#39;`, preserving
+ * exact 1-based raw column alignment on lines containing `<a title="Bob's">`.
+ */
+const normalizeTreemapHtmlTagQuotes1To1 = (text: string): string => {
+  if (!text.includes('<') || !text.includes('>') || !text.includes('="')) {
+    return text;
+  }
+  const len = text.length;
+  let out = '';
+  let cursor = 0;
+  let searchFrom = 0;
+
+  while (searchFrom < len) {
+    const lt = text.indexOf('<', searchFrom);
+    if (lt === -1) {
+      break;
+    }
+    let tagEnd = lt + 1;
+    while (tagEnd < len && isTreemapIdPartCode(text.charCodeAt(tagEnd))) {
+      tagEnd++;
+    }
+    if (tagEnd === lt + 1) {
+      searchFrom = lt + 1;
+      continue;
+    }
+    const gt = text.indexOf('>', tagEnd);
+    if (gt === -1) {
+      break;
+    }
+    const attrs = text.slice(tagEnd, gt);
+    let attrOut = '';
+    let attrCopied = 0;
+    let i = 0;
+    let afterEq = false;
+    while (i < attrs.length) {
+      const ch = attrs.charAt(i);
+      if (ch === "'" && afterEq) {
+        const closeIdx = attrs.indexOf("'", i + 1);
+        if (closeIdx === -1) {
+          break;
+        }
+        i = closeIdx + 1;
+        afterEq = false;
+        continue;
+      }
+      if (ch === '=' && i + 1 < attrs.length && attrs.charAt(i + 1) === '"') {
+        const closeIdx = attrs.indexOf('"', i + 2);
+        if (closeIdx === -1) {
+          break;
+        }
+        const rawVal = attrs.slice(i + 2, closeIdx);
+        const safeVal = rawVal.includes("'") ? rawVal.replace(/'/g, 'a') : rawVal;
+        attrOut += `${attrs.slice(attrCopied, i)}='${safeVal}'`;
+        attrCopied = closeIdx + 1;
+        i = closeIdx + 1;
+        afterEq = false;
+        continue;
+      }
+      if (ch === '=') {
+        afterEq = true;
+      } else if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\f') {
+        afterEq = false;
+      }
+      i++;
+    }
+    const normalizedAttrs = attrCopied === 0 ? attrs : `${attrOut}${attrs.slice(attrCopied)}`;
+    if (normalizedAttrs !== attrs) {
+      out += `${text.slice(cursor, tagEnd)}${normalizedAttrs}>`;
+      cursor = gt + 1;
+    }
+    searchFrom = gt + 1;
+  }
+
+  return cursor === 0 ? text : `${out}${text.slice(cursor)}`;
+};
+
+/**
+ * Checks in O(1) whether `str` at `pos` begins a valid Treemap body keyword token glued directly
+ * to `treemap` / `treemap-beta` (`title`, `accTitle:`, `accDescr:`, `accDescr {`, or `classDef <id>`).
+ */
+const startsWithTreemapBodyKeywordAt = (str: string, pos: number): boolean => {
+  const len = str.length;
+  if (pos >= len) {
+    return false;
+  }
+  if (str.startsWith('title', pos)) {
+    return true;
+  }
+  if (str.startsWith('accTitle', pos)) {
+    let q = pos + 8;
+    while (q < len && (str.charCodeAt(q) === 0x20 || str.charCodeAt(q) === 0x09)) {
+      q++;
+    }
+    return q < len && str.charCodeAt(q) === 0x3a;
+  }
+  if (str.startsWith('accDescr', pos)) {
+    let q = pos + 8;
+    while (q < len && (str.charCodeAt(q) === 0x20 || str.charCodeAt(q) === 0x09)) {
+      q++;
+    }
+    if (q < len && str.charCodeAt(q) === 0x3a) {
+      return true;
+    }
+    while (q < len && isTreemapWsChar(str.charAt(q))) {
+      q++;
+    }
+    return q < len && str.charCodeAt(q) === 0x7b;
+  }
+  if (str.startsWith('classDef', pos) && pos + 8 < len && isTreemapWsChar(str.charAt(pos + 8))) {
+    let q = pos + 8;
+    while (q < len && isTreemapWsChar(str.charAt(q))) {
+      q++;
+    }
+    const nameStart = q;
+    if (q < len && isTreemapIdStartCode(str.charCodeAt(q))) {
+      q++;
+      while (q < len && isTreemapIdPartCode(str.charCodeAt(q))) {
+        q++;
+      }
+    }
+    return q - nameStart >= 2;
+  }
+  return false;
+};
+
+/**
+ * Mirrors `encodeEntities` (`stripTrailingStyleSemicolon(..., 'classDef')` + `/#\w+;/g`)
+ * on a single `classDef` line segment so `scanTreemapStructure` matches live `mermaid.parse()`
+ * parity on `classDef c1 fill:#f96;stroke:#333;` vs `classDef c1 fill:red;stroke:blue;`.
+ * `allowStripLastSemi` MUST be `true` only when `styleText` is on the SAME line as `classDef`
+ * (mirroring `stripTrailingStyleSemicolon` stopping at line terminators in `utils.ts:1020`).
+ */
+const findTreemapClassDefSemicolonStop = (
+  lineText: string,
+  styleStartOffset: number,
+  allowStripLastSemi: boolean
+): { stopOffset: number; hasTrailingContentAfterSemi: boolean } => {
+  let strippedLastSemi = -1;
+  if (allowStripLastSemi) {
+    let inColonToken = false;
+    let hasColonHash = false;
+    let lastSemi = -1;
+    for (let i = styleStartOffset; i < lineText.length; i++) {
+      const code = lineText.charCodeAt(i);
+      if (hasColonHash) {
+        if (code === 0x3b) {
+          lastSemi = i;
+        }
+      } else if (code === 0x3a) {
+        inColonToken = true;
+      } else if (code === 0x23) {
+        if (inColonToken) {
+          hasColonHash = true;
+        }
+      } else if (inColonToken && isTreemapWsChar(lineText.charAt(i))) {
+        inColonToken = false;
+      }
+    }
+    strippedLastSemi = hasColonHash ? lastSemi : -1;
+  }
+
+  let i = styleStartOffset;
+  while (i < lineText.length) {
+    const code = lineText.charCodeAt(i);
+    if (code === 0x23) {
+      let j = i + 1;
+      while (j < lineText.length && isTreemapIdPartCode(lineText.charCodeAt(j))) {
+        j++;
+      }
+      if (
+        j > i + 1 &&
+        j < lineText.length &&
+        lineText.charCodeAt(j) === 0x3b &&
+        j !== strippedLastSemi
+      ) {
+        i = j + 1;
+        continue;
+      }
+    }
+    if (code === 0x3b && i !== strippedLastSemi) {
+      return {
+        stopOffset: i + 1,
+        hasTrailingContentAfterSemi: i + 1 < lineText.length,
+      };
+    }
+    i++;
+  }
+  return {
+    stopOffset: lineText.length,
+    hasTrailingContentAfterSemi: false,
+  };
+};
+
+/**
+ * Single-pass O(N) live-parity structural scanner for Mermaid Treemap (`treemap-beta` / `treemap`).
+ * Mirrors `preprocessDiagram` (`normalizeHtmlTagQuotes` + `removeDirectives` + `cleanupComments`),
+ * `encodeEntities` (`classDef` semicolon/entity rules), and `@mermaid-js/parser`'s exact 15-token
+ * Chevrotain lexer — including its non-hidden `INDENTATION` token and `TITLE`/`TREEMAP_KEYWORD`
+ * prefix-stealing behavior.
+ */
+export function scanTreemapStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): TreemapDiagramStructure {
+  const lineContexts: TreemapLineContext[] = rawLines.map(() => ({
+    inAccDescr: false,
+    inString: false,
+    inDirective: false,
+    isComment: false,
+  }));
+  const validStatementLines = new Set<number>();
+
+  if (headerIdx < 0 || headerIdx >= rawLines.length) {
+    return {
+      headerIdx,
+      headerValid: false,
+      lineContexts,
+      validStatementLines,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  // Step A: Join from `headerIdx`, apply strictly 1:1-length HTML attribute quote normalization,
+  // and strip `%%{ ... }%%` directives in strict O(N) while recording exact 1-based raw `(line, col)`.
+  let rawSrc = rawLines.slice(headerIdx).join('\n');
+  if (rawSrc.includes('<') && rawSrc.includes('="')) {
+    rawSrc = normalizeTreemapHtmlTagQuotes1To1(rawSrc);
+  }
+  const rawLen = rawSrc.length;
+  const step1Parts: string[] = [];
+  const step1Lines = new Int32Array(rawLen);
+  const step1Cols = new Int32Array(rawLen);
+  let step1Len = 0;
+
+  let rPos = 0;
+  let rLine = headerIdx + 1;
+  let rCol = 1;
+  let noMoreDirectiveClose = false;
+
+  while (rPos < rawLen) {
+    if (
+      !noMoreDirectiveClose &&
+      rawSrc.charCodeAt(rPos) === 0x25 &&
+      rPos + 2 < rawLen &&
+      rawSrc.charCodeAt(rPos + 1) === 0x25 &&
+      rawSrc.charCodeAt(rPos + 2) === 0x7b
+    ) {
+      const closeIdx = rawSrc.indexOf('}%%', rPos + 3);
+      if (closeIdx !== -1) {
+        const endPos = closeIdx + 3;
+        while (rPos < endPos) {
+          const ctx = lineContexts[rLine - 1];
+          if (ctx) {
+            ctx.inDirective = true;
+          }
+          if (rawSrc.charCodeAt(rPos) === 0x0a) {
+            rLine++;
+            rCol = 1;
+          } else {
+            rCol++;
+          }
+          rPos++;
+        }
+        continue;
+      }
+      noMoreDirectiveClose = true;
+    }
+    const segStart = rPos;
+    while (rPos < rawLen) {
+      if (
+        !noMoreDirectiveClose &&
+        rawSrc.charCodeAt(rPos) === 0x25 &&
+        rPos + 2 < rawLen &&
+        rawSrc.charCodeAt(rPos + 1) === 0x25 &&
+        rawSrc.charCodeAt(rPos + 2) === 0x7b
+      ) {
+        break;
+      }
+      step1Lines[step1Len] = rLine;
+      step1Cols[step1Len] = rCol;
+      step1Len++;
+      if (rawSrc.charCodeAt(rPos) === 0x0a) {
+        rLine++;
+        rCol = 1;
+      } else {
+        rCol++;
+      }
+      rPos++;
+    }
+    if (rPos > segStart) {
+      step1Parts.push(rawSrc.slice(segStart, rPos));
+    }
+  }
+  const step1Str = step1Parts.join('');
+
+  // Step B: Mirror `cleanupComments` (`packages/mermaid/src/diagram-api/comments.ts:23-68`)
+  // verbatim in O(N) — stripping `\s*%%(?!{)[^\n]+\n?` (including preceding blank/whitespace lines
+  // right before a non-empty `%%` comment, while keeping bare empty `  %%\n`) and leading `\s*`.
+  let cleanStr = step1Str;
+  let cleanLines = step1Lines;
+  let cleanCols = step1Cols;
+  let cleanLen = step1Len;
+
+  if (step1Str.includes('%%')) {
+    const cleanParts: string[] = [];
+    const nextLines = new Int32Array(step1Len);
+    const nextCols = new Int32Array(step1Len);
+    let outLen = 0;
+    let cPos = 0;
+
+    while (cPos < step1Len) {
+      let wsEnd = cPos;
+      while (wsEnd < step1Len && isTreemapWsChar(step1Str.charAt(wsEnd))) {
+        wsEnd++;
+      }
+      if (
+        wsEnd + 2 < step1Len &&
+        step1Str.charCodeAt(wsEnd) === 0x25 &&
+        step1Str.charCodeAt(wsEnd + 1) === 0x25 &&
+        step1Str.charCodeAt(wsEnd + 2) !== 0x7b &&
+        !isTreemapLineTerminatorCode(step1Str.charCodeAt(wsEnd + 2))
+      ) {
+        const commentRawLine = step1Lines[wsEnd];
+        const ctx = lineContexts[commentRawLine - 1];
+        if (ctx) {
+          ctx.isComment = true;
+        }
+        let commentEnd = wsEnd + 2;
+        while (
+          commentEnd < step1Len &&
+          !isTreemapLineTerminatorCode(step1Str.charCodeAt(commentEnd))
+        ) {
+          commentEnd++;
+        }
+        if (commentEnd < step1Len) {
+          commentEnd =
+            step1Str.charCodeAt(commentEnd) === 0x0d &&
+            commentEnd + 1 < step1Len &&
+            step1Str.charCodeAt(commentEnd + 1) === 0x0a
+              ? commentEnd + 2
+              : commentEnd + 1;
+        }
+        cPos = commentEnd;
+        continue;
+      }
+      if (wsEnd >= step1Len) {
+        cleanParts.push(step1Str.slice(cPos));
+        for (let k = cPos; k < step1Len; k++) {
+          nextLines[outLen] = step1Lines[k];
+          nextCols[outLen] = step1Cols[k];
+          outLen++;
+        }
+        break;
+      }
+      let lineEnd = wsEnd;
+      while (lineEnd < step1Len && !isTreemapLineTerminatorCode(step1Str.charCodeAt(lineEnd))) {
+        lineEnd++;
+      }
+      const nextPos =
+        lineEnd >= step1Len
+          ? step1Len
+          : step1Str.charCodeAt(lineEnd) === 0x0d &&
+              lineEnd + 1 < step1Len &&
+              step1Str.charCodeAt(lineEnd + 1) === 0x0a
+            ? lineEnd + 2
+            : lineEnd + 1;
+      cleanParts.push(step1Str.slice(cPos, nextPos));
+      for (let k = cPos; k < nextPos; k++) {
+        nextLines[outLen] = step1Lines[k];
+        nextCols[outLen] = step1Cols[k];
+        outLen++;
+      }
+      cPos = nextPos;
+    }
+    cleanStr = cleanParts.join('');
+    cleanLines = nextLines;
+    cleanCols = nextCols;
+    cleanLen = outLen;
+  }
+
+  // Mirror `.trimStart()` from `cleanupComments`
+  let p = 0;
+  while (p < cleanLen && isTreemapWsChar(cleanStr.charAt(p))) {
+    p++;
+  }
+
+  let headerValid = false;
+  let headerKeyword: 'treemap-beta' | 'treemap' | undefined;
+  let headerLineHasBodyItem = false;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+  let unclosedAccDescr: TreemapDiagramStructure['unclosedAccDescr'];
+  let unclosedString: TreemapDiagramStructure['unclosedString'];
+  let swallowedStringLine: TreemapDiagramStructure['swallowedStringLine'];
+  let lastMultilineString:
+    | { openLine: number; openCol: number; closeLine: number; quote: '"' | "'" }
+    | undefined;
+  let danglingIndentError: TreemapDanglingIndentError | undefined;
+  let firstError: { line: number; col: number } | undefined;
+  let syntaxValid = true;
+
+  const headerLineNum = headerIdx + 1;
+
+  const setFirstError = (errLine: number, errCol: number): void => {
+    syntaxValid = false;
+    if (firstError === undefined) {
+      firstError = { line: errLine, col: errCol };
+      const isDanglingIndentFirstErr =
+        danglingIndentError !== undefined &&
+        danglingIndentError.line === errLine &&
+        danglingIndentError.col === errCol;
+      if (
+        !isDanglingIndentFirstErr &&
+        lastMultilineString !== undefined &&
+        errLine === lastMultilineString.closeLine &&
+        swallowedStringLine === undefined
+      ) {
+        swallowedStringLine = { ...lastMultilineString };
+      }
+    }
+  };
+
+  const markLineRangeValid = (startLine: number, endLine: number): void => {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      validStatementLines.add(ln);
+    }
+  };
+
+  // Step C1: Header check (`TREEMAP_KEYWORD: 'treemap-beta' | 'treemap'`)
+  if (p < cleanLen) {
+    let matchedKw: 'treemap-beta' | 'treemap' | undefined;
+    if (cleanStr.startsWith('treemap-beta', p)) {
+      matchedKw = 'treemap-beta';
+    } else if (cleanStr.startsWith('treemap', p)) {
+      matchedKw = 'treemap';
+    }
+    if (matchedKw !== undefined) {
+      const afterKw = p + matchedKw.length;
+      const nextCode = afterKw < cleanLen ? cleanStr.charCodeAt(afterKw) : 0;
+      const isValidHeaderFollow =
+        afterKw >= cleanLen ||
+        nextCode === 0x0a ||
+        nextCode === 0x0d ||
+        nextCode === 0x20 ||
+        nextCode === 0x09 ||
+        nextCode === 0x22 ||
+        nextCode === 0x27 ||
+        cleanStr.startsWith('%%', afterKw) ||
+        startsWithTreemapBodyKeywordAt(cleanStr, afterKw);
+      if (isValidHeaderFollow) {
+        headerValid = true;
+        headerKeyword = matchedKw;
+        p = afterKw;
+      } else if (nextCode === 0x3000) {
+        headerValid = true;
+        headerKeyword = matchedKw;
+        const errCol = cleanCols[afterKw];
+        headerTrailingError = {
+          col: errCol,
+          rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, errCol - 1)),
+        };
+        setFirstError(cleanLines[afterKw], errCol);
+        p = afterKw;
+        while (p < cleanLen && cleanStr.charCodeAt(p) !== 0x0a) {
+          p++;
+        }
+      } else {
+        setFirstError(cleanLines[p], cleanCols[p]);
+        return {
+          headerIdx,
+          headerValid: false,
+          lineContexts,
+          validStatementLines,
+          firstError,
+          syntaxValid: false,
+          valid: false,
+        };
+      }
+    } else {
+      setFirstError(cleanLines[p], cleanCols[p]);
+      return {
+        headerIdx,
+        headerValid: false,
+        lineContexts,
+        validStatementLines,
+        firstError,
+        syntaxValid: false,
+        valid: false,
+      };
+    }
+  } else {
+    setFirstError(headerLineNum, 1);
+    return {
+      headerIdx,
+      headerValid: false,
+      lineContexts,
+      validStatementLines,
+      firstError,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  // Step C2: Exact Chevrotain 15-token lexer & Langium `Treemap` body parser
+  let pendingIndent: TreemapDanglingIndentError | undefined;
+
+  const consumeSingleLineAccessibilityOrTitle = (startPos: number, kwEnd: number): number => {
+    if (cleanLines[startPos] === headerLineNum) {
+      headerLineHasBodyItem = true;
+    }
+    let q = kwEnd;
+    while (q < cleanLen) {
+      const c = cleanStr.charCodeAt(q);
+      if (c === 0x0a || c === 0x0d) {
+        break;
+      }
+      if (c === 0x25 && q + 1 < cleanLen && cleanStr.charCodeAt(q + 1) === 0x25) {
+        break;
+      }
+      q++;
+    }
+    if (pendingIndent !== undefined) {
+      danglingIndentError ??= { ...pendingIndent, collisionLine: cleanLines[startPos] };
+      setFirstError(pendingIndent.line, pendingIndent.col);
+      pendingIndent = undefined;
+    } else {
+      markLineRangeValid(cleanLines[startPos], cleanLines[Math.max(startPos, q - 1)]);
+    }
+    return q;
+  };
+
+  const skipLineToNewline = (fromPos: number): number => {
+    let q = fromPos;
+    while (q < cleanLen && cleanStr.charCodeAt(q) !== 0x0a) {
+      q++;
+    }
+    return q;
+  };
+
+  while (p < cleanLen) {
+    const chCode = cleanStr.charCodeAt(p);
+
+    // 1. Skipped `NL` (`/\r?\n/`)
+    if (chCode === 0x0a || chCode === 0x0d) {
+      p++;
+      continue;
+    }
+
+    // 2. Hidden `ML_COMMENT` (`/%%[^\n]*/`) — does NOT clear `pendingIndent`!
+    if (chCode === 0x25 && p + 1 < cleanLen && cleanStr.charCodeAt(p + 1) === 0x25) {
+      p = skipLineToNewline(p + 2);
+      continue;
+    }
+
+    // 3. Chevrotain tokens #1–#3 (`ACC_DESCR`, `ACC_TITLE`, `TITLE`) absorb leading `[\t ]*`
+    //    and take priority BEFORE `INDENTATION` (#9)!
+    let wsScan = p;
+    while (
+      wsScan < cleanLen &&
+      (cleanStr.charCodeAt(wsScan) === 0x20 || cleanStr.charCodeAt(wsScan) === 0x09)
+    ) {
+      wsScan++;
+    }
+
+    // #1 ACC_DESCR
+    if (wsScan < cleanLen && cleanStr.startsWith('accDescr', wsScan)) {
+      const afterKw = wsScan + 8;
+      let q = afterKw;
+      while (q < cleanLen && (cleanStr.charCodeAt(q) === 0x20 || cleanStr.charCodeAt(q) === 0x09)) {
+        q++;
+      }
+      if (q < cleanLen && cleanStr.charCodeAt(q) === 0x3a) {
+        p = consumeSingleLineAccessibilityOrTitle(p, q + 1);
+        continue;
+      }
+      let braceProbe = afterKw;
+      while (braceProbe < cleanLen && isTreemapWsChar(cleanStr.charAt(braceProbe))) {
+        braceProbe++;
+      }
+      if (braceProbe < cleanLen && cleanStr.charCodeAt(braceProbe) === 0x7b) {
+        const openLine = cleanLines[wsScan];
+        const openCol = cleanCols[wsScan];
+        if (openLine === headerLineNum) {
+          headerLineHasBodyItem = true;
+        }
+        if (pendingIndent !== undefined) {
+          danglingIndentError ??= { ...pendingIndent, collisionLine: openLine };
+          setFirstError(pendingIndent.line, pendingIndent.col);
+          pendingIndent = undefined;
+        }
+        const closeBrace = cleanStr.indexOf('}', braceProbe + 1);
+        if (closeBrace === -1) {
+          for (let ln = openLine + 1; ln <= rawLines.length; ln++) {
+            const ctx = lineContexts[ln - 1];
+            if (ctx) {
+              ctx.inAccDescr = true;
+            }
+          }
+          unclosedAccDescr ??= { openLine, openCol };
+          setFirstError(openLine, openCol);
+          break;
+        }
+        const closeLine = cleanLines[closeBrace];
+        for (let ln = openLine + 1; ln <= closeLine; ln++) {
+          const ctx = lineContexts[ln - 1];
+          if (ctx) {
+            ctx.inAccDescr = true;
+          }
+        }
+        markLineRangeValid(openLine, closeLine);
+        p = closeBrace + 1;
+        continue;
+      }
+    }
+
+    // #2 ACC_TITLE
+    if (wsScan < cleanLen && cleanStr.startsWith('accTitle', wsScan)) {
+      let q = wsScan + 8;
+      while (q < cleanLen && (cleanStr.charCodeAt(q) === 0x20 || cleanStr.charCodeAt(q) === 0x09)) {
+        q++;
+      }
+      if (q < cleanLen && cleanStr.charCodeAt(q) === 0x3a) {
+        p = consumeSingleLineAccessibilityOrTitle(p, q + 1);
+        continue;
+      }
+    }
+
+    // #3 TITLE (`/[\t ]*title(?:[\t ][^\n\r]*?(?=%%)|[\t ][^\n\r]*|)/`)
+    if (wsScan < cleanLen && cleanStr.startsWith('title', wsScan)) {
+      const afterTitle = wsScan + 5;
+      const nextAfterTitle = afterTitle < cleanLen ? cleanStr.charCodeAt(afterTitle) : 0;
+      if (
+        afterTitle >= cleanLen ||
+        nextAfterTitle === 0x20 ||
+        nextAfterTitle === 0x09 ||
+        nextAfterTitle === 0x0a ||
+        nextAfterTitle === 0x0d ||
+        cleanStr.startsWith('%%', afterTitle)
+      ) {
+        p = consumeSingleLineAccessibilityOrTitle(p, afterTitle);
+        continue;
+      }
+      // `title: ...` — `TITLE` consumes only `'title'`, leaving `:` to fail on next iteration!
+      if (pendingIndent !== undefined) {
+        danglingIndentError ??= { ...pendingIndent, collisionLine: cleanLines[p] };
+        setFirstError(pendingIndent.line, pendingIndent.col);
+        pendingIndent = undefined;
+      }
+      p = afterTitle;
+      continue;
+    }
+
+    // 4. Chevrotain token #9: Non-hidden `INDENTATION` (`/[ \t]{1,}/`)
+    if (wsScan > p) {
+      const wsLine = cleanLines[p];
+      const wsCol = cleanCols[p];
+      const afterCode = wsScan < cleanLen ? cleanStr.charCodeAt(wsScan) : 0;
+      let kind: TreemapDanglingIndentError['kind'];
+      if (wsCol === 1) {
+        if (wsScan >= cleanLen || afterCode === 0x0a || afterCode === 0x0d) {
+          kind = 'blank-ws-line';
+        } else if (cleanStr.startsWith('%%', wsScan)) {
+          kind = 'inline-comment-ws';
+        } else {
+          kind = 'leading-indent';
+        }
+      } else if (cleanStr.startsWith('%%', wsScan)) {
+        kind = 'inline-comment-ws';
+      } else if (wsScan >= cleanLen || afterCode === 0x0a || afterCode === 0x0d) {
+        kind = wsLine === headerLineNum ? 'after-header' : 'trailing-ws';
+      } else {
+        kind = 'leading-indent';
+      }
+      if (pendingIndent !== undefined) {
+        danglingIndentError ??= { ...pendingIndent, collisionLine: wsLine };
+        setFirstError(pendingIndent.line, pendingIndent.col);
+      }
+      pendingIndent = {
+        line: wsLine,
+        col: wsCol,
+        text: cleanStr.slice(p, wsScan),
+        kind,
+      };
+      p = wsScan;
+      continue;
+    }
+
+    // 5. Chevrotain token #5: `CLASS_DEF` (`/classDef\s+([a-zA-Z_][a-zA-Z0-9_]+)(?:\s+([^;\r\n]*))?(?:;)?/`)
+    if (
+      cleanStr.startsWith('classDef', p) &&
+      p + 8 < cleanLen &&
+      isTreemapWsChar(cleanStr.charAt(p + 8))
+    ) {
+      const stmtStartLine = cleanLines[p];
+      let q = p + 8;
+      while (q < cleanLen && isTreemapWsChar(cleanStr.charAt(q))) {
+        q++;
+      }
+      const nameStart = q;
+      if (q < cleanLen && isTreemapIdStartCode(cleanStr.charCodeAt(q))) {
+        q++;
+        while (q < cleanLen && isTreemapIdPartCode(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+      }
+      const nameLen = q - nameStart;
+      // Chevrotain `CLASS_DEF` requires `[a-zA-Z_][a-zA-Z0-9_]+` (length >= 2!)
+      // and must be followed by whitespace, `;`, or EOF (not `-` like `my-class`!).
+      const afterNameCode = q < cleanLen ? cleanStr.charCodeAt(q) : 0;
+      const validAfterName =
+        q >= cleanLen || afterNameCode === 0x3b || isTreemapWsChar(cleanStr.charAt(q));
+      if (nameLen >= 2 && validAfterName) {
+        pendingIndent = undefined;
+        if (stmtStartLine === headerLineNum) {
+          headerLineHasBodyItem = true;
+        }
+        if (q < cleanLen && isTreemapWsChar(cleanStr.charAt(q))) {
+          while (q < cleanLen && isTreemapWsChar(cleanStr.charAt(q))) {
+            q++;
+          }
+          const styleLineStart = q;
+          let styleLineEnd = q;
+          while (
+            styleLineEnd < cleanLen &&
+            !isTreemapLineTerminatorCode(cleanStr.charCodeAt(styleLineEnd))
+          ) {
+            styleLineEnd++;
+          }
+          if (styleLineEnd > styleLineStart) {
+            const styleSlice = cleanStr.slice(styleLineStart, styleLineEnd);
+            const sameLineAsClassDef = cleanLines[styleLineStart] === stmtStartLine;
+            const semiStop = findTreemapClassDefSemicolonStop(styleSlice, 0, sameLineAsClassDef);
+            q = styleLineStart + semiStop.stopOffset;
+            if (!semiStop.hasTrailingContentAfterSemi) {
+              markLineRangeValid(stmtStartLine, cleanLines[Math.max(p, q - 1)]);
+            }
+          } else {
+            markLineRangeValid(stmtStartLine, cleanLines[Math.max(p, q - 1)]);
+          }
+        } else {
+          if (q < cleanLen && cleanStr.charCodeAt(q) === 0x3b) {
+            q++;
+          }
+          markLineRangeValid(stmtStartLine, cleanLines[Math.max(p, q - 1)]);
+        }
+        p = q;
+        continue;
+      }
+      // Malformed `classDef` (1-char name `classDef a`, hyphen `classDef my-cls`, digit `classDef 1cls`)
+      pendingIndent = undefined;
+      const errPos = nameStart < cleanLen ? nameStart : p;
+      setFirstError(cleanLines[errPos], cleanCols[errPos]);
+      p = skipLineToNewline(p + 8);
+      continue;
+    }
+
+    // 6. Chevrotain token #15: `STRING2` (`"..."` or `'...'`, NO backslash escaping, can cross newlines!)
+    if (chCode === 0x22 || chCode === 0x27) {
+      pendingIndent = undefined;
+      const quote: '"' | "'" = chCode === 0x22 ? '"' : "'";
+      const openLine = cleanLines[p];
+      const openCol = cleanCols[p];
+      if (openLine === headerLineNum) {
+        headerLineHasBodyItem = true;
+      }
+      const closeIdx = cleanStr.indexOf(quote, p + 1);
+      if (closeIdx === -1) {
+        for (let ln = openLine + 1; ln <= rawLines.length; ln++) {
+          const ctx = lineContexts[ln - 1];
+          if (ctx) {
+            ctx.inString = true;
+          }
+        }
+        unclosedString ??= { openLine, openCol, quote };
+        setFirstError(openLine, openCol);
+        break;
+      }
+      const closeLine = cleanLines[closeIdx];
+      if (closeLine > openLine) {
+        for (let ln = openLine + 1; ln <= closeLine; ln++) {
+          const ctx = lineContexts[ln - 1];
+          if (ctx) {
+            ctx.inString = true;
+          }
+        }
+        lastMultilineString = { openLine, openCol, closeLine, quote };
+      }
+      p = closeIdx + 1;
+      let stmtHadError = false;
+
+      // Lookahead for `Leaf`: optional `INDENTATION?` (at most ONE!) + (`:` | `,`) + optional `INDENTATION?` + `NUMBER2`
+      let probe = p;
+      let indentCountBeforeSep = 0;
+      while (probe < cleanLen) {
+        const pc = cleanStr.charCodeAt(probe);
+        if (pc === 0x0a || pc === 0x0d) {
+          probe++;
+          continue;
+        }
+        if (pc === 0x25 && probe + 1 < cleanLen && cleanStr.charCodeAt(probe + 1) === 0x25) {
+          probe = skipLineToNewline(probe + 2);
+          continue;
+        }
+        if (pc === 0x20 || pc === 0x09) {
+          indentCountBeforeSep++;
+          if (indentCountBeforeSep > 1) {
+            break;
+          }
+          while (
+            probe < cleanLen &&
+            (cleanStr.charCodeAt(probe) === 0x20 || cleanStr.charCodeAt(probe) === 0x09)
+          ) {
+            probe++;
+          }
+          continue;
+        }
+        break;
+      }
+
+      if (
+        indentCountBeforeSep <= 1 &&
+        probe < cleanLen &&
+        (cleanStr.charCodeAt(probe) === 0x3a || cleanStr.charCodeAt(probe) === 0x2c) &&
+        !cleanStr.startsWith(':::', probe)
+      ) {
+        p = probe + 1;
+        let indentCountAfterSep = 0;
+        let firstIndentPosAfterSep = -1;
+        while (p < cleanLen) {
+          const pc = cleanStr.charCodeAt(p);
+          if (pc === 0x0a || pc === 0x0d) {
+            p++;
+            continue;
+          }
+          if (pc === 0x25 && p + 1 < cleanLen && cleanStr.charCodeAt(p + 1) === 0x25) {
+            p = skipLineToNewline(p + 2);
+            continue;
+          }
+          if (pc === 0x20 || pc === 0x09) {
+            indentCountAfterSep++;
+            if (indentCountAfterSep === 1) {
+              firstIndentPosAfterSep = p;
+              while (
+                p < cleanLen &&
+                (cleanStr.charCodeAt(p) === 0x20 || cleanStr.charCodeAt(p) === 0x09)
+              ) {
+                p++;
+              }
+              continue;
+            }
+            break;
+          }
+          break;
+        }
+        if (indentCountAfterSep > 1 && firstIndentPosAfterSep !== -1) {
+          setFirstError(cleanLines[firstIndentPosAfterSep], cleanCols[firstIndentPosAfterSep]);
+          stmtHadError = true;
+          p = skipLineToNewline(p);
+        } else if (p < cleanLen && isTreemapNumberStartCode(cleanStr.charCodeAt(p))) {
+          while (p < cleanLen && isTreemapNumberPartCode(cleanStr.charCodeAt(p))) {
+            p++;
+          }
+        } else {
+          const errPos = p < cleanLen ? p : Math.max(0, cleanLen - 1);
+          setFirstError(cleanLines[errPos], cleanCols[errPos]);
+          stmtHadError = true;
+          p = skipLineToNewline(p);
+        }
+      }
+
+      // Optional `(STYLE_SEPARATOR classSelector=ID2)?` immediately touching item (ZERO spaces!)
+      if (!stmtHadError) {
+        let styleProbe = p;
+        while (styleProbe < cleanLen) {
+          const sc = cleanStr.charCodeAt(styleProbe);
+          if (sc === 0x0a || sc === 0x0d) {
+            styleProbe++;
+            continue;
+          }
+          if (
+            sc === 0x25 &&
+            styleProbe + 1 < cleanLen &&
+            cleanStr.charCodeAt(styleProbe + 1) === 0x25
+          ) {
+            styleProbe = skipLineToNewline(styleProbe + 2);
+            continue;
+          }
+          break;
+        }
+        if (cleanStr.startsWith(':::', styleProbe)) {
+          p = styleProbe + 3;
+          // Mirror Chevrotain: skipped `NL` and hidden `ML_COMMENT` may appear between `:::` and `ID2`
+          // (never horizontal `INDENTATION` spaces/tabs!).
+          while (p < cleanLen) {
+            const ac = cleanStr.charCodeAt(p);
+            if (ac === 0x0a || ac === 0x0d) {
+              p++;
+              continue;
+            }
+            if (ac === 0x25 && p + 1 < cleanLen && cleanStr.charCodeAt(p + 1) === 0x25) {
+              p = skipLineToNewline(p + 2);
+              continue;
+            }
+            break;
+          }
+          // Immediately after `:::`, must match `ID2` (`[a-zA-Z_][a-zA-Z0-9_]*`), NOT stolen by
+          // Chevrotain #3 `TITLE` (`title...`) or #4 `TREEMAP_KEYWORD` (`treemap...`)!
+          const stolenByTitle = cleanStr.startsWith('title', p);
+          const stolenByTreemap = cleanStr.startsWith('treemap', p);
+          if (
+            p < cleanLen &&
+            !stolenByTitle &&
+            !stolenByTreemap &&
+            isTreemapIdStartCode(cleanStr.charCodeAt(p))
+          ) {
+            p++;
+            while (p < cleanLen && isTreemapIdPartCode(cleanStr.charCodeAt(p))) {
+              p++;
+            }
+          } else {
+            const errPos = p < cleanLen ? p : Math.max(0, cleanLen - 1);
+            setFirstError(cleanLines[errPos], cleanCols[errPos]);
+            stmtHadError = true;
+            p = skipLineToNewline(p);
+          }
+        }
+      }
+
+      if (!stmtHadError) {
+        let trailCheck = p;
+        while (
+          trailCheck < cleanLen &&
+          (cleanStr.charCodeAt(trailCheck) === 0x20 || cleanStr.charCodeAt(trailCheck) === 0x09)
+        ) {
+          trailCheck++;
+        }
+        const tc = trailCheck < cleanLen ? cleanStr.charCodeAt(trailCheck) : 0;
+        const cleanLineEnd =
+          trailCheck >= cleanLen ||
+          tc === 0x0a ||
+          tc === 0x0d ||
+          cleanStr.startsWith('%%', trailCheck);
+        if (cleanLineEnd) {
+          const endLine = cleanLines[Math.max(0, p - 1)];
+          markLineRangeValid(openLine, endLine);
+        }
+      }
+      continue;
+    }
+
+    // 7. Unexpected token on this line
+    pendingIndent = undefined;
+    const errLine = cleanLines[p];
+    const errCol = cleanCols[p];
+    if (errLine === headerLineNum && !headerLineHasBodyItem && headerTrailingError === undefined) {
+      headerTrailingError = {
+        col: errCol,
+        rest: (rawLines[headerIdx] ?? '').slice(Math.max(0, errCol - 1)),
+      };
+    }
+    setFirstError(errLine, errCol);
+    p = skipLineToNewline(p + 1);
+  }
+
+  // Trailing dangling `INDENTATION` at EOF
+  if (pendingIndent !== undefined) {
+    danglingIndentError ??= { ...pendingIndent };
+    setFirstError(pendingIndent.line, pendingIndent.col);
+  }
+
+  return {
+    headerIdx,
+    headerValid,
+    headerKeyword,
+    headerTrailingError,
+    unclosedAccDescr,
+    unclosedString,
+    swallowedStringLine,
+    danglingIndentError,
+    firstError,
+    lineContexts,
+    validStatementLines,
+    syntaxValid,
+    valid: syntaxValid && headerValid,
+  };
+}
+
+/**
+ * Verifies a single-line Treemap suggestion against `scanTreemapStructure` so emitted `Try:`
+ * lines preserve leading indentation, never retain fatal trailing whitespace, and guarantee 0% `TRY_FAIL`.
+ */
+const formatTreemapSuggestion = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined
+): string | undefined => {
+  if (candidateLine === undefined) {
+    return undefined;
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return undefined;
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  const check = scanTreemapStructure(patched, headerIdx);
+  return check.valid ? clean : undefined;
+};
+
+/**
+ * Strictly O(L) backward suffix parser for an unclosed Treemap leaf line (`"Salaries: 700` or
+ * `"Salaries: 700:::cls1`), closing `quote` right before the `: <num>` / `, <num>` suffix
+ * without quadratic regex backtracking on comma-flood lines.
+ */
+const tryBuildTreemapUnclosedLeafCandidate = (
+  trimmedOpen: string,
+  quote: '"' | "'"
+): string | undefined => {
+  let leadEnd = 0;
+  while (
+    leadEnd < trimmedOpen.length &&
+    (trimmedOpen.charCodeAt(leadEnd) === 0x20 || trimmedOpen.charCodeAt(leadEnd) === 0x09)
+  ) {
+    leadEnd++;
+  }
+  if (leadEnd >= trimmedOpen.length || trimmedOpen.charAt(leadEnd) !== quote) {
+    return undefined;
+  }
+  const labelStart = leadEnd + 1;
+  let pos = trimmedOpen.length;
+
+  // Optional `:::<ID2>` at the very end (NO preceding whitespace — Treemap forbids spaces before `:::`)
+  let idStart = pos;
+  while (idStart > labelStart && isTreemapIdPartCode(trimmedOpen.charCodeAt(idStart - 1))) {
+    idStart--;
+  }
+  if (
+    idStart < pos &&
+    isTreemapIdStartCode(trimmedOpen.charCodeAt(idStart)) &&
+    idStart >= labelStart + 3 &&
+    trimmedOpen.startsWith(':::', idStart - 3)
+  ) {
+    pos = idStart - 3;
+  }
+
+  // Required `NUMBER2` (`[0-9_.,]+` starting with `[0-9.]`)
+  const numEnd = pos;
+  while (pos > labelStart && isTreemapNumberPartCode(trimmedOpen.charCodeAt(pos - 1))) {
+    pos--;
+  }
+  if (pos === numEnd || !isTreemapNumberStartCode(trimmedOpen.charCodeAt(pos))) {
+    return undefined;
+  }
+
+  // Optional horizontal spaces between separator and number
+  while (
+    pos > labelStart &&
+    (trimmedOpen.charCodeAt(pos - 1) === 0x20 || trimmedOpen.charCodeAt(pos - 1) === 0x09)
+  ) {
+    pos--;
+  }
+
+  // Required `:` or `,` separator
+  if (pos <= labelStart) {
+    return undefined;
+  }
+  const sepCode = trimmedOpen.charCodeAt(pos - 1);
+  if (sepCode !== 0x3a && sepCode !== 0x2c) {
+    return undefined;
+  }
+  pos--;
+
+  // Optional horizontal spaces between label end and separator
+  while (
+    pos > labelStart &&
+    (trimmedOpen.charCodeAt(pos - 1) === 0x20 || trimmedOpen.charCodeAt(pos - 1) === 0x09)
+  ) {
+    pos--;
+  }
+
+  if (pos <= labelStart) {
+    return undefined;
+  }
+  const label = trimmedOpen.slice(labelStart, pos);
+  if (label.includes(quote) || label.includes('\n') || label.includes('\r')) {
+    return undefined;
+  }
+  const indent = trimmedOpen.slice(0, leadEnd);
+  const tail = trimmedOpen.slice(pos);
+  return `${indent}${quote}${label}${quote}${tail}`;
+};
+
+const detectTreemapSyntaxMistakes = (
+  rawLines: readonly string[],
+  _mappedLine: number,
+  headerIdx: number,
+  structure: TreemapDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const indent = headerNoLeadingDir.slice(
+    0,
+    headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
+  );
+
+  // P0: Header syntax errors routed to treemap parser by `/^\s*treemap/`
+  if (!structure.headerValid) {
+    const tokenMatch = /^([\t ]*)(\S+)/.exec(headerNoLeadingDir);
+    if (tokenMatch) {
+      const token = tokenMatch[2];
+      const displayToken = truncateHintExcerpt(token, 40);
+      const col = leadingDirPrefix.length + tokenMatch[1].length + 1;
+      const headerRest =
+        headerLine.length <= MAX_SUGGESTION_LENGTH
+          ? headerNoLeadingDir.slice(tokenMatch[0].length)
+          : undefined;
+
+      // 1. Full-width characters/punctuation attached to `treemap` / `treemap-beta`
+      let firstFwIdx = -1;
+      let asciiToken = '';
+      for (let i = 0; i < token.length; i++) {
+        const code = token.charCodeAt(i);
+        if (code >= 0xff01 && code <= 0xff5e) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += String.fromCharCode(code - 0xfee0);
+        } else if (code === 0x2013 || code === 0x2014) {
+          if (firstFwIdx === -1) {
+            firstFwIdx = i;
+          }
+          asciiToken += '-';
+        } else {
+          asciiToken += token.charAt(i);
+        }
+      }
+      if (firstFwIdx !== -1) {
+        const strippedToken = stripTrailingColonsOrSemis(asciiToken);
+        const strippedLower = strippedToken.toLowerCase();
+        if (
+          !TREEMAP_EXCLUDED_HEADER_WORD_RE.test(strippedLower) &&
+          TREEMAP_HEADER_ALIAS_TOKEN_RE.test(strippedLower)
+        ) {
+          const canonical = strippedLower.includes('beta') ? 'treemap-beta' : 'treemap';
+          const trailingPunctuation = asciiToken.slice(strippedToken.length);
+          const combinedRest =
+            headerRest !== undefined ? `${trailingPunctuation}${headerRest}` : undefined;
+          const normalizedRest = normalizeTreemapHeaderRest(combinedRest);
+          const candidate =
+            !hasMidLineDir && normalizedRest !== undefined
+              ? `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`
+              : undefined;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: col + firstFwIdx,
+            hint: `Full-width characters detected in Treemap diagram header '${displayToken}'. Use ASCII '${canonical}'.`,
+            suggestion: formatTreemapSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+          };
+        }
+      }
+
+      // 2. Trailing colon or semicolon (`treemap:`, `treemap;`, `treemap-beta:`, `treemap-beta;`)
+      const trailingSepMatch = /^(treemap(?:-beta)?)([:;]+)$/i.exec(token);
+      if (trailingSepMatch) {
+        const canonical = trailingSepMatch[1].toLowerCase();
+        const sep = trailingSepMatch[2].charAt(0);
+        const normalizedRest = normalizeTreemapHeaderRest(headerRest);
+        const candidate =
+          !hasMidLineDir && normalizedRest !== undefined
+            ? `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`
+            : undefined;
+        return {
+          code: 'TREEMAP_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col + trailingSepMatch[1].length,
+          hint: `Remove the trailing '${sep}' after '${canonical}' — use '${canonical}' on its own line.`,
+          suggestion: formatTreemapSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+        };
+      }
+
+      // 3. Invalid suffix or alias (`treemap_beta`, `treemapBeta`, `treemapDiagram`, `treemap-chart`, `treemaps`, `treemap-beta1`)
+      const lowerTok = token.toLowerCase();
+      if (
+        !TREEMAP_EXCLUDED_HEADER_WORD_RE.test(lowerTok) &&
+        /^treemap.+$/i.test(token) &&
+        lowerTok !== 'treemap-beta'
+      ) {
+        const canonical = lowerTok.includes('beta') ? 'treemap-beta' : 'treemap';
+        const normalizedRest = normalizeTreemapHeaderRest(headerRest);
+        const candidate =
+          !hasMidLineDir && normalizedRest !== undefined
+            ? `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`
+            : undefined;
+        return {
+          code: 'TREEMAP_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: col,
+          hint: `Invalid Treemap diagram header '${displayToken}'. Use '${canonical}' on its own line.`,
+          suggestion: formatTreemapSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+        };
+      }
+    }
+  } else if (structure.headerTrailingError) {
+    const trailing = structure.headerTrailingError;
+    const rawRest = trailing.rest;
+    const isSpacedBeta =
+      structure.headerKeyword === 'treemap' && /^beta(?=$|[\s:;：；]|%%)/i.test(rawRest.trim());
+    const canonical = isSpacedBeta ? 'treemap-beta' : (structure.headerKeyword ?? 'treemap-beta');
+    const firstChar = rawRest.charAt(0);
+    if (firstChar === '\u3000' || firstChar === '：' || firstChar === '；') {
+      const restAfter = rawRest.slice(1);
+      const normalizedRest = normalizeTreemapHeaderRest(restAfter);
+      const candidate =
+        !hasMidLineDir && normalizedRest !== undefined
+          ? `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint:
+          firstChar === '\u3000'
+            ? `Full-width space ('\\u3000') detected after '${canonical}'. Use an ASCII space or newline instead.`
+            : `Full-width '${firstChar}' detected after '${canonical}'. Use '${canonical}' on its own line.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+      };
+    }
+    const normalizedRest = normalizeTreemapHeaderRest(rawRest);
+    const candidate =
+      !hasMidLineDir && normalizedRest !== undefined
+        ? `${leadingDirPrefix}${indent}${canonical}${normalizedRest}`
+        : undefined;
+    return {
+      code: 'TREEMAP_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailing.col,
+      hint: isSpacedBeta
+        ? "Invalid Treemap diagram header 'treemap beta'. Use 'treemap-beta' on its own line."
+        : `Unexpected trailing text '${truncateHintExcerpt(rawRest.trim(), 32)}' on the '${canonical}' header line. Start with '${canonical}' on its own line.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, headerLineNumber, candidate),
+    };
+  }
+
+  // P1: Unclosed multiline `accDescr { ...`
+  if (structure.unclosedAccDescr) {
+    return {
+      code: 'TREEMAP_UNCLOSED_ACC_DESCR',
+      line: structure.unclosedAccDescr.openLine,
+      column: structure.unclosedAccDescr.openCol,
+      hint: `On line ${structure.unclosedAccDescr.openLine}, multiline 'accDescr {' is missing its closing '}'. Add '}' on a new line to close the description block.`,
+    };
+  }
+
+  // P2: Unclosed string literal (verified against valid multiline labels via swallowed-string check)
+  const stringErr = structure.unclosedString ?? structure.swallowedStringLine;
+  if (stringErr) {
+    const { openLine, openCol, quote } = stringErr;
+    const openRaw = rawLines[openLine - 1] ?? '';
+    const trimmedOpen = openRaw.trimEnd();
+    const candidate =
+      tryBuildTreemapUnclosedLeafCandidate(trimmedOpen, quote) ?? `${trimmedOpen}${quote}`;
+    let shouldEmitUnclosed = structure.unclosedString !== undefined;
+    if (
+      !shouldEmitUnclosed &&
+      structure.swallowedStringLine !== undefined &&
+      candidate.length <= MAX_SUGGESTION_LENGTH
+    ) {
+      const patched = [...rawLines];
+      patched[openLine - 1] = candidate;
+      const patchedStruct = scanTreemapStructure(patched, headerIdx);
+      const closeLn = structure.swallowedStringLine.closeLine;
+      shouldEmitUnclosed =
+        patchedStruct.syntaxValid ||
+        (patchedStruct.firstError !== undefined &&
+          patchedStruct.firstError.line > closeLn &&
+          patchedStruct.validStatementLines.has(closeLn) &&
+          !patchedStruct.lineContexts[closeLn]?.inString);
+    }
+    if (shouldEmitUnclosed) {
+      return {
+        code: 'TREEMAP_UNCLOSED_STRING',
+        line: openLine,
+        column: openCol,
+        hint: `On line ${openLine}, unclosed ${quote === '"' ? 'double' : 'single'} quote (${quote}) in Treemap label. Add the matching closing ${quote}.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, openLine, candidate),
+      };
+    }
+  }
+
+  // P3: Dangling / colliding `INDENTATION` from spaces before inline `%%` comments, trailing
+  //     whitespace at EOL/EOF, or whitespace-only blank lines.
+  const indentErr = structure.danglingIndentError;
+  if (
+    indentErr &&
+    structure.firstError &&
+    structure.firstError.line === indentErr.line &&
+    structure.firstError.col === indentErr.col
+  ) {
+    const offendingRaw = rawLines[indentErr.line - 1] ?? '';
+    const collisionDetail =
+      indentErr.collisionLine !== undefined
+        ? ` and collides with indentation on line ${indentErr.collisionLine}`
+        : ' at end of diagram';
+    if (indentErr.kind === 'inline-comment-ws') {
+      const candidate = `${offendingRaw.slice(0, indentErr.col - 1)}${offendingRaw
+        .slice(indentErr.col - 1)
+        .trimStart()}`;
+      return {
+        code: 'TREEMAP_TRAILING_WHITESPACE',
+        line: indentErr.line,
+        column: indentErr.col,
+        hint:
+          indentErr.col === 1
+            ? `On line ${indentErr.line}, leading spaces before an empty '%%' comment line are tokenized as indentation in Treemap${collisionDetail}. Remove the leading spaces before '%%' or add comment text.`
+            : `On line ${indentErr.line}, spaces before an inline '%%' comment are tokenized as indentation in Treemap${collisionDetail}. Remove the space before '%%' or move the comment onto its own line.`,
+        suggestion: formatTreemapSuggestion(rawLines, headerIdx, indentErr.line, candidate),
+      };
+    }
+    if (indentErr.kind === 'blank-ws-line') {
+      return {
+        code: 'TREEMAP_TRAILING_WHITESPACE',
+        line: indentErr.line,
+        column: indentErr.col,
+        hint: `Line ${indentErr.line} contains only spaces or tabs, which Treemap tokenizes as indentation${collisionDetail}. Make blank lines completely empty.`,
+      };
+    }
+    const candidate = offendingRaw.trimEnd();
+    return {
+      code: 'TREEMAP_TRAILING_WHITESPACE',
+      line: indentErr.line,
+      column: indentErr.col,
+      hint: `On line ${indentErr.line}, trailing whitespace is tokenized as indentation in Treemap${collisionDetail}. Remove the trailing spaces or tabs at the end of the line.`,
+      suggestion: formatTreemapSuggestion(rawLines, headerIdx, indentErr.line, candidate),
+    };
+  }
+
+  return undefined;
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -62307,6 +63875,7 @@ export function buildErrorDiagnostic(
   const isKanban = isKanbanDiagram(options?.diagramType, headerLine);
   const isPacket = isPacketDiagram(options?.diagramType, headerLine);
   const isRadar = isRadarDiagram(options?.diagramType, headerLine);
+  const isTreemap = isTreemapDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -62561,6 +64130,7 @@ export function buildErrorDiagnostic(
   const kanbanStructure = isKanban ? scanKanbanStructure(rawLines, headerIdx) : undefined;
   const packetStructure = isPacket ? scanPacketStructure(rawLines, headerIdx) : undefined;
   const radarStructure = isRadar ? scanRadarStructure(rawLines, headerIdx) : undefined;
+  const treemapStructure = isTreemap ? scanTreemapStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -62639,6 +64209,9 @@ export function buildErrorDiagnostic(
     isRadar,
     radarStructure,
     radarRawLines: rawLines,
+    isTreemap,
+    treemapStructure,
+    treemapRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -62797,7 +64370,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
       diagramType: options?.diagramType,
     });
   }
@@ -62818,7 +64391,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
       diagramType: options?.diagramType,
     });
   }
@@ -62944,6 +64517,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectPacketSyntaxMistakes(rawLines, baseLine, headerIdx, packetStructure);
   } else if (isRadar && radarStructure) {
     syntaxMistake = detectRadarSyntaxMistakes(rawLines, baseLine, headerIdx, radarStructure);
+  } else if (isTreemap && treemapStructure) {
+    syntaxMistake = detectTreemapSyntaxMistakes(rawLines, baseLine, headerIdx, treemapStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -62956,7 +64531,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
       diagramType: options?.diagramType,
     });
   }
@@ -62977,7 +64552,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap,
       diagramType: options?.diagramType,
     });
   }
