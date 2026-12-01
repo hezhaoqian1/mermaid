@@ -1541,4 +1541,1261 @@ describe('PR #2Z-1: Venn (`venn-beta`) Diagnostics Infrastructure & Structural/S
       expect(diagEmpty.column).toBe(15);
     });
   });
+
+  describe('PR #2Z-2 Step 2: Top-6+ Venn Body Syntax, CJK Full-Width & Adversarial Stress Suite', () => {
+    describe('10. VENN_UNION_SYNTAX (Math Synonyms, Wrong Separators & Missing Commas)', () => {
+      it('diagnoses math synonyms (intersection, overlap, intersect) with exact keyword col and verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'intersection with bracket label',
+            code: [
+              'venn-beta',
+              '  set Desirable',
+              '  set Feasible',
+              '  intersection Desirable, Feasible["Buildable"]',
+            ].join('\n'),
+            line: 4,
+            col: 3,
+            expectedSug: '  union Desirable, Feasible["Buildable"]',
+          },
+          {
+            name: 'overlap synonym',
+            code: ['venn-beta', '  set A', '  set B', '  overlap A, B'].join('\n'),
+            line: 4,
+            col: 3,
+            expectedSug: '  union A, B',
+          },
+          {
+            name: 'intersect synonym with size',
+            code: ['venn-beta', '  set A:20', '  set B:15', '  intersect A, B:5'].join('\n'),
+            line: 4,
+            col: 3,
+            expectedSug: '  union A, B:5',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_UNION_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses wrong union separators (&, &&, +, and, |) with exact separator col and verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'ampersand &',
+            code: ['venn-beta', '  set A', '  set B', '  union A & B'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B',
+          },
+          {
+            name: 'double ampersand &&',
+            code: ['venn-beta', '  set A', '  set B', '  union A && B'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B',
+          },
+          {
+            name: 'plus +',
+            code: ['venn-beta', '  set A', '  set B', '  union A + B'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B',
+          },
+          {
+            name: 'english word and with bracket label',
+            code: ['venn-beta', '  set A', '  set B', '  union A and B["Both"]'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B["Both"]',
+          },
+          {
+            name: 'pipe |',
+            code: ['venn-beta', '  set A', '  set B', '  union A | B'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_UNION_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        // Declared set literally named `and` is NOT falsely stripped as a separator
+        const declaredAndCode = [
+          'venn-beta',
+          '  set A',
+          '  set and',
+          '  set B',
+          '  union A and B',
+        ].join('\n');
+        const errDeclaredAnd = await captureParseError(declaredAndCode);
+        expect(errDeclaredAnd.diagnostic?.code).toBe('VENN_UNION_SYNTAX');
+        expect(errDeclaredAnd.diagnostic?.suggestion).toBe('  union A, and, B');
+        await applySuggestionAndParse(declaredAndCode, 5, errDeclaredAnd.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses missing commas between union IDs with exact 2nd-ID col and verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'two bare IDs without comma',
+            code: ['venn-beta', '  set A', '  set B', '  union A B'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B',
+          },
+          {
+            name: 'two bare IDs with bracket label',
+            code: ['venn-beta', '  set A', '  set B', '  union A B["Shared"]'].join('\n'),
+            line: 4,
+            col: 11,
+            expectedSug: '  union A, B["Shared"]',
+          },
+          {
+            name: 'two quoted IDs without comma',
+            code: ['venn-beta', '  set "Front"', '  set "Back"', '  union "Front" "Back"'].join(
+              '\n'
+            ),
+            line: 4,
+            col: 17,
+            expectedSug: '  union "Front", "Back"',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_UNION_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        // `union A, B "Shared"` -> unbracketed label on valid comma-separated union IDs
+        const unbracketedUnionLbl = [
+          'venn-beta',
+          '  set A',
+          '  set B',
+          '  union A, B "Shared"',
+        ].join('\n');
+        const errUnbracketed = await captureParseError(unbracketedUnionLbl);
+        expect(errUnbracketed.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errUnbracketed.diagnostic?.suggestion).toBe('  union A, B["Shared"]');
+        await applySuggestionAndParse(
+          unbracketedUnionLbl,
+          4,
+          errUnbracketed.diagnostic!.suggestion!
+        );
+      });
+    });
+
+    describe('11. VENN_SET_SYNTAX (Multi-Set, Labels, Inverted Order, Unquoted IDs, Sizes & Brackets)', () => {
+      it('diagnoses multi-set declarations (set A, B and set A, B, C) at comma col with zero TRY_FAIL', async () => {
+        for (const code of ['venn-beta\n  set A, B', 'venn-beta\n  set A, B, C']) {
+          const err = await captureParseError(code);
+          expect(err.diagnostic?.code, code).toBe('VENN_SET_SYNTAX');
+          expect(err.diagnostic?.line, code).toBe(2);
+          expect(err.diagnostic?.column, code).toBe(8);
+          expect(err.diagnostic?.hint, code).toContain('one set per line');
+          expect(err.diagnostic?.suggestion, code).toBeUndefined();
+        }
+      });
+
+      it('diagnoses missing brackets around set labels with verified Try:', async () => {
+        const cases: { name: string; code: string; expectedSug: string }[] = [
+          {
+            name: 'set A "Alpha"',
+            code: 'venn-beta\n  set A "Alpha"',
+            expectedSug: '  set A["Alpha"]',
+          },
+          {
+            name: 'set A: "Alpha"',
+            code: 'venn-beta\n  set A: "Alpha"',
+            expectedSug: '  set A["Alpha"]',
+          },
+          {
+            name: 'set A = "Alpha"',
+            code: 'venn-beta\n  set A = "Alpha"',
+            expectedSug: '  set A["Alpha"]',
+          },
+          {
+            name: 'set A "Alpha": 20',
+            code: 'venn-beta\n  set A "Alpha": 20',
+            expectedSug: '  set A["Alpha"]: 20',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_SET_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(2);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, 2, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses inverted label & size order at opening [ col with verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'set A:20["Alpha"]',
+            code: 'venn-beta\n  set A:20["Alpha"]',
+            line: 2,
+            col: 11,
+            expectedSug: '  set A["Alpha"]:20',
+          },
+          {
+            name: 'set A: 20 ["Alpha"]',
+            code: 'venn-beta\n  set A: 20 ["Alpha"]',
+            line: 2,
+            col: 13,
+            expectedSug: '  set A["Alpha"]: 20',
+          },
+          {
+            name: 'union A, B: 5["Both"]',
+            code: ['venn-beta', '  set A', '  set B', '  union A, B: 5["Both"]'].join('\n'),
+            line: 4,
+            col: 16,
+            expectedSug: '  union A, B["Both"]: 5',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_SET_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses unquoted CJK, numeric, reserved-keyword, and keyword-hyphenated set IDs with verified Try:', async () => {
+        const cases: { name: string; code: string; expectedSug: string }[] = [
+          { name: 'unquoted CJK ID', code: 'venn-beta\n  set 前端', expectedSug: '  set "前端"' },
+          {
+            name: 'unquoted CJK ID with size',
+            code: 'venn-beta\n  set 前端:20',
+            expectedSug: '  set "前端":20',
+          },
+          {
+            name: 'unquoted numeric ID',
+            code: 'venn-beta\n  set 2024',
+            expectedSug: '  set "2024"',
+          },
+          {
+            name: 'reserved keyword Text',
+            code: 'venn-beta\n  set Text',
+            expectedSug: '  set "Text"',
+          },
+          {
+            name: 'reserved keyword Set',
+            code: 'venn-beta\n  set Set',
+            expectedSug: '  set "Set"',
+          },
+          {
+            name: 'keyword-hyphenated set-1',
+            code: 'venn-beta\n  set set-1',
+            expectedSug: '  set "set-1"',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_SET_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(2);
+          expect(err.diagnostic?.column, tc.name).toBe(7);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, 2, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses bad size syntax (%, quoted number, =, units, currency) on set & union with verified Try:', async () => {
+        const cases: { name: string; code: string; line: number; expectedSug: string }[] = [
+          {
+            name: 'set percent',
+            code: 'venn-beta\n  set A: 20%',
+            line: 2,
+            expectedSug: '  set A: 20',
+          },
+          {
+            name: 'set quoted number',
+            code: 'venn-beta\n  set A: "20"',
+            line: 2,
+            expectedSug: '  set A: 20',
+          },
+          {
+            name: 'set equals size',
+            code: 'venn-beta\n  set A = 20',
+            line: 2,
+            expectedSug: '  set A: 20',
+          },
+          {
+            name: 'set px unit',
+            code: 'venn-beta\n  set A: 20px',
+            line: 2,
+            expectedSug: '  set A: 20',
+          },
+          {
+            name: 'set currency prefix',
+            code: 'venn-beta\n  set A: $20',
+            line: 2,
+            expectedSug: '  set A: 20',
+          },
+          {
+            name: 'union percent',
+            code: ['venn-beta', '  set A', '  set B', '  union A, B: 10%'].join('\n'),
+            line: 4,
+            expectedSug: '  union A, B: 10',
+          },
+          {
+            name: 'union equals size',
+            code: ['venn-beta', '  set A', '  set B', '  union A, B = 5'].join('\n'),
+            line: 4,
+            expectedSug: '  union A, B: 5',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_SET_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses empty bracket labels ([]) and embedded " inside closed same-line brackets with verified Try:', async () => {
+        const emptySet = 'venn-beta\n  set A[]';
+        const errEmptySet = await captureParseError(emptySet);
+        expect(errEmptySet.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errEmptySet.diagnostic?.line).toBe(2);
+        expect(errEmptySet.diagnostic?.column).toBe(8);
+        expect(errEmptySet.diagnostic?.suggestion).toBe('  set A');
+        await applySuggestionAndParse(emptySet, 2, errEmptySet.diagnostic!.suggestion!);
+
+        const emptyUnion = ['venn-beta', '  set A', '  set B', '  union A, B[]'].join('\n');
+        const errEmptyUnion = await captureParseError(emptyUnion);
+        expect(errEmptyUnion.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errEmptyUnion.diagnostic?.line).toBe(4);
+        expect(errEmptyUnion.diagnostic?.column).toBe(13);
+        expect(errEmptyUnion.diagnostic?.suggestion).toBe('  union A, B');
+        await applySuggestionAndParse(emptyUnion, 4, errEmptyUnion.diagnostic!.suggestion!);
+
+        const plainEmbeddedQuote = 'venn-beta\n  set A[foo"bar]\n  set B';
+        const errPlainEmb = await captureParseError(plainEmbeddedQuote);
+        expect(errPlainEmb.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errPlainEmb.diagnostic?.line).toBe(2);
+        expect(errPlainEmb.diagnostic?.column).toBe(12);
+        expect(errPlainEmb.diagnostic?.suggestion).toBe("  set A[foo'bar]");
+        await applySuggestionAndParse(plainEmbeddedQuote, 2, errPlainEmb.diagnostic!.suggestion!);
+
+        const quotedEmbeddedQuote = 'venn-beta\n  set A["foo"bar"]\n  set B';
+        const errQuotedEmb = await captureParseError(quotedEmbeddedQuote);
+        expect(errQuotedEmb.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errQuotedEmb.diagnostic?.line).toBe(2);
+        expect(errQuotedEmb.diagnostic?.column).toBe(13);
+        expect(errQuotedEmb.diagnostic?.suggestion).toBe('  set A["foo\'bar"]');
+        await applySuggestionAndParse(quotedEmbeddedQuote, 2, errQuotedEmb.diagnostic!.suggestion!);
+      });
+    });
+
+    describe('12. VENN_TEXT_SYNTAX (Unindented, <bol> Reset, Before Set, Numeric ID & Separators)', () => {
+      it('diagnoses unindented col-1 text after set with indent-adding verified Try:', async () => {
+        const code = ['venn-beta', '  set A', 'text A1["React"]'].join('\n');
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.code).toBe('VENN_TEXT_SYNTAX');
+        expect(err.diagnostic?.line).toBe(3);
+        expect(err.diagnostic?.column).toBe(1);
+        expect(err.diagnostic?.suggestion).toBe('  text A1["React"]');
+        await applySuggestionAndParse(code, 3, err.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses indented text after style or title <bol> Rule 5 reset with explicit-set verified Try:', async () => {
+        const afterStyle = [
+          'venn-beta',
+          '  set A',
+          '  style A fill:red',
+          '  text A1["React"]',
+        ].join('\n');
+        const errStyle = await captureParseError(afterStyle);
+        expect(errStyle.diagnostic?.code).toBe('VENN_TEXT_SYNTAX');
+        expect(errStyle.diagnostic?.line).toBe(4);
+        expect(errStyle.diagnostic?.column).toBe(3);
+        expect(errStyle.diagnostic?.hint).toContain("'style'");
+        expect(errStyle.diagnostic?.suggestion).toBe('  text A A1["React"]');
+        await applySuggestionAndParse(afterStyle, 4, errStyle.diagnostic!.suggestion!);
+
+        const afterTitle = ['venn-beta', '  set A', '  title My Chart', '  text A1["React"]'].join(
+          '\n'
+        );
+        const errTitle = await captureParseError(afterTitle);
+        expect(errTitle.diagnostic?.code).toBe('VENN_TEXT_SYNTAX');
+        expect(errTitle.diagnostic?.line).toBe(4);
+        expect(errTitle.diagnostic?.column).toBe(3);
+        expect(errTitle.diagnostic?.hint).toContain("'title'");
+        expect(errTitle.diagnostic?.suggestion).toBe('  text A A1["React"]');
+        await applySuggestionAndParse(afterTitle, 4, errTitle.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses indented and bare text declared before any set', async () => {
+        for (const [code, col] of [
+          ['venn-beta\n  text A1["React"]', 3],
+          ['venn-beta\ntext A1["React"]', 1],
+        ] as const) {
+          const err = await captureParseError(code);
+          expect(err.diagnostic?.code, code).toBe('VENN_TEXT_SYNTAX');
+          expect(err.diagnostic?.line, code).toBe(2);
+          expect(err.diagnostic?.column, code).toBe(col);
+          expect(err.diagnostic?.hint, code).toContain("declare a 'set'");
+          expect(err.diagnostic?.suggestion, code).toBeUndefined();
+        }
+      });
+
+      it('diagnoses numeric text IDs with bracket labels and wrong text label separators (: / =) with verified Try:', async () => {
+        const cases: { name: string; code: string; line: number; expectedSug: string }[] = [
+          {
+            name: 'indented numeric text ID with bracket label',
+            code: ['venn-beta', '  set A', '  text 1["One"]'].join('\n'),
+            line: 3,
+            expectedSug: '  text "1"["One"]',
+          },
+          {
+            name: 'explicit numeric text ID with bracket label',
+            code: ['venn-beta', '  set A', 'text A 1["One"]'].join('\n'),
+            line: 3,
+            expectedSug: 'text A "1"["One"]',
+          },
+          {
+            name: 'indented text colon separator',
+            code: ['venn-beta', '  set A', '  text A1: "React"'].join('\n'),
+            line: 3,
+            expectedSug: '  text A1["React"]',
+          },
+          {
+            name: 'indented text equals separator',
+            code: ['venn-beta', '  set A', '  text A1 = "React"'].join('\n'),
+            line: 3,
+            expectedSug: '  text A1["React"]',
+          },
+          {
+            name: 'explicit text colon separator',
+            code: ['venn-beta', '  set A', 'text A A1: "React"'].join('\n'),
+            line: 3,
+            expectedSug: 'text A A1["React"]',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_TEXT_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+    });
+
+    describe('13. VENN_STYLE_SYNTAX (Semicolons/#hex;, =, Opacity %, hsl(), classDef/class & Missing Property)', () => {
+      it('diagnoses semicolon property separator with #hex; entity mangling at exact raw col 23 and verified Try:', async () => {
+        const code = ['venn-beta', '  set A', '  style A fill:#ff6b6b; color:#333;'].join('\n');
+        const err = await captureParseError(code);
+        expect(err.diagnostic?.code).toBe('VENN_STYLE_SYNTAX');
+        expect(err.diagnostic?.line).toBe(3);
+        expect(err.diagnostic?.column).toBe(23);
+        expect(err.diagnostic?.suggestion).toBe('  style A fill:#ff6b6b, color:#333');
+        await applySuggestionAndParse(code, 3, err.diagnostic!.suggestion!);
+
+        // Valid single-trailing-semicolon hex style (stripped by encodeEntities) still parses cleanly (zero FP)
+        const validHexSemi = ['venn-beta', '  set A', '  style A fill:#ff6b6b;'].join('\n');
+        await expect(mermaidAPI.parse(validHexSemi)).resolves.toBeTruthy();
+        expect(scanVennStructure(validHexSemi.split('\n'), 0).valid).toBe(true);
+      });
+
+      it('diagnoses trailing ; on non-hex, space-before-hex, and rgb() style lines at exact ; col with verified Try:', async () => {
+        const cases: { name: string; code: string; col: number; expectedSug: string }[] = [
+          {
+            name: 'named color trailing ;',
+            code: ['venn-beta', '  set A', '  style A color:red;'].join('\n'),
+            col: 20,
+            expectedSug: '  style A color:red',
+          },
+          {
+            name: 'space-before-hex trailing ;',
+            code: ['venn-beta', '  set A', '  style A fill: #ff6b6b;'].join('\n'),
+            col: 24,
+            expectedSug: '  style A fill: #ff6b6b',
+          },
+          {
+            name: 'rgb() trailing ;',
+            code: ['venn-beta', '  set A', '  style A fill:rgb(255,0,0);'].join('\n'),
+            col: 28,
+            expectedSug: '  style A fill:rgb(255,0,0)',
+          },
+          {
+            name: 'double trailing ;; after hex color',
+            code: ['venn-beta', '  set A', '  style A fill:#ff6b6b;;'].join('\n'),
+            col: 23,
+            expectedSug: '  style A fill:#ff6b6b',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_STYLE_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(3);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, 3, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses =, opacity %, unquoted hsl(), missing property name, missing colon, and unsupported classDef/class', async () => {
+        const fixableCases: { name: string; code: string; expectedSug: string }[] = [
+          {
+            name: 'equals instead of colon',
+            code: ['venn-beta', '  set A', '  style A fill=#ff6b6b'].join('\n'),
+            expectedSug: '  style A fill:#ff6b6b',
+          },
+          {
+            name: 'percentage fill-opacity converted to decimal',
+            code: ['venn-beta', '  set A', '  style A fill-opacity:50%'].join('\n'),
+            expectedSug: '  style A fill-opacity:0.5',
+          },
+          {
+            name: 'non-opacity percentage wrapped in double quotes',
+            code: ['venn-beta', '  set A', '  style A font-size:120%'].join('\n'),
+            expectedSug: '  style A font-size:"120%"',
+          },
+          {
+            name: 'unquoted hsl() wrapped in double quotes',
+            code: ['venn-beta', '  set A', '  style A fill:hsl(200, 70%, 50%)'].join('\n'),
+            expectedSug: '  style A fill:"hsl(200, 70%, 50%)"',
+          },
+          {
+            name: 'missing property name before #hex',
+            code: ['venn-beta', '  set A', '  style A #ff6b6b'].join('\n'),
+            expectedSug: '  style A fill:#ff6b6b',
+          },
+          {
+            name: 'missing colon between property name and value',
+            code: ['venn-beta', '  set A', '  style A fill #ff6b6b'].join('\n'),
+            expectedSug: '  style A fill:#ff6b6b',
+          },
+        ];
+
+        for (const tc of fixableCases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_STYLE_SYNTAX');
+          expect(err.diagnostic?.line, tc.name).toBe(3);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, 3, err.diagnostic!.suggestion!);
+        }
+
+        // Unsupported classDef / class
+        for (const code of [
+          'venn-beta\n  set A\n  classDef highlight fill:#ff6b6b',
+          'venn-beta\n  set A\n  class A highlight',
+        ]) {
+          const err = await captureParseError(code);
+          expect(err.diagnostic?.code, code).toBe('VENN_STYLE_SYNTAX');
+          expect(err.diagnostic?.line, code).toBe(3);
+          expect(err.diagnostic?.column, code).toBe(3);
+          expect(err.diagnostic?.hint, code).toContain('not supported');
+          expect(err.diagnostic?.suggestion, code).toBeUndefined();
+        }
+      });
+    });
+
+    describe('14. VENN_TITLE_SYNTAX, VENN_TRAILING_SEMICOLON, VENN_COMMENT_SPACING & Single Quotes', () => {
+      it('diagnoses title:, #/;, bare title, and unsupported accTitle/accDescr (while preserving valid #35; entity)', async () => {
+        const titleColon = 'venn-beta\n  title: My Chart\n  set A';
+        const errColon = await captureParseError(titleColon);
+        expect(errColon.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errColon.diagnostic?.line).toBe(2);
+        expect(errColon.diagnostic?.column).toBe(8);
+        expect(errColon.diagnostic?.suggestion).toBe('  title My Chart');
+        await applySuggestionAndParse(titleColon, 2, errColon.diagnostic!.suggestion!);
+
+        // `title:` with CJK prose preserves inner Chinese full-width punctuation verbatim
+        const titleColonCjk = 'venn-beta\n  title: 团队协作：前后端（2026）\n  set A';
+        const errColonCjk = await captureParseError(titleColonCjk);
+        expect(errColonCjk.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errColonCjk.diagnostic?.line).toBe(2);
+        expect(errColonCjk.diagnostic?.column).toBe(8);
+        expect(errColonCjk.diagnostic?.suggestion).toBe('  title 团队协作：前后端（2026）');
+        await applySuggestionAndParse(titleColonCjk, 2, errColonCjk.diagnostic!.suggestion!);
+
+        const titleHash = 'venn-beta\n  title Top #1\n  set A';
+        const errHash = await captureParseError(titleHash);
+        expect(errHash.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errHash.diagnostic?.line).toBe(2);
+        expect(errHash.diagnostic?.column).toBe(13);
+        expect(errHash.diagnostic?.suggestion).toBe('  title Top No.1');
+        await applySuggestionAndParse(titleHash, 2, errHash.diagnostic!.suggestion!);
+
+        const titleSemi = 'venn-beta\n  title A; B\n  set A';
+        const errSemi = await captureParseError(titleSemi);
+        expect(errSemi.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errSemi.diagnostic?.line).toBe(2);
+        expect(errSemi.diagnostic?.column).toBe(10);
+        expect(errSemi.diagnostic?.suggestion).toBe('  title A - B');
+        await applySuggestionAndParse(titleSemi, 2, errSemi.diagnostic!.suggestion!);
+
+        // Valid encoded numeric entity `#35;` in title parses cleanly with zero FP
+        const validEntityTitle = 'venn-beta\n  title Cost #35;1\n  set A';
+        await expect(mermaidAPI.parse(validEntityTitle)).resolves.toBeTruthy();
+        expect(scanVennStructure(validEntityTitle.split('\n'), 0).valid).toBe(true);
+
+        // Bare `title` at EOF (syntax error) and bare `title` swallowing `set A` before indented `text`
+        const bareTitleEof = 'venn-beta\n  title';
+        const errBareEof = await captureParseError(bareTitleEof);
+        expect(errBareEof.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errBareEof.diagnostic?.line).toBe(2);
+        expect(errBareEof.diagnostic?.column).toBe(3);
+
+        const bareTitleSwallow = ['venn-beta', '  title', '  set A', '    text A1'].join('\n');
+        const errBareSwallow = await captureParseError(bareTitleSwallow);
+        expect(errBareSwallow.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errBareSwallow.diagnostic?.line).toBe(2);
+        expect(errBareSwallow.diagnostic?.column).toBe(3);
+        expect(errBareSwallow.diagnostic?.hint).toContain('swallowed line 3');
+
+        // Unsupported `accTitle:` / `accDescr:`
+        for (const code of [
+          'venn-beta\n  accTitle: Venn accessibility\n  set A',
+          'venn-beta\n  accDescr: Accessible description\n  set A',
+        ]) {
+          const err = await captureParseError(code);
+          expect(err.diagnostic?.code, code).toBe('VENN_TITLE_SYNTAX');
+          expect(err.diagnostic?.line, code).toBe(2);
+          expect(err.diagnostic?.column, code).toBe(3);
+          expect(err.diagnostic?.hint, code).toContain('not currently supported');
+        }
+      });
+
+      it('diagnoses trailing semicolons on set, union, and text statements with verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'set A;',
+            code: 'venn-beta\n  set A;',
+            line: 2,
+            col: 8,
+            expectedSug: '  set A',
+          },
+          {
+            name: 'union A, B;',
+            code: ['venn-beta', '  set A', '  set B', '  union A, B;'].join('\n'),
+            line: 4,
+            col: 13,
+            expectedSug: '  union A, B',
+          },
+          {
+            name: 'indented text A1;',
+            code: ['venn-beta', '  set A', '  text A1;'].join('\n'),
+            line: 3,
+            col: 10,
+            expectedSug: '  text A1',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_TRAILING_SEMICOLON');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+      });
+
+      it('diagnoses glued inline %% comments (VENN_COMMENT_SPACING) at exact %% col with verified Try:', async () => {
+        const cases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'set A%%note',
+            code: 'venn-beta\n  set A%%note',
+            line: 2,
+            col: 8,
+            expectedSug: '  set A %%note',
+          },
+          {
+            name: 'set A:1%%note',
+            code: 'venn-beta\n  set A:1%%note',
+            line: 2,
+            col: 10,
+            expectedSug: '  set A:1 %%note',
+          },
+          {
+            name: 'union A,B%%note',
+            code: ['venn-beta', '  set A', '  set B', '  union A,B%%note'].join('\n'),
+            line: 4,
+            col: 12,
+            expectedSug: '  union A,B %%note',
+          },
+        ];
+
+        for (const tc of cases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('VENN_COMMENT_SPACING');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        // Multi-char ID glued to `%%note` parses cleanly in live Mermaid (zero FP)
+        const multiCharGlued = 'venn-beta\n  set Alpha%%note';
+        await expect(mermaidAPI.parse(multiCharGlued)).resolves.toBeTruthy();
+        expect(scanVennStructure(multiCharGlued.split('\n'), 0).valid).toBe(true);
+      });
+
+      it('diagnoses single-quoted strings across set, union, text, and style with 0% TRY_FAIL on inner "', async () => {
+        const fixableCases: {
+          name: string;
+          code: string;
+          line: number;
+          expectedCode: string;
+          expectedSug: string;
+        }[] = [
+          {
+            name: "set 'Alpha'",
+            code: "venn-beta\n  set 'Alpha'",
+            line: 2,
+            expectedCode: 'VENN_SET_SYNTAX',
+            expectedSug: '  set "Alpha"',
+          },
+          {
+            name: "union 'A', B",
+            code: ['venn-beta', '  set A', '  set B', "  union 'A', B"].join('\n'),
+            line: 4,
+            expectedCode: 'VENN_UNION_SYNTAX',
+            expectedSug: '  union "A", B',
+          },
+          {
+            name: "indented text 'A1'",
+            code: ['venn-beta', '  set A', "  text 'A1'"].join('\n'),
+            line: 3,
+            expectedCode: 'VENN_TEXT_SYNTAX',
+            expectedSug: '  text "A1"',
+          },
+          {
+            name: "style A fill:'red'",
+            code: ['venn-beta', '  set A', "  style A fill:'red'"].join('\n'),
+            line: 3,
+            expectedCode: 'VENN_STYLE_SYNTAX',
+            expectedSug: '  style A fill:"red"',
+          },
+        ];
+
+        for (const tc of fixableCases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe(tc.expectedCode);
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        // Single quotes inside `[...]` (`set A['Frontend']`) are valid per `venn.jison` Rule 34 (`\[[^\]"]+\]`)
+        const bracketSingleQuote = "venn-beta\n  set A['Frontend']";
+        await expect(mermaidAPI.parse(bracketSingleQuote)).resolves.toBeTruthy();
+        expect(scanVennStructure(bracketSingleQuote.split('\n'), 0).valid).toBe(true);
+
+        // Single-quoted string containing inner `"` emits NO broken Try: (0% TRY_FAIL)
+        const innerDouble = "venn-beta\n  set 'a\"b'";
+        const errInnerDouble = await captureParseError(innerDouble);
+        expect(errInnerDouble.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errInnerDouble.diagnostic?.line).toBe(2);
+        expect(errInnerDouble.diagnostic?.column).toBe(7);
+        expect(errInnerDouble.diagnostic?.suggestion).toBeUndefined();
+      });
+    });
+
+    describe('15. Zero-FP CJK Valid Venn Corpus & Full-Width True Positives (scanVennLineForFullwidth)', () => {
+      it('parses 10+ rich valid CJK Venn diagrams cleanly with zero false positives', async () => {
+        const validCjkCorpus: { name: string; code: string; headerIdx?: number }[] = [
+          {
+            name: 'CJK title with full-width colon & parens',
+            code: ['venn-beta', '  title 团队协作：前后端交集（2026）', '  set A', '  set B'].join(
+              '\n'
+            ),
+          },
+          {
+            name: 'quoted CJK bracket labels with full-width colon, parens, comma',
+            code: [
+              'venn-beta',
+              '  set A["前端：UI（React），核心"]:20',
+              '  set B["后端：API（Go），服务"]:15',
+              '  union A,B["接口：联调（v2）"]:5',
+            ].join('\n'),
+          },
+          {
+            name: 'unquoted CJK bracket labels with full-width punctuation',
+            code: [
+              'venn-beta',
+              '  set A[前端：UI（核心）]:20',
+              '  set B[后端：API（Go），服务]:15',
+              '  union A,B[共享：契约（v2）]:5',
+            ].join('\n'),
+          },
+          {
+            name: 'CJK indented text nodes with full-width punctuation inside labels',
+            code: [
+              'venn-beta',
+              '  set A["前端"]:20',
+              '    text A1["组件（核心）：按钮，表单"]',
+              '    text A2[状态管理：Redux（工具）]',
+            ].join('\n'),
+          },
+          {
+            name: 'CJK explicit-set text nodes and quoted CJK set IDs',
+            code: [
+              'venn-beta',
+              '  set "前端团队"["前端：UI（2026）"]:20',
+              '  set "后端团队"["后端：API（2026）"]:15',
+              '  union "前端团队", "后端团队"["全栈，联调"]:5',
+              'text "前端团队" "节点1"["页面：入口"]',
+            ].join('\n'),
+          },
+          {
+            name: 'CJK full-line and inline comments containing full-width punctuation and semicolons',
+            code: [
+              '%% 中文注释：全角（测试），分号；',
+              'venn-beta %% 头部注释：版本（beta）；',
+              '  %% 缩进注释：集合定义，说明；',
+              '  set A["前端"] %% 集合注释：核心；',
+              '  set B["后端"]',
+            ].join('\n'),
+            headerIdx: 1,
+          },
+          {
+            name: 'CJK labels with inline and multiline %%{init:{}}%% directives',
+            code: [
+              '%%{init: {"theme": "neutral"}}%% venn-beta',
+              '  title 研发架构：平台能力（2026）',
+              '  set A["数据：湖仓一体（核心）"]:25',
+              '  set B["算法：模型推理（GPU）"]:20',
+              '  union A,B["特征工程：实时，离线"]:8',
+            ].join('\n'),
+          },
+          {
+            name: 'YAML frontmatter with Chinese title + CJK body + styles',
+            code: [
+              '---',
+              'title: 架构交集（2026）',
+              '---',
+              '%% 注释：样式配置；',
+              'venn-beta',
+              '  title 团队协作：前后端交集（2026）',
+              '  set A["前端：UI（React），核心"]:20',
+              '  set B[后端：API（Go），服务]:15',
+              '  union A,B["接口：联调（v2）"]:5',
+              '  style A fill:#ff6b6b, color:#222;',
+            ].join('\n'),
+            headerIdx: 4,
+          },
+          {
+            name: 'CJK labels containing paired curly quotes inside double-quoted labels',
+            code: [
+              'venn-beta',
+              '  set A["模块\u201c核心\u201d：前端"]:20',
+              '  set B["模块\u201c基础\u201d：后端"]:15',
+              '  union A,B["接口\u201c契约\u201d"]:5',
+            ].join('\n'),
+          },
+          {
+            name: '3-set CJK Venn with text nodes and rgba styles',
+            code: [
+              'venn-beta',
+              '  title 产品三角：需求、设计、研发（Q4）',
+              '  set P["产品：需求（核心）"]:30',
+              '    text P1["PRD：评审"]',
+              '  set D[设计：交互（体验）]:25',
+              '  set E["研发：交付，质量"]:35',
+              '  union P,D,E["发布：上线（里程碑）"]:6',
+              '  style P fill:rgba(255, 99, 71, 0.4)',
+            ].join('\n'),
+          },
+        ];
+
+        for (const tc of validCjkCorpus) {
+          await expect(
+            mermaidAPI.parse(tc.code),
+            `live valid CJK: ${tc.name}`
+          ).resolves.toBeTruthy();
+          const scanned = scanVennStructure(tc.code.split('\n'), tc.headerIdx ?? 0);
+          expect(scanned.valid, `scanVennStructure valid CJK: ${tc.name}`).toBe(true);
+        }
+      });
+
+      it('catches the flagship CJK full-width colon at exact line 3, col 14 without touching valid CJK title on line 2', async () => {
+        const flagship = [
+          'venn-beta',
+          '  title 团队协作：前后端交集（2026）',
+          '  set A["前端"]：20',
+          '  set B["后端"]:15',
+          '  union A,B["接口"]:5',
+        ].join('\n');
+        const err = await captureParseError(flagship);
+        expect(err.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(err.diagnostic?.line).toBe(3);
+        expect(err.diagnostic?.column).toBe(14);
+        expect(err.diagnostic?.suggestion).toBe('  set A["前端"]:20');
+        await applySuggestionAndParse(flagship, 3, err.diagnostic!.suggestion!);
+      });
+
+      it('diagnoses all full-width body variants with 100% live-verified Try: and zero TRY_FAIL', async () => {
+        const fixableCases: {
+          name: string;
+          code: string;
+          line: number;
+          col: number;
+          expectedSug: string;
+        }[] = [
+          {
+            name: 'title：项目总览 -> space (NEVER ASCII colon)',
+            code: 'venn-beta\n  title：项目总览\n  set A',
+            line: 2,
+            col: 8,
+            expectedSug: '  title 项目总览',
+          },
+          {
+            name: 'title：团队协作：前后端（2026） preserves inner Chinese prose punctuation',
+            code: 'venn-beta\n  title：团队协作：前后端（2026）\n  set A',
+            line: 2,
+            col: 8,
+            expectedSug: '  title 团队协作：前后端（2026）',
+          },
+          {
+            name: 'union A，B',
+            code: ['venn-beta', '  set A', '  set B', '  union A，B'].join('\n'),
+            line: 4,
+            col: 10,
+            expectedSug: '  union A,B',
+          },
+          {
+            name: 'set A【"前端"】',
+            code: 'venn-beta\n  set A【"前端"】',
+            line: 2,
+            col: 8,
+            expectedSug: '  set A["前端"]',
+          },
+          {
+            name: 'set A【前端：核心】 preserving inner Chinese colon',
+            code: 'venn-beta\n  set A【前端：核心】',
+            line: 2,
+            col: 8,
+            expectedSug: '  set A[前端：核心]',
+          },
+          {
+            name: 'set “前端” curly double quotes',
+            code: 'venn-beta\n  set \u201c前端\u201d',
+            line: 2,
+            col: 7,
+            expectedSug: '  set "前端"',
+          },
+          {
+            name: 'set A； trailing full-width semicolon stripped (NEVER ASCII ;)',
+            code: 'venn-beta\n  set A；',
+            line: 2,
+            col: 8,
+            expectedSug: '  set A',
+          },
+          {
+            name: 'style A fill:#ff6b6b；color:#333 -> comma (NOT ;)',
+            code: ['venn-beta', '  set A', '  style A fill:#ff6b6b；color:#333'].join('\n'),
+            line: 3,
+            col: 23,
+            expectedSug: '  style A fill:#ff6b6b,color:#333',
+          },
+          {
+            name: 'style A fill:#ff6b6b；color:#333； -> mid comma + strip trailing ；',
+            code: ['venn-beta', '  set A', '  style A fill:#ff6b6b；color:#333；'].join('\n'),
+            line: 3,
+            col: 23,
+            expectedSug: '  style A fill:#ff6b6b,color:#333',
+          },
+          {
+            name: 'style A fill:rgb（255，0，0）',
+            code: ['venn-beta', '  set A', '  style A fill:rgb（255，0，0）'].join('\n'),
+            line: 3,
+            col: 19,
+            expectedSug: '  style A fill:rgb(255,0,0)',
+          },
+        ];
+
+        for (const tc of fixableCases) {
+          const err = await captureParseError(tc.code);
+          expect(err.diagnostic?.code, tc.name).toBe('FULLWIDTH_PUNCTUATION');
+          expect(err.diagnostic?.line, tc.name).toBe(tc.line);
+          expect(err.diagnostic?.column, tc.name).toBe(tc.col);
+          expect(err.diagnostic?.suggestion, tc.name).toBe(tc.expectedSug);
+          await applySuggestionAndParse(tc.code, tc.line, err.diagnostic!.suggestion!);
+        }
+
+        // Paired curly quotes inside an unclosed `["...` route to VENN_UNCLOSED_DELIMITER (not FULLWIDTH_PUNCTUATION)
+        const pairedCurlyUnclosed = 'venn-beta\n  set A["前端\u201c核心\u201d';
+        const errPairedUnclosed = await captureParseError(pairedCurlyUnclosed);
+        expect(errPairedUnclosed.diagnostic?.code).toBe('VENN_UNCLOSED_DELIMITER');
+        expect(errPairedUnclosed.diagnostic?.line).toBe(2);
+        expect(errPairedUnclosed.diagnostic?.column).toBe(8);
+        expect(errPairedUnclosed.diagnostic?.suggestion).toBe('  set A["前端\u201c核心\u201d"]');
+        await applySuggestionAndParse(
+          pairedCurlyUnclosed,
+          2,
+          errPairedUnclosed.diagnostic!.suggestion!
+        );
+
+        // `set 前端：20` (unquoted CJK ID + full-width colon): MUST NEVER emit a broken Try:
+        const unquotedCjkFwColon = 'venn-beta\n  set 前端：20';
+        const errUnquotedCjkFw = await captureParseError(unquotedCjkFwColon);
+        expect(errUnquotedCjkFw.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(errUnquotedCjkFw.diagnostic?.line).toBe(2);
+        expect(errUnquotedCjkFw.diagnostic?.column).toBe(9);
+        if (errUnquotedCjkFw.diagnostic?.suggestion !== undefined) {
+          await applySuggestionAndParse(
+            unquotedCjkFwColon,
+            2,
+            errUnquotedCjkFw.diagnostic.suggestion
+          );
+        }
+
+        // YAML frontmatter + comments + full-width offset alignment
+        const fmFullwidth = [
+          '---',
+          'title: 架构总览',
+          '---',
+          '%% 注释1',
+          '%% 注释2',
+          'venn-beta',
+          '  title 团队协作：前后端交集（2026）',
+          '  set A["前端"]：20',
+          '  set B["后端"]:15',
+          '  union A,B["接口"]:5',
+        ].join('\n');
+        const errFmFw = await captureParseError(fmFullwidth);
+        expect(errFmFw.diagnostic?.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(errFmFw.diagnostic?.line).toBe(8);
+        expect(errFmFw.diagnostic?.column).toBe(14);
+        expect(errFmFw.diagnostic?.suggestion).toBe('  set A["前端"]:20');
+        await applySuggestionAndParse(fmFullwidth, 8, errFmFw.diagnostic!.suggestion!);
+      });
+    });
+
+    describe('16. PR #2Z-2 40KB+ Adversarial ReDoS / O(N²) / P0-1 DoS Stress Probes (< 150ms)', () => {
+      it('completes 6,000-line fullwidth floods and 45KB+ body/style/union/title/fullwidth adversarial probes well under 150ms each', () => {
+        const probes: {
+          name: string;
+          input: string;
+          errMsg: string;
+          expectedLine: number;
+          expectedCode?: string;
+        }[] = [
+          {
+            name: '6000-line fullwidth flood (line-2 fullwidth hit, P0-1 gate)',
+            input: `venn-beta\n  set A：10\n${'  set B["测试"]：20\n'.repeat(6_000)}`,
+            errMsg: 'Lexical error on line 2.',
+            expectedLine: 2,
+            expectedCode: 'FULLWIDTH_PUNCTUATION',
+          },
+          {
+            name: '6000-line fullwidth flood after non-fullwidth line-2 error (Step 8 P0-1 gate)',
+            input: `venn-beta\n  bad_stmt\n${'  set B["测试"]：20\n'.repeat(6_000)}`,
+            errMsg: 'Parse error on line 2:',
+            expectedLine: 2,
+          },
+          {
+            name: '45KB unclosed style hsl(',
+            input: `venn-beta\n  set A\n  style A fill:hsl(${'1,'.repeat(22_500)}`,
+            errMsg: 'Parse error on line 3:',
+            expectedLine: 3,
+          },
+          {
+            name: '45KB style semicolon flood (a:b; x 11,000)',
+            input: `venn-beta\n  set A\n  style A ${'a:b;'.repeat(11_000)}`,
+            errMsg: 'Lexical error on line 3.',
+            expectedLine: 3,
+            expectedCode: 'VENN_STYLE_SYNTAX',
+          },
+          {
+            name: '45KB union missing-comma flood (A x 22,000)',
+            input: `venn-beta\n  set A\n  union ${'A '.repeat(22_000)}`,
+            errMsg: 'Parse error on line 3:',
+            expectedLine: 3,
+            expectedCode: 'VENN_UNION_SYNTAX',
+          },
+          {
+            name: '40KB fullwidth colon flood on set line',
+            input: `venn-beta\n  set A${'：'.repeat(20_000)}`,
+            errMsg: 'Lexical error on line 2.',
+            expectedLine: 2,
+            expectedCode: 'FULLWIDTH_PUNCTUATION',
+          },
+          {
+            name: '45KB title with trailing #',
+            input: `venn-beta\n  title ${'a'.repeat(45_000)}#`,
+            errMsg: 'Lexical error on line 2.',
+            expectedLine: 2,
+            expectedCode: 'VENN_TITLE_SYNTAX',
+          },
+        ];
+
+        for (const probe of probes) {
+          const t0 = performance.now();
+          const diag = buildErrorDiagnostic(new Error(probe.errMsg), probe.input, {
+            diagramType: 'venn',
+          });
+          const elapsed = performance.now() - t0;
+          expect(diag.line, probe.name).toBe(probe.expectedLine);
+          if (probe.expectedCode !== undefined) {
+            expect(diag.code, probe.name).toBe(probe.expectedCode);
+          }
+          expect(elapsed, `${probe.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(150);
+        }
+      });
+    });
+
+    describe('17. PR #2Z-2 Round-1 Audit Regressions (CWE-1333 \\u3000 ReDoS, 400KB Bounded Hints, P2 Swallowed-Title Non-Hijack & Title #/; After %%)', () => {
+      it('1. CWE-1333 \\u3000 ReDoS probe completes well under 150ms without backtracking hang', () => {
+        const fwSpaceFlood = `venn-beta\n${'\u3000'.repeat(45_000)}x`;
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(new Error('Lexical error on line 2.'), fwSpaceFlood, {
+          diagramType: 'venn',
+        });
+        const elapsed = performance.now() - t0;
+        expect(diag.code).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line).toBe(2);
+        expect(diag.column).toBe(1);
+        expect(elapsed, `45K \\u3000 ReDoS probe took ${elapsed.toFixed(1)}ms`).toBeLessThan(150);
+      });
+
+      it('2. bounds hint length (< 500) and allocations (< 150ms) on 400KB style %, text numeric ID, and title # floods', () => {
+        const boundedProbes: {
+          name: string;
+          input: string;
+          errMsg: string;
+          expectedCode: string;
+          expectedLine: number;
+        }[] = [
+          {
+            name: '400KB style font-size %',
+            input: `venn-beta\n  set A\n  style A font-size:${'1'.repeat(400_000)}%`,
+            errMsg: 'Lexical error on line 3.',
+            expectedCode: 'VENN_STYLE_SYNTAX',
+            expectedLine: 3,
+          },
+          {
+            name: '400KB text numeric ID with bracket label',
+            input: `venn-beta\n  set A\n  text A ${'1'.repeat(400_000)}["One"]`,
+            errMsg: 'Parse error on line 3:',
+            expectedCode: 'VENN_TEXT_SYNTAX',
+            expectedLine: 3,
+          },
+          {
+            name: '400KB title # flood',
+            input: `venn-beta\n  title ${'#'.repeat(400_000)}\n  set A`,
+            errMsg: 'Lexical error on line 2.',
+            expectedCode: 'VENN_TITLE_SYNTAX',
+            expectedLine: 2,
+          },
+        ];
+
+        for (const probe of boundedProbes) {
+          const t0 = performance.now();
+          const diag = buildErrorDiagnostic(new Error(probe.errMsg), probe.input, {
+            diagramType: 'venn',
+          });
+          const elapsed = performance.now() - t0;
+          expect(diag.code, probe.name).toBe(probe.expectedCode);
+          expect(diag.line, probe.name).toBe(probe.expectedLine);
+          expect(diag.hint, probe.name).toBeDefined();
+          expect(diag.hint!.length, probe.name).toBeLessThan(500);
+          expect(diag.suggestion, probe.name).toBeUndefined();
+          expect(elapsed, `${probe.name} took ${elapsed.toFixed(1)}ms`).toBeLessThan(150);
+        }
+      });
+
+      it('3. P2 swallowedTitleLine never hijacks unrelated downstream syntax errors while still blaming bare title when set A was swallowed', async () => {
+        const unrelatedDownstream = ['venn-beta', '  title', '  set A', '  set B:abc'].join('\n');
+        const errDownstream = await captureParseError(unrelatedDownstream);
+        expect(errDownstream.diagnostic?.code).toBe('VENN_SET_SYNTAX');
+        expect(errDownstream.diagnostic?.line).toBe(4);
+
+        const swallowedSetBeforeText = ['venn-beta', '  title', '  set A', '    text A1'].join(
+          '\n'
+        );
+        const errSwallowed = await captureParseError(swallowedSetBeforeText);
+        expect(errSwallowed.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errSwallowed.diagnostic?.line).toBe(2);
+        expect(errSwallowed.diagnostic?.column).toBe(3);
+      });
+
+      it('4. detects disallowed # and ; appearing after %% on title lines at exact raw col with verified Try:', async () => {
+        const titleHashAfterPct = ['venn-beta', '  title Overview %% item #1', '  set A'].join(
+          '\n'
+        );
+        const errHash = await captureParseError(titleHashAfterPct);
+        expect(errHash.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errHash.diagnostic?.line).toBe(2);
+        expect(errHash.diagnostic?.column).toBe(26);
+        expect(errHash.diagnostic?.suggestion).toBeDefined();
+        await applySuggestionAndParse(titleHashAfterPct, 2, errHash.diagnostic!.suggestion!);
+
+        const titleSemiAfterPct = ['venn-beta', '  title Overview %% note; v2', '  set A'].join(
+          '\n'
+        );
+        const errSemi = await captureParseError(titleSemiAfterPct);
+        expect(errSemi.diagnostic?.code).toBe('VENN_TITLE_SYNTAX');
+        expect(errSemi.diagnostic?.line).toBe(2);
+        expect(errSemi.diagnostic?.column).toBe(25);
+        expect(errSemi.diagnostic?.suggestion).toBeDefined();
+        await applySuggestionAndParse(titleSemiAfterPct, 2, errSemi.diagnostic!.suggestion!);
+      });
+    });
+  });
 });

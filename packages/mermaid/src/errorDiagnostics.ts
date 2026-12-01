@@ -4995,6 +4995,15 @@ const scanLineForFullwidth = (
   if (options.isTreemap) {
     return undefined;
   }
+  if (options.isVenn && options.vennStructure) {
+    return scanVennLineForFullwidth(
+      options.vennRawLines ?? [],
+      line,
+      lineNumber,
+      options.vennStructure.headerIdx,
+      options.vennStructure
+    );
+  }
   if (options.isVenn) {
     return undefined;
   }
@@ -65326,6 +65335,10 @@ export interface VennLineContext {
   entityMangledHashCol?: number;
   /** Whether `indentMode` was active at the start of this line */
   indentModeAtStart: boolean;
+  /** Active target sets (`currentSets`) at the start of this line, if any */
+  activeSetsAtStart?: readonly string[];
+  /** Statement kind that cleared `indentMode` prior to this line, if any */
+  indentResetByAtStart?: 'style' | 'title' | 'text';
 }
 
 export interface VennSingleUnionError {
@@ -66016,6 +66029,7 @@ export function scanVennStructure(
   let indentMode = false;
   let consumeIndentText = false;
   let currentSets: string[] | undefined;
+  let lastIndentResetBy: 'style' | 'title' | 'text' | undefined;
   let setCount = 0;
 
   let headerValid = false;
@@ -66630,9 +66644,22 @@ export function scanVennStructure(
     return tok;
   };
 
+  const recordLineStartState = (): void => {
+    if (p < cleanLen) {
+      const nextLn = cleanLines[p];
+      const ctx = lineContexts[nextLn - 1];
+      if (ctx) {
+        ctx.indentModeAtStart = indentMode;
+        ctx.activeSetsAtStart = currentSets;
+        ctx.indentResetByAtStart = indentMode ? undefined : lastIndentResetBy;
+      }
+    }
+  };
+
   const skipToNextLine = (): void => {
     if (bufferedToken?.kind === 'NEWLINE' || bufferedToken?.kind === 'EOF') {
       bufferedToken = undefined;
+      recordLineStartState();
       return;
     }
     bufferedToken = undefined;
@@ -66643,6 +66670,7 @@ export function scanVennStructure(
       p++;
       inBol = true;
     }
+    recordLineStartState();
   };
 
   const recordSyntaxErr = (tok: VennLexToken): void => {
@@ -66735,13 +66763,7 @@ export function scanVennStructure(
     }
     if (tok.kind === 'NEWLINE') {
       consume();
-      if (p < cleanLen) {
-        const nextLn = cleanLines[p];
-        const ctx = lineContexts[nextLn - 1];
-        if (ctx) {
-          ctx.indentModeAtStart = indentMode;
-        }
-      }
+      recordLineStartState();
       continue;
     }
 
@@ -66749,6 +66771,9 @@ export function scanVennStructure(
       consume();
       if (tok.line === headerLineNum) {
         headerLineHasBodyItem = true;
+      }
+      if (!indentMode && currentSets !== undefined) {
+        lastIndentResetBy ??= 'title';
       }
       markLineRangeValid(tok.line, tok.endLine);
       continue;
@@ -66810,6 +66835,7 @@ export function scanVennStructure(
       currentSets = [id.norm];
       setCount++;
       indentMode = true;
+      lastIndentResetBy = undefined;
       if (sizeNum !== undefined && sizeNum < 0 && sizeTok !== undefined) {
         negativeSizeEntries.push({
           line: sizeTok.line,
@@ -66891,6 +66917,7 @@ export function scanVennStructure(
       }
       currentSets = idList.map((e) => e.norm).sort();
       indentMode = true;
+      lastIndentResetBy = undefined;
       if (sizeNum !== undefined && sizeNum < 0 && sizeTok !== undefined) {
         negativeSizeEntries.push({
           line: sizeTok.line,
@@ -66908,6 +66935,9 @@ export function scanVennStructure(
       const textTok = consume();
       if (textTok.line === headerLineNum) {
         headerLineHasBodyItem = true;
+      }
+      if (!indentMode && currentSets !== undefined) {
+        lastIndentResetBy ??= 'text';
       }
       const targets = parseIdentifierList();
       if (!targets) {
@@ -66965,6 +66995,9 @@ export function scanVennStructure(
       const styleTok = consume();
       if (styleTok.line === headerLineNum) {
         headerLineHasBodyItem = true;
+      }
+      if (!indentMode && currentSets !== undefined) {
+        lastIndentResetBy ??= 'style';
       }
       const targets = parseIdentifierList();
       if (!targets) {
@@ -67787,7 +67820,2324 @@ const detectVennSyntaxMistakes = (
     }
   }
 
+  // P2: Bare `title` line that swallowed the following line across a newline and triggered a downstream error
+  if (structure.swallowedTitleLine && structure.firstError !== undefined) {
+    const swallowed = structure.swallowedTitleLine;
+    const triggeredOnSwallowedLine = structure.firstError.line === swallowed.swallowedLine;
+    let resolvedDownstreamError = false;
+    if (!triggeredOnSwallowedLine && structure.firstError.line > swallowed.swallowedLine) {
+      const titleRaw = rawLines[swallowed.titleLine - 1] ?? '';
+      const titlePrefix = titleRaw.slice(0, Math.max(0, swallowed.titleCol - 1));
+      const patched = [...rawLines];
+      patched[swallowed.titleLine - 1] = `${titlePrefix}title Venn Diagram`;
+      const patchedCheck = scanVennStructure(patched, headerIdx);
+      resolvedDownstreamError =
+        patchedCheck.valid ||
+        (patchedCheck.firstError !== undefined &&
+          patchedCheck.firstError.line > structure.firstError.line);
+    }
+    if (triggeredOnSwallowedLine || resolvedDownstreamError) {
+      return {
+        code: 'VENN_TITLE_SYNTAX',
+        line: swallowed.titleLine,
+        column: swallowed.titleCol,
+        hint: `On line ${swallowed.titleLine}, bare 'title' swallowed line ${swallowed.swallowedLine} ('${truncateHintExcerpt(swallowed.swallowedText.trim(), 32)}') as title text. Add title text after 'title' (e.g. 'title My Venn Diagram') or remove the bare 'title' line.`,
+      };
+    }
+  }
+
+  // P3: Top-6+ Venn body syntax diagnostics on the earliest failing body line
+  const targetLine = structure.firstError?.line ?? _mappedLine;
+  if (targetLine > headerIdx + 1 && targetLine <= rawLines.length) {
+    return detectVennBodyLineMistake(rawLines, targetLine, headerIdx, structure);
+  }
+
   return undefined;
+};
+
+/**
+ * Strictly O(L) comment splitter for a single Venn line: separates trailing inline `%%...`
+ * comments outside ASCII `"..."`, `[...]`, and inline `%%{...}%%` directives.
+ */
+const splitVennTrailingComment = (line: string): { code: string; comment: string } => {
+  const len = line.length;
+  let inDouble = false;
+  let inBracket = false;
+  for (let i = 0; i < len; i++) {
+    const c = line.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (c === 0x5d) {
+        inBracket = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x5b) {
+      if (i + 1 < len && line.charCodeAt(i + 1) === 0x22) {
+        const closeQ = line.indexOf('"', i + 2);
+        if (closeQ !== -1 && closeQ + 1 < len && line.charCodeAt(closeQ + 1) === 0x5d) {
+          i = closeQ + 1;
+          continue;
+        }
+      }
+      inBracket = true;
+      continue;
+    }
+    if (c === 0x25 && i + 1 < len && line.charCodeAt(i + 1) === 0x25) {
+      if (i + 2 < len && line.charCodeAt(i + 2) === 0x7b) {
+        const closeDir = line.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      return { code: line.slice(0, i), comment: line.slice(i) };
+    }
+  }
+  return { code: line, comment: '' };
+};
+
+const isVennFullwidthTriggerCode = (code: number): boolean =>
+  code === 0x3000 ||
+  code === 0x201c ||
+  code === 0x201d ||
+  code === 0x2018 ||
+  code === 0x2019 ||
+  code === 0x3010 ||
+  code === 0x3011 ||
+  code === 0xff03 ||
+  code === 0xff08 ||
+  code === 0xff09 ||
+  code === 0xff0b ||
+  code === 0xff0c ||
+  code === 0xff0d ||
+  code === 0xff0e ||
+  code === 0xff1a ||
+  code === 0xff1b ||
+  code === 0xff1d ||
+  code === 0xff3b ||
+  code === 0xff3d ||
+  (code >= 0xff10 && code <= 0xff19);
+
+const hasAnyVennFullwidthChar = (line: string): boolean => {
+  for (let i = 0; i < line.length; i++) {
+    if (isVennFullwidthTriggerCode(line.charCodeAt(i))) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Strictly O(L) zero-FP CJK full-width punctuation scanner for Mermaid Venn (`venn-beta`).
+ * Enforces the P0-1 O(1) `structure.firstError` DoS gate, preserves all valid CJK punctuation
+ * inside `title ...`, `"..."` strings, `[...]`/`["..."]` bracket labels, `%%` comments, and
+ * `%%{...}%%` directives, and verifies every `Try:` suggestion via `evaluateVennPatchedLine`
+ * (0% `TRY_FAIL`).
+ */
+const scanVennLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: VennDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber <= headerIdx + 1 || line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH) {
+    return undefined;
+  }
+  // P0-1 O(1) DoS guard: never scan trailing lines past an earlier structural/semantic error
+  if (
+    structure.firstError !== undefined &&
+    lineNumber !== structure.firstError.line &&
+    lineNumber !== structure.firstUnclosedDelimiter?.line &&
+    lineNumber !== structure.swallowedTitleLine?.titleLine
+  ) {
+    return undefined;
+  }
+  const ctx = structure.lineContexts[lineNumber - 1];
+  if (
+    ctx?.inDirective ||
+    ctx?.isComment ||
+    ctx?.inString ||
+    ctx?.inBracket ||
+    structure.validStatementLines.has(lineNumber)
+  ) {
+    return undefined;
+  }
+  if (line.trim().length === 0 || !hasAnyVennFullwidthChar(line)) {
+    return undefined;
+  }
+
+  const { code, comment } = splitVennTrailingComment(line);
+  const trimmedCode = code.trimStart();
+  if (trimmedCode.length === 0 || trimmedCode.startsWith('%%')) {
+    return undefined;
+  }
+
+  // Special case 1: `title：...` (full-width colon right after `title` -> replace with ASCII space, NEVER `:`)
+  const fwTitleColonMatch = /^([\t \u3000]*)(title)([\t \u3000]*)(：)([\S\s]*)$/i.exec(code);
+  if (fwTitleColonMatch) {
+    const fixedIndent = fwTitleColonMatch[1].replace(/\u3000/g, ' ');
+    const restText = fwTitleColonMatch[5].trim();
+    const firstFwSpace = code.indexOf('\u3000');
+    const colonIdx =
+      fwTitleColonMatch[1].length + fwTitleColonMatch[2].length + fwTitleColonMatch[3].length;
+    const isSpaceFirst = firstFwSpace !== -1 && firstFwSpace < colonIdx;
+    const candidate = restText.length > 0 ? `${fixedIndent}title ${restText}${comment}` : undefined;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: (isSpaceFirst ? firstFwSpace : colonIdx) + 1,
+      hint: isSpaceFirst
+        ? `On line ${lineNumber}, full-width space ('\\u3000') breaks Venn indentation. Use ASCII spaces instead.`
+        : `On line ${lineNumber}, 'title' in Venn diagrams does not take full-width '：' (or ':'). Use an ASCII space after 'title' instead.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNumber, candidate).suggestion,
+    };
+  }
+
+  // Special case 2: leading `\u3000` before an otherwise valid `title ...` (preserve ALL CJK prose in title!)
+  const fwTitleLeadMatch = /^([\t ]*\u3000[\t \u3000]*)(title[\t ][\S\s]*)$/i.exec(code);
+  if (fwTitleLeadMatch) {
+    const firstFwSpace = code.indexOf('\u3000');
+    const canBuildLeadCandidate = code.length <= MAX_SUGGESTION_LENGTH * 2;
+    const fixedIndent = canBuildLeadCandidate ? fwTitleLeadMatch[1].replace(/\u3000/g, ' ') : '';
+    const titleTail = comment ? fwTitleLeadMatch[2] : fwTitleLeadMatch[2].trimEnd();
+    const candidate = canBuildLeadCandidate ? `${fixedIndent}${titleTail}${comment}` : undefined;
+    return {
+      code: 'FULLWIDTH_PUNCTUATION',
+      line: lineNumber,
+      column: firstFwSpace + 1,
+      hint: `On line ${lineNumber}, full-width space ('\\u3000') breaks Venn indentation. Use ASCII spaces instead.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNumber, candidate).suggestion,
+    };
+  }
+
+  // Zero-FP guard: never flag valid CJK punctuation inside `title ...`, `title: ...`, `accTitle`, or `accDescr`
+  const asciiLeadTrimmed = code.replace(/^[\t ]+/, '');
+  if (/^(?:title|acctitle|accdescr)(?:$|[\t :;{])/i.test(asciiLeadTrimmed)) {
+    return undefined;
+  }
+
+  const isStyleLine = /^[\t \u3000]*style\b/i.test(code);
+  const canBuildCandidate = code.length <= MAX_SUGGESTION_LENGTH * 2;
+  const lastAsciiDouble = code.lastIndexOf('"');
+  const lastAsciiCloseBracket = code.lastIndexOf(']');
+  let lastNonTrailingSemiIdx = code.length - 1;
+  while (
+    lastNonTrailingSemiIdx >= 0 &&
+    (code.charCodeAt(lastNonTrailingSemiIdx) === 0x20 ||
+      code.charCodeAt(lastNonTrailingSemiIdx) === 0x09 ||
+      code.charCodeAt(lastNonTrailingSemiIdx) === 0xff1b ||
+      code.charCodeAt(lastNonTrailingSemiIdx) === 0x3b)
+  ) {
+    lastNonTrailingSemiIdx--;
+  }
+
+  let inDouble = false;
+  let inBracket = false;
+  let inFwBracket = false;
+  let inFwBracketQuoted = false;
+  let inCurlyDouble = false;
+  let inCurlySingle = false;
+  let nestedCurlyDoubleDepth = 0;
+  let nestedFwBracketDepth = 0;
+  let afterNumericTrigger = false;
+  let noMoreDirectiveClose = false;
+  let fixedCode = '';
+  let firstHitCol = -1;
+  let firstHitChar = '';
+  let firstHitAscii = '';
+
+  const recordHit = (idx: number, rawCh: string, asciiCh: string): void => {
+    if (firstHitCol === -1) {
+      firstHitCol = idx + 1;
+      firstHitChar = rawCh;
+      firstHitAscii = asciiCh;
+    }
+  };
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    const chCode = code.charCodeAt(i);
+
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        nestedCurlyDoubleDepth = 0;
+        if (canBuildCandidate) {
+          fixedCode += ch;
+        }
+        continue;
+      }
+      if (ch === '\u201c') {
+        nestedCurlyDoubleDepth++;
+        if (canBuildCandidate) {
+          fixedCode += ch;
+        }
+        continue;
+      }
+      if (ch === '\u201d') {
+        if (nestedCurlyDoubleDepth > 0) {
+          nestedCurlyDoubleDepth--;
+          if (canBuildCandidate) {
+            fixedCode += ch;
+          }
+          continue;
+        }
+        if (lastAsciiDouble <= i) {
+          inDouble = false;
+          recordHit(i, ch, '"');
+          if (canBuildCandidate) {
+            fixedCode += '"';
+          }
+          continue;
+        }
+      }
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    if (inBracket) {
+      if (ch === ']') {
+        inBracket = false;
+        nestedFwBracketDepth = 0;
+        if (canBuildCandidate) {
+          fixedCode += ch;
+        }
+        continue;
+      }
+      if (ch === '【' || ch === '［') {
+        nestedFwBracketDepth++;
+        if (canBuildCandidate) {
+          fixedCode += ch;
+        }
+        continue;
+      }
+      if (ch === '】' || ch === '］') {
+        if (nestedFwBracketDepth > 0) {
+          nestedFwBracketDepth--;
+          if (canBuildCandidate) {
+            fixedCode += ch;
+          }
+          continue;
+        }
+        if (lastAsciiCloseBracket <= i) {
+          inBracket = false;
+          recordHit(i, ch, ']');
+          if (canBuildCandidate) {
+            fixedCode += ']';
+          }
+          continue;
+        }
+      }
+      // Preserve ALL valid CJK punctuation inside `[...]` verbatim!
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    if (inFwBracket) {
+      if (
+        inFwBracketQuoted &&
+        ch === '\u201d' &&
+        i + 1 < code.length &&
+        (code.charAt(i + 1) === '】' || code.charAt(i + 1) === '］' || code.charAt(i + 1) === ']')
+      ) {
+        inFwBracket = false;
+        inFwBracketQuoted = false;
+        recordHit(i, ch, '"');
+        if (code.charAt(i + 1) !== ']') {
+          recordHit(i + 1, code.charAt(i + 1), ']');
+        }
+        if (canBuildCandidate) {
+          fixedCode += '"]';
+        }
+        i++;
+        continue;
+      }
+      if (ch === '】' || ch === '］' || ch === ']') {
+        inFwBracket = false;
+        inFwBracketQuoted = false;
+        if (ch !== ']') {
+          recordHit(i, ch, ']');
+        }
+        if (canBuildCandidate) {
+          fixedCode += ']';
+        }
+        continue;
+      }
+      // Preserve ALL valid CJK punctuation inside `【...】` verbatim!
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    if (inCurlyDouble) {
+      if (ch === '\u201d' || ch === '"') {
+        inCurlyDouble = false;
+        if (ch === '\u201d') {
+          recordHit(i, ch, '"');
+        }
+        if (canBuildCandidate) {
+          fixedCode += '"';
+        }
+        continue;
+      }
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    if (inCurlySingle) {
+      if (ch === '\u2019' || ch === "'") {
+        inCurlySingle = false;
+        if (ch === '\u2019') {
+          recordHit(i, ch, '"');
+        }
+        if (canBuildCandidate) {
+          fixedCode += '"';
+        }
+        continue;
+      }
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    // Skip inline `%%{...}%%` directives verbatim
+    if (
+      !noMoreDirectiveClose &&
+      chCode === 0x25 &&
+      i + 2 < code.length &&
+      code.charCodeAt(i + 1) === 0x25 &&
+      code.charCodeAt(i + 2) === 0x7b
+    ) {
+      const closeDir = code.indexOf('}%%', i + 3);
+      if (closeDir !== -1) {
+        if (canBuildCandidate) {
+          fixedCode += code.slice(i, closeDir + 3);
+        }
+        i = closeDir + 2;
+        continue;
+      }
+      noMoreDirectiveClose = true;
+    }
+
+    // Enter ASCII double-quoted string or bracket label safe zone
+    if (ch === '"') {
+      inDouble = true;
+      afterNumericTrigger = false;
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      afterNumericTrigger = false;
+      if (i + 1 < code.length && code.charAt(i + 1) === '"') {
+        inDouble = true;
+        if (canBuildCandidate) {
+          fixedCode += '["';
+        }
+        i++;
+        continue;
+      }
+      inBracket = true;
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    // Full-width bracket label `【...】` / `［...］`
+    if (ch === '【' || ch === '［') {
+      recordHit(i, ch, '[');
+      afterNumericTrigger = false;
+      inFwBracket = true;
+      if (i + 1 < code.length && code.charAt(i + 1) === '\u201c') {
+        inFwBracketQuoted = true;
+        if (canBuildCandidate) {
+          fixedCode += '["';
+        }
+        i++;
+        continue;
+      }
+      inFwBracketQuoted = false;
+      if (canBuildCandidate) {
+        fixedCode += '[';
+      }
+      continue;
+    }
+    if (ch === '】' || ch === '］') {
+      recordHit(i, ch, ']');
+      if (canBuildCandidate) {
+        fixedCode += ']';
+      }
+      continue;
+    }
+
+    // Curly quotes outside safe zones -> ASCII `"` (Venn only supports double-quoted strings)
+    if (ch === '\u201c') {
+      inCurlyDouble = true;
+      afterNumericTrigger = false;
+      recordHit(i, ch, '"');
+      if (canBuildCandidate) {
+        fixedCode += '"';
+      }
+      continue;
+    }
+    if (ch === '\u2018') {
+      inCurlySingle = true;
+      afterNumericTrigger = false;
+      recordHit(i, ch, '"');
+      if (canBuildCandidate) {
+        fixedCode += '"';
+      }
+      continue;
+    }
+    if (ch === '\u201d' || ch === '\u2019') {
+      recordHit(i, ch, '"');
+      if (canBuildCandidate) {
+        fixedCode += '"';
+      }
+      continue;
+    }
+
+    // Full-width colon `：` -> `:`
+    if (chCode === 0xff1a) {
+      recordHit(i, ch, ':');
+      afterNumericTrigger = true;
+      if (canBuildCandidate) {
+        fixedCode += ':';
+      }
+      continue;
+    }
+    if (ch === ':') {
+      afterNumericTrigger = true;
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    // Full-width comma `，` -> `,`
+    if (chCode === 0xff0c) {
+      recordHit(i, ch, ',');
+      if (canBuildCandidate) {
+        fixedCode += ',';
+      }
+      continue;
+    }
+
+    // Full-width semicolon `；` -> strip at EOL, or `,` between `style` properties (NEVER ASCII `;`!)
+    if (chCode === 0xff1b) {
+      if (i > lastNonTrailingSemiIdx) {
+        recordHit(i, ch, '');
+      } else if (isStyleLine) {
+        recordHit(i, ch, ',');
+        if (canBuildCandidate) {
+          fixedCode += ',';
+        }
+      } else {
+        recordHit(i, ch, '');
+      }
+      continue;
+    }
+
+    // Full-width parentheses `（` / `）` -> `(` / `)` (for `rgb(...)` / `rgba(...)`)
+    if (chCode === 0xff08 || chCode === 0xff09) {
+      const asciiParen = chCode === 0xff08 ? '(' : ')';
+      recordHit(i, ch, asciiParen);
+      if (chCode === 0xff08) {
+        afterNumericTrigger = true;
+      }
+      if (canBuildCandidate) {
+        fixedCode += asciiParen;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      afterNumericTrigger = true;
+      if (canBuildCandidate) {
+        fixedCode += ch;
+      }
+      continue;
+    }
+
+    // Full-width ideographic space `\u3000` -> ASCII space
+    if (chCode === 0x3000) {
+      recordHit(i, ch, ' ');
+      if (canBuildCandidate) {
+        fixedCode += ' ';
+      }
+      continue;
+    }
+
+    // Full-width `#`, `+`, `-`, `=`
+    if (chCode === 0xff03) {
+      recordHit(i, ch, '#');
+      if (canBuildCandidate) {
+        fixedCode += '#';
+      }
+      continue;
+    }
+    if (chCode === 0xff0b || chCode === 0xff0d) {
+      const asciiSign = chCode === 0xff0b ? '+' : '-';
+      recordHit(i, ch, asciiSign);
+      if (canBuildCandidate) {
+        fixedCode += asciiSign;
+      }
+      continue;
+    }
+    if (chCode === 0xff1d) {
+      recordHit(i, ch, ':');
+      afterNumericTrigger = true;
+      if (canBuildCandidate) {
+        fixedCode += ':';
+      }
+      continue;
+    }
+
+    // Full-width digits `０`–`９` and `．` in numeric value positions
+    if (afterNumericTrigger && chCode >= 0xff10 && chCode <= 0xff19) {
+      const asciiDigit = String.fromCharCode(chCode - 0xfee0);
+      recordHit(i, ch, asciiDigit);
+      if (canBuildCandidate) {
+        fixedCode += asciiDigit;
+      }
+      continue;
+    }
+    if (afterNumericTrigger && chCode === 0xff0e) {
+      recordHit(i, ch, '.');
+      if (canBuildCandidate) {
+        fixedCode += '.';
+      }
+      continue;
+    }
+
+    if (canBuildCandidate) {
+      fixedCode += ch;
+    }
+  }
+
+  if (firstHitCol === -1) {
+    return undefined;
+  }
+
+  const candidate = canBuildCandidate ? `${fixedCode.trimEnd()}${comment}` : undefined;
+  const evalRes = evaluateVennPatchedLine(rawLines, headerIdx, lineNumber, candidate);
+
+  let hint: string;
+  if (firstHitChar === '；') {
+    hint =
+      firstHitAscii === ','
+        ? `On line ${lineNumber}, full-width '；' cannot separate Venn 'style' properties. Use an ASCII comma ',' instead.`
+        : `On line ${lineNumber}, trailing full-width '；' is not allowed in Venn syntax. Remove '；'.`;
+  } else if (firstHitChar === '\u3000') {
+    hint = `On line ${lineNumber}, full-width space ('\\u3000') detected outside quotes/labels. Use ASCII spaces instead.`;
+  } else {
+    hint = `On line ${lineNumber}, full-width '${firstHitChar}' detected outside quotes/labels. Use ASCII '${firstHitAscii}' instead.`;
+  }
+
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: firstHitCol,
+    hint,
+    suggestion: evalRes.suggestion,
+  };
+};
+
+/**
+ * Category #6 (`VENN_COMMENT_SPACING`): catches inline `%%` comments glued directly to a
+ * preceding non-`}` character (`set A%%note`, `set A:1%%note`, `union A,B%%note`), where
+ * `venn.jison` Rule 1 (`[^}]%%[^\n]*`) consumes the character immediately before `%%`.
+ */
+const detectVennCommentSpacingMistake = (
+  rawLines: readonly string[],
+  rawLine: string,
+  indentLen: number,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  const len = rawLine.length;
+  let inDouble = false;
+  let inBracket = false;
+  for (let i = indentLen; i < len; i++) {
+    const c = rawLine.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (c === 0x5d) {
+        inBracket = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x5b) {
+      if (i + 1 < len && rawLine.charCodeAt(i + 1) === 0x22) {
+        const closeQ = rawLine.indexOf('"', i + 2);
+        if (closeQ !== -1 && closeQ + 1 < len && rawLine.charCodeAt(closeQ + 1) === 0x5d) {
+          i = closeQ + 1;
+          continue;
+        }
+      }
+      inBracket = true;
+      continue;
+    }
+    if (c === 0x25 && i + 1 < len && rawLine.charCodeAt(i + 1) === 0x25) {
+      if (i + 2 < len && rawLine.charCodeAt(i + 2) === 0x7b) {
+        const closeDir = rawLine.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          i = closeDir + 2;
+          continue;
+        }
+      }
+      if (i > indentLen) {
+        const prevCode = rawLine.charCodeAt(i - 1);
+        if (!isVennSpaceOrTab(prevCode) && prevCode !== 0x7d) {
+          const candidate = `${rawLine.slice(0, i)} ${rawLine.slice(i)}`;
+          const evalRes = evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate);
+          if (evalRes.resolved) {
+            return {
+              code: 'VENN_COMMENT_SPACING',
+              line: lineNum,
+              column: i + 1,
+              hint: `On line ${lineNum}, add a space before inline comment '%%' — Venn's lexer swallows the character immediately before '%%' unless separated by whitespace.`,
+              suggestion: evalRes.suggestion,
+            };
+          }
+        }
+      }
+      break;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Replaces single-quoted string literals `'...'` outside `"..."` and `[...]` with double-quoted
+ * `"..."` (only when the interior contains no `"`), returning the first `'` offset and fixed line.
+ */
+const detectVennSingleQuoteMistake = (
+  rawLines: readonly string[],
+  codeTrimEnd: string,
+  tailSuffix: string,
+  indentLen: number,
+  lineNum: number,
+  headerIdx: number,
+  codeForStatement:
+    | 'VENN_SET_SYNTAX'
+    | 'VENN_UNION_SYNTAX'
+    | 'VENN_TEXT_SYNTAX'
+    | 'VENN_STYLE_SYNTAX'
+): DiagnosticMistakeMatch | undefined => {
+  if (!codeTrimEnd.includes("'")) {
+    return undefined;
+  }
+  const len = codeTrimEnd.length;
+  const canBuildCandidate = len <= MAX_SUGGESTION_LENGTH * 2;
+  let inDouble = false;
+  let inBracket = false;
+  let firstSingleIdx = -1;
+  let hasUnsafeInnerDouble = false;
+  let fixed = '';
+  let copiedUntil = 0;
+
+  for (let i = indentLen; i < len; i++) {
+    const c = codeTrimEnd.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (c === 0x5d) {
+        inBracket = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x5b) {
+      if (i + 1 < len && codeTrimEnd.charCodeAt(i + 1) === 0x22) {
+        const closeQ = codeTrimEnd.indexOf('"', i + 2);
+        if (closeQ !== -1 && closeQ + 1 < len && codeTrimEnd.charCodeAt(closeQ + 1) === 0x5d) {
+          i = closeQ + 1;
+          continue;
+        }
+      }
+      inBracket = true;
+      continue;
+    }
+    if (c === 0x27) {
+      const closeSingle = codeTrimEnd.indexOf("'", i + 1);
+      if (closeSingle === -1) {
+        return {
+          code: codeForStatement,
+          line: lineNum,
+          column: i + 1,
+          hint: `On line ${lineNum}, Venn strings require double quotes ('"..."'), not single quotes ("'...'").`,
+        };
+      }
+      if (firstSingleIdx === -1) {
+        firstSingleIdx = i;
+        if (!canBuildCandidate) {
+          break;
+        }
+      }
+      const inner = codeTrimEnd.slice(i + 1, closeSingle);
+      if (inner.includes('"')) {
+        hasUnsafeInnerDouble = true;
+      } else {
+        fixed += `${codeTrimEnd.slice(copiedUntil, i)}"${inner}"`;
+        copiedUntil = closeSingle + 1;
+      }
+      i = closeSingle;
+    }
+  }
+
+  if (firstSingleIdx === -1) {
+    return undefined;
+  }
+
+  const candidate =
+    !canBuildCandidate || hasUnsafeInnerDouble
+      ? undefined
+      : `${fixed}${codeTrimEnd.slice(copiedUntil)}${tailSuffix}`;
+  return {
+    code: codeForStatement,
+    line: lineNum,
+    column: firstSingleIdx + 1,
+    hint: `On line ${lineNum}, Venn strings require double quotes ('"..."'), not single quotes ("'...'").`,
+    suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+  };
+};
+
+/**
+ * Advances past `style <identifierList>` at the start of a `style` line in O(L) and returns
+ * the 0-based offset of the first style property/value token (or `-1` if no target list).
+ */
+const findVennStylePropsOffset = (codeTrimEnd: string, indentLen: number): number => {
+  const len = codeTrimEnd.length;
+  let pos = indentLen + 5; // past `style`
+  if (pos >= len || !isVennSpaceOrTab(codeTrimEnd.charCodeAt(pos))) {
+    return -1;
+  }
+  while (pos < len && isVennSpaceOrTab(codeTrimEnd.charCodeAt(pos))) {
+    pos++;
+  }
+  let targetCount = 0;
+  while (pos < len) {
+    const startPos = pos;
+    if (codeTrimEnd.charCodeAt(pos) === 0x22) {
+      const closeQ = codeTrimEnd.indexOf('"', pos + 1);
+      if (closeQ === -1) {
+        return -1;
+      }
+      pos = closeQ + 1;
+    } else if (isVennIdStart(codeTrimEnd.charCodeAt(pos))) {
+      pos++;
+      while (pos < len && isVennIdPart(codeTrimEnd.charCodeAt(pos))) {
+        pos++;
+      }
+    } else {
+      break;
+    }
+    // Never consume a `prop:val` or `prop=val` token as a target identifier
+    let afterId = pos;
+    while (afterId < len && isVennSpaceOrTab(codeTrimEnd.charCodeAt(afterId))) {
+      afterId++;
+    }
+    if (
+      targetCount > 0 &&
+      afterId < len &&
+      (codeTrimEnd.charCodeAt(afterId) === 0x3a || codeTrimEnd.charCodeAt(afterId) === 0x3d)
+    ) {
+      return startPos;
+    }
+    targetCount++;
+    pos = afterId;
+    if (pos < len && codeTrimEnd.charCodeAt(pos) === 0x2c) {
+      pos++;
+      while (pos < len && isVennSpaceOrTab(codeTrimEnd.charCodeAt(pos))) {
+        pos++;
+      }
+      continue;
+    }
+    break;
+  }
+  return targetCount > 0 && pos < len ? pos : -1;
+};
+
+const VENN_OPACITY_PROP_RE = /^(?:opacity|fill-opacity|stroke-opacity)$/i;
+
+/**
+ * Category #4 (`VENN_STYLE_SYNTAX`): catches `classDef`/`class`, `;` property separators
+ * (including `encodeEntities` `#hex;` mangling), trailing `;`, `=` instead of `:`, `hsl`/`hsla`,
+ * `%` values, missing property names (`style A #ff6b6b`), missing `:`, and single-quoted values.
+ */
+const detectVennStyleMistake = (
+  rawLines: readonly string[],
+  codeTrimEnd: string,
+  tailSuffix: string,
+  indentLen: number,
+  trimmed: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  // 4a. Unsupported `classDef` / `class` statements
+  const classDefMatch = /^(classdef)(?:$|[\t :;])/i.exec(trimmed);
+  if (classDefMatch) {
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, '${classDefMatch[1]}' is not supported in 'venn-beta'. Style sets directly using 'style <setId> fill:#color, color:#color' instead.`,
+    };
+  }
+  const classStmtMatch = /^(class)[\t ]+\S/i.exec(trimmed);
+  if (classStmtMatch) {
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, '${classStmtMatch[1]}' is not supported in 'venn-beta'. Apply styles directly using 'style <setId> fill:#color, color:#color' instead.`,
+    };
+  }
+
+  if (!/^style\b/i.test(trimmed)) {
+    return undefined;
+  }
+
+  const singleQuoteHit = detectVennSingleQuoteMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indentLen,
+    lineNum,
+    headerIdx,
+    'VENN_STYLE_SYNTAX'
+  );
+  if (singleQuoteHit) {
+    return singleQuoteHit;
+  }
+
+  const propsOffset = findVennStylePropsOffset(codeTrimEnd, indentLen);
+  if (propsOffset === -1) {
+    return undefined;
+  }
+  const prefixBeforeProps = codeTrimEnd.slice(0, propsOffset);
+  const propsText = codeTrimEnd.slice(propsOffset);
+
+  // 4b. Semicolon `;` property separator (including `encodeEntities` `#hex;` mangling!) or trailing `;`
+  let firstSemiIdx = -1;
+  let hasContentAfterFirstSemi = false;
+  let inDouble = false;
+  for (let i = 0; i < propsText.length; i++) {
+    const c = propsText.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x3b) {
+      if (firstSemiIdx === -1) {
+        firstSemiIdx = i;
+        let q = i + 1;
+        while (
+          q < propsText.length &&
+          (isVennSpaceOrTab(propsText.charCodeAt(q)) || propsText.charCodeAt(q) === 0x3b)
+        ) {
+          q++;
+        }
+        hasContentAfterFirstSemi = q < propsText.length;
+      }
+      break;
+    }
+  }
+
+  const canBuildStyleCandidate = codeTrimEnd.length <= MAX_SUGGESTION_LENGTH * 2;
+  if (firstSemiIdx !== -1) {
+    if (hasContentAfterFirstSemi) {
+      // Replace internal `;` separators outside `"..."` with `,` and strip any trailing `;`
+      let candidate: string | undefined;
+      if (canBuildStyleCandidate) {
+        let endIdx = propsText.length;
+        while (
+          endIdx > 0 &&
+          (isVennSpaceOrTab(propsText.charCodeAt(endIdx - 1)) ||
+            propsText.charCodeAt(endIdx - 1) === 0x3b)
+        ) {
+          endIdx--;
+        }
+        let fixedProps = '';
+        let qDouble = false;
+        for (let i = 0; i < endIdx; i++) {
+          const ch = propsText.charAt(i);
+          if (qDouble) {
+            if (ch === '"') {
+              qDouble = false;
+            }
+            fixedProps += ch;
+            continue;
+          }
+          if (ch === '"') {
+            qDouble = true;
+            fixedProps += ch;
+            continue;
+          }
+          if (ch === ';') {
+            const nextCh = i + 1 < endIdx ? propsText.charAt(i + 1) : '';
+            fixedProps += nextCh === ' ' || nextCh === '\t' ? ',' : ', ';
+            continue;
+          }
+          fixedProps += ch;
+        }
+        candidate = `${prefixBeforeProps}${fixedProps}${tailSuffix}`;
+      }
+      return {
+        code: 'VENN_STYLE_SYNTAX',
+        line: lineNum,
+        column: propsOffset + firstSemiIdx + 1,
+        hint: `On line ${lineNum}, Venn 'style' separates CSS properties with commas (','), not semicolons (';', which also triggers '#hex;' entity encoding). Replace ';' with ',' and remove any trailing ';'.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Trailing `;` on non-hex, space-before-hex, rgb/rgba, or uppercase `STYLE` line
+    const candidate = canBuildStyleCandidate
+      ? `${prefixBeforeProps}${propsText.slice(0, firstSemiIdx).trimEnd()}${tailSuffix}`
+      : undefined;
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line: lineNum,
+      column: propsOffset + firstSemiIdx + 1,
+      hint: `On line ${lineNum}, remove the trailing ';' from the 'style' statement (Venn only strips a trailing ';' directly after a ':#hex' color with no space before '#').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 4c. `=` instead of `:` (`style A fill=#ff6b6b`, `style A fill=#ff6b6b, color=#333`)
+  let firstEqIdx = -1;
+  let eqFixedProps = '';
+  let eqCopied = 0;
+  inDouble = false;
+  for (let i = 0; i < propsText.length; i++) {
+    const c = propsText.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x3d) {
+      if (firstEqIdx === -1) {
+        firstEqIdx = i;
+        if (!canBuildStyleCandidate) {
+          break;
+        }
+      }
+      let leftEnd = i;
+      while (leftEnd > eqCopied && isVennSpaceOrTab(propsText.charCodeAt(leftEnd - 1))) {
+        leftEnd--;
+      }
+      let rightStart = i + 1;
+      while (rightStart < propsText.length && isVennSpaceOrTab(propsText.charCodeAt(rightStart))) {
+        rightStart++;
+      }
+      eqFixedProps += `${propsText.slice(eqCopied, leftEnd)}:`;
+      eqCopied = rightStart;
+      i = rightStart - 1;
+    }
+  }
+  if (firstEqIdx !== -1) {
+    const candidate = canBuildStyleCandidate
+      ? `${prefixBeforeProps}${eqFixedProps}${propsText.slice(eqCopied)}${tailSuffix}`
+      : undefined;
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line: lineNum,
+      column: propsOffset + firstEqIdx + 1,
+      hint: `On line ${lineNum}, Venn 'style' properties use ':' (not '='), for example 'fill:#ff6b6b'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 4d. Unquoted `hsl(...)` / `hsla(...)` CSS color values (checked BEFORE `%` because `hsl()` contains `%`!)
+  inDouble = false;
+  for (let i = 0; i < propsText.length; i++) {
+    const c = propsText.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (
+      (c === 0x68 || c === 0x48) &&
+      (i === 0 || !isVennIdPart(propsText.charCodeAt(i - 1))) &&
+      (matchesAsciiInsensitiveAt(propsText, i, 'hsl(') ||
+        matchesAsciiInsensitiveAt(propsText, i, 'hsla('))
+    ) {
+      const closeParen = propsText.indexOf(')', i + 4);
+      if (closeParen === -1) {
+        break;
+      }
+      const fnName = matchesAsciiInsensitiveAt(propsText, i, 'hsla(') ? 'hsla' : 'hsl';
+      const hslRaw = propsText.slice(i, closeParen + 1);
+      const candidate = `${prefixBeforeProps}${propsText.slice(0, i)}"${hslRaw}"${propsText.slice(closeParen + 1)}${tailSuffix}`;
+      return {
+        code: 'VENN_STYLE_SYNTAX',
+        line: lineNum,
+        column: propsOffset + i + 1,
+        hint: `On line ${lineNum}, wrap CSS '${fnName}(...)' values in double quotes (e.g. 'fill:"${truncateHintExcerpt(hslRaw, 28)}"'), or use '#hex' / 'rgb(...)' / 'rgba(...)'.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 4e. Unquoted percentage value (`style A fill-opacity:50%`, `style A font-size:120%`)
+  inDouble = false;
+  let inParen = false;
+  let lastPropName = '';
+  for (let i = 0; i < propsText.length; i++) {
+    const c = propsText.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x28) {
+      inParen = true;
+      continue;
+    }
+    if (c === 0x29) {
+      inParen = false;
+      continue;
+    }
+    if (inParen) {
+      continue;
+    }
+    if (c === 0x3a) {
+      let propEnd = i;
+      while (propEnd > 0 && isVennSpaceOrTab(propsText.charCodeAt(propEnd - 1))) {
+        propEnd--;
+      }
+      let propStart = propEnd;
+      while (propStart > 0 && isVennIdPart(propsText.charCodeAt(propStart - 1))) {
+        propStart--;
+      }
+      lastPropName = propsText.slice(propStart, propEnd);
+      continue;
+    }
+    if (c === 0x25) {
+      let numEnd = i;
+      while (numEnd > 0 && isVennSpaceOrTab(propsText.charCodeAt(numEnd - 1))) {
+        numEnd--;
+      }
+      let numStart = numEnd;
+      while (
+        numStart > 0 &&
+        (isVennAsciiDigit(propsText.charCodeAt(numStart - 1)) ||
+          propsText.charCodeAt(numStart - 1) === 0x2e)
+      ) {
+        numStart--;
+      }
+      if (numStart < numEnd) {
+        const rawNum = propsText.slice(numStart, numEnd);
+        const displayNum = truncateHintExcerpt(rawNum, 24);
+        const parsedNum = Number.parseFloat(rawNum);
+        const isOpacity =
+          VENN_OPACITY_PROP_RE.test(lastPropName) &&
+          Number.isFinite(parsedNum) &&
+          parsedNum >= 0 &&
+          parsedNum <= 100;
+        const replacement = isOpacity
+          ? String(Number((parsedNum / 100).toPrecision(12)))
+          : `"${rawNum}%"`;
+        const candidate = `${prefixBeforeProps}${propsText.slice(0, numStart)}${replacement}${propsText.slice(i + 1)}${tailSuffix}`;
+        return {
+          code: 'VENN_STYLE_SYNTAX',
+          line: lineNum,
+          column: propsOffset + i + 1,
+          hint: isOpacity
+            ? `On line ${lineNum}, Venn 'style' opacity expects a decimal (0 to 1), not '${displayNum}%'. Use '${replacement}'.`
+            : `On line ${lineNum}, bare '%' is not allowed in unquoted Venn 'style' values. Wrap '${displayNum}%' in double quotes ('"${displayNum}%"').`,
+          suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+        };
+      }
+    }
+  }
+
+  // 4f. Missing property name before color (`style A #ff6b6b`, `style A, B rgb(255, 0, 0)`)
+  const missingPropMatch = /^(#[\da-f]{3,8}|rgba?\([^)]*\))/i.exec(propsText);
+  if (missingPropMatch) {
+    const colorTok = missingPropMatch[1];
+    const candidate = `${prefixBeforeProps}fill:${propsText}${tailSuffix}`;
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line: lineNum,
+      column: propsOffset + 1,
+      hint: `On line ${lineNum}, missing CSS property name before '${truncateHintExcerpt(colorTok, 24)}' in 'style'. Specify a property such as 'fill:${truncateHintExcerpt(colorTok, 24)}'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 4g. Missing colon between property name and value (`style A fill #ff6b6b`)
+  const missingColonMatch =
+    /^([_a-z][\w-]*)([\t ]+)(#[\da-f]{3,8}|rgba?\([^)]*\)|"[^"]*"|[_a-z][\w-]*|[+-]?(?:\d+(?:\.\d+)?|\.\d+))$/i.exec(
+      propsText
+    );
+  if (missingColonMatch) {
+    const propName = missingColonMatch[1];
+    const val = missingColonMatch[3];
+    const displayProp = truncateHintExcerpt(propName, 24);
+    const displayVal = truncateHintExcerpt(val, 24);
+    const candidate = `${prefixBeforeProps}${propName}:${val}${tailSuffix}`;
+    return {
+      code: 'VENN_STYLE_SYNTAX',
+      line: lineNum,
+      column: propsOffset + propName.length + missingColonMatch[2].length + 1,
+      hint: `On line ${lineNum}, add ':' between style property '${displayProp}' and its value '${displayVal}' (e.g. '${displayProp}:${displayVal}').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #5 (`VENN_TITLE_SYNTAX`): catches unsupported `accTitle`/`accDescr`, `title: ...`,
+ * disallowed `#` or `;` inside `title`, and bare `title` alone on a line.
+ */
+const detectVennTitleMistake = (
+  rawLines: readonly string[],
+  indent: string,
+  indentLen: number,
+  trimmed: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  // 5a. Unsupported `accTitle` / `accDescr`
+  const accMatch = /^(acctitle|accdescr)(?:$|[\t :;{])/i.exec(trimmed);
+  if (accMatch) {
+    return {
+      code: 'VENN_TITLE_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, '${accMatch[1]}' is not currently supported in 'venn-beta'. Use 'title <text>' for a diagram title or '%%' comments for notes.`,
+    };
+  }
+
+  if (!/^title(?:$|[\t :;])/i.test(trimmed)) {
+    return undefined;
+  }
+
+  // 5b. Colon after `title` (`title: My Chart`)
+  const colonMatch = /^(title)([\t ]*)(:)([\S\s]*)$/i.exec(trimmed);
+  if (colonMatch) {
+    const colonCol = indentLen + colonMatch[1].length + colonMatch[2].length + 1;
+    const rest = colonMatch[4].trim();
+    const candidate = rest.length > 0 ? `${indent}${colonMatch[1]} ${rest}` : undefined;
+    return {
+      code: 'VENN_TITLE_SYNTAX',
+      line: lineNum,
+      column: colonCol,
+      hint: `On line ${lineNum}, 'title' in Venn diagrams does not take a colon ':'. Write '${colonMatch[1]} ${truncateHintExcerpt(rest || 'My Chart', 32)}' with a space instead.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 5c. Disallowed `#` or `;` inside `title ...` (skipping `#\w+;` entities encoded by `encodeEntities`
+  //     and inline `%%{...}%%` directives stripped by `removeDirectives`)
+  const bodyMatch = /^(title[\t ]+)([\S\s]+)$/i.exec(trimmed);
+  if (bodyMatch) {
+    const body = bodyMatch[2];
+    const canBuildCandidate = body.length <= MAX_SUGGESTION_LENGTH * 2;
+    let firstBadIdx = -1;
+    let firstBadCh = '';
+    let fixedBody = '';
+    let noMoreDirClose = false;
+    let i = 0;
+    while (i < body.length) {
+      const c = body.charCodeAt(i);
+      if (c === 0x25 && !noMoreDirClose && body.startsWith('%%{', i)) {
+        const closeDir = body.indexOf('}%%', i + 3);
+        if (closeDir !== -1) {
+          if (canBuildCandidate) {
+            fixedBody += body.slice(i, closeDir + 3);
+          }
+          i = closeDir + 3;
+          continue;
+        }
+        noMoreDirClose = true;
+      }
+      if (c === 0x23) {
+        let j = i + 1;
+        while (j < body.length && isVennWordChar(body.charCodeAt(j))) {
+          j++;
+        }
+        if (j > i + 1 && j < body.length && body.charCodeAt(j) === 0x3b) {
+          if (canBuildCandidate) {
+            fixedBody += body.slice(i, j + 1);
+          }
+          i = j + 1;
+          continue;
+        }
+        if (firstBadIdx === -1) {
+          firstBadIdx = i;
+          firstBadCh = '#';
+          if (!canBuildCandidate) {
+            break;
+          }
+        }
+        fixedBody += 'No.';
+        i++;
+        continue;
+      }
+      if (c === 0x3b) {
+        if (firstBadIdx === -1) {
+          firstBadIdx = i;
+          firstBadCh = ';';
+          if (!canBuildCandidate) {
+            break;
+          }
+        }
+        let restIdx = i + 1;
+        while (restIdx < body.length && isVennSpaceOrTab(body.charCodeAt(restIdx))) {
+          restIdx++;
+        }
+        if (restIdx < body.length) {
+          fixedBody += fixedBody.endsWith(' ') ? '-' : ' -';
+        }
+        i++;
+        continue;
+      }
+      if (canBuildCandidate) {
+        fixedBody += body.charAt(i);
+      }
+      i++;
+    }
+    if (firstBadIdx !== -1) {
+      const cleanedBody = canBuildCandidate ? fixedBody.trimEnd() : '';
+      const candidate =
+        canBuildCandidate && cleanedBody.length > 0
+          ? `${indent}${bodyMatch[1]}${cleanedBody}`
+          : undefined;
+      return {
+        code: 'VENN_TITLE_SYNTAX',
+        line: lineNum,
+        column: indentLen + bodyMatch[1].length + firstBadIdx + 1,
+        hint: `On line ${lineNum}, Venn diagram titles cannot contain '${firstBadCh}' (the 'title' rule stops at '#' and ';'). Remove or replace '${firstBadCh}'.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 5d. Bare `title` alone on a line (at EOF or followed by blank line)
+  if (/^title$/i.test(trimmed)) {
+    return {
+      code: 'VENN_TITLE_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, 'title' requires text on the same line (for example, 'title My Venn Diagram'). A bare 'title' otherwise swallows the next line as title text.`,
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Shared `[label]` and `: <size>` tail syntax diagnostics for both `set` and `union` statements:
+ * empty `[]`, embedded `"` inside closed `[...]`/`["..."]`, inverted `:size[label]`, missing
+ * brackets around label, and bad size syntax (`=`, `%`, `"20"`, `$20`, `20px`, missing/non-numeric).
+ */
+const detectVennSubsetTailMistake = (
+  rawLines: readonly string[],
+  codeTrimEnd: string,
+  tailSuffix: string,
+  afterIdsOffset: number,
+  lineNum: number,
+  headerIdx: number,
+  allowUnbracketedStringLabel: boolean
+): DiagnosticMistakeMatch | undefined => {
+  const idPart = codeTrimEnd.slice(0, afterIdsOffset);
+  const rest = codeTrimEnd.slice(afterIdsOffset);
+  const restLead = rest.length - rest.trimStart().length;
+  const restTrim = rest.slice(restLead);
+  if (restTrim.length === 0) {
+    return undefined;
+  }
+  const restStartCol = afterIdsOffset + restLead + 1;
+
+  // 1. Empty bracket label (`set A[]`, `set A[]: 20`, `union A, B[]`)
+  if (restTrim.startsWith('[]')) {
+    const afterEmpty = restTrim.slice(2);
+    const candidate = `${idPart.trimEnd()}${afterEmpty}${tailSuffix}`;
+    return {
+      code: 'VENN_SET_SYNTAX',
+      line: lineNum,
+      column: restStartCol,
+      hint: `On line ${lineNum}, bracket labels '[]' cannot be empty in Venn diagrams. Add label text inside '[...]' or remove '[]'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 2. Embedded `"` inside closed same-line bracket label (`set A[foo"bar]`, `set A["foo"bar"]`)
+  if (restTrim.startsWith('[')) {
+    const bracketAbsStart = afterIdsOffset + restLead;
+    if (restTrim.startsWith('["')) {
+      const closeQB = restTrim.lastIndexOf('"]');
+      if (closeQB > 2) {
+        const inner = restTrim.slice(2, closeQB);
+        const innerQuoteIdx = inner.indexOf('"');
+        if (innerQuoteIdx !== -1) {
+          const safeInner = inner.replace(/"/g, "'");
+          const candidate = `${codeTrimEnd.slice(0, bracketAbsStart)}["${safeInner}"]${restTrim.slice(closeQB + 2)}${tailSuffix}`;
+          return {
+            code: 'VENN_SET_SYNTAX',
+            line: lineNum,
+            column: bracketAbsStart + 2 + innerQuoteIdx + 1,
+            hint: `On line ${lineNum}, double quotes ('"') cannot appear inside Venn bracket labels '["..."]'. Replace the inner '"' with a single quote (') or '#quot;'.`,
+            suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+          };
+        }
+      }
+    } else {
+      const closeB = restTrim.indexOf(']', 1);
+      if (closeB > 1) {
+        const inner = restTrim.slice(1, closeB);
+        const innerQuoteIdx = inner.indexOf('"');
+        if (innerQuoteIdx !== -1) {
+          const safeInner = inner.replace(/"/g, "'");
+          const candidate = `${codeTrimEnd.slice(0, bracketAbsStart)}[${safeInner}]${restTrim.slice(closeB + 1)}${tailSuffix}`;
+          return {
+            code: 'VENN_SET_SYNTAX',
+            line: lineNum,
+            column: bracketAbsStart + 1 + innerQuoteIdx + 1,
+            hint: `On line ${lineNum}, double quotes ('"') cannot appear inside unquoted Venn bracket labels '[...]'. Replace the inner '"' with a single quote (') or '#quot;'.`,
+            suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+          };
+        }
+      }
+    }
+  }
+
+  // 3. Inverted label & size order (`set A:20["Alpha"]`, `set A: 20 ["Alpha"]`, `union A, B: 5["Both"]`)
+  const invertedMatch =
+    /^(:[\t ]*[+-]?(?:\d+(?:\.\d+)?|\.\d+))([\t ]*)(\[(?:"[^"]*"|[^"\]]+)])[\t ]*$/.exec(restTrim);
+  if (invertedMatch) {
+    const sizeSpec = invertedMatch[1];
+    const bracketLbl = invertedMatch[3];
+    const bracketCol = restStartCol + sizeSpec.length + invertedMatch[2].length;
+    const candidate = `${idPart.trimEnd()}${bracketLbl}${sizeSpec}${tailSuffix}`;
+    return {
+      code: 'VENN_SET_SYNTAX',
+      line: lineNum,
+      column: bracketCol,
+      hint: `On line ${lineNum}, place the bracket label '${truncateHintExcerpt(bracketLbl, 24)}' before the ': <size>' suffix (for example, 'set A["Alpha"]: 20').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 4. Missing brackets around label (`set A "Alpha"`, `set A "Alpha": 20`, `set A: "Alpha"`, `set A = "Alpha"`)
+  if (allowUnbracketedStringLabel) {
+    const bareStrLabelMatch = /^("[^"]*")([\t ]*:[\t ]*[+-]?(?:\d+(?:\.\d+)?|\.\d+))?$/.exec(
+      restTrim
+    );
+    if (bareStrLabelMatch) {
+      const candidate = `${idPart.trimEnd()}[${bareStrLabelMatch[1]}]${bareStrLabelMatch[2] ?? ''}${tailSuffix}`;
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: restStartCol,
+        hint: `On line ${lineNum}, Venn labels must be enclosed in square brackets '[...]' (for example, 'set A["Alpha"]').`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    const sepStrLabelMatch = /^([:=])([\t ]*)("[^"]*")$/.exec(restTrim);
+    if (sepStrLabelMatch) {
+      const innerStr = sepStrLabelMatch[3].slice(1, -1).trim();
+      const isQuotedNumeric = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(innerStr);
+      if (!isQuotedNumeric) {
+        const candidate = `${idPart.trimEnd()}[${sepStrLabelMatch[3]}]${tailSuffix}`;
+        return {
+          code: 'VENN_SET_SYNTAX',
+          line: lineNum,
+          column: restStartCol,
+          hint: `On line ${lineNum}, Venn labels use square brackets '[...]', not '${sepStrLabelMatch[1]}' (for example, 'set A["Alpha"]').`,
+          suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+        };
+      }
+    }
+  }
+
+  // Skip over an already-valid leading `[...]` / `["..."]` bracket label before inspecting size syntax
+  let afterLabelOffset = afterIdsOffset;
+  if (restTrim.startsWith('[')) {
+    const bracketAbsStart = afterIdsOffset + restLead;
+    if (restTrim.startsWith('["')) {
+      const closeQ = codeTrimEnd.indexOf('"', bracketAbsStart + 2);
+      if (
+        closeQ !== -1 &&
+        closeQ + 1 < codeTrimEnd.length &&
+        codeTrimEnd.charCodeAt(closeQ + 1) === 0x5d
+      ) {
+        afterLabelOffset = closeQ + 2;
+      }
+    } else {
+      const closeB = codeTrimEnd.indexOf(']', bracketAbsStart + 1);
+      if (closeB !== -1 && !codeTrimEnd.slice(bracketAbsStart + 1, closeB).includes('"')) {
+        afterLabelOffset = closeB + 1;
+      }
+    }
+  }
+
+  const sizeRest = codeTrimEnd.slice(afterLabelOffset);
+  const sizeLead = sizeRest.length - sizeRest.trimStart().length;
+  const sizeTrim = sizeRest.slice(sizeLead);
+  if (sizeTrim.length === 0) {
+    return undefined;
+  }
+  const sizeStartCol = afterLabelOffset + sizeLead + 1;
+  const beforeSize = codeTrimEnd.slice(0, afterLabelOffset);
+
+  // 5a. `=` instead of `:` for size (`set A = 20`, `set A["Alpha"] = 20`, `union A, B = 5`, `set A = "20"`)
+  const eqSizeMatch =
+    /^=([\t ]*)(?:(["'])[\t ]*)?([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:[\t ]*\2)?$/.exec(sizeTrim);
+  if (eqSizeMatch) {
+    const num = eqSizeMatch[3];
+    const displayNum = truncateHintExcerpt(num, 24);
+    const candidate = `${beforeSize.trimEnd()}: ${num}${tailSuffix}`;
+    return {
+      code: 'VENN_SET_SYNTAX',
+      line: lineNum,
+      column: sizeStartCol,
+      hint: `On line ${lineNum}, Venn sizes use ':' (not '='), for example ': ${displayNum}'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 5b. After `:` (`set A: 20%`, `set A: "20"`, `set A: 20px`, `set A: $20`, `set A:`)
+  if (sizeTrim.startsWith(':')) {
+    const afterColon = sizeTrim.slice(1);
+    const valLead = afterColon.length - afterColon.trimStart().length;
+    const spaceAfterColon = afterColon.slice(0, valLead);
+    const valTrim = afterColon.slice(valLead);
+    const valCol = sizeStartCol + 1 + valLead;
+    const colonPrefix = `${beforeSize}${sizeRest.slice(0, sizeLead)}:${spaceAfterColon}`;
+
+    // Percent suffix (`20%`, `10.5%`)
+    const pctMatch = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))([\t ]*)%$/.exec(valTrim);
+    if (pctMatch) {
+      const plainNum = pctMatch[1];
+      const displayNum = truncateHintExcerpt(plainNum, 24);
+      const candidate = `${colonPrefix}${plainNum}${tailSuffix}`;
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: valCol + plainNum.length + pctMatch[2].length,
+        hint: `On line ${lineNum}, remove '%' from '${truncateHintExcerpt(valTrim, 20)}' — Venn sizes must be plain numbers (for example, ': ${displayNum}').`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Quoted numeric (`"20"`, `'20'`)
+    const quotedNumMatch = /^(["'])[\t ]*([+-]?(?:\d+(?:\.\d+)?|\.\d+))[\t ]*\1$/.exec(valTrim);
+    if (quotedNumMatch) {
+      const plainNum = quotedNumMatch[2];
+      const displayNum = truncateHintExcerpt(plainNum, 24);
+      const candidate = `${colonPrefix}${plainNum}${tailSuffix}`;
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: valCol,
+        hint: `On line ${lineNum}, Venn sizes must be unquoted numbers (use '${displayNum}', not ${truncateHintExcerpt(valTrim, 20)}).`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Currency prefix (`$20`, `€20`, `£20`, `¥20`)
+    const currencyMatch = /^([$£¥€])[\t ]*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/.exec(valTrim);
+    if (currencyMatch) {
+      const sym = currencyMatch[1];
+      const plainNum = currencyMatch[2];
+      const displayNum = truncateHintExcerpt(plainNum, 24);
+      const candidate = `${colonPrefix}${plainNum}${tailSuffix}`;
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: valCol,
+        hint: `On line ${lineNum}, remove '${sym}' from '${truncateHintExcerpt(valTrim, 20)}' — Venn sizes must be plain numbers (for example, ': ${displayNum}').`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Unit suffix (`20px`, `10pt`, `5em`, `100ms`)
+    const unitMatch = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))([\t ]*)([a-z]+)$/i.exec(valTrim);
+    if (unitMatch) {
+      const plainNum = unitMatch[1];
+      const displayNum = truncateHintExcerpt(plainNum, 24);
+      const unit = unitMatch[3];
+      const candidate = `${colonPrefix}${plainNum}${tailSuffix}`;
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: valCol + plainNum.length + unitMatch[2].length,
+        hint: `On line ${lineNum}, remove unit suffix '${truncateHintExcerpt(unit, 16)}' from '${truncateHintExcerpt(valTrim, 20)}' — Venn sizes must be plain numbers (for example, ': ${displayNum}').`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // Missing or non-numeric size after `:` (anchored at `:` to align with Jison `hash.loc`)
+    if (valTrim.length === 0 || !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(valTrim)) {
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: sizeStartCol,
+        hint:
+          valTrim.length > 0
+            ? `On line ${lineNum}, expected a numeric size after ':', but found '${truncateHintExcerpt(valTrim, 24)}'.`
+            : `On line ${lineNum}, expected a numeric size after ':' (for example, ': 20').`,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #1 (`VENN_UNION_SYNTAX`): catches math synonyms (`intersection`, `intersect`,
+ * `overlap`, `overlaps`, `intersecting`), wrong separators (`&`, `&&`, `+`, `|`, `and`),
+ * missing commas between union IDs (`union A B`), single-quoted IDs, and shared `[label]:size` tail errors.
+ */
+const detectVennUnionMistake = (
+  rawLines: readonly string[],
+  codeTrimEnd: string,
+  tailSuffix: string,
+  indent: string,
+  indentLen: number,
+  trimmed: string,
+  lineNum: number,
+  headerIdx: number,
+  structure: VennDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1a. Math synonyms at statement start (`intersection`, `intersect`, `overlap`, `overlaps`, `intersecting`)
+  const synonymMatch =
+    /^(intersection|intersecting|intersect|overlaps|overlap)(?=$|[\t ])([\S\s]*)$/i.exec(trimmed);
+  if (synonymMatch) {
+    const candidate = `${indent}union${synonymMatch[2]}${tailSuffix}`;
+    return {
+      code: 'VENN_UNION_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, Venn diagrams use 'union' (not '${synonymMatch[1]}') to define overlapping regions between sets (for example, 'union A, B["Shared"]').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  if (!/^union\b/i.test(trimmed)) {
+    return undefined;
+  }
+
+  const singleQuoteHit = detectVennSingleQuoteMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indentLen,
+    lineNum,
+    headerIdx,
+    'VENN_UNION_SYNTAX'
+  );
+  if (singleQuoteHit) {
+    return singleQuoteHit;
+  }
+
+  // Locate start of ID list after `union` + whitespace
+  const kwSpaceMatch = /^union([\t ]+)/i.exec(trimmed);
+  if (!kwSpaceMatch) {
+    return undefined;
+  }
+  const idsAbsStart = indentLen + kwSpaceMatch[0].length;
+
+  // Split ID-list region from `[label]` / `: size` / `= size` tail in O(L) outside `"..."`
+  let tailAbsStart = codeTrimEnd.length;
+  let inDouble = false;
+  for (let i = idsAbsStart; i < codeTrimEnd.length; i++) {
+    const c = codeTrimEnd.charCodeAt(i);
+    if (inDouble) {
+      if (c === 0x22) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inDouble = true;
+      continue;
+    }
+    if (c === 0x5b || c === 0x3a || c === 0x3d) {
+      tailAbsStart = i;
+      break;
+    }
+  }
+
+  const idRegionRaw = codeTrimEnd.slice(idsAbsStart, tailAbsStart);
+  const idRegionTrimEnd = idRegionRaw.trimEnd();
+  const wsBeforeTail = idRegionRaw.slice(idRegionTrimEnd.length);
+  const tailPart = `${wsBeforeTail}${codeTrimEnd.slice(tailAbsStart)}`;
+
+  // Tokenize `idRegionTrimEnd` once in O(L) into identifiers, commas, and bad separators
+  interface UnionRegionPart {
+    kind: 'id' | 'comma' | 'badSep';
+    text: string;
+    start: number;
+    end: number;
+  }
+  const parts: UnionRegionPart[] = [];
+  let pos = 0;
+  let malformed = false;
+  while (pos < idRegionTrimEnd.length) {
+    while (pos < idRegionTrimEnd.length && isVennSpaceOrTab(idRegionTrimEnd.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= idRegionTrimEnd.length) {
+      break;
+    }
+    const c = idRegionTrimEnd.charCodeAt(pos);
+    if (c === 0x2c) {
+      parts.push({ kind: 'comma', text: ',', start: pos, end: pos + 1 });
+      pos++;
+      continue;
+    }
+    if (c === 0x26) {
+      const end =
+        pos + 1 < idRegionTrimEnd.length && idRegionTrimEnd.charCodeAt(pos + 1) === 0x26
+          ? pos + 2
+          : pos + 1;
+      parts.push({ kind: 'badSep', text: idRegionTrimEnd.slice(pos, end), start: pos, end });
+      pos = end;
+      continue;
+    }
+    if (c === 0x2b || c === 0x7c) {
+      parts.push({ kind: 'badSep', text: idRegionTrimEnd.charAt(pos), start: pos, end: pos + 1 });
+      pos++;
+      continue;
+    }
+    if (c === 0x22) {
+      const closeQ = idRegionTrimEnd.indexOf('"', pos + 1);
+      if (closeQ === -1) {
+        malformed = true;
+        break;
+      }
+      parts.push({
+        kind: 'id',
+        text: idRegionTrimEnd.slice(pos, closeQ + 1),
+        start: pos,
+        end: closeQ + 1,
+      });
+      pos = closeQ + 1;
+      continue;
+    }
+    if (isVennIdStart(c)) {
+      let end = pos + 1;
+      while (end < idRegionTrimEnd.length && isVennIdPart(idRegionTrimEnd.charCodeAt(end))) {
+        end++;
+      }
+      const word = idRegionTrimEnd.slice(pos, end);
+      parts.push({ kind: 'id', text: word, start: pos, end });
+      pos = end;
+      continue;
+    }
+    malformed = true;
+    break;
+  }
+
+  // Promote standalone `and` between two IDs (when `and` is not a declared set) to `badSep`
+  for (let i = 1; i + 1 < parts.length; i++) {
+    const part = parts[i];
+    if (
+      part.kind === 'id' &&
+      part.text.toLowerCase() === 'and' &&
+      !structure.knownSets.has(part.text) &&
+      parts[i - 1].kind === 'id' &&
+      parts[i + 1].kind === 'id'
+    ) {
+      part.kind = 'badSep';
+    }
+  }
+
+  if (!malformed && parts.length >= 2) {
+    // 1b. Wrong separator (`&`, `&&`, `+`, `|`, `and`) between union IDs
+    const firstBadSep = parts.find((part) => part.kind === 'badSep');
+    if (firstBadSep) {
+      const idTokens = parts.filter((part) => part.kind === 'id').map((part) => part.text);
+      const candidate =
+        idTokens.length >= 2
+          ? `${codeTrimEnd.slice(0, idsAbsStart)}${idTokens.join(', ')}${tailPart}${tailSuffix}`
+          : undefined;
+      return {
+        code: 'VENN_UNION_SYNTAX',
+        line: lineNum,
+        column: idsAbsStart + firstBadSep.start + 1,
+        hint: `On line ${lineNum}, 'union' separates set identifiers with commas (','), not '${firstBadSep.text}'. Use 'union A, B'.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+
+    // 1c. Missing comma between union IDs (`union A B`, `union A B["Shared"]`, `union "Front" "Back"`)
+    //     Distinguish `union A, B "Shared"` (2+ comma-separated IDs followed by an unbracketed string label)
+    let firstAdjacentSecondId: UnionRegionPart | undefined;
+    let commaCount = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].kind === 'comma') {
+        commaCount++;
+      } else if (
+        i > 0 &&
+        parts[i].kind === 'id' &&
+        parts[i - 1].kind === 'id' &&
+        firstAdjacentSecondId === undefined
+      ) {
+        firstAdjacentSecondId = parts[i];
+      }
+    }
+    if (firstAdjacentSecondId) {
+      const lastPart = parts[parts.length - 1];
+      const isTrailingUnbracketedLabel =
+        commaCount >= 1 &&
+        firstAdjacentSecondId === lastPart &&
+        lastPart.text.startsWith('"') &&
+        !structure.knownSets.has(normalizeVennText(lastPart.text));
+      if (isTrailingUnbracketedLabel) {
+        const beforeLabelOffset = idsAbsStart + parts[parts.length - 2].end;
+        return detectVennSubsetTailMistake(
+          rawLines,
+          codeTrimEnd,
+          tailSuffix,
+          beforeLabelOffset,
+          lineNum,
+          headerIdx,
+          true
+        );
+      }
+      const idTokens = parts.filter((part) => part.kind === 'id').map((part) => part.text);
+      const candidate = `${codeTrimEnd.slice(0, idsAbsStart)}${idTokens.join(', ')}${tailPart}${tailSuffix}`;
+      return {
+        code: 'VENN_UNION_SYNTAX',
+        line: lineNum,
+        column: idsAbsStart + firstAdjacentSecondId.start + 1,
+        hint: `On line ${lineNum}, separate set identifiers in 'union' with commas (','), for example 'union A, B'.`,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+  }
+
+  // 1d. Valid comma-separated `union` IDs followed by malformed `[label]` / `:size` tail
+  if (!malformed && tailAbsStart < codeTrimEnd.length) {
+    return detectVennSubsetTailMistake(
+      rawLines,
+      codeTrimEnd,
+      tailSuffix,
+      tailAbsStart,
+      lineNum,
+      headerIdx,
+      true
+    );
+  }
+
+  return undefined;
+};
+
+/**
+ * Category #2 (`VENN_SET_SYNTAX`): catches unquoted non-ASCII/CJK/numeric/reserved IDs,
+ * multi-set `set A, B`, single-quoted IDs, and shared `[label]:size` tail errors.
+ */
+const detectVennSetMistake = (
+  rawLines: readonly string[],
+  codeTrimEnd: string,
+  tailSuffix: string,
+  indentLen: number,
+  trimmed: string,
+  lineNum: number,
+  headerIdx: number
+): DiagnosticMistakeMatch | undefined => {
+  if (!/^set\b/i.test(trimmed)) {
+    return undefined;
+  }
+
+  const singleQuoteHit = detectVennSingleQuoteMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indentLen,
+    lineNum,
+    headerIdx,
+    'VENN_SET_SYNTAX'
+  );
+  if (singleQuoteHit) {
+    return singleQuoteHit;
+  }
+
+  const kwSpaceMatch = /^set([\t ]+)/i.exec(trimmed);
+  if (!kwSpaceMatch) {
+    return undefined;
+  }
+  const idOffset = indentLen + kwSpaceMatch[0].length;
+  const afterKw = codeTrimEnd.slice(idOffset);
+  if (afterKw.length === 0) {
+    return undefined;
+  }
+
+  // Parse first identifier (quoted `"..."` or unquoted token up to delimiter)
+  let afterFirstIdOffset = -1;
+  if (afterKw.charCodeAt(0) === 0x22) {
+    const closeQ = codeTrimEnd.indexOf('"', idOffset + 1);
+    if (closeQ === -1) {
+      return undefined;
+    }
+    afterFirstIdOffset = closeQ + 1;
+  } else {
+    let tokEnd = idOffset;
+    while (tokEnd < codeTrimEnd.length) {
+      const c = codeTrimEnd.charCodeAt(tokEnd);
+      if (
+        isVennSpaceOrTab(c) ||
+        c === 0x5b ||
+        c === 0x3a ||
+        c === 0x2c ||
+        c === 0x3d ||
+        c === 0x3b ||
+        c === 0x22
+      ) {
+        break;
+      }
+      tokEnd++;
+    }
+    if (tokEnd === idOffset) {
+      return undefined;
+    }
+    const rawId = codeTrimEnd.slice(idOffset, tokEnd);
+    let hasNonAscii = false;
+    for (let k = 0; k < rawId.length; k++) {
+      if (rawId.charCodeAt(k) > 0x7f) {
+        hasNonAscii = true;
+        break;
+      }
+    }
+    const startsWithDigit = isVennAsciiDigit(rawId.charCodeAt(0));
+    const isReservedKw = VENN_RESERVED_KEYWORD_RE.test(rawId);
+    const isValidAsciiId = /^[_a-z][\w-]*$/i.test(rawId);
+
+    // 2a. Unquoted non-ASCII/CJK, numeric, reserved-keyword, or keyword-hyphenated ID
+    if (hasNonAscii || startsWithDigit || isReservedKw || !isValidAsciiId) {
+      const displayId = truncateHintExcerpt(rawId, 32);
+      const candidate = `${codeTrimEnd.slice(0, idOffset)}"${rawId}"${codeTrimEnd.slice(tokEnd)}${tailSuffix}`;
+      let hint: string;
+      if (isReservedKw) {
+        hint = `On line ${lineNum}, '${displayId}' conflicts with a Venn keyword and must be wrapped in double quotes ('"${displayId}"').`;
+      } else if (startsWithDigit) {
+        hint = `On line ${lineNum}, numeric set identifier '${displayId}' must be wrapped in double quotes ('"${displayId}"').`;
+      } else if (hasNonAscii) {
+        hint = `On line ${lineNum}, non-ASCII set identifier '${displayId}' must be wrapped in double quotes ('"${displayId}"').`;
+      } else {
+        hint = `On line ${lineNum}, set identifier '${displayId}' contains characters that require double quotes ('"${displayId}"').`;
+      }
+      return {
+        code: 'VENN_SET_SYNTAX',
+        line: lineNum,
+        column: idOffset + 1,
+        hint,
+        suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+      };
+    }
+    afterFirstIdOffset = tokEnd;
+  }
+
+  // 2b. Multi-set declaration (`set A, B`, `set A, B, C`)
+  let probe = afterFirstIdOffset;
+  while (probe < codeTrimEnd.length && isVennSpaceOrTab(codeTrimEnd.charCodeAt(probe))) {
+    probe++;
+  }
+  if (probe < codeTrimEnd.length && codeTrimEnd.charCodeAt(probe) === 0x2c) {
+    return {
+      code: 'VENN_SET_SYNTAX',
+      line: lineNum,
+      column: probe + 1,
+      hint: `On line ${lineNum}, 'set' declares only one set per line (found comma ','). Declare each set on its own 'set <id>' line, or use 'union A, B' for an overlapping region.`,
+    };
+  }
+
+  // 2c. Shared `[label]` / `: <size>` tail errors
+  return detectVennSubsetTailMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    afterFirstIdOffset,
+    lineNum,
+    headerIdx,
+    true
+  );
+};
+
+/**
+ * Category #3 (`VENN_TEXT_SYNTAX`): catches wrong label separators (`:`/`=`), numeric text IDs
+ * with `[label]`, `text` before any `set`, indented `text` after `style`/`title` `<bol>` reset,
+ * unindented col-1 `text`, and single-quoted text IDs.
+ */
+const detectVennTextMistake = (
+  rawLines: readonly string[],
+  codeTrimEnd: string,
+  tailSuffix: string,
+  indent: string,
+  indentLen: number,
+  trimmed: string,
+  lineNum: number,
+  headerIdx: number,
+  structure: VennDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!/^text\b/i.test(trimmed)) {
+    return undefined;
+  }
+
+  const singleQuoteHit = detectVennSingleQuoteMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indentLen,
+    lineNum,
+    headerIdx,
+    'VENN_TEXT_SYNTAX'
+  );
+  if (singleQuoteHit) {
+    return singleQuoteHit;
+  }
+
+  const afterText = trimmed.slice(4);
+  const ctx = structure.lineContexts[lineNum - 1];
+  const activeSets = ctx?.activeSetsAtStart;
+  const hasActiveSets = activeSets !== undefined && activeSets.length > 0;
+  const indentModeActive = Boolean(ctx?.indentModeAtStart);
+  const indentResetBy = ctx?.indentResetByAtStart;
+  const formattedTargets = hasActiveSets
+    ? activeSets.map((id) => formatVennIdForReplace(id, '')).join(', ')
+    : undefined;
+
+  // 3a. Wrong separator in text label (`  text A1: "React"`, `  text A1 = "React"`, `text A A1: "React"`)
+  const explicitSepMatch =
+    /^([\t ]+(?:"[^"]*"|[_a-z][\w-]*)(?:[\t ]*,[\t ]*(?:"[^"]*"|[_a-z][\w-]*))*[\t ]+(?:"[^"]*"|[_a-z][\w-]*))([\t ]*)([:=])([\t ]*)("[^"]*")$/i.exec(
+      afterText
+    );
+  if (explicitSepMatch) {
+    const sepCol = indentLen + 4 + explicitSepMatch[1].length + explicitSepMatch[2].length + 1;
+    const candidate = `${indent}text${explicitSepMatch[1]}[${explicitSepMatch[5]}]${tailSuffix}`;
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: sepCol,
+      hint: `On line ${lineNum}, Venn 'text' labels use square brackets '[...]', not '${explicitSepMatch[3]}' (for example, 'text A A1["React"]').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  const shortSepMatch = /^([\t ]+)("[^"]*"|[_a-z][\w-]*)([\t ]*)([:=])([\t ]*)("[^"]*")$/i.exec(
+    afterText
+  );
+  if (shortSepMatch) {
+    const sepCol =
+      indentLen +
+      4 +
+      shortSepMatch[1].length +
+      shortSepMatch[2].length +
+      shortSepMatch[3].length +
+      1;
+    let candidate: string | undefined;
+    if (indentLen > 0 && indentModeActive) {
+      candidate = `${indent}text${shortSepMatch[1]}${shortSepMatch[2]}[${shortSepMatch[6]}]${tailSuffix}`;
+    } else if (indentLen === 0 && indentModeActive) {
+      candidate = `  text${shortSepMatch[1]}${shortSepMatch[2]}[${shortSepMatch[6]}]${tailSuffix}`;
+    } else if (formattedTargets !== undefined) {
+      candidate = `${indent}text ${formattedTargets}${shortSepMatch[1]}${shortSepMatch[2]}[${shortSepMatch[6]}]${tailSuffix}`;
+    }
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: sepCol,
+      hint: `On line ${lineNum}, Venn 'text' labels use square brackets '[...]', not '${shortSepMatch[4]}' (for example, '  text A1["React"]').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 3b. Numeric text ID with bracket label (`  text 1["One"]`, `text A 1["One"]`)
+  const explicitNumBracketMatch =
+    /^([\t ]+(?:"[^"]*"|[_a-z][\w-]*)(?:[\t ]*,[\t ]*(?:"[^"]*"|[_a-z][\w-]*))*[\t ]+)([+-]?(?:\d+(?:\.\d+)?|\.\d+))([\t ]*)(\[(?:"[^"]*"|[^"\]]+)])[\t ]*$/i.exec(
+      afterText
+    );
+  if (explicitNumBracketMatch) {
+    const numTok = explicitNumBracketMatch[2];
+    const displayNum = truncateHintExcerpt(numTok, 24);
+    const numCol = indentLen + 4 + explicitNumBracketMatch[1].length + 1;
+    const candidate = `${indent}text${explicitNumBracketMatch[1]}"${numTok}"${explicitNumBracketMatch[3]}${explicitNumBracketMatch[4]}${tailSuffix}`;
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: numCol,
+      hint: `On line ${lineNum}, numeric 'text' ID '${displayNum}' must be double-quoted ('"${displayNum}"') when followed by a bracket label '[...]'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  const shortNumBracketMatch =
+    /^([\t ]+)([+-]?(?:\d+(?:\.\d+)?|\.\d+))([\t ]*)(\[(?:"[^"]*"|[^"\]]+)])[\t ]*$/.exec(
+      afterText
+    );
+  if (shortNumBracketMatch) {
+    const numTok = shortNumBracketMatch[2];
+    const displayNum = truncateHintExcerpt(numTok, 24);
+    const numCol = indentLen + 4 + shortNumBracketMatch[1].length + 1;
+    let candidate: string | undefined;
+    if (indentLen > 0 && indentModeActive) {
+      candidate = `${indent}text${shortNumBracketMatch[1]}"${numTok}"${shortNumBracketMatch[3]}${shortNumBracketMatch[4]}${tailSuffix}`;
+    } else if (formattedTargets !== undefined) {
+      candidate = `${indent}text ${formattedTargets}${shortNumBracketMatch[1]}"${numTok}"${shortNumBracketMatch[3]}${shortNumBracketMatch[4]}${tailSuffix}`;
+    }
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: numCol,
+      hint: `On line ${lineNum}, numeric 'text' ID '${displayNum}' must be double-quoted ('"${displayNum}"') when followed by a bracket label '[...]'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  const singleItemMatch =
+    /^([\t ]+)((?:"[^"]*"|[_a-z][\w-]*|[+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:[\t ]*\[(?:"[^"]*"|[^"\]]+)])?)$/i.exec(
+      afterText
+    );
+
+  // 3c. Indented or bare `text` before ANY `set` has been declared
+  if (!hasActiveSets && singleItemMatch) {
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, declare a 'set' before adding 'text' nodes (for example, add 'set A' above this line, or specify an explicit target set like 'text A ${truncateHintExcerpt(singleItemMatch[2], 24)}').`,
+    };
+  }
+
+  // 3d. Indented `  text <id>` after `style` / `title` `<bol>` Rule 5 reset (`indentMode === false`)
+  if (indentLen > 0 && !indentModeActive && formattedTargets !== undefined && singleItemMatch) {
+    const candidate = `${indent}text ${formattedTargets}${singleItemMatch[1]}${singleItemMatch[2]}${tailSuffix}`;
+    const resetDetail =
+      indentResetBy === 'style'
+        ? "The preceding 'style' statement ended"
+        : indentResetBy === 'title'
+          ? "The preceding 'title' statement ended"
+          : 'A preceding statement ended';
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: indentLen + 1,
+      hint: `On line ${lineNum}, ${resetDetail} the indented 'text' block for '${truncateHintExcerpt(formattedTargets, 28)}'. Specify target set IDs explicitly ('text ${truncateHintExcerpt(formattedTargets, 24)} ${truncateHintExcerpt(singleItemMatch[2], 24)}') or place indented 'text' directly under its 'set'/'union'.`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  // 3e. Unindented `text <id>` at column 1 when a `set`/`union` was declared earlier
+  if (indentLen === 0 && formattedTargets !== undefined && singleItemMatch) {
+    const candidate = indentModeActive
+      ? `  text${singleItemMatch[1]}${singleItemMatch[2]}${tailSuffix}`
+      : `text ${formattedTargets}${singleItemMatch[1]}${singleItemMatch[2]}${tailSuffix}`;
+    return {
+      code: 'VENN_TEXT_SYNTAX',
+      line: lineNum,
+      column: 1,
+      hint: indentModeActive
+        ? `On line ${lineNum}, unindented 'text' at column 1 requires an explicit target set ID (e.g. 'text ${truncateHintExcerpt(formattedTargets, 24)} ${truncateHintExcerpt(singleItemMatch[2], 24)}'). Indent with spaces ('  text ${truncateHintExcerpt(singleItemMatch[2], 24)}') to attach to the preceding set/union.`
+        : `On line ${lineNum}, unindented 'text' at column 1 requires an explicit target set ID (e.g. 'text ${truncateHintExcerpt(formattedTargets, 24)} ${truncateHintExcerpt(singleItemMatch[2], 24)}').`,
+      suggestion: evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate).suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+/**
+ * Orchestrates Top-6+ body syntax diagnostics on a single failing Venn body line in strictly O(L)
+ * time with 0% `TRY_FAIL` verification via `evaluateVennPatchedLine`.
+ */
+const detectVennBodyLineMistake = (
+  rawLines: readonly string[],
+  lineNum: number,
+  headerIdx: number,
+  structure: VennDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawLine = rawLines[lineNum - 1] ?? '';
+  if (rawLine.length === 0 || rawLine.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH) {
+    return undefined;
+  }
+
+  const { prefix: titlePrefix, rest: afterDir } = splitLeadingInlineDirectives(rawLine);
+  const rawTrimmedForTitle = afterDir.trimEnd();
+
+  // 1. Category #5: `title` / `accTitle` / `accDescr` BEFORE comment splitting because
+  //    `venn.jison` Rule 10 (`"title"\s[^#\n;]+`) does NOT treat `%%` as a comment inside `title`
+  //    (`title Overview %% item #1` and `title Overview %% note; v2` fail live parsing at `#` / `;`).
+  if (rawTrimmedForTitle.length > 0) {
+    const titleHit = detectVennTitleMistake(
+      rawLines,
+      titlePrefix,
+      titlePrefix.length,
+      rawTrimmedForTitle,
+      lineNum,
+      headerIdx
+    );
+    if (titleHit) {
+      return titleHit;
+    }
+  }
+
+  const indentLen = rawLine.length - rawLine.trimStart().length;
+  const indent = rawLine.slice(0, indentLen);
+
+  // 2. Category #6: Glued inline `%%` comment without preceding space (`set A%%note`, `set A:1%%note`, `union A,B%%note`)
+  const commentSpacingHit = detectVennCommentSpacingMistake(
+    rawLines,
+    rawLine,
+    indentLen,
+    lineNum,
+    headerIdx
+  );
+  if (commentSpacingHit) {
+    return commentSpacingHit;
+  }
+
+  const { code, comment } = splitVennTrailingComment(rawLine);
+  const codeTrimEnd = code.trimEnd();
+  const tailSuffix = `${code.slice(codeTrimEnd.length)}${comment}`;
+  const trimmed = codeTrimEnd.slice(indentLen);
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  // 3. Category #4: `style` / `classDef` / `class` syntax (before generic trailing semicolon!)
+  const styleHit = detectVennStyleMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indentLen,
+    trimmed,
+    lineNum,
+    headerIdx
+  );
+  if (styleHit) {
+    return styleHit;
+  }
+
+  // 4. Category #6: Trailing `;` on non-`style`, non-`title` statements (`set A;`, `union A, B;`, `  text A1;`)
+  if (codeTrimEnd.endsWith(';')) {
+    let semiIdx = codeTrimEnd.length - 1;
+    while (semiIdx > indentLen && codeTrimEnd.charCodeAt(semiIdx - 1) === 0x3b) {
+      semiIdx--;
+    }
+    const candidate = `${codeTrimEnd.slice(0, semiIdx).trimEnd()}${tailSuffix}`;
+    const evalRes = evaluateVennPatchedLine(rawLines, headerIdx, lineNum, candidate);
+    if (evalRes.resolved) {
+      return {
+        code: 'VENN_TRAILING_SEMICOLON',
+        line: lineNum,
+        column: semiIdx + 1,
+        hint: `On line ${lineNum}, Venn statements do not end with ';'. Remove the trailing ';'.`,
+        suggestion: evalRes.suggestion,
+      };
+    }
+  }
+
+  // 5. Category #1: `union` & math synonyms (`intersection`/`intersect`/`overlap`, `&`/`+`/`|`/`and`, missing comma)
+  const unionHit = detectVennUnionMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indent,
+    indentLen,
+    trimmed,
+    lineNum,
+    headerIdx,
+    structure
+  );
+  if (unionHit) {
+    return unionHit;
+  }
+
+  // 6. Category #2: `set` syntax (unquoted CJK/digit/keyword ID, multi-set, `[label]:size` tail errors)
+  const setHit = detectVennSetMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indentLen,
+    trimmed,
+    lineNum,
+    headerIdx
+  );
+  if (setHit) {
+    return setHit;
+  }
+
+  // 7. Category #3: `text` syntax (`:`/`=`, numeric `[label]`, before set, after style/title reset, unindented)
+  return detectVennTextMistake(
+    rawLines,
+    codeTrimEnd,
+    tailSuffix,
+    indent,
+    indentLen,
+    trimmed,
+    lineNum,
+    headerIdx,
+    structure
+  );
 };
 
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
