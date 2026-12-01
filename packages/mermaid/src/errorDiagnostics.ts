@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle mindmap multiword nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unput unquoted varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle allowmixing attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1254,6 +1254,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'treemap-beta',
   'treemap',
   'venn-beta',
+  'usecase-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -1749,6 +1750,74 @@ const extractParserPosition = (
     return langiumPos;
   }
 
+  // 2b. `UsecaseJsonError` (`Invalid JSON: ... (line L, column C)`, 1-based)
+  if (error instanceof Error && error.name === 'UsecaseJsonError') {
+    const jsonErr = error as { line?: unknown; column?: unknown };
+    const jsonLine = toPositiveIntOrUndefined(jsonErr.line);
+    if (jsonLine !== undefined) {
+      return {
+        cleanedLine: jsonLine,
+        column: toPositiveIntOrUndefined(jsonErr.column) ?? 1,
+        hasExplicitPosition: true,
+      };
+    }
+    const jsonMsgMatch = /\(line (\d+),\s*column (\d+)\)\s*$/.exec(message);
+    if (jsonMsgMatch) {
+      return {
+        cleanedLine: Math.max(1, Number.parseInt(jsonMsgMatch[1], 10)),
+        column: Math.max(1, Number.parseInt(jsonMsgMatch[2], 10)),
+        hasExplicitPosition: true,
+      };
+    }
+  } else if (
+    message.startsWith('Invalid JSON:') ||
+    message.startsWith('JSON value must have an object root')
+  ) {
+    const jsonMsgMatch = /\(line (\d+),\s*column (\d+)\)\s*$/.exec(message);
+    if (jsonMsgMatch) {
+      return {
+        cleanedLine: Math.max(1, Number.parseInt(jsonMsgMatch[1], 10)),
+        column: Math.max(1, Number.parseInt(jsonMsgMatch[2], 10)),
+        hasExplicitPosition: true,
+      };
+    }
+  }
+
+  // 2c. Chevrotain lexer/parser & semantic span format (`at line L, column C [start,end)`, 1-based).
+  // End-anchored so spoofed tokens like `actor A@{ "at line 99, column 99 [0,1)": true }` cannot
+  // hijack the real error position; validated `; previous declaration at line ...` tails are
+  // stripped first in O(L) time so conflict errors anchor on the offending declaration.
+  {
+    let candidateMsg = message;
+    const prevDeclIdx = message.lastIndexOf('; previous declaration at line ');
+    if (prevDeclIdx !== -1) {
+      const prevTail = message.slice(prevDeclIdx);
+      const prevHead =
+        /^; previous declaration at line \d+, ?column \d+ ?\[\d+,\d+\)(?:$| \(label ")/.exec(
+          prevTail
+        );
+      if (prevHead && (prevHead[0].endsWith(')') || prevTail.endsWith('")'))) {
+        candidateMsg = message.slice(0, prevDeclIdx);
+      }
+    }
+    let chevrotainSpanMatch = /\bat line (\d+), ?column (\d+) ?\[\d+,\d+\)$/.exec(candidateMsg);
+    if (!chevrotainSpanMatch && candidateMsg.endsWith('")')) {
+      const labelMarkerIdx = candidateMsg.lastIndexOf(') (label "');
+      if (labelMarkerIdx !== -1) {
+        chevrotainSpanMatch = /\bat line (\d+), ?column (\d+) ?\[\d+,\d+\)$/.exec(
+          candidateMsg.slice(0, labelMarkerIdx + 1)
+        );
+      }
+    }
+    if (chevrotainSpanMatch) {
+      return {
+        cleanedLine: Math.max(1, Number.parseInt(chevrotainSpanMatch[1], 10)),
+        column: Math.max(1, Number.parseInt(chevrotainSpanMatch[2], 10)),
+        hasExplicitPosition: true,
+      };
+    }
+  }
+
   // 3. Langium / Chevrotain message format (`Lexer/Parse error on line L, column C`, 1-based)
   const lineColMatch = /(?:lexer|parse|lexical) error on line (\d+),\s*column (\d+)/i.exec(message);
   if (lineColMatch) {
@@ -2134,6 +2203,54 @@ const TREEMAP_HEADER_ALIAS_TOKEN_RE =
 const VENN_EXCLUDED_HEADER_WORD_RE =
   /^(?:vend(?:or|ing|ed)?|vent(?:ed|ing)?|venue|venom(?:ous)?|venus|when|then|even(?:ly|t)?|venn(?:er|ing|ed))s?\b/i;
 const VENN_HEADER_ALIAS_TOKEN_RE = /^(?:venn(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|venns)$/i;
+const USECASE_EXCLUDED_HEADER_WORD_RE =
+  /^(?:use(?!(?:[\t ]+|[_-])case\b)(?:d|rs?|ful(?:ly|ness)?|less(?:ly|ness)?)?|using|usages?|usual(?:ly)?|usurp(?:s|ed|ing|er)?|cases?|cased|casing)(?:$|[\s!,.:;?：；])/i;
+const USECASE_HEADER_ALIAS_TOKEN_RE =
+  /^(?:use[_-]?case(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|use[_-]?cases)$/i;
+
+const extractUsecaseInlineDirection = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const match =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+)?(td|tb|bt|rl|lr)(?:[\t ]*[:;：；])?(?:[\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    );
+  return match ? match[1].toUpperCase() : undefined;
+};
+
+const normalizeUsecaseHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  // `usecase.tokens.ts:25-43` rejects inline `%%` comments and `usecase.parser.ts:137-141` requires
+  // newline/EOF right after `usecase-beta`, so strip stray `:` / `;` / inline `%%` comments.
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return '';
+  }
+  // Never silently drop an inline direction (`LR`, `TD`, etc.) in a single-line `Try:` suggestion.
+  if (extractUsecaseInlineDirection(trimmed) !== undefined) {
+    return undefined;
+  }
+  if (/^[:;：；]+(?:[\t ]*%%(?!{).*)?$/.test(trimmed)) {
+    return '';
+  }
+  return undefined;
+};
 
 const normalizeVennHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2833,6 +2950,35 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `venn-beta${normalizedRest}` : undefined,
         };
       }
+      let usecasePrefix = strippedToken;
+      let usecaseTail = asciiToken.slice(strippedToken.length);
+      const usecaseSepIdx = asciiToken.search(/[:;{]/);
+      if (usecaseSepIdx > 0) {
+        usecasePrefix = asciiToken.slice(0, usecaseSepIdx);
+        usecaseTail = asciiToken.slice(usecaseSepIdx);
+      }
+      const usecasePrefixLower = usecasePrefix.toLowerCase();
+      if (
+        !USECASE_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        USECASE_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const inlineDir = extractUsecaseInlineDirection(combinedRest);
+        const normalizedRest = normalizeUsecaseHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `usecase-beta${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint:
+            inlineDir !== undefined
+              ? `Full-width characters detected in Use Case diagram header '${displayToken}'. Use ASCII 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : `Full-width characters detected in Use Case diagram header '${displayToken}'. Use ASCII 'usecase-beta'.`,
+          suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
     }
   }
 
@@ -3050,6 +3196,86 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Catch spaced Use Case headers (`usecase beta`, `usecase diagram`, `use case`, `use case diagram`, `use case beta`) BEFORE case/fuzzy
+  if ((lowerToken === 'usecase' || lowerToken === 'usecases') && headerRest !== undefined) {
+    const spacedUsecase = /^[\t ]+(?:beta|diagram|chart|v\d+|alpha)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedUsecase) {
+      const afterSpaced = headerRest.slice(spacedUsecase[0].length);
+      const inlineDir = extractUsecaseInlineDirection(afterSpaced);
+      const normalizedRest = normalizeUsecaseHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `usecase-beta${normalizedRest}` : undefined;
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint:
+          inlineDir !== undefined
+            ? `Invalid Use Case diagram header '${displayToken}${truncateHintExcerpt(spacedUsecase[0], 24)}'. Use 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `Invalid Use Case diagram header '${displayToken}${truncateHintExcerpt(spacedUsecase[0], 24)}'. Use 'usecase-beta' on its own line.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+  if (lowerToken === 'use' && headerRest !== undefined) {
+    const spacedUseCase =
+      /^[\t ]+case(?:[\t ]+(?:beta|diagram|chart|v\d+|alpha))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedUseCase) {
+      const afterSpaced = headerRest.slice(spacedUseCase[0].length);
+      const inlineDir = extractUsecaseInlineDirection(afterSpaced);
+      const normalizedRest = normalizeUsecaseHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `usecase-beta${normalizedRest}` : undefined;
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint:
+          inlineDir !== undefined
+            ? `Invalid Use Case diagram header '${displayToken}${truncateHintExcerpt(spacedUseCase[0], 24)}'. Use 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `Invalid Use Case diagram header '${displayToken}${truncateHintExcerpt(spacedUseCase[0], 24)}'. Use 'usecase-beta' on its own line.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+
+  // Catch valid `usecase-beta` followed immediately by `:`, `;`, or `{` (rejected by `/^\s*usecase-beta(?:\s|$)/`)
+  if (token === 'usecase-beta' && headerRest !== undefined && headerRest.length > 0) {
+    const firstTrailing = headerRest.charAt(0);
+    const trailingCol = column + token.length;
+    const inlineDir = extractUsecaseInlineDirection(headerRest);
+    if (inlineDir !== undefined) {
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailingCol,
+        hint: `Direction '${inlineDir}' cannot be placed on the 'usecase-beta' header line. Use 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`,
+      };
+    }
+    if (firstTrailing === ':' || firstTrailing === ';') {
+      const normalizedRest = normalizeUsecaseHeaderRest(headerRest);
+      const candidate = normalizedRest !== undefined ? `usecase-beta${normalizedRest}` : undefined;
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailingCol,
+        hint: `Remove the trailing '${firstTrailing}' after 'usecase-beta' — use 'usecase-beta' on its own line.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+    return {
+      code: 'USECASE_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailingCol,
+      hint: `Unexpected '${truncateHintExcerpt(firstTrailing, 8)}' after 'usecase-beta' — use 'usecase-beta' on its own line.`,
+    };
+  }
+
   // Catch capitalized composite opener `Block:foo`, `Block:1`, `Block:前端` on line 1 BEFORE case-mismatch loop
   // (`tokenMatch` stops at `:`, so without this guard `Block:foo` would suggest `block:foo`!).
   if (lowerToken === 'block' && headerRest !== undefined && /^:\S/.test(headerRest)) {
@@ -3106,7 +3332,25 @@ const detectUnknownDiagramHeader = (
                                               ? normalizeTreemapHeaderRest(headerRest)
                                               : canonical === 'venn-beta'
                                                 ? normalizeVennHeaderRest(headerRest)
-                                                : headerRest;
+                                                : canonical === 'usecase-beta'
+                                                  ? normalizeUsecaseHeaderRest(headerRest)
+                                                  : headerRest;
+      if (canonical === 'usecase-beta') {
+        const inlineDir = extractUsecaseInlineDirection(headerRest);
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint:
+            inlineDir !== undefined
+              ? `Diagram headers are case-sensitive. Use 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
+          suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
       return {
         code: 'HEADER_CASE_MISMATCH',
         line: headerLineNumber,
@@ -3322,6 +3566,28 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Use Case aliases checked BEFORE fuzzy Levenshtein (`usecase`, `usecases`, `usecaseDiagram`, `usecase-diagram`, `usecase_beta`, `usecaseBeta`, `use-case`, `use-case-beta`, `use-case-diagram`)
+  if (
+    !USECASE_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'usecase-beta' &&
+    USECASE_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const inlineDir = extractUsecaseInlineDirection(headerRest);
+    const normalizedRest = normalizeUsecaseHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `usecase-beta${normalizedRest}` : undefined;
+    return {
+      code: 'USECASE_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint:
+        inlineDir !== undefined
+          ? `Invalid Use Case diagram header '${displayToken}'. Use 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+          : `Invalid Use Case diagram header '${displayToken}'. Use Case diagrams currently require the '-beta' suffix — use 'usecase-beta' on its own line.`,
+      suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -3352,6 +3618,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'venn-beta' && VENN_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'usecase-beta' && USECASE_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -3410,13 +3679,26 @@ const detectUnknownDiagramHeader = (
                                               ? normalizeTreemapHeaderRest(headerRest)
                                               : bestKeyword === 'venn-beta'
                                                 ? normalizeVennHeaderRest(headerRest)
-                                                : headerRest;
+                                                : bestKeyword === 'usecase-beta'
+                                                  ? normalizeUsecaseHeaderRest(headerRest)
+                                                  : headerRest;
+      const typoSuggestion =
+        bestKeyword === 'usecase-beta'
+          ? evaluateUsecasePatchedLine(
+              rawLines,
+              headerIdx,
+              headerLineNumber,
+              normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
+            ).suggestion
+          : normalizedRest !== undefined
+            ? `${bestKeyword}${normalizedRest}`
+            : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
         column,
         hint: `Unknown diagram type '${displayToken}'. Did you mean '${bestKeyword}'?`,
-        suggestion: normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined,
+        suggestion: typoSuggestion,
       };
     }
   }
@@ -3986,6 +4268,35 @@ export function isVennDiagram(diagramType?: string, headerLine?: string): boolea
   return dt === 'venn' || dt === 'venn-beta';
 }
 
+const USECASE_HEADER_FALLBACK_RE =
+  /^(?:use[_-]?case(?:-beta(?:$|[\s:;_：；]|(?=%%)|\w)|(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)?(?:$|[\s:;：；]|(?=%%)))|use[\t ]+case(?:[\t ]+(?:beta|diagram|chart|v\d+|alpha))?(?:$|[\s:;：；]|(?=%%)))/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Use Case diagram (`usecase-beta`). Guards strictly against `diagramType === 'error'`,
+ * other known diagram types, and colliding English prose words (`use`, `used`, `user`, `users`,
+ * `useful`, `usefully`, `usefulness`, `useless`, `using`, `usage`, `usages`, `usual`, `usually`,
+ * `usurp`, `case`, `cases`, `cased`, `casing`).
+ */
+export function isUsecaseDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'usecase' && dt !== 'usecase-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (USECASE_EXCLUDED_HEADER_WORD_RE.test(afterLeadingDir)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return USECASE_HEADER_FALLBACK_RE.test(afterLeadingDir);
+    }
+  }
+  return dt === 'usecase' || dt === 'usecase-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -4085,6 +4396,9 @@ interface FullwidthScanOptions {
   isVenn?: boolean;
   vennStructure?: VennDiagramStructure;
   vennRawLines?: readonly string[];
+  isUsecase?: boolean;
+  usecaseStructure?: UsecaseDiagramStructure;
+  usecaseRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -5005,6 +5319,9 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isVenn) {
+    return undefined;
+  }
+  if (options.isUsecase) {
     return undefined;
   }
   if (
@@ -70140,6 +70457,4641 @@ const detectVennBodyLineMistake = (
   );
 };
 
+// ============================================================================
+// #22 Use Case (`usecase-beta`) Diagnostics Infrastructure & Structural Scanner
+// ============================================================================
+
+export interface UsecaseLineContext {
+  /** Line is inside or partially consumed by a `%%{...}%%` directive */
+  inDirective: boolean;
+  /** Line is a whole-line `%%` comment */
+  isComment: boolean;
+  /** 1-based raw column of an inline `%%` comment on a non-comment line (rejected by `usecase.tokens.ts:25-43`) */
+  inlineCommentCol?: number;
+  /** Line starts inside an `accDescr { ... }` multi-line block */
+  inAccDescr: boolean;
+  /** Line starts inside a multi-line markdown string */
+  inMarkdownString: boolean;
+  /** Line starts inside a multi-line `@{ ... }` metadata block */
+  inMetadataBlock: boolean;
+  /** Line starts inside a multi-line `json ID@{ ... }` block */
+  inJsonBlock: boolean;
+  /** Nesting depth of open `systemBoundary ... end` blocks at line start */
+  boundaryDepth: number;
+  /** 1-based raw column of a `#\w+;` semicolon mangled by `encodeEntities` into `ﬂ°...¶ß` */
+  entityMangledSemiCol?: number;
+}
+
+export interface UsecaseBoundaryEntry {
+  line: number;
+  col: number;
+  id: string;
+  label: string;
+}
+
+export interface UsecaseUnclosedDelimiterInfo {
+  kind: '"' | "'" | '"`' | '(' | '[' | '@{' | '<<' | 'json' | 'accDescr';
+  line: number;
+  column: number;
+}
+
+export interface UsecaseBoundaryDisallowedInfo {
+  line: number;
+  col: number;
+  kind:
+    | 'relationship'
+    | 'note'
+    | 'json'
+    | 'direction'
+    | 'style'
+    | 'classDef'
+    | 'class'
+    | 'accTitle'
+    | 'accDescr';
+  boundaryLine: number;
+  boundaryCol: number;
+  boundaryName: string;
+}
+
+export interface UsecaseDiagramStructure {
+  /** 0-based index of the header line in `rawLines` */
+  headerIdx: number;
+  /** True when `usecase-beta` header token matched cleanly */
+  headerValid: boolean;
+  /** Trailing tokens/junk immediately after `usecase-beta` on `headerIdx` */
+  headerTrailingError?: { col: number; rest: string };
+  /** Per-line lexical/structural context indexed by 0-based raw line index */
+  lineContexts: UsecaseLineContext[];
+  /** Unclosed `systemBoundary ... end` blocks remaining on the stack at EOF */
+  unclosedBoundaries: UsecaseBoundaryEntry[];
+  /** First stray `end` outside any open `systemBoundary` */
+  extraEnd?: { line: number; col: number };
+  /** First nested `systemBoundary` inside an already-open `systemBoundary` */
+  nestedBoundary?: {
+    line: number;
+    col: number;
+    outerLine: number;
+    outerCol: number;
+    outerName: string;
+  };
+  /** First opening `{` brace appended to a `systemBoundary` header line */
+  boundaryBraceError?: { line: number; col: number };
+  /** First disallowed statement inside an open `systemBoundary` block */
+  firstBoundaryDisallowed?: UsecaseBoundaryDisallowedInfo;
+  /** First unclosed quote, markdown string, parenthesis, bracket, metadata, stereotype, JSON, or accDescr delimiter */
+  firstUnclosedDelimiter?: UsecaseUnclosedDelimiterInfo;
+  /** First JSON parse error inside a `json ID@{ ... }` block */
+  firstJsonError?: { line: number; col: number; id: string; message: string };
+  /** First lexer error observed */
+  firstLexError?: { line: number; col: number; ch: string };
+  /** First parser syntax error observed */
+  firstSyntaxError?: { line: number; col: number; token: string; text: string };
+  /** First semantic validation error observed (mirrors `usecaseModelBuilder.ts`) */
+  firstSemanticError?: { line: number; col: number; kind: string; message: string };
+  /** Earliest structural/lexical/semantic error position for P0-1 O(1) DoS gating */
+  firstError?: { line: number; col: number };
+  /** 1-based raw lines whose statements parsed cleanly without error */
+  validStatementLines: Set<number>;
+  /** Declared actor IDs mapped to their first 1-based raw declaration line */
+  actors: Map<string, number>;
+  /** Declared use case IDs mapped to their first 1-based raw declaration line */
+  useCases: Map<string, number>;
+  /** Declared system boundary IDs mapped to their first 1-based raw declaration line */
+  boundaries: Map<string, number>;
+  /** Declared JSON table node IDs mapped to their first 1-based raw declaration line */
+  jsonNodes: Map<string, number>;
+  /** Declared explicit edge IDs mapped to their first 1-based raw declaration line */
+  explicitEdges: Map<string, number>;
+  /** True when header + all statements lexed and parsed syntactically without syntax/lex/json errors */
+  syntaxValid: boolean;
+  /** True when `headerValid && syntaxValid` and all semantic checks passed (live `mermaid.parse()` parity) */
+  valid: boolean;
+}
+
+type UsecaseTokenKind =
+  | 'NEWLINE'
+  | 'EOF'
+  | 'COMMENT'
+  | 'ACC_TITLE_LINE'
+  | 'ACC_DESCR_LINE'
+  | 'ACC_DESCR_BLOCK'
+  | 'MARKDOWN_STRING'
+  | 'UNCLOSED_MARKDOWN_STRING'
+  | 'JSON_DECLARATION_START'
+  | 'JSON_OBJECT_LITERAL'
+  | 'UNCLOSED_JSON_OBJECT_LITERAL'
+  | 'USECASE'
+  | 'ACTOR'
+  | 'SYSTEM_BOUNDARY'
+  | 'END'
+  | 'DIRECTION'
+  | 'TD'
+  | 'TB'
+  | 'BT'
+  | 'LR'
+  | 'RL'
+  | 'NOTE'
+  | 'FOR'
+  | 'JSON'
+  | 'CLASS_DEF'
+  | 'CLASS'
+  | 'STYLE'
+  | 'INCLUDE'
+  | 'EXTEND'
+  | 'TRUE'
+  | 'FALSE'
+  | 'GENERALIZATION'
+  | 'DEPENDENCY_ARROW'
+  | 'STEREOTYPE_START'
+  | 'STEREOTYPE_END'
+  | 'STEREOTYPE_TEXT'
+  | 'UNCLOSED_STEREOTYPE_TEXT'
+  | 'CLASS_SEPARATOR'
+  | 'FORWARD_SOLID'
+  | 'BACKWARD_SOLID'
+  | 'FORWARD_CIRCLE'
+  | 'BACKWARD_CIRCLE'
+  | 'FORWARD_CROSS'
+  | 'BACKWARD_CROSS'
+  | 'MARKERLESS_SOLID'
+  | 'METADATA_START'
+  | 'AT'
+  | 'LBRACE'
+  | 'RBRACE'
+  | 'LBRACKET'
+  | 'RBRACKET'
+  | 'LPAREN'
+  | 'RPAREN'
+  | 'COMMA'
+  | 'COLON'
+  | 'HASH_COLOR'
+  | 'PLAIN_STRING'
+  | 'CSS_IDENTIFIER'
+  | 'IDENTIFIER'
+  | 'NUMBER'
+  | 'CSS_ESCAPED_COMMA'
+  | 'DASH'
+  | 'DOT'
+  | 'PERCENT'
+  | 'CSS_PUNCTUATION'
+  | 'LABEL_PUNCTUATION'
+  | 'LABEL_SYMBOL'
+  | 'LEX_ERROR';
+
+interface UsecaseLexToken {
+  kind: UsecaseTokenKind;
+  text: string;
+  line: number;
+  col: number;
+  endLine: number;
+  /** Extracted JSON node ID when `kind === 'JSON_DECLARATION_START'` */
+  jsonId?: string;
+  /** 1-based raw column of `jsonId` when `kind === 'JSON_DECLARATION_START'` */
+  jsonIdCol?: number;
+}
+
+const USECASE_EXACT_KEYWORDS = new Map<string, UsecaseTokenKind>([
+  ['actor', 'ACTOR'],
+  ['systemBoundary', 'SYSTEM_BOUNDARY'],
+  ['end', 'END'],
+  ['direction', 'DIRECTION'],
+  ['TD', 'TD'],
+  ['TB', 'TB'],
+  ['BT', 'BT'],
+  ['LR', 'LR'],
+  ['RL', 'RL'],
+  ['note', 'NOTE'],
+  ['for', 'FOR'],
+  ['json', 'JSON'],
+  ['classDef', 'CLASS_DEF'],
+  ['class', 'CLASS'],
+  ['style', 'STYLE'],
+  ['true', 'TRUE'],
+  ['false', 'FALSE'],
+]);
+
+const USECASE_WORD_TOKEN_KINDS = new Set<UsecaseTokenKind>([
+  'IDENTIFIER',
+  'USECASE',
+  'ACTOR',
+  'SYSTEM_BOUNDARY',
+  'END',
+  'DIRECTION',
+  'TD',
+  'TB',
+  'BT',
+  'LR',
+  'RL',
+  'NOTE',
+  'FOR',
+  'JSON',
+  'CLASS_DEF',
+  'CLASS',
+  'STYLE',
+  'INCLUDE',
+  'EXTEND',
+  'TRUE',
+  'FALSE',
+]);
+
+const USECASE_LABEL_TEXT_KINDS = new Set<UsecaseTokenKind>([
+  ...USECASE_WORD_TOKEN_KINDS,
+  'NUMBER',
+  'AT',
+  'COMMA',
+  'COLON',
+  'HASH_COLOR',
+  'CSS_IDENTIFIER',
+  'CSS_ESCAPED_COMMA',
+  'DASH',
+  'DOT',
+  'PERCENT',
+  'CSS_PUNCTUATION',
+  'LABEL_PUNCTUATION',
+  'LABEL_SYMBOL',
+]);
+
+const USECASE_STYLE_COMPONENT_KINDS = new Set<UsecaseTokenKind>([
+  ...USECASE_WORD_TOKEN_KINDS,
+  'PLAIN_STRING',
+  'NUMBER',
+  'HASH_COLOR',
+  'CSS_IDENTIFIER',
+  'CSS_ESCAPED_COMMA',
+  'DASH',
+  'DOT',
+  'PERCENT',
+  'CSS_PUNCTUATION',
+  'COLON',
+  'LPAREN',
+  'RPAREN',
+  'LBRACKET',
+  'RBRACKET',
+  'LBRACE',
+  'RBRACE',
+  'AT',
+  'MARKERLESS_SOLID',
+]);
+
+const USECASE_FORBIDDEN_PLANTUML_STATEMENTS = new Set<string>([
+  'allowmixing',
+  'newpage',
+  'package',
+  'rectangle',
+  'skinparam',
+]);
+
+const USECASE_ARROW_START_KINDS = new Set<UsecaseTokenKind>([
+  'FORWARD_SOLID',
+  'BACKWARD_SOLID',
+  'MARKERLESS_SOLID',
+  'FORWARD_CIRCLE',
+  'BACKWARD_CIRCLE',
+  'FORWARD_CROSS',
+  'BACKWARD_CROSS',
+  'DEPENDENCY_ARROW',
+  'GENERALIZATION',
+]);
+
+const USECASE_CSS_PUNCTUATION_CODES = new Set<number>([
+  0x21, // !
+  0x23, // #
+  0x24, // $
+  0x26, // &
+  0x2a, // *
+  0x2b, // +
+  0x2f, // /
+  0x3d, // =
+  0x3f, // ?
+  0x5e, // ^
+  0x5f, // _
+  0x7c, // |
+  0x7e, // ~
+]);
+
+const USECASE_LABEL_PUNCTUATION_CODES = new Set<number>([
+  0x3b, // ;
+  0x3c, // <
+  0x3e, // >
+  0x5c, // \
+  0x60, // `
+]);
+
+const isUsecaseWordCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
+const isUsecaseLetterOrUnderscoreCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+
+const isUsecaseAsciiLetterCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+
+const isUsecaseDigitCode = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const isUsecaseHexCode = (code: number): boolean =>
+  isUsecaseDigitCode(code) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+
+const isUsecaseHwsCode = (code: number): boolean => code === 0x20 || code === 0x09;
+
+const isUsecaseNewlineCode = (code: number): boolean => code === 0x0a || code === 0x0d;
+
+const isUsecaseNonAsciiOrSymbolCode = (code: number): boolean =>
+  code !== 0x09 && code !== 0x0a && code !== 0x0d && (code < 0x20 || code > 0x7e);
+
+const matchUsecaseNumberLength = (str: string, pos: number, len: number): number => {
+  let q = pos;
+  const c0 = str.charCodeAt(q);
+  if (isUsecaseDigitCode(c0)) {
+    while (q < len && isUsecaseDigitCode(str.charCodeAt(q))) {
+      q++;
+    }
+    if (q + 1 < len && str.charCodeAt(q) === 0x2e && isUsecaseDigitCode(str.charCodeAt(q + 1))) {
+      q++;
+      while (q < len && isUsecaseDigitCode(str.charCodeAt(q))) {
+        q++;
+      }
+    }
+  } else if (c0 === 0x2e && q + 1 < len && isUsecaseDigitCode(str.charCodeAt(q + 1))) {
+    q++;
+    while (q < len && isUsecaseDigitCode(str.charCodeAt(q))) {
+      q++;
+    }
+  } else {
+    return 0;
+  }
+  while (q < len && isUsecaseAsciiLetterCode(str.charCodeAt(q))) {
+    q++;
+  }
+  return q - pos;
+};
+
+const matchUsecaseCssIdentifierLength = (str: string, pos: number, len: number): number => {
+  if (!isUsecaseLetterOrUnderscoreCode(str.charCodeAt(pos))) {
+    return 0;
+  }
+  let q = pos + 1;
+  while (q < len && isUsecaseWordCode(str.charCodeAt(q))) {
+    q++;
+  }
+  let segments = 0;
+  while (q + 1 < len && str.charCodeAt(q) === 0x2d && isUsecaseWordCode(str.charCodeAt(q + 1))) {
+    q++;
+    while (q < len && isUsecaseWordCode(str.charCodeAt(q))) {
+      q++;
+    }
+    segments++;
+  }
+  return segments > 0 ? q - pos : 0;
+};
+
+const decodeUsecasePlainToken = (tok: UsecaseLexToken): string =>
+  tok.kind === 'PLAIN_STRING' ? tok.text.slice(1, -1) : tok.text;
+
+const decodeUsecaseStringLabel = (
+  tok: UsecaseLexToken
+): { text: string; type: 'text' | 'markdown' } => {
+  if (tok.kind === 'MARKDOWN_STRING') {
+    return { text: tok.text.slice(2, -2), type: 'markdown' };
+  }
+  if (tok.kind === 'PLAIN_STRING') {
+    return { text: tok.text.slice(1, -1), type: 'text' };
+  }
+  return { text: tok.text, type: 'text' };
+};
+
+const generateUsecaseId = (label: string): string => label.replace(/\W/g, '_');
+
+interface UsecaseDraftMetaProp {
+  key: string;
+  value: string | boolean;
+  line: number;
+  col: number;
+}
+
+interface UsecaseDraftElement {
+  id: string;
+  kind: 'actor' | 'usecase';
+  label: string;
+  labelType: 'text' | 'markdown';
+  line: number;
+  col: number;
+  order: number;
+  generated: boolean;
+  parentId?: string;
+  shape?: 'ellipse' | 'rect';
+  metadata?: UsecaseDraftMetaProp[];
+  stereotype?: string;
+  classes: string[];
+}
+
+interface UsecaseDraftBoundary {
+  id: string;
+  label: string;
+  labelType: 'text' | 'markdown';
+  line: number;
+  col: number;
+  order: number;
+  generated: boolean;
+  classes: string[];
+}
+
+interface UsecaseDraftJson {
+  id: string;
+  line: number;
+  col: number;
+  order: number;
+}
+
+interface UsecaseDraftEndpoint {
+  id: string;
+  label: string;
+  labelType: 'text' | 'markdown';
+  line: number;
+  col: number;
+  generated: boolean;
+  declaration: boolean;
+  classesOnReference: boolean;
+}
+
+interface UsecaseDraftRelationship {
+  source: UsecaseDraftEndpoint;
+  target: UsecaseDraftEndpoint;
+  line: number;
+  col: number;
+  explicitId?: string;
+  explicitIdLine?: number;
+  explicitIdCol?: number;
+  explicitIdOrder?: number;
+  type: 'association' | 'include' | 'extend' | 'generalization';
+  arrowType: number;
+}
+
+interface UsecaseDraftMetaAssign {
+  target: string;
+  line: number;
+  col: number;
+  properties: UsecaseDraftMetaProp[];
+}
+
+interface UsecaseDraftNote {
+  target: string;
+  line: number;
+  col: number;
+}
+
+interface UsecaseDraftTargetRef {
+  id: string;
+  line: number;
+  col: number;
+}
+
+/**
+ * Strictly O(N) live-parity structural & semantic scanner for Mermaid Use Case (`usecase-beta`).
+ * Mirrors `preprocessDiagram` (`normalizeHtmlTagQuotes` 1:1 + `removeDirectives` + `cleanupComments`),
+ * `encodeEntities` (`stripTrailingStyleSemicolon` + `/#\w+;/g` entity mangling with raw column tracking),
+ * Chevrotain's 3-mode lexer (`usecase.tokens.ts`), LL(k) grammar (`usecase.parser.ts`), JSON table
+ * validation (`usecaseJson.ts`), and semantic resolution (`usecaseModelBuilder.ts`).
+ */
+export function scanUsecaseStructure(
+  rawLines: readonly string[],
+  headerIdx: number
+): UsecaseDiagramStructure {
+  const lineContexts: UsecaseLineContext[] = rawLines.map(() => ({
+    inDirective: false,
+    isComment: false,
+    inAccDescr: false,
+    inMarkdownString: false,
+    inMetadataBlock: false,
+    inJsonBlock: false,
+    boundaryDepth: 0,
+  }));
+  const validStatementLines = new Set<number>();
+  const actors = new Map<string, number>();
+  const useCases = new Map<string, number>();
+  const boundaries = new Map<string, number>();
+  const jsonNodes = new Map<string, number>();
+  const explicitEdges = new Map<string, number>();
+
+  if (headerIdx < 0 || headerIdx >= rawLines.length) {
+    return {
+      headerIdx,
+      headerValid: false,
+      lineContexts,
+      unclosedBoundaries: [],
+      validStatementLines,
+      actors,
+      useCases,
+      boundaries,
+      jsonNodes,
+      explicitEdges,
+      syntaxValid: false,
+      valid: false,
+    };
+  }
+
+  // Step A: Join from `headerIdx`, apply strictly 1:1-length HTML attribute quote normalization,
+  // and strip `%%{ ... }%%` directives in strict O(N) while tracking exact 1-based raw `(line, col)`.
+  let rawSrc = rawLines.slice(headerIdx).join('\n');
+  if (rawSrc.includes('<') && rawSrc.includes('="')) {
+    rawSrc = normalizeTreemapHtmlTagQuotes1To1(rawSrc);
+  }
+  const rawLen = rawSrc.length;
+  const step1Parts: string[] = [];
+  const step1Lines = new Int32Array(rawLen);
+  const step1Cols = new Int32Array(rawLen);
+  let step1Len = 0;
+
+  let rPos = 0;
+  let rLine = headerIdx + 1;
+  let rCol = 1;
+  let noMoreDirectiveClose = false;
+
+  while (rPos < rawLen) {
+    if (
+      !noMoreDirectiveClose &&
+      rawSrc.charCodeAt(rPos) === 0x25 &&
+      rPos + 2 < rawLen &&
+      rawSrc.charCodeAt(rPos + 1) === 0x25 &&
+      rawSrc.charCodeAt(rPos + 2) === 0x7b
+    ) {
+      const closeIdx = rawSrc.indexOf('}%%', rPos + 3);
+      if (closeIdx !== -1) {
+        const endPos = closeIdx + 3;
+        while (rPos < endPos) {
+          const ctx = lineContexts[rLine - 1];
+          if (ctx) {
+            ctx.inDirective = true;
+          }
+          if (rawSrc.charCodeAt(rPos) === 0x0a) {
+            rLine++;
+            rCol = 1;
+          } else {
+            rCol++;
+          }
+          rPos++;
+        }
+        continue;
+      }
+      noMoreDirectiveClose = true;
+    }
+    const segStart = rPos;
+    while (rPos < rawLen) {
+      if (
+        !noMoreDirectiveClose &&
+        rawSrc.charCodeAt(rPos) === 0x25 &&
+        rPos + 2 < rawLen &&
+        rawSrc.charCodeAt(rPos + 1) === 0x25 &&
+        rawSrc.charCodeAt(rPos + 2) === 0x7b
+      ) {
+        break;
+      }
+      step1Lines[step1Len] = rLine;
+      step1Cols[step1Len] = rCol;
+      step1Len++;
+      if (rawSrc.charCodeAt(rPos) === 0x0a) {
+        rLine++;
+        rCol = 1;
+      } else {
+        rCol++;
+      }
+      rPos++;
+    }
+    if (rPos > segStart) {
+      step1Parts.push(rawSrc.slice(segStart, rPos));
+    }
+  }
+  const step1Str = step1Parts.join('');
+
+  // Step B: Mirror `cleanupComments` (`packages/mermaid/src/diagram-api/comments.ts:23-68`)
+  // verbatim in O(N): full-line `%%...` with trimmed length > 2 are stripped (`isComment = true`),
+  // bare `%%` lines remain (and lex as `COMMENT`), and leading whitespace is trimmed (`.trimStart()`).
+  let step2Str = step1Str;
+  let step2Lines = step1Lines;
+  let step2Cols = step1Cols;
+  let step2Len = step1Len;
+
+  if (step1Str.includes('%%')) {
+    const cleanParts: string[] = [];
+    const nextLines = new Int32Array(step1Len);
+    const nextCols = new Int32Array(step1Len);
+    let outLen = 0;
+    let cPos = 0;
+
+    while (cPos < step1Len) {
+      let wsEnd = cPos;
+      while (wsEnd < step1Len && isTreemapWsChar(step1Str.charAt(wsEnd))) {
+        wsEnd++;
+      }
+      if (
+        wsEnd + 2 < step1Len &&
+        step1Str.charCodeAt(wsEnd) === 0x25 &&
+        step1Str.charCodeAt(wsEnd + 1) === 0x25 &&
+        step1Str.charCodeAt(wsEnd + 2) !== 0x7b &&
+        !isTreemapLineTerminatorCode(step1Str.charCodeAt(wsEnd + 2))
+      ) {
+        const commentRawLine = step1Lines[wsEnd];
+        const ctx = lineContexts[commentRawLine - 1];
+        if (ctx) {
+          ctx.isComment = true;
+        }
+        let commentEnd = wsEnd + 2;
+        while (
+          commentEnd < step1Len &&
+          !isTreemapLineTerminatorCode(step1Str.charCodeAt(commentEnd))
+        ) {
+          commentEnd++;
+        }
+        if (commentEnd < step1Len) {
+          commentEnd =
+            step1Str.charCodeAt(commentEnd) === 0x0d &&
+            commentEnd + 1 < step1Len &&
+            step1Str.charCodeAt(commentEnd + 1) === 0x0a
+              ? commentEnd + 2
+              : commentEnd + 1;
+        }
+        cPos = commentEnd;
+        continue;
+      }
+      if (wsEnd >= step1Len) {
+        cleanParts.push(step1Str.slice(cPos));
+        for (let k = cPos; k < step1Len; k++) {
+          nextLines[outLen] = step1Lines[k];
+          nextCols[outLen] = step1Cols[k];
+          outLen++;
+        }
+        break;
+      }
+      let lineEnd = wsEnd;
+      while (lineEnd < step1Len && !isTreemapLineTerminatorCode(step1Str.charCodeAt(lineEnd))) {
+        lineEnd++;
+      }
+      const nextPos =
+        lineEnd >= step1Len
+          ? step1Len
+          : step1Str.charCodeAt(lineEnd) === 0x0d &&
+              lineEnd + 1 < step1Len &&
+              step1Str.charCodeAt(lineEnd + 1) === 0x0a
+            ? lineEnd + 2
+            : lineEnd + 1;
+      cleanParts.push(step1Str.slice(cPos, nextPos));
+      for (let k = cPos; k < nextPos; k++) {
+        nextLines[outLen] = step1Lines[k];
+        nextCols[outLen] = step1Cols[k];
+        outLen++;
+      }
+      cPos = nextPos;
+    }
+    step2Str = cleanParts.join('');
+    step2Lines = nextLines;
+    step2Cols = nextCols;
+    step2Len = outLen;
+  }
+
+  let trimLead = 0;
+  while (trimLead < step2Len && isTreemapWsChar(step2Str.charAt(trimLead))) {
+    trimLead++;
+  }
+  if (trimLead > 0) {
+    step2Str = step2Str.slice(trimLead, step2Len);
+    step2Lines = step2Lines.subarray(trimLead, step2Len);
+    step2Cols = step2Cols.subarray(trimLead, step2Len);
+    step2Len -= trimLead;
+  }
+
+  // Step C: Mirror `encodeEntities(source) + '\n'` (`Diagram.ts:81`, `utils.ts:998-1069`) in O(N),
+  // preserving exact 1-based raw `(line, col)` and recording `entityMangledSemiCol`.
+  let s3 = stripVennTrailingStyleSemiPass(step2Str, step2Lines, step2Cols, step2Len, 'style');
+  s3 = stripVennTrailingStyleSemiPass(s3.str, s3.lines, s3.cols, s3.len, 'classDef');
+
+  const lastRawLine = s3.len > 0 ? s3.lines[s3.len - 1] : headerIdx + 1;
+  const lastRawCol = s3.len > 0 ? s3.cols[s3.len - 1] + 1 : 1;
+
+  let cleanStr: string;
+  let cleanLines: Int32Array;
+  let cleanCols: Int32Array;
+  let cleanLen: number;
+
+  if (s3.str.includes('#') && s3.str.includes(';')) {
+    const outParts: string[] = [];
+    const outLines = new Int32Array(s3.len * 2 + 2);
+    const outCols = new Int32Array(s3.len * 2 + 2);
+    let outLen = 0;
+    let p = 0;
+    let segStart = 0;
+    while (p < s3.len) {
+      if (s3.str.charCodeAt(p) === 0x23) {
+        let q = p + 1;
+        let allDigits = true;
+        while (q < s3.len && isUsecaseWordCode(s3.str.charCodeAt(q))) {
+          if (!isUsecaseDigitCode(s3.str.charCodeAt(q))) {
+            allDigits = false;
+          }
+          q++;
+        }
+        if (q > p + 1 && q < s3.len && s3.str.charCodeAt(q) === 0x3b) {
+          if (p > segStart) {
+            outParts.push(s3.str.slice(segStart, p));
+            for (let k = segStart; k < p; k++) {
+              outLines[outLen] = s3.lines[k];
+              outCols[outLen] = s3.cols[k];
+              outLen++;
+            }
+          }
+          const inner = s3.str.slice(p + 1, q);
+          const encoded = allDigits ? `ﬂ°°${inner}¶ß` : `ﬂ°${inner}¶ß`;
+          const semiRawLine = s3.lines[q];
+          const semiRawCol = s3.cols[q];
+          const ctx = lineContexts[semiRawLine - 1];
+          if (ctx && ctx.entityMangledSemiCol === undefined) {
+            ctx.entityMangledSemiCol = semiRawCol;
+          }
+          outParts.push(encoded);
+          const hashLine = s3.lines[p];
+          const hashCol = s3.cols[p];
+          outLines.fill(hashLine, outLen, outLen + encoded.length);
+          outCols.fill(hashCol, outLen, outLen + encoded.length);
+          outLen += encoded.length;
+          p = q + 1;
+          segStart = p;
+          continue;
+        }
+      }
+      p++;
+    }
+    if (segStart < s3.len) {
+      outParts.push(s3.str.slice(segStart, s3.len));
+      for (let k = segStart; k < s3.len; k++) {
+        outLines[outLen] = s3.lines[k];
+        outCols[outLen] = s3.cols[k];
+        outLen++;
+      }
+    }
+    outParts.push('\n');
+    outLines[outLen] = lastRawLine;
+    outCols[outLen] = lastRawCol;
+    outLen++;
+    cleanStr = outParts.join('');
+    cleanLines = outLines;
+    cleanCols = outCols;
+    cleanLen = outLen;
+  } else {
+    cleanStr = `${s3.str}\n`;
+    cleanLines = new Int32Array(s3.len + 1);
+    cleanCols = new Int32Array(s3.len + 1);
+    cleanLines.set(s3.lines.subarray(0, s3.len), 0);
+    cleanCols.set(s3.cols.subarray(0, s3.len), 0);
+    cleanLines[s3.len] = lastRawLine;
+    cleanCols[s3.len] = lastRawCol;
+    cleanLen = s3.len + 1;
+  }
+
+  // Step D: Strictly O(N) Chevrotain 3-mode lexer mirror (`usecase.tokens.ts`).
+  const tokens: UsecaseLexToken[] = [];
+  let firstLexError: { line: number; col: number; ch: string } | undefined;
+  let firstUnclosedDelimiter: UsecaseUnclosedDelimiterInfo | undefined;
+  let firstError: { line: number; col: number } | undefined;
+
+  const recordFirstError = (line: number, col: number): void => {
+    if (
+      firstError === undefined ||
+      line < firstError.line ||
+      (line === firstError.line && col < firstError.col)
+    ) {
+      firstError = { line, col };
+    }
+  };
+  const recordUnclosedDelimiter = (
+    kind: UsecaseUnclosedDelimiterInfo['kind'],
+    line: number,
+    column: number
+  ): void => {
+    if (
+      firstUnclosedDelimiter === undefined ||
+      line < firstUnclosedDelimiter.line ||
+      (line === firstUnclosedDelimiter.line && column < firstUnclosedDelimiter.column)
+    ) {
+      firstUnclosedDelimiter = { kind, line, column };
+    }
+    recordFirstError(line, column);
+  };
+
+  let mode: 'defaultMode' | 'jsonBody' | 'stereotype' = 'defaultMode';
+  let stereoOpenLine = 1;
+  let stereoOpenCol = 1;
+  let atLineStart = true;
+  let noMoreMarkdownClose = false;
+  let noMoreAccDescrClose = false;
+  let pos = 0;
+
+  while (pos < cleanLen) {
+    const startLine = cleanLines[pos];
+    const startCol = cleanCols[pos];
+    const chCode = cleanStr.charCodeAt(pos);
+
+    if (mode === 'jsonBody') {
+      if (chCode === 0x7b) {
+        let depth = 0;
+        let quoted = false;
+        let escaped = false;
+        let closedIdx = -1;
+        for (let idx = pos; idx < cleanLen; idx++) {
+          const c = cleanStr.charCodeAt(idx);
+          if (quoted) {
+            if (escaped) {
+              escaped = false;
+            } else if (c === 0x5c) {
+              escaped = true;
+            } else if (c === 0x22) {
+              quoted = false;
+            }
+            continue;
+          }
+          if (c === 0x22) {
+            quoted = true;
+          } else if (c === 0x7b) {
+            depth++;
+          } else if (c === 0x7d && --depth === 0) {
+            closedIdx = idx;
+            break;
+          }
+        }
+        mode = 'defaultMode';
+        if (closedIdx !== -1) {
+          const endLine = cleanLines[closedIdx];
+          for (let ln = startLine + 1; ln <= endLine; ln++) {
+            const ctx = lineContexts[ln - 1];
+            if (ctx) {
+              ctx.inJsonBlock = true;
+            }
+          }
+          tokens.push({
+            kind: 'JSON_OBJECT_LITERAL',
+            text: cleanStr.slice(pos, closedIdx + 1),
+            line: startLine,
+            col: startCol,
+            endLine,
+          });
+          pos = closedIdx + 1;
+          atLineStart = false;
+          continue;
+        }
+        const eofLine = cleanLines[cleanLen - 1];
+        for (let ln = startLine + 1; ln <= eofLine; ln++) {
+          const ctx = lineContexts[ln - 1];
+          if (ctx) {
+            ctx.inJsonBlock = true;
+          }
+        }
+        recordUnclosedDelimiter('json', startLine, startCol);
+        tokens.push({
+          kind: 'UNCLOSED_JSON_OBJECT_LITERAL',
+          text: cleanStr.slice(pos, cleanLen),
+          line: startLine,
+          col: startCol,
+          endLine: eofLine,
+        });
+        pos = cleanLen;
+        atLineStart = false;
+        continue;
+      }
+      mode = 'defaultMode';
+    }
+
+    if (mode === 'stereotype') {
+      if (chCode === 0x3e && pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x3e) {
+        tokens.push({
+          kind: 'STEREOTYPE_END',
+          text: '>>',
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += 2;
+        mode = 'defaultMode';
+        atLineStart = false;
+        continue;
+      }
+      // Scan to `>>` or newline on the current line (strictly O(line length))
+      let lineEnd = pos;
+      let closeIdx = -1;
+      while (lineEnd < cleanLen && !isUsecaseNewlineCode(cleanStr.charCodeAt(lineEnd))) {
+        if (
+          closeIdx === -1 &&
+          cleanStr.charCodeAt(lineEnd) === 0x3e &&
+          lineEnd + 1 < cleanLen &&
+          cleanStr.charCodeAt(lineEnd + 1) === 0x3e
+        ) {
+          closeIdx = lineEnd;
+          break;
+        }
+        lineEnd++;
+      }
+      if (closeIdx !== -1) {
+        const text = cleanStr.slice(pos, closeIdx);
+        if (text.trim().length > 0) {
+          tokens.push({
+            kind: 'STEREOTYPE_TEXT',
+            text,
+            line: startLine,
+            col: startCol,
+            endLine: startLine,
+          });
+          pos = closeIdx;
+          atLineStart = false;
+          continue;
+        }
+        // Whitespace-only closed stereotype (`<<   >>`): `matchStereotypeText` returns null, so
+        // Chevrotain's `UnclosedStereotypeText` (`/[^\n\r]+/`, `pop_mode: true`) consumes through EOL
+        // including `>>` without it being an unclosed delimiter.
+        while (lineEnd < cleanLen && !isUsecaseNewlineCode(cleanStr.charCodeAt(lineEnd))) {
+          lineEnd++;
+        }
+      }
+      if (lineEnd > pos) {
+        const text = cleanStr.slice(pos, lineEnd);
+        mode = 'defaultMode';
+        if (closeIdx === -1) {
+          recordUnclosedDelimiter('<<', stereoOpenLine, stereoOpenCol);
+        }
+        tokens.push({
+          kind: 'UNCLOSED_STEREOTYPE_TEXT',
+          text,
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = lineEnd;
+        atLineStart = false;
+        continue;
+      }
+      // Immediate newline after `<<`
+      mode = 'defaultMode';
+      recordUnclosedDelimiter('<<', stereoOpenLine, stereoOpenCol);
+    }
+
+    // defaultMode:
+    // 1. WhiteSpace (`[\t ]+`)
+    if (isUsecaseHwsCode(chCode)) {
+      while (pos < cleanLen && isUsecaseHwsCode(cleanStr.charCodeAt(pos))) {
+        pos++;
+      }
+      continue;
+    }
+
+    // 2. NewLine (`\r\n|\n|\r`)
+    if (isUsecaseNewlineCode(chCode)) {
+      const nextPos =
+        chCode === 0x0d && pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x0a
+          ? pos + 2
+          : pos + 1;
+      tokens.push({
+        kind: 'NEWLINE',
+        text: cleanStr.slice(pos, nextPos),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos = nextPos;
+      atLineStart = true;
+      continue;
+    }
+
+    // 3. MarkdownString / UnclosedMarkdownString (`"`...`"`)
+    if (chCode === 0x22 && pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x60) {
+      const closeIdx = noMoreMarkdownClose ? -1 : cleanStr.indexOf('`"', pos + 2);
+      if (closeIdx !== -1) {
+        const endPos = closeIdx + 2;
+        const endLine = cleanLines[endPos - 1];
+        for (let ln = startLine + 1; ln <= endLine; ln++) {
+          const ctx = lineContexts[ln - 1];
+          if (ctx) {
+            ctx.inMarkdownString = true;
+          }
+        }
+        tokens.push({
+          kind: 'MARKDOWN_STRING',
+          text: cleanStr.slice(pos, endPos),
+          line: startLine,
+          col: startCol,
+          endLine,
+        });
+        pos = endPos;
+        atLineStart = false;
+        continue;
+      }
+      noMoreMarkdownClose = true;
+      const eofLine = cleanLines[cleanLen - 1];
+      for (let ln = startLine + 1; ln <= eofLine; ln++) {
+        const ctx = lineContexts[ln - 1];
+        if (ctx) {
+          ctx.inMarkdownString = true;
+        }
+      }
+      recordUnclosedDelimiter('"`', startLine, startCol);
+      tokens.push({
+        kind: 'UNCLOSED_MARKDOWN_STRING',
+        text: cleanStr.slice(pos, cleanLen),
+        line: startLine,
+        col: startCol,
+        endLine: eofLine,
+      });
+      pos = cleanLen;
+      atLineStart = false;
+      continue;
+    }
+
+    // 4. Comment (`%%...` at indented line start only)
+    if (chCode === 0x25 && pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x25) {
+      if (atLineStart) {
+        let end = pos + 2;
+        while (end < cleanLen && !isUsecaseNewlineCode(cleanStr.charCodeAt(end))) {
+          end++;
+        }
+        const ctx = lineContexts[startLine - 1];
+        if (ctx) {
+          ctx.isComment = true;
+        }
+        tokens.push({
+          kind: 'COMMENT',
+          text: cleanStr.slice(pos, end),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = end;
+        atLineStart = false;
+        continue;
+      }
+      // Mid-line `%%` (not `%%{`): record `inlineCommentCol`, then fall through to `PERCENT`
+      if (pos + 2 >= cleanLen || cleanStr.charCodeAt(pos + 2) !== 0x7b) {
+        const ctx = lineContexts[startLine - 1];
+        if (ctx && ctx.inlineCommentCol === undefined) {
+          ctx.inlineCommentCol = startCol;
+        }
+      }
+    }
+
+    // 5. Accessibility lines/blocks at indented line start (`accDescr {`, `accTitle:`, `accDescr:`)
+    if (atLineStart && chCode === 0x61 && cleanStr.startsWith('acc', pos)) {
+      if (cleanStr.startsWith('accDescr', pos)) {
+        let q = pos + 8;
+        while (q < cleanLen && isUsecaseHwsCode(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        if (q < cleanLen && cleanStr.charCodeAt(q) === 0x7b) {
+          const closeIdx = noMoreAccDescrClose ? -1 : cleanStr.indexOf('}', q + 1);
+          if (closeIdx !== -1) {
+            const endLine = cleanLines[closeIdx];
+            for (let ln = startLine; ln <= endLine; ln++) {
+              const ctx = lineContexts[ln - 1];
+              if (ctx) {
+                ctx.inAccDescr = true;
+              }
+            }
+            tokens.push({
+              kind: 'ACC_DESCR_BLOCK',
+              text: cleanStr.slice(pos, closeIdx + 1),
+              line: startLine,
+              col: startCol,
+              endLine,
+            });
+            pos = closeIdx + 1;
+            atLineStart = false;
+            continue;
+          }
+          noMoreAccDescrClose = true;
+          recordUnclosedDelimiter('accDescr', cleanLines[q], cleanCols[q]);
+        } else if (q < cleanLen && cleanStr.charCodeAt(q) === 0x3a) {
+          let end = q + 1;
+          while (end < cleanLen && !isUsecaseNewlineCode(cleanStr.charCodeAt(end))) {
+            end++;
+          }
+          tokens.push({
+            kind: 'ACC_DESCR_LINE',
+            text: cleanStr.slice(pos, end),
+            line: startLine,
+            col: startCol,
+            endLine: startLine,
+          });
+          pos = end;
+          atLineStart = false;
+          continue;
+        }
+      } else if (cleanStr.startsWith('accTitle', pos)) {
+        let q = pos + 8;
+        while (q < cleanLen && isUsecaseHwsCode(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        if (q < cleanLen && cleanStr.charCodeAt(q) === 0x3a) {
+          let end = q + 1;
+          while (end < cleanLen && !isUsecaseNewlineCode(cleanStr.charCodeAt(end))) {
+            end++;
+          }
+          tokens.push({
+            kind: 'ACC_TITLE_LINE',
+            text: cleanStr.slice(pos, end),
+            line: startLine,
+            col: startCol,
+            endLine: startLine,
+          });
+          pos = end;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+
+    // 6. JsonDeclarationStart (`/json[\t ]+\w+[\t ]*@[\t ]*(?={)/`)
+    if (
+      chCode === 0x6a &&
+      cleanStr.startsWith('json', pos) &&
+      pos + 4 < cleanLen &&
+      isUsecaseHwsCode(cleanStr.charCodeAt(pos + 4))
+    ) {
+      let q = pos + 4;
+      while (q < cleanLen && isUsecaseHwsCode(cleanStr.charCodeAt(q))) {
+        q++;
+      }
+      const idStart = q;
+      while (q < cleanLen && isUsecaseWordCode(cleanStr.charCodeAt(q))) {
+        q++;
+      }
+      const idEnd = q;
+      if (idEnd > idStart) {
+        while (q < cleanLen && isUsecaseHwsCode(cleanStr.charCodeAt(q))) {
+          q++;
+        }
+        if (q < cleanLen && cleanStr.charCodeAt(q) === 0x40) {
+          q++;
+          while (q < cleanLen && isUsecaseHwsCode(cleanStr.charCodeAt(q))) {
+            q++;
+          }
+          if (q < cleanLen && cleanStr.charCodeAt(q) === 0x7b) {
+            tokens.push({
+              kind: 'JSON_DECLARATION_START',
+              text: cleanStr.slice(pos, q),
+              line: startLine,
+              col: startCol,
+              endLine: startLine,
+              jsonId: cleanStr.slice(idStart, idEnd),
+              jsonIdCol: cleanCols[idStart],
+            });
+            pos = q;
+            mode = 'jsonBody';
+            atLineStart = false;
+            continue;
+          }
+        }
+      }
+    }
+
+    // 7. `usecase-beta` keyword (exact 12 chars, beats `Identifier` because 12 > 7)
+    if (chCode === 0x75 && cleanStr.startsWith('usecase-beta', pos)) {
+      tokens.push({
+        kind: 'USECASE',
+        text: 'usecase-beta',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos += 12;
+      atLineStart = false;
+      continue;
+    }
+
+    // 8. Keywords with `longer_alt: Identifier` (`o--` / `x--` also checked before `Identifier`)
+    if (isUsecaseAsciiLetterCode(chCode)) {
+      // Check `o--` (`BackwardCircle`) and `x--` (`BackwardCross`) which precede `Identifier`
+      if (
+        (chCode === 0x6f || chCode === 0x78) &&
+        pos + 2 < cleanLen &&
+        cleanStr.charCodeAt(pos + 1) === 0x2d &&
+        cleanStr.charCodeAt(pos + 2) === 0x2d
+      ) {
+        tokens.push({
+          kind: chCode === 0x6f ? 'BACKWARD_CIRCLE' : 'BACKWARD_CROSS',
+          text: cleanStr.slice(pos, pos + 3),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += 3;
+        atLineStart = false;
+        continue;
+      }
+
+      let wEnd = pos + 1;
+      while (wEnd < cleanLen && isUsecaseWordCode(cleanStr.charCodeAt(wEnd))) {
+        wEnd++;
+      }
+      const word = cleanStr.slice(pos, wEnd);
+      const exactKw = USECASE_EXACT_KEYWORDS.get(word);
+      if (exactKw !== undefined) {
+        tokens.push({
+          kind: exactKw,
+          text: word,
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = wEnd;
+        atLineStart = false;
+        continue;
+      }
+      const lowerWord = word.toLowerCase();
+      if (lowerWord === 'include' || lowerWord === 'extend') {
+        tokens.push({
+          kind: lowerWord === 'include' ? 'INCLUDE' : 'EXTEND',
+          text: word,
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = wEnd;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    // 9. Multi-char operators & punctuation (exact priority from `usecase.tokens.ts:355-377`)
+    if (chCode === 0x2d && pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x2d) {
+      // `--|>` Generalization
+      if (
+        pos + 3 < cleanLen &&
+        cleanStr.charCodeAt(pos + 2) === 0x7c &&
+        cleanStr.charCodeAt(pos + 3) === 0x3e
+      ) {
+        tokens.push({
+          kind: 'GENERALIZATION',
+          text: '--|>',
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += 4;
+        atLineStart = false;
+        continue;
+      }
+      // `--+>` ForwardSolid / `--o` ForwardCircle / `--x` ForwardCross / `--+` MarkerlessSolid
+      let dashEnd = pos + 2;
+      while (dashEnd < cleanLen && cleanStr.charCodeAt(dashEnd) === 0x2d) {
+        dashEnd++;
+      }
+      if (dashEnd < cleanLen && cleanStr.charCodeAt(dashEnd) === 0x3e) {
+        tokens.push({
+          kind: 'FORWARD_SOLID',
+          text: cleanStr.slice(pos, dashEnd + 1),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = dashEnd + 1;
+        atLineStart = false;
+        continue;
+      }
+      if (dashEnd === pos + 2 && dashEnd < cleanLen) {
+        const nextC = cleanStr.charCodeAt(dashEnd);
+        if (nextC === 0x6f || nextC === 0x78) {
+          tokens.push({
+            kind: nextC === 0x6f ? 'FORWARD_CIRCLE' : 'FORWARD_CROSS',
+            text: cleanStr.slice(pos, pos + 3),
+            line: startLine,
+            col: startCol,
+            endLine: startLine,
+          });
+          pos += 3;
+          atLineStart = false;
+          continue;
+        }
+      }
+      tokens.push({
+        kind: 'MARKERLESS_SOLID',
+        text: cleanStr.slice(pos, dashEnd),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos = dashEnd;
+      atLineStart = false;
+      continue;
+    }
+
+    // `..>` DependencyArrow
+    if (
+      chCode === 0x2e &&
+      pos + 2 < cleanLen &&
+      cleanStr.charCodeAt(pos + 1) === 0x2e &&
+      cleanStr.charCodeAt(pos + 2) === 0x3e
+    ) {
+      tokens.push({
+        kind: 'DEPENDENCY_ARROW',
+        text: '..>',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos += 3;
+      atLineStart = false;
+      continue;
+    }
+
+    // `<<` StereotypeStart / `<--+` BackwardSolid
+    if (chCode === 0x3c) {
+      if (pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x3c) {
+        stereoOpenLine = startLine;
+        stereoOpenCol = startCol;
+        tokens.push({
+          kind: 'STEREOTYPE_START',
+          text: '<<',
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += 2;
+        mode = 'stereotype';
+        atLineStart = false;
+        continue;
+      }
+      if (
+        pos + 2 < cleanLen &&
+        cleanStr.charCodeAt(pos + 1) === 0x2d &&
+        cleanStr.charCodeAt(pos + 2) === 0x2d
+      ) {
+        let dashEnd = pos + 3;
+        while (dashEnd < cleanLen && cleanStr.charCodeAt(dashEnd) === 0x2d) {
+          dashEnd++;
+        }
+        tokens.push({
+          kind: 'BACKWARD_SOLID',
+          text: cleanStr.slice(pos, dashEnd),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = dashEnd;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    // `:::` ClassSeparator
+    if (
+      chCode === 0x3a &&
+      pos + 2 < cleanLen &&
+      cleanStr.charCodeAt(pos + 1) === 0x3a &&
+      cleanStr.charCodeAt(pos + 2) === 0x3a
+    ) {
+      tokens.push({
+        kind: 'CLASS_SEPARATOR',
+        text: ':::',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos += 3;
+      atLineStart = false;
+      continue;
+    }
+
+    // `@{` MetadataStart / `@` At
+    if (chCode === 0x40) {
+      if (pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x7b) {
+        tokens.push({
+          kind: 'METADATA_START',
+          text: '@{',
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += 2;
+        atLineStart = false;
+        continue;
+      }
+      tokens.push({
+        kind: 'AT',
+        text: '@',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+
+    // Single-char delimiters
+    if (chCode === 0x7b) {
+      tokens.push({
+        kind: 'LBRACE',
+        text: '{',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x7d) {
+      tokens.push({
+        kind: 'RBRACE',
+        text: '}',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x5b) {
+      tokens.push({
+        kind: 'LBRACKET',
+        text: '[',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x5d) {
+      tokens.push({
+        kind: 'RBRACKET',
+        text: ']',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x28) {
+      tokens.push({
+        kind: 'LPAREN',
+        text: '(',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x29) {
+      tokens.push({
+        kind: 'RPAREN',
+        text: ')',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x2c) {
+      tokens.push({ kind: 'COMMA', text: ',', line: startLine, col: startCol, endLine: startLine });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x3a) {
+      tokens.push({ kind: 'COLON', text: ':', line: startLine, col: startCol, endLine: startLine });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+
+    // HashColor (`#[\dA-Fa-f]+`)
+    if (chCode === 0x23 && pos + 1 < cleanLen && isUsecaseHexCode(cleanStr.charCodeAt(pos + 1))) {
+      let q = pos + 2;
+      while (q < cleanLen && isUsecaseHexCode(cleanStr.charCodeAt(q))) {
+        q++;
+      }
+      tokens.push({
+        kind: 'HASH_COLOR',
+        text: cleanStr.slice(pos, q),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos = q;
+      atLineStart = false;
+      continue;
+    }
+
+    // PlainString (`"[^\n\r"]*"` | `'[^\n\r']*'`) — unclosed triggers Chevrotain lexer error!
+    if (chCode === 0x22 || chCode === 0x27) {
+      let q = pos + 1;
+      let closed = false;
+      while (q < cleanLen && !isUsecaseNewlineCode(cleanStr.charCodeAt(q))) {
+        if (cleanStr.charCodeAt(q) === chCode) {
+          closed = true;
+          q++;
+          break;
+        }
+        q++;
+      }
+      if (closed) {
+        tokens.push({
+          kind: 'PLAIN_STRING',
+          text: cleanStr.slice(pos, q),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = q;
+        atLineStart = false;
+        continue;
+      }
+      const quoteKind: '"' | "'" = chCode === 0x22 ? '"' : "'";
+      recordUnclosedDelimiter(quoteKind, startLine, startCol);
+      firstLexError ??= { line: startLine, col: startCol, ch: quoteKind };
+      tokens.push({
+        kind: 'LEX_ERROR',
+        text: quoteKind,
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+
+    // CssIdentifier (`[A-Z_a-z]\w*(?:-\w+)+`) BEFORE Identifier (`usecase.tokens.ts:378`)
+    const cssIdLen = matchUsecaseCssIdentifierLength(cleanStr, pos, cleanLen);
+    if (cssIdLen > 0) {
+      tokens.push({
+        kind: 'CSS_IDENTIFIER',
+        text: cleanStr.slice(pos, pos + cssIdLen),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos += cssIdLen;
+      atLineStart = false;
+      continue;
+    }
+
+    // Identifier (`\w+`) with `longer_alt: NumberLiteral`
+    if (isUsecaseWordCode(chCode)) {
+      let wEnd = pos + 1;
+      while (wEnd < cleanLen && isUsecaseWordCode(cleanStr.charCodeAt(wEnd))) {
+        wEnd++;
+      }
+      const idLen = wEnd - pos;
+      const numLen = isUsecaseDigitCode(chCode)
+        ? matchUsecaseNumberLength(cleanStr, pos, cleanLen)
+        : 0;
+      if (numLen > idLen) {
+        tokens.push({
+          kind: 'NUMBER',
+          text: cleanStr.slice(pos, pos + numLen),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += numLen;
+      } else {
+        tokens.push({
+          kind: 'IDENTIFIER',
+          text: cleanStr.slice(pos, wEnd),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos = wEnd;
+      }
+      atLineStart = false;
+      continue;
+    }
+
+    // NumberLiteral starting with `.` (`.5`, `.5em`)
+    if (chCode === 0x2e) {
+      const numLen = matchUsecaseNumberLength(cleanStr, pos, cleanLen);
+      if (numLen > 0) {
+        tokens.push({
+          kind: 'NUMBER',
+          text: cleanStr.slice(pos, pos + numLen),
+          line: startLine,
+          col: startCol,
+          endLine: startLine,
+        });
+        pos += numLen;
+        atLineStart = false;
+        continue;
+      }
+      tokens.push({ kind: 'DOT', text: '.', line: startLine, col: startCol, endLine: startLine });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+
+    // CssEscapedComma (`\,`)
+    if (chCode === 0x5c && pos + 1 < cleanLen && cleanStr.charCodeAt(pos + 1) === 0x2c) {
+      tokens.push({
+        kind: 'CSS_ESCAPED_COMMA',
+        text: '\\,',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos += 2;
+      atLineStart = false;
+      continue;
+    }
+
+    if (chCode === 0x2d) {
+      tokens.push({ kind: 'DASH', text: '-', line: startLine, col: startCol, endLine: startLine });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (chCode === 0x25) {
+      tokens.push({
+        kind: 'PERCENT',
+        text: '%',
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (USECASE_CSS_PUNCTUATION_CODES.has(chCode)) {
+      tokens.push({
+        kind: 'CSS_PUNCTUATION',
+        text: cleanStr.charAt(pos),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (USECASE_LABEL_PUNCTUATION_CODES.has(chCode)) {
+      tokens.push({
+        kind: 'LABEL_PUNCTUATION',
+        text: cleanStr.charAt(pos),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos++;
+      atLineStart = false;
+      continue;
+    }
+    if (isUsecaseNonAsciiOrSymbolCode(chCode)) {
+      let q = pos + 1;
+      while (q < cleanLen && isUsecaseNonAsciiOrSymbolCode(cleanStr.charCodeAt(q))) {
+        q++;
+      }
+      tokens.push({
+        kind: 'LABEL_SYMBOL',
+        text: cleanStr.slice(pos, q),
+        line: startLine,
+        col: startCol,
+        endLine: startLine,
+      });
+      pos = q;
+      atLineStart = false;
+      continue;
+    }
+
+    // Unrecognized character -> Chevrotain lexer error
+    firstLexError ??= { line: startLine, col: startCol, ch: cleanStr.charAt(pos) };
+    recordFirstError(startLine, startCol);
+    tokens.push({
+      kind: 'LEX_ERROR',
+      text: cleanStr.charAt(pos),
+      line: startLine,
+      col: startCol,
+      endLine: startLine,
+    });
+    pos++;
+    atLineStart = false;
+  }
+
+  const eofToken: UsecaseLexToken = {
+    kind: 'EOF',
+    text: '',
+    line: lastRawLine,
+    col: lastRawCol,
+    endLine: lastRawLine,
+  };
+  tokens.push(eofToken);
+
+  // Precompute in O(T) which `METADATA_START` (`@{`) tokens have no matching `}` before next `@{` / EOF.
+  const unclosedMetaTokens = new Set<number>();
+  let seenRBraceBeforeNextMeta = false;
+  for (let k = tokens.length - 1; k >= 0; k--) {
+    const kind = tokens[k].kind;
+    if (kind === 'RBRACE') {
+      seenRBraceBeforeNextMeta = true;
+    } else if (kind === 'METADATA_START') {
+      if (!seenRBraceBeforeNextMeta) {
+        unclosedMetaTokens.add(k);
+      }
+      seenRBraceBeforeNextMeta = false;
+    }
+  }
+
+  // Step E: Recursive-descent parser mirroring `usecase.parser.ts` in strict O(T) time.
+  let tokIdx = 0;
+  const la = (offset: number): UsecaseLexToken => tokens[tokIdx + offset] ?? eofToken;
+  const cur = (): UsecaseLexToken => tokens[tokIdx] ?? eofToken;
+  const advance = (): UsecaseLexToken => {
+    const t = cur();
+    if (tokIdx < tokens.length - 1) {
+      tokIdx++;
+    }
+    return t;
+  };
+  const skipToLineEnd = (): void => {
+    while (cur().kind !== 'NEWLINE' && cur().kind !== 'EOF') {
+      advance();
+    }
+    if (cur().kind === 'NEWLINE') {
+      advance();
+    }
+  };
+
+  let headerValid = false;
+  let headerTrailingError: { col: number; rest: string } | undefined;
+  let extraEnd: { line: number; col: number } | undefined;
+  let nestedBoundary: UsecaseDiagramStructure['nestedBoundary'];
+  let boundaryBraceError: { line: number; col: number } | undefined;
+  let firstBoundaryDisallowed: UsecaseBoundaryDisallowedInfo | undefined;
+  let firstJsonError: { line: number; col: number; id: string; message: string } | undefined;
+  let firstSyntaxError: { line: number; col: number; token: string; text: string } | undefined;
+  let syntaxValid = firstLexError === undefined;
+
+  const boundaryStack: UsecaseBoundaryEntry[] = [];
+  const draftElements: UsecaseDraftElement[] = [];
+  const draftBoundaries: UsecaseDraftBoundary[] = [];
+  const draftJsonNodes: UsecaseDraftJson[] = [];
+  const draftRelationships: UsecaseDraftRelationship[] = [];
+  const draftMetaAssignments: UsecaseDraftMetaAssign[] = [];
+  const draftNotes: UsecaseDraftNote[] = [];
+  const draftClassTargets: UsecaseDraftTargetRef[] = [];
+  const draftStyleTargets: UsecaseDraftTargetRef[] = [];
+  let declOrder = 0;
+
+  const failSyntax = (tok: UsecaseLexToken): void => {
+    syntaxValid = false;
+    firstSyntaxError ??= { line: tok.line, col: tok.col, token: tok.kind, text: tok.text };
+    recordFirstError(tok.line, tok.col);
+  };
+
+  const isLabelTok = (t: UsecaseLexToken): boolean =>
+    USECASE_LABEL_TEXT_KINDS.has(t.kind) ||
+    t.kind === 'PLAIN_STRING' ||
+    t.kind === 'MARKDOWN_STRING';
+
+  const hasLabeledRight = (allowed: ReadonlySet<UsecaseTokenKind>): boolean => {
+    if (!isLabelTok(la(0))) {
+      return false;
+    }
+    for (let offset = 1; ; offset++) {
+      const t = la(offset);
+      if (allowed.has(t.kind)) {
+        return true;
+      }
+      if (!isLabelTok(t)) {
+        return false;
+      }
+    }
+  };
+
+  const MARKERLESS_ONLY_SET = new Set<UsecaseTokenKind>(['MARKERLESS_SOLID']);
+  const FORWARD_LABELED_SET = new Set<UsecaseTokenKind>([
+    'FORWARD_SOLID',
+    'MARKERLESS_SOLID',
+    'FORWARD_CIRCLE',
+    'FORWARD_CROSS',
+  ]);
+
+  const parseLineEnd = (): boolean => {
+    if (cur().kind === 'NEWLINE') {
+      advance();
+      return true;
+    }
+    if (cur().kind === 'EOF') {
+      return true;
+    }
+    failSyntax(cur());
+    return false;
+  };
+
+  const parseNodeLabel = (): { text: string; type: 'text' | 'markdown' } | undefined => {
+    const t = cur();
+    if (t.kind === 'PLAIN_STRING' || t.kind === 'MARKDOWN_STRING') {
+      advance();
+      return decodeUsecaseStringLabel(t);
+    }
+    if (!USECASE_LABEL_TEXT_KINDS.has(t.kind)) {
+      failSyntax(t);
+      return undefined;
+    }
+    const firstTok = t;
+    let lastTok = t;
+    const parts: string[] = [];
+    while (USECASE_LABEL_TEXT_KINDS.has(cur().kind)) {
+      lastTok = advance();
+      parts.push(lastTok.text);
+    }
+    if (firstTok.line === lastTok.line) {
+      const lineStr = rawLines[firstTok.line - 1] ?? '';
+      const startIdx = firstTok.col - 1;
+      const endIdx = lastTok.col - 1 + lastTok.text.length;
+      if (
+        startIdx >= 0 &&
+        endIdx <= lineStr.length &&
+        lineStr.startsWith(firstTok.text, startIdx)
+      ) {
+        return { text: lineStr.slice(startIdx, endIdx), type: 'text' };
+      }
+    }
+    return { text: parts.join(' '), type: 'text' };
+  };
+
+  const parseMetadataProperty = (): UsecaseDraftMetaProp | undefined => {
+    const keyTok = cur();
+    if (keyTok.kind !== 'IDENTIFIER' && keyTok.kind !== 'PLAIN_STRING') {
+      failSyntax(keyTok);
+      return undefined;
+    }
+    advance();
+    if (cur().kind !== 'COLON') {
+      failSyntax(cur());
+      return undefined;
+    }
+    advance();
+    const valTok = cur();
+    if (
+      valTok.kind !== 'IDENTIFIER' &&
+      valTok.kind !== 'PLAIN_STRING' &&
+      valTok.kind !== 'TRUE' &&
+      valTok.kind !== 'FALSE'
+    ) {
+      failSyntax(valTok);
+      return undefined;
+    }
+    advance();
+    const value: string | boolean =
+      valTok.kind === 'TRUE'
+        ? true
+        : valTok.kind === 'FALSE'
+          ? false
+          : decodeUsecasePlainToken(valTok);
+    return {
+      key: decodeUsecasePlainToken(keyTok),
+      value,
+      line: keyTok.line,
+      col: keyTok.col,
+    };
+  };
+
+  const parseMetadata = (): UsecaseDraftMetaProp[] | undefined => {
+    const openIdx = tokIdx;
+    const openTok = advance(); // METADATA_START
+    const isUnclosed = unclosedMetaTokens.has(openIdx);
+    const props: UsecaseDraftMetaProp[] = [];
+    while (cur().kind === 'NEWLINE') {
+      advance();
+      const ctx = lineContexts[cur().line - 1];
+      if (ctx) {
+        ctx.inMetadataBlock = true;
+      }
+    }
+    if (cur().kind === 'IDENTIFIER' || cur().kind === 'PLAIN_STRING') {
+      const firstProp = parseMetadataProperty();
+      if (!firstProp) {
+        if (isUnclosed) {
+          recordUnclosedDelimiter('@{', openTok.line, openTok.col);
+        }
+        return undefined;
+      }
+      props.push(firstProp);
+      while (cur().kind === 'COMMA' || cur().kind === 'NEWLINE') {
+        if (cur().kind === 'COMMA') {
+          advance();
+          while (cur().kind === 'NEWLINE') {
+            advance();
+            const ctx = lineContexts[cur().line - 1];
+            if (ctx) {
+              ctx.inMetadataBlock = true;
+            }
+          }
+          if (cur().kind === 'RBRACE') {
+            break;
+          }
+        } else {
+          while (cur().kind === 'NEWLINE') {
+            advance();
+            const ctx = lineContexts[cur().line - 1];
+            if (ctx) {
+              ctx.inMetadataBlock = true;
+            }
+          }
+          let hadCommaAfterNewline = false;
+          if (cur().kind === 'COMMA') {
+            hadCommaAfterNewline = true;
+            advance();
+            while (cur().kind === 'NEWLINE') {
+              advance();
+              const ctx = lineContexts[cur().line - 1];
+              if (ctx) {
+                ctx.inMetadataBlock = true;
+              }
+            }
+          }
+          if (!hadCommaAfterNewline && cur().kind === 'RBRACE') {
+            break;
+          }
+        }
+        if (cur().kind !== 'IDENTIFIER' && cur().kind !== 'PLAIN_STRING') {
+          if (isUnclosed) {
+            recordUnclosedDelimiter('@{', openTok.line, openTok.col);
+          }
+          failSyntax(cur());
+          return undefined;
+        }
+        const nextProp = parseMetadataProperty();
+        if (!nextProp) {
+          if (isUnclosed) {
+            recordUnclosedDelimiter('@{', openTok.line, openTok.col);
+          }
+          return undefined;
+        }
+        props.push(nextProp);
+      }
+    }
+    if (cur().kind !== 'RBRACE') {
+      if (isUnclosed || cur().kind === 'EOF' || cur().kind === 'NEWLINE') {
+        recordUnclosedDelimiter('@{', openTok.line, openTok.col);
+      }
+      failSyntax(cur());
+      return undefined;
+    }
+    const closeTok = advance();
+    for (let ln = openTok.line + 1; ln <= closeTok.line; ln++) {
+      const ctx = lineContexts[ln - 1];
+      if (ctx) {
+        ctx.inMetadataBlock = true;
+      }
+    }
+    return props;
+  };
+
+  const parseStereotype = (): string | undefined => {
+    const openTok = advance(); // STEREOTYPE_START
+    if (cur().kind !== 'STEREOTYPE_TEXT') {
+      failSyntax(cur());
+      return undefined;
+    }
+    const text = advance().text.trim();
+    if (cur().kind !== 'STEREOTYPE_END') {
+      recordUnclosedDelimiter('<<', openTok.line, openTok.col);
+      failSyntax(cur());
+      return undefined;
+    }
+    advance();
+    return text;
+  };
+
+  const parseClassSuffix = (): string[] | undefined => {
+    advance(); // CLASS_SEPARATOR
+    if (cur().kind !== 'IDENTIFIER') {
+      failSyntax(cur());
+      return undefined;
+    }
+    const classes: string[] = [advance().text];
+    while (cur().kind === 'COMMA') {
+      advance();
+      if (cur().kind !== 'IDENTIFIER') {
+        failSyntax(cur());
+        return undefined;
+      }
+      classes.push(advance().text);
+    }
+    return classes;
+  };
+
+  interface ParsedEntityResult {
+    id: string;
+    label: string;
+    labelType: 'text' | 'markdown';
+    line: number;
+    col: number;
+    generated: boolean;
+    shape?: 'ellipse' | 'rect';
+    metadata?: UsecaseDraftMetaProp[];
+    stereotype?: string;
+    classes: string[];
+    explicitDeclaration: boolean;
+  }
+
+  const parseActorItem = (): ParsedEntityResult | undefined => {
+    const t = cur();
+    let id: string;
+    let label: string;
+    let labelType: 'text' | 'markdown' = 'text';
+    let generated = false;
+    if (t.kind === 'IDENTIFIER') {
+      advance();
+      id = t.text;
+      label = t.text;
+      if (cur().kind === 'LPAREN') {
+        const lp = advance();
+        if (cur().kind === 'RPAREN') {
+          failSyntax(cur());
+          return undefined;
+        }
+        const lbl = parseNodeLabel();
+        if (!lbl) {
+          return undefined;
+        }
+        label = lbl.text;
+        labelType = lbl.type;
+        if (cur().kind !== 'RPAREN') {
+          if (
+            cur().kind !== 'LEX_ERROR' &&
+            cur().kind !== 'UNCLOSED_MARKDOWN_STRING' &&
+            firstUnclosedDelimiter?.line !== lp.line
+          ) {
+            recordUnclosedDelimiter('(', lp.line, lp.col);
+          }
+          failSyntax(cur());
+          return undefined;
+        }
+        advance();
+      }
+    } else if (t.kind === 'PLAIN_STRING' || t.kind === 'MARKDOWN_STRING') {
+      advance();
+      const decoded = decodeUsecaseStringLabel(t);
+      label = decoded.text;
+      labelType = decoded.type;
+      id = generateUsecaseId(label);
+      generated = true;
+    } else {
+      failSyntax(t);
+      return undefined;
+    }
+    let metadata: UsecaseDraftMetaProp[] | undefined;
+    if (cur().kind === 'METADATA_START') {
+      metadata = parseMetadata();
+      if (!metadata) {
+        return undefined;
+      }
+    }
+    let stereotype: string | undefined;
+    if (cur().kind === 'STEREOTYPE_START') {
+      stereotype = parseStereotype();
+      if (stereotype === undefined) {
+        return undefined;
+      }
+    }
+    let classes: string[] = [];
+    if (cur().kind === 'CLASS_SEPARATOR') {
+      const cls = parseClassSuffix();
+      if (!cls) {
+        return undefined;
+      }
+      classes = cls;
+    }
+    return {
+      id,
+      label,
+      labelType,
+      line: t.line,
+      col: t.col,
+      generated,
+      metadata,
+      stereotype,
+      classes,
+      explicitDeclaration: true,
+    };
+  };
+
+  const parseEntityName = (): ParsedEntityResult | undefined => {
+    const t = cur();
+    let id: string;
+    let label: string;
+    let labelType: 'text' | 'markdown' = 'text';
+    let generated = false;
+    let shape: 'ellipse' | 'rect' | undefined;
+    if (t.kind === 'IDENTIFIER') {
+      advance();
+      id = t.text;
+      label = t.text;
+      if (cur().kind === 'LPAREN' || cur().kind === 'LBRACKET') {
+        const openTok = advance();
+        const closeKind: UsecaseTokenKind = openTok.kind === 'LPAREN' ? 'RPAREN' : 'RBRACKET';
+        const delimKind: '(' | '[' = openTok.kind === 'LPAREN' ? '(' : '[';
+        if (cur().kind === closeKind) {
+          failSyntax(cur());
+          return undefined;
+        }
+        const lbl = parseNodeLabel();
+        if (!lbl) {
+          return undefined;
+        }
+        label = lbl.text;
+        labelType = lbl.type;
+        shape = openTok.kind === 'LBRACKET' ? 'rect' : 'ellipse';
+        if (cur().kind !== closeKind) {
+          if (
+            cur().kind !== 'LEX_ERROR' &&
+            cur().kind !== 'UNCLOSED_MARKDOWN_STRING' &&
+            firstUnclosedDelimiter?.line !== openTok.line
+          ) {
+            recordUnclosedDelimiter(delimKind, openTok.line, openTok.col);
+          }
+          failSyntax(cur());
+          return undefined;
+        }
+        advance();
+      }
+    } else if (t.kind === 'PLAIN_STRING' || t.kind === 'MARKDOWN_STRING') {
+      advance();
+      const decoded = decodeUsecaseStringLabel(t);
+      label = decoded.text;
+      labelType = decoded.type;
+      id = generateUsecaseId(label);
+      generated = true;
+    } else {
+      failSyntax(t);
+      return undefined;
+    }
+    let metadata: UsecaseDraftMetaProp[] | undefined;
+    if (cur().kind === 'METADATA_START') {
+      metadata = parseMetadata();
+      if (!metadata) {
+        return undefined;
+      }
+    }
+    let stereotype: string | undefined;
+    if (cur().kind === 'STEREOTYPE_START') {
+      stereotype = parseStereotype();
+      if (stereotype === undefined) {
+        return undefined;
+      }
+    }
+    let classes: string[] = [];
+    if (cur().kind === 'CLASS_SEPARATOR') {
+      const cls = parseClassSuffix();
+      if (!cls) {
+        return undefined;
+      }
+      classes = cls;
+    }
+    return {
+      id,
+      label,
+      labelType,
+      line: t.line,
+      col: t.col,
+      generated,
+      shape,
+      metadata,
+      stereotype,
+      classes,
+      explicitDeclaration:
+        shape !== undefined || metadata !== undefined || stereotype !== undefined,
+    };
+  };
+
+  const parseArrow = ():
+    | { type: 'association' | 'include' | 'extend' | 'generalization'; arrowType: number }
+    | undefined => {
+    const t = cur();
+    if (t.kind === 'GENERALIZATION') {
+      advance();
+      return { type: 'generalization', arrowType: 0 };
+    }
+    if (t.kind === 'DEPENDENCY_ARROW') {
+      advance();
+      if (cur().kind !== 'COLON') {
+        failSyntax(cur());
+        return undefined;
+      }
+      advance();
+      if (cur().kind !== 'INCLUDE' && cur().kind !== 'EXTEND') {
+        failSyntax(cur());
+        return undefined;
+      }
+      const relType = advance().kind === 'INCLUDE' ? 'include' : 'extend';
+      return { type: relType, arrowType: 0 };
+    }
+    if (t.kind === 'FORWARD_SOLID') {
+      advance();
+      return { type: 'association', arrowType: 0 };
+    }
+    if (t.kind === 'BACKWARD_SOLID') {
+      const prev = advance();
+      if (prev.text === '<--' && hasLabeledRight(MARKERLESS_ONLY_SET)) {
+        if (!parseNodeLabel()) {
+          return undefined;
+        }
+        if (cur().kind !== 'MARKERLESS_SOLID') {
+          failSyntax(cur());
+          return undefined;
+        }
+        advance();
+      }
+      return { type: 'association', arrowType: 1 };
+    }
+    if (t.kind === 'MARKERLESS_SOLID') {
+      const prev = advance();
+      if (prev.text === '--' && hasLabeledRight(FORWARD_LABELED_SET)) {
+        if (!parseNodeLabel()) {
+          return undefined;
+        }
+        const closeTok = cur();
+        if (!FORWARD_LABELED_SET.has(closeTok.kind)) {
+          failSyntax(closeTok);
+          return undefined;
+        }
+        advance();
+        const arrowType =
+          closeTok.kind === 'FORWARD_SOLID'
+            ? 0
+            : closeTok.kind === 'FORWARD_CIRCLE'
+              ? 3
+              : closeTok.kind === 'FORWARD_CROSS'
+                ? 4
+                : 2;
+        return { type: 'association', arrowType };
+      }
+      return { type: 'association', arrowType: 2 };
+    }
+    if (t.kind === 'FORWARD_CIRCLE') {
+      advance();
+      return { type: 'association', arrowType: 3 };
+    }
+    if (t.kind === 'BACKWARD_CIRCLE') {
+      advance();
+      if (hasLabeledRight(MARKERLESS_ONLY_SET)) {
+        if (!parseNodeLabel()) {
+          return undefined;
+        }
+        if (cur().kind !== 'MARKERLESS_SOLID') {
+          failSyntax(cur());
+          return undefined;
+        }
+        advance();
+      }
+      return { type: 'association', arrowType: 5 };
+    }
+    if (t.kind === 'FORWARD_CROSS') {
+      advance();
+      return { type: 'association', arrowType: 4 };
+    }
+    if (t.kind === 'BACKWARD_CROSS') {
+      advance();
+      if (hasLabeledRight(MARKERLESS_ONLY_SET)) {
+        if (!parseNodeLabel()) {
+          return undefined;
+        }
+        if (cur().kind !== 'MARKERLESS_SOLID') {
+          failSyntax(cur());
+          return undefined;
+        }
+        advance();
+      }
+      return { type: 'association', arrowType: 6 };
+    }
+    failSyntax(t);
+    return undefined;
+  };
+
+  const parseRelationTail = (source: ParsedEntityResult): boolean => {
+    const tailStartTok = cur();
+    let explicitId: string | undefined;
+    let explicitIdLine: number | undefined;
+    let explicitIdCol: number | undefined;
+    let explicitIdOrder: number | undefined;
+    if (cur().kind === 'IDENTIFIER' && la(1).kind === 'AT') {
+      const idTok = advance();
+      advance(); // AT
+      explicitId = idTok.text;
+      explicitIdLine = idTok.line;
+      explicitIdCol = idTok.col;
+      explicitIdOrder = declOrder++;
+      if (!explicitEdges.has(explicitId)) {
+        explicitEdges.set(explicitId, idTok.line);
+      }
+    }
+    const arrow = parseArrow();
+    if (!arrow) {
+      return false;
+    }
+    const target = parseEntityName();
+    if (!target) {
+      return false;
+    }
+    if (target.explicitDeclaration) {
+      draftElements.push({
+        id: target.id,
+        kind: 'usecase',
+        label: target.label,
+        labelType: target.labelType,
+        line: target.line,
+        col: target.col,
+        order: declOrder++,
+        generated: target.generated,
+        shape: target.shape,
+        metadata: target.metadata,
+        stereotype: target.stereotype,
+        classes: target.classes,
+      });
+      if (!useCases.has(target.id)) {
+        useCases.set(target.id, target.line);
+      }
+    }
+    draftRelationships.push({
+      source: {
+        id: source.id,
+        label: source.label,
+        labelType: source.labelType,
+        line: source.line,
+        col: source.col,
+        generated: source.generated,
+        declaration: source.explicitDeclaration,
+        classesOnReference: source.classes.length > 0,
+      },
+      target: {
+        id: target.id,
+        label: target.label,
+        labelType: target.labelType,
+        line: target.line,
+        col: target.col,
+        generated: target.generated,
+        declaration: target.explicitDeclaration,
+        classesOnReference: target.classes.length > 0,
+      },
+      line: tailStartTok.line,
+      col: tailStartTok.col,
+      explicitId,
+      explicitIdLine,
+      explicitIdCol,
+      explicitIdOrder,
+      type: arrow.type,
+      arrowType: arrow.arrowType,
+    });
+    return true;
+  };
+
+  const parseStyleValue = (): boolean => {
+    const t = cur();
+    if (USECASE_WORD_TOKEN_KINDS.has(t.kind) || t.kind === 'CSS_IDENTIFIER') {
+      advance();
+    } else if (t.kind === 'MARKERLESS_SOLID' && USECASE_WORD_TOKEN_KINDS.has(la(1).kind)) {
+      advance();
+      advance();
+    } else {
+      failSyntax(t);
+      return false;
+    }
+    if (cur().kind !== 'COLON') {
+      failSyntax(cur());
+      return false;
+    }
+    advance();
+    if (!USECASE_STYLE_COMPONENT_KINDS.has(cur().kind)) {
+      failSyntax(cur());
+      return false;
+    }
+    while (USECASE_STYLE_COMPONENT_KINDS.has(cur().kind)) {
+      advance();
+    }
+    return true;
+  };
+
+  const parseStyles = (): boolean => {
+    if (!parseStyleValue()) {
+      return false;
+    }
+    while (cur().kind === 'COMMA') {
+      advance();
+      if (!parseStyleValue()) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const isRelationTailStart = (): boolean =>
+    (cur().kind === 'IDENTIFIER' && la(1).kind === 'AT') ||
+    USECASE_ARROW_START_KINDS.has(cur().kind);
+
+  const recordBoundaryDisallowed = (
+    line: number,
+    col: number,
+    kind: UsecaseBoundaryDisallowedInfo['kind'],
+    outer: UsecaseBoundaryEntry
+  ): void => {
+    syntaxValid = false;
+    firstBoundaryDisallowed ??= {
+      line,
+      col,
+      kind,
+      boundaryLine: outer.line,
+      boundaryCol: outer.col,
+      boundaryName: outer.label,
+    };
+    recordFirstError(line, col);
+  };
+
+  // Parse header line (`start`: USECASE lineEnd)
+  if (cur().kind === 'USECASE') {
+    headerValid = true;
+    const hdrTok = advance();
+    if (cur().kind === 'NEWLINE') {
+      validStatementLines.add(hdrTok.line);
+      advance();
+    } else if (cur().kind === 'EOF') {
+      validStatementLines.add(hdrTok.line);
+    } else {
+      const trailingTok = cur();
+      const rawHdrLine = rawLines[headerIdx] ?? '';
+      headerTrailingError = {
+        col: trailingTok.col,
+        rest: rawHdrLine.slice(Math.max(0, trailingTok.col - 1)),
+      };
+      failSyntax(trailingTok);
+      skipToLineEnd();
+    }
+  } else {
+    headerValid = false;
+    failSyntax(cur());
+    skipToLineEnd();
+  }
+
+  // Parse body lines
+  while (cur().kind !== 'EOF') {
+    const stmtStartTok = cur();
+    const stmtLine = stmtStartTok.line;
+
+    if (boundaryStack.length > 0) {
+      const ctx = lineContexts[stmtLine - 1];
+      if (ctx) {
+        ctx.boundaryDepth = boundaryStack.length;
+      }
+    }
+
+    if (stmtStartTok.kind === 'NEWLINE') {
+      advance();
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'COMMENT') {
+      advance();
+      if (parseLineEnd()) {
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    // Inside open `systemBoundary ... end`
+    if (boundaryStack.length > 0) {
+      const outer = boundaryStack[boundaryStack.length - 1];
+
+      if (stmtStartTok.kind === 'END') {
+        advance();
+        boundaryStack.pop();
+        if (parseLineEnd()) {
+          validStatementLines.add(stmtLine);
+        } else {
+          skipToLineEnd();
+        }
+        continue;
+      }
+
+      if (stmtStartTok.kind === 'SYSTEM_BOUNDARY') {
+        syntaxValid = false;
+        nestedBoundary ??= {
+          line: stmtStartTok.line,
+          col: stmtStartTok.col,
+          outerLine: outer.line,
+          outerCol: outer.col,
+          outerName: outer.label,
+        };
+        recordFirstError(stmtStartTok.line, stmtStartTok.col);
+        skipToLineEnd();
+        continue;
+      }
+
+      if (
+        stmtStartTok.kind === 'NOTE' ||
+        stmtStartTok.kind === 'JSON_DECLARATION_START' ||
+        stmtStartTok.kind === 'JSON' ||
+        stmtStartTok.kind === 'DIRECTION' ||
+        stmtStartTok.kind === 'STYLE' ||
+        stmtStartTok.kind === 'CLASS_DEF' ||
+        stmtStartTok.kind === 'CLASS' ||
+        stmtStartTok.kind === 'ACC_TITLE_LINE' ||
+        stmtStartTok.kind === 'ACC_DESCR_LINE' ||
+        stmtStartTok.kind === 'ACC_DESCR_BLOCK'
+      ) {
+        const disallowedKind: UsecaseBoundaryDisallowedInfo['kind'] =
+          stmtStartTok.kind === 'NOTE'
+            ? 'note'
+            : stmtStartTok.kind === 'JSON_DECLARATION_START' || stmtStartTok.kind === 'JSON'
+              ? 'json'
+              : stmtStartTok.kind === 'DIRECTION'
+                ? 'direction'
+                : stmtStartTok.kind === 'STYLE'
+                  ? 'style'
+                  : stmtStartTok.kind === 'CLASS_DEF'
+                    ? 'classDef'
+                    : stmtStartTok.kind === 'CLASS'
+                      ? 'class'
+                      : stmtStartTok.kind === 'ACC_TITLE_LINE'
+                        ? 'accTitle'
+                        : 'accDescr';
+        recordBoundaryDisallowed(stmtStartTok.line, stmtStartTok.col, disallowedKind, outer);
+        skipToLineEnd();
+        continue;
+      }
+
+      if (stmtStartTok.kind === 'ACTOR') {
+        advance();
+        const firstActor = parseActorItem();
+        if (!firstActor) {
+          skipToLineEnd();
+          continue;
+        }
+        const items: ParsedEntityResult[] = [firstActor];
+        let actorOk = true;
+        while (cur().kind === 'COMMA') {
+          advance();
+          const nextActor = parseActorItem();
+          if (!nextActor) {
+            actorOk = false;
+            break;
+          }
+          items.push(nextActor);
+        }
+        if (actorOk && isRelationTailStart()) {
+          recordBoundaryDisallowed(cur().line, cur().col, 'relationship', outer);
+          skipToLineEnd();
+          continue;
+        }
+        if (actorOk && parseLineEnd()) {
+          for (const item of items) {
+            draftElements.push({
+              id: item.id,
+              kind: 'actor',
+              label: item.label,
+              labelType: item.labelType,
+              line: item.line,
+              col: item.col,
+              order: declOrder++,
+              generated: item.generated,
+              parentId: outer.id,
+              metadata: item.metadata,
+              stereotype: item.stereotype,
+              classes: item.classes,
+            });
+            if (!actors.has(item.id)) {
+              actors.set(item.id, item.line);
+            }
+          }
+          validStatementLines.add(stmtLine);
+        } else {
+          skipToLineEnd();
+        }
+        continue;
+      }
+
+      // `entityName lineEnd` inside boundary
+      const entity = parseEntityName();
+      if (!entity) {
+        skipToLineEnd();
+        continue;
+      }
+      if (isRelationTailStart()) {
+        recordBoundaryDisallowed(cur().line, cur().col, 'relationship', outer);
+        skipToLineEnd();
+        continue;
+      }
+      if (parseLineEnd()) {
+        draftElements.push({
+          id: entity.id,
+          kind: 'usecase',
+          label: entity.label,
+          labelType: entity.labelType,
+          line: entity.line,
+          col: entity.col,
+          order: declOrder++,
+          generated: entity.generated,
+          parentId: outer.id,
+          shape: entity.shape ?? 'ellipse',
+          metadata: entity.metadata,
+          stereotype: entity.stereotype,
+          classes: entity.classes,
+        });
+        if (!useCases.has(entity.id)) {
+          useCases.set(entity.id, entity.line);
+        }
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    // Top-level statements
+    if (stmtStartTok.kind === 'END') {
+      syntaxValid = false;
+      extraEnd ??= { line: stmtStartTok.line, col: stmtStartTok.col };
+      recordFirstError(stmtStartTok.line, stmtStartTok.col);
+      skipToLineEnd();
+      continue;
+    }
+
+    if (
+      stmtStartTok.kind === 'ACC_TITLE_LINE' ||
+      stmtStartTok.kind === 'ACC_DESCR_LINE' ||
+      stmtStartTok.kind === 'ACC_DESCR_BLOCK'
+    ) {
+      advance();
+      if (parseLineEnd()) {
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'DIRECTION') {
+      advance();
+      const dirTok = cur();
+      if (
+        dirTok.kind === 'TD' ||
+        dirTok.kind === 'TB' ||
+        dirTok.kind === 'BT' ||
+        dirTok.kind === 'LR' ||
+        dirTok.kind === 'RL'
+      ) {
+        advance();
+        if (parseLineEnd()) {
+          validStatementLines.add(stmtLine);
+        } else {
+          skipToLineEnd();
+        }
+      } else {
+        failSyntax(dirTok);
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'ACTOR') {
+      advance();
+      const firstActor = parseActorItem();
+      if (!firstActor) {
+        skipToLineEnd();
+        continue;
+      }
+      const items: { entity: ParsedEntityResult; order: number }[] = [
+        { entity: firstActor, order: declOrder++ },
+      ];
+      let ok = true;
+      if (cur().kind === 'COMMA') {
+        while (cur().kind === 'COMMA') {
+          advance();
+          const nextActor = parseActorItem();
+          if (!nextActor) {
+            ok = false;
+            break;
+          }
+          items.push({ entity: nextActor, order: declOrder++ });
+        }
+      } else if (isRelationTailStart()) {
+        ok = parseRelationTail(firstActor);
+      }
+      if (ok && parseLineEnd()) {
+        for (const { entity: item, order } of items) {
+          draftElements.push({
+            id: item.id,
+            kind: 'actor',
+            label: item.label,
+            labelType: item.labelType,
+            line: item.line,
+            col: item.col,
+            order,
+            generated: item.generated,
+            metadata: item.metadata,
+            stereotype: item.stereotype,
+            classes: item.classes,
+          });
+          if (!actors.has(item.id)) {
+            actors.set(item.id, item.line);
+          }
+        }
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'SYSTEM_BOUNDARY') {
+      const openTok = advance();
+      const nameTok = cur();
+      let bId: string;
+      let bLabel: string;
+      let bLabelType: 'text' | 'markdown' = 'text';
+      let bGenerated = false;
+      let nameOk = true;
+      if (nameTok.kind === 'IDENTIFIER') {
+        advance();
+        bId = nameTok.text;
+        bLabel = nameTok.text;
+        if (cur().kind === 'LPAREN' || cur().kind === 'LBRACKET') {
+          const delimOpen = advance();
+          const closeKind: UsecaseTokenKind = delimOpen.kind === 'LPAREN' ? 'RPAREN' : 'RBRACKET';
+          const delimKind: '(' | '[' = delimOpen.kind === 'LPAREN' ? '(' : '[';
+          if (cur().kind === closeKind) {
+            failSyntax(cur());
+            nameOk = false;
+          } else {
+            const lbl = parseNodeLabel();
+            if (!lbl) {
+              nameOk = false;
+            } else {
+              bLabel = lbl.text;
+              bLabelType = lbl.type;
+              if (cur().kind !== closeKind) {
+                if (
+                  cur().kind !== 'LEX_ERROR' &&
+                  cur().kind !== 'UNCLOSED_MARKDOWN_STRING' &&
+                  firstUnclosedDelimiter?.line !== delimOpen.line
+                ) {
+                  recordUnclosedDelimiter(delimKind, delimOpen.line, delimOpen.col);
+                }
+                failSyntax(cur());
+                nameOk = false;
+              } else {
+                advance();
+              }
+            }
+          }
+        }
+      } else if (nameTok.kind === 'PLAIN_STRING' || nameTok.kind === 'MARKDOWN_STRING') {
+        advance();
+        const decoded = decodeUsecaseStringLabel(nameTok);
+        bLabel = decoded.text;
+        bLabelType = decoded.type;
+        bId = generateUsecaseId(bLabel);
+        bGenerated = true;
+      } else {
+        failSyntax(nameTok);
+        bId = '';
+        bLabel = '';
+        nameOk = false;
+      }
+
+      let bMeta: UsecaseDraftMetaProp[] | undefined;
+      let bClasses: string[] = [];
+      if (nameOk && cur().kind === 'METADATA_START') {
+        bMeta = parseMetadata();
+        if (!bMeta) {
+          nameOk = false;
+        }
+      }
+      if (nameOk && cur().kind === 'CLASS_SEPARATOR') {
+        const cls = parseClassSuffix();
+        if (!cls) {
+          nameOk = false;
+        } else {
+          bClasses = cls;
+        }
+      }
+
+      if (nameOk && cur().kind === 'LBRACE') {
+        syntaxValid = false;
+        boundaryBraceError ??= { line: cur().line, col: cur().col };
+        recordFirstError(cur().line, cur().col);
+        skipToLineEnd();
+        // Still push onto stack so a later `end` does not cascade into a false `extraEnd`
+        boundaryStack.push({ line: openTok.line, col: openTok.col, id: bId, label: bLabel });
+        continue;
+      }
+
+      if (nameOk && parseLineEnd()) {
+        draftBoundaries.push({
+          id: bId,
+          label: bLabel,
+          labelType: bLabelType,
+          line: nameTok.line,
+          col: nameTok.col,
+          order: declOrder++,
+          generated: bGenerated,
+          classes: bClasses,
+        });
+        if (!boundaries.has(bId)) {
+          boundaries.set(bId, nameTok.line);
+        }
+        if (bMeta) {
+          draftMetaAssignments.push({
+            target: bId,
+            line: nameTok.line,
+            col: nameTok.col,
+            properties: bMeta,
+          });
+        }
+        boundaryStack.push({ line: openTok.line, col: openTok.col, id: bId, label: bLabel });
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+        boundaryStack.push({
+          line: openTok.line,
+          col: openTok.col,
+          id: bId || 'systemBoundary',
+          label: bLabel || 'systemBoundary',
+        });
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'NOTE') {
+      advance();
+      if (cur().kind !== 'FOR') {
+        failSyntax(cur());
+        skipToLineEnd();
+        continue;
+      }
+      advance();
+      if (cur().kind !== 'IDENTIFIER') {
+        failSyntax(cur());
+        skipToLineEnd();
+        continue;
+      }
+      const targetTok = advance();
+      const lbl = parseNodeLabel();
+      if (lbl && parseLineEnd()) {
+        draftNotes.push({ target: targetTok.text, line: targetTok.line, col: targetTok.col });
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'JSON_DECLARATION_START') {
+      const startTok = advance();
+      const jsonId = startTok.jsonId ?? '';
+      const jsonIdCol = startTok.jsonIdCol ?? startTok.col;
+      if (cur().kind !== 'JSON_OBJECT_LITERAL') {
+        failSyntax(cur());
+        skipToLineEnd();
+        continue;
+      }
+      const litTok = advance();
+      let clsOk = true;
+      if (cur().kind === 'CLASS_SEPARATOR') {
+        clsOk = parseClassSuffix() !== undefined;
+      }
+      if (!clsOk || !parseLineEnd()) {
+        skipToLineEnd();
+        continue;
+      }
+      // Validate JSON payload with exact live `JSON.parse` + object-root parity (`usecaseJson.ts`)
+      try {
+        const parsed: unknown = JSON.parse(litTok.text);
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          syntaxValid = false;
+          firstJsonError ??= {
+            line: litTok.line,
+            col: litTok.col,
+            id: jsonId,
+            message: 'JSON value must have an object root',
+          };
+          recordFirstError(litTok.line, litTok.col);
+          continue;
+        }
+      } catch (jsonErr) {
+        syntaxValid = false;
+        const jMsg = jsonErr instanceof Error ? jsonErr.message : String(jsonErr);
+        firstJsonError ??= { line: litTok.line, col: litTok.col, id: jsonId, message: jMsg };
+        recordFirstError(litTok.line, litTok.col);
+        continue;
+      }
+      draftJsonNodes.push({ id: jsonId, line: startTok.line, col: jsonIdCol, order: declOrder++ });
+      if (!jsonNodes.has(jsonId)) {
+        jsonNodes.set(jsonId, startTok.line);
+      }
+      for (let ln = stmtLine; ln <= litTok.endLine; ln++) {
+        validStatementLines.add(ln);
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'CLASS_DEF') {
+      advance();
+      if (cur().kind !== 'IDENTIFIER') {
+        failSyntax(cur());
+        skipToLineEnd();
+        continue;
+      }
+      advance();
+      let idsOk = true;
+      while (cur().kind === 'COMMA') {
+        advance();
+        if (cur().kind !== 'IDENTIFIER') {
+          failSyntax(cur());
+          idsOk = false;
+          break;
+        }
+        advance();
+      }
+      if (idsOk && parseStyles() && parseLineEnd()) {
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'CLASS') {
+      advance();
+      if (cur().kind !== 'IDENTIFIER') {
+        failSyntax(cur());
+        skipToLineEnd();
+        continue;
+      }
+      const targets: UsecaseDraftTargetRef[] = [];
+      const t0 = advance();
+      targets.push({ id: t0.text, line: t0.line, col: t0.col });
+      let ok = true;
+      while (cur().kind === 'COMMA') {
+        advance();
+        if (cur().kind !== 'IDENTIFIER') {
+          failSyntax(cur());
+          ok = false;
+          break;
+        }
+        const tn = advance();
+        targets.push({ id: tn.text, line: tn.line, col: tn.col });
+      }
+      if (ok) {
+        if (cur().kind !== 'IDENTIFIER') {
+          failSyntax(cur());
+          ok = false;
+        } else {
+          advance();
+          while (cur().kind === 'COMMA') {
+            advance();
+            if (cur().kind !== 'IDENTIFIER') {
+              failSyntax(cur());
+              ok = false;
+              break;
+            }
+            advance();
+          }
+        }
+      }
+      if (ok && parseLineEnd()) {
+        for (const tRef of targets) {
+          draftClassTargets.push(tRef);
+        }
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (stmtStartTok.kind === 'STYLE') {
+      advance();
+      if (cur().kind !== 'IDENTIFIER') {
+        failSyntax(cur());
+        skipToLineEnd();
+        continue;
+      }
+      const targetTok = advance();
+      if (parseStyles() && parseLineEnd()) {
+        draftStyleTargets.push({ id: targetTok.text, line: targetTok.line, col: targetTok.col });
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    // `isMetadataAssignment()`: `(IDENTIFIER | PLAIN_STRING | MARKDOWN_STRING) METADATA_START`
+    if (
+      (stmtStartTok.kind === 'IDENTIFIER' ||
+        stmtStartTok.kind === 'PLAIN_STRING' ||
+        stmtStartTok.kind === 'MARKDOWN_STRING') &&
+      la(1).kind === 'METADATA_START'
+    ) {
+      const targetTok = advance();
+      const targetId =
+        targetTok.kind === 'IDENTIFIER'
+          ? targetTok.text
+          : generateUsecaseId(decodeUsecaseStringLabel(targetTok).text);
+      const props = parseMetadata();
+      if (props && parseLineEnd()) {
+        draftMetaAssignments.push({
+          target: targetId,
+          line: targetTok.line,
+          col: targetTok.col,
+          properties: props,
+        });
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    // Forbidden PlantUML statements (`allowmixing`, `newpage`, `package`, `rectangle`, `skinparam`)
+    if (
+      stmtStartTok.kind === 'IDENTIFIER' &&
+      USECASE_FORBIDDEN_PLANTUML_STATEMENTS.has(stmtStartTok.text.toLowerCase())
+    ) {
+      failSyntax(stmtStartTok);
+      skipToLineEnd();
+      continue;
+    }
+
+    // `entityStatement`: `entityName relationTail? lineEnd`
+    const source = parseEntityName();
+    if (!source) {
+      skipToLineEnd();
+      continue;
+    }
+    const hasRel = isRelationTailStart();
+    if (!hasRel) {
+      if (parseLineEnd()) {
+        draftElements.push({
+          id: source.id,
+          kind: 'usecase',
+          label: source.label,
+          labelType: source.labelType,
+          line: source.line,
+          col: source.col,
+          order: declOrder++,
+          generated: source.generated,
+          shape: source.shape ?? 'ellipse',
+          metadata: source.metadata,
+          stereotype: source.stereotype,
+          classes: source.classes,
+        });
+        if (!useCases.has(source.id)) {
+          useCases.set(source.id, source.line);
+        }
+        validStatementLines.add(stmtLine);
+      } else {
+        skipToLineEnd();
+      }
+      continue;
+    }
+
+    if (source.explicitDeclaration) {
+      draftElements.push({
+        id: source.id,
+        kind: 'usecase',
+        label: source.label,
+        labelType: source.labelType,
+        line: source.line,
+        col: source.col,
+        order: declOrder++,
+        generated: source.generated,
+        shape: source.shape,
+        metadata: source.metadata,
+        stereotype: source.stereotype,
+        classes: source.classes,
+      });
+      if (!useCases.has(source.id)) {
+        useCases.set(source.id, source.line);
+      }
+    }
+    if (parseRelationTail(source) && parseLineEnd()) {
+      validStatementLines.add(stmtLine);
+    } else {
+      skipToLineEnd();
+    }
+  }
+
+  // Unclosed `systemBoundary ... end` at EOF
+  if (boundaryStack.length > 0) {
+    syntaxValid = false;
+    if (firstError === undefined) {
+      const innermost = boundaryStack[boundaryStack.length - 1];
+      recordFirstError(innermost.line, innermost.col);
+    }
+  }
+
+  // Step F: Strictly O(N) semantic validation mirroring `usecaseModelBuilder.ts`.
+  let firstSemanticError: { line: number; col: number; kind: string; message: string } | undefined;
+  let semanticValid = true;
+  const failSemantic = (line: number, col: number, kind: string, msg: string): void => {
+    semanticValid = false;
+    firstSemanticError ??= { line, col, kind, message: msg };
+    recordFirstError(line, col);
+  };
+
+  if (headerValid && syntaxValid) {
+    type SymKind = 'actor' | 'usecase' | 'boundary' | 'json' | 'edge';
+    interface SymOrigin {
+      kind: SymKind;
+      generated: boolean;
+    }
+    interface ElState {
+      kind: 'actor' | 'usecase';
+      label: string;
+      labelType: 'text' | 'markdown';
+      line: number;
+      col: number;
+      parentId?: string;
+      shape?: 'ellipse' | 'rect';
+      stereotype?: string;
+      actorType?: 'normal' | 'hollow' | 'awesome';
+      icon?: string;
+      business?: boolean;
+    }
+    interface BdState {
+      label: string;
+      labelType: 'text' | 'markdown';
+      type?: 'rect' | 'package';
+    }
+
+    const symbols = new Map<string, SymOrigin>();
+    const elStates = new Map<string, ElState>();
+    const bdStates = new Map<string, BdState>();
+    const explicitEdgeSet = new Set<string>();
+
+    const applyActorProp = (
+      id: string,
+      st: ElState,
+      prop: UsecaseDraftMetaProp,
+      replace: boolean
+    ): boolean => {
+      if (
+        prop.key === 'type' &&
+        (prop.value === 'normal' || prop.value === 'hollow' || prop.value === 'awesome')
+      ) {
+        if (!replace && st.actorType !== undefined && st.actorType !== prop.value) {
+          failSemantic(
+            prop.line,
+            prop.col,
+            'metadata',
+            `Actor '${id}' has conflicting type metadata`
+          );
+          return false;
+        }
+        st.actorType = prop.value;
+        return true;
+      }
+      if (prop.key === 'icon' && typeof prop.value === 'string') {
+        if (!replace && st.icon !== undefined && st.icon !== prop.value) {
+          failSemantic(
+            prop.line,
+            prop.col,
+            'metadata',
+            `Actor '${id}' has conflicting icon metadata`
+          );
+          return false;
+        }
+        st.icon = prop.value;
+        return true;
+      }
+      if (prop.key === 'business' && typeof prop.value === 'boolean') {
+        if (!replace && st.business !== undefined && st.business !== prop.value) {
+          failSemantic(
+            prop.line,
+            prop.col,
+            'metadata',
+            `Actor '${id}' has conflicting business metadata`
+          );
+          return false;
+        }
+        st.business = prop.value;
+        return true;
+      }
+      failSemantic(
+        prop.line,
+        prop.col,
+        'metadata',
+        `Metadata property '${prop.key}' is invalid for actor '${id}'`
+      );
+      return false;
+    };
+
+    const applyDeclMeta = (id: string, st: ElState, props?: UsecaseDraftMetaProp[]): boolean => {
+      if (!props) {
+        return true;
+      }
+      for (const prop of props) {
+        if (st.kind === 'actor') {
+          if (!applyActorProp(id, st, prop, false)) {
+            return false;
+          }
+        } else if (prop.key === 'business' && typeof prop.value === 'boolean') {
+          if (st.business !== undefined && st.business !== prop.value) {
+            failSemantic(
+              prop.line,
+              prop.col,
+              'metadata',
+              `Use case '${id}' has conflicting business metadata`
+            );
+            return false;
+          }
+          st.business = prop.value;
+        } else {
+          failSemantic(
+            prop.line,
+            prop.col,
+            'metadata',
+            `Metadata property '${prop.key}' is invalid for usecase '${id}'`
+          );
+          return false;
+        }
+      }
+      return true;
+    };
+
+    type DeclItem =
+      | { order: number; kind: 'element'; value: UsecaseDraftElement }
+      | { order: number; kind: 'boundary'; value: UsecaseDraftBoundary }
+      | { order: number; kind: 'json'; value: UsecaseDraftJson }
+      | { order: number; kind: 'edge'; id: string; line: number; col: number };
+
+    const decls: DeclItem[] = [
+      ...draftElements.map((value) => ({ order: value.order, kind: 'element' as const, value })),
+      ...draftBoundaries.map((value) => ({ order: value.order, kind: 'boundary' as const, value })),
+      ...draftJsonNodes.map((value) => ({ order: value.order, kind: 'json' as const, value })),
+      ...draftRelationships
+        .filter((r) => r.explicitId !== undefined)
+        .map((r) => ({
+          order: r.explicitIdOrder ?? 0,
+          kind: 'edge' as const,
+          id: r.explicitId!,
+          line: r.explicitIdLine ?? r.line,
+          col: r.explicitIdCol ?? r.col,
+        })),
+    ].sort((a, b) => a.order - b.order);
+
+    for (const item of decls) {
+      if (!semanticValid) {
+        break;
+      }
+      if (item.kind === 'element') {
+        const d = item.value;
+        const orig = symbols.get(d.id);
+        if (orig && orig.kind !== d.kind) {
+          failSemantic(
+            d.line,
+            d.col,
+            'conflict',
+            `ID '${d.id}' is declared as both ${orig.kind} and ${d.kind}`
+          );
+          break;
+        }
+        if (orig && (orig.generated || d.generated)) {
+          failSemantic(
+            d.line,
+            d.col,
+            'generated-collision',
+            `Generated ID '${d.id}' collides with another declaration`
+          );
+          break;
+        }
+        const existing = elStates.get(d.id);
+        if (!existing) {
+          const st: ElState = {
+            kind: d.kind,
+            label: d.label,
+            labelType: d.labelType,
+            line: d.line,
+            col: d.col,
+            parentId: d.parentId,
+            shape: d.shape,
+            stereotype: d.stereotype,
+          };
+          if (!applyDeclMeta(d.id, st, d.metadata)) {
+            break;
+          }
+          elStates.set(d.id, st);
+          symbols.set(d.id, { kind: d.kind, generated: d.generated });
+        } else {
+          if (existing.label !== d.label || existing.labelType !== d.labelType) {
+            failSemantic(d.line, d.col, 'conflict', `ID '${d.id}' has conflicting labels`);
+            break;
+          }
+          if (d.shape && existing.shape && d.shape !== existing.shape) {
+            failSemantic(d.line, d.col, 'conflict', `Use case '${d.id}' has conflicting shapes`);
+            break;
+          }
+          if (d.parentId && existing.parentId && d.parentId !== existing.parentId) {
+            failSemantic(
+              d.line,
+              d.col,
+              'conflict',
+              `Element '${d.id}' belongs to more than one system boundary`
+            );
+            break;
+          }
+          if (d.stereotype && existing.stereotype && d.stereotype !== existing.stereotype) {
+            failSemantic(
+              d.line,
+              d.col,
+              'conflict',
+              `Element '${d.id}' has conflicting stereotypes`
+            );
+            break;
+          }
+          existing.shape ??= d.shape;
+          existing.parentId ??= d.parentId;
+          existing.stereotype ??= d.stereotype;
+          if (!applyDeclMeta(d.id, existing, d.metadata)) {
+            break;
+          }
+        }
+      } else if (item.kind === 'boundary') {
+        const d = item.value;
+        const orig = symbols.get(d.id);
+        if (orig && orig.kind !== 'boundary') {
+          failSemantic(
+            d.line,
+            d.col,
+            'conflict',
+            `ID '${d.id}' is declared as both ${orig.kind} and boundary`
+          );
+          break;
+        }
+        if (orig && (orig.generated || d.generated)) {
+          failSemantic(
+            d.line,
+            d.col,
+            'generated-collision',
+            `Generated ID '${d.id}' collides with another declaration`
+          );
+          break;
+        }
+        const existing = bdStates.get(d.id);
+        if (existing) {
+          if (existing.label !== d.label || existing.labelType !== d.labelType) {
+            failSemantic(d.line, d.col, 'conflict', `Boundary '${d.id}' has conflicting titles`);
+            break;
+          }
+        } else {
+          bdStates.set(d.id, { label: d.label, labelType: d.labelType });
+          symbols.set(d.id, { kind: 'boundary', generated: d.generated });
+        }
+      } else if (item.kind === 'json') {
+        const d = item.value;
+        const prev = symbols.get(d.id);
+        if (prev) {
+          failSemantic(
+            d.line,
+            d.col,
+            'conflict',
+            `ID '${d.id}' is declared more than once (${prev.kind} and json)`
+          );
+          break;
+        }
+        symbols.set(d.id, { kind: 'json', generated: false });
+      } else {
+        const prev = symbols.get(item.id);
+        if (prev) {
+          failSemantic(
+            item.line,
+            item.col,
+            'conflict',
+            `ID '${item.id}' is declared more than once (${prev.kind} and edge)`
+          );
+          break;
+        }
+        symbols.set(item.id, { kind: 'edge', generated: false });
+        explicitEdgeSet.add(item.id);
+      }
+    }
+
+    // Relationships
+    if (semanticValid) {
+      const resolveEp = (ep: UsecaseDraftEndpoint): SymKind | undefined => {
+        if (ep.classesOnReference && !ep.declaration) {
+          failSemantic(
+            ep.line,
+            ep.col,
+            'conflict',
+            `Relationship endpoint '${ep.id}' uses ::: without declaring the node`
+          );
+          return undefined;
+        }
+        const orig = symbols.get(ep.id);
+        if (orig) {
+          return orig.kind;
+        }
+        elStates.set(ep.id, {
+          kind: 'usecase',
+          label: ep.label,
+          labelType: ep.labelType,
+          line: ep.line,
+          col: ep.col,
+          shape: 'ellipse',
+        });
+        symbols.set(ep.id, { kind: 'usecase', generated: ep.generated });
+        if (!useCases.has(ep.id)) {
+          useCases.set(ep.id, ep.line);
+        }
+        return 'usecase';
+      };
+
+      for (const rel of draftRelationships) {
+        const srcKind = resolveEp(rel.source);
+        if (!srcKind) {
+          break;
+        }
+        const tgtKind = resolveEp(rel.target);
+        if (!tgtKind) {
+          break;
+        }
+        if (srcKind !== 'actor' && srcKind !== 'usecase' && srcKind !== 'json') {
+          failSemantic(
+            rel.source.line,
+            rel.source.col,
+            'conflict',
+            `Relationship source '${rel.source.id}' cannot be ${srcKind}`
+          );
+          break;
+        }
+        if (tgtKind !== 'actor' && tgtKind !== 'usecase' && tgtKind !== 'json') {
+          failSemantic(
+            rel.target.line,
+            rel.target.col,
+            'conflict',
+            `Relationship target '${rel.target.id}' cannot be ${tgtKind}`
+          );
+          break;
+        }
+        if (
+          (rel.type === 'include' || rel.type === 'extend') &&
+          (srcKind !== 'usecase' || tgtKind !== 'usecase')
+        ) {
+          failSemantic(
+            rel.line,
+            rel.col,
+            'include-extend',
+            `${rel.type} relationship requires use-case endpoints`
+          );
+          break;
+        }
+        if (
+          rel.type === 'generalization' &&
+          ((srcKind !== 'actor' && srcKind !== 'usecase') || srcKind !== tgtKind)
+        ) {
+          failSemantic(
+            rel.line,
+            rel.col,
+            'conflict',
+            'Generalization requires actor-to-actor or use-case-to-use-case endpoints'
+          );
+          break;
+        }
+        if (
+          rel.type === 'association' &&
+          (srcKind === 'json' || tgtKind === 'json') &&
+          rel.arrowType !== 0 &&
+          rel.arrowType !== 1 &&
+          rel.arrowType !== 2
+        ) {
+          failSemantic(
+            rel.line,
+            rel.col,
+            'conflict',
+            `JSON relationship '${rel.source.id}' to '${rel.target.id}' permits only point, reversed-point, or markerless solid association`
+          );
+          break;
+        }
+      }
+    }
+
+    // Metadata assignments
+    if (semanticValid) {
+      for (const ma of draftMetaAssignments) {
+        if (!semanticValid) {
+          break;
+        }
+        const orig = symbols.get(ma.target);
+        if (!orig) {
+          failSemantic(ma.line, ma.col, 'metadata', `Metadata target '${ma.target}' is unresolved`);
+          break;
+        }
+        if (orig.kind === 'actor' || orig.kind === 'usecase') {
+          const st = elStates.get(ma.target)!;
+          for (const prop of ma.properties) {
+            if (st.kind === 'actor') {
+              if (!applyActorProp(ma.target, st, prop, true)) {
+                break;
+              }
+            } else if (prop.key === 'business' && typeof prop.value === 'boolean') {
+              st.business = prop.value;
+            } else {
+              failSemantic(
+                prop.line,
+                prop.col,
+                'metadata',
+                `Metadata property '${prop.key}' is invalid for usecase '${ma.target}'`
+              );
+              break;
+            }
+          }
+        } else if (orig.kind === 'boundary') {
+          const bd = bdStates.get(ma.target)!;
+          for (const prop of ma.properties) {
+            if (prop.key !== 'type' || (prop.value !== 'rect' && prop.value !== 'package')) {
+              failSemantic(
+                prop.line,
+                prop.col,
+                'metadata',
+                `Metadata property '${prop.key}' is invalid for boundary '${ma.target}'`
+              );
+              break;
+            }
+            bd.type = prop.value;
+          }
+        } else if (orig.kind === 'edge') {
+          if (!explicitEdgeSet.has(ma.target)) {
+            failSemantic(
+              ma.line,
+              ma.col,
+              'metadata',
+              `Metadata target '${ma.target}' is not an explicit edge`
+            );
+            break;
+          }
+          for (const prop of ma.properties) {
+            const validAnim =
+              (prop.key === 'animate' && typeof prop.value === 'boolean') ||
+              (prop.key === 'animation' && (prop.value === 'fast' || prop.value === 'slow'));
+            if (!validAnim) {
+              failSemantic(
+                prop.line,
+                prop.col,
+                'metadata',
+                `Metadata property '${prop.key}' is invalid for edge '${ma.target}'`
+              );
+              break;
+            }
+          }
+        } else {
+          for (const prop of ma.properties) {
+            failSemantic(
+              prop.line,
+              prop.col,
+              'metadata',
+              `Metadata property '${prop.key}' is invalid for ${orig.kind} '${ma.target}'`
+            );
+            break;
+          }
+        }
+      }
+    }
+
+    // Element metadata compatibility
+    if (semanticValid) {
+      for (const [id, st] of elStates) {
+        const effType = st.icon ? 'icon' : (st.actorType ?? 'normal');
+        if (st.kind === 'actor') {
+          if (st.icon && st.actorType && st.actorType !== 'normal') {
+            failSemantic(
+              st.line,
+              st.col,
+              'metadata',
+              `Actor '${id}' cannot combine icon with type '${st.actorType}'`
+            );
+            break;
+          }
+          if (st.business && (effType === 'icon' || effType === 'awesome')) {
+            failSemantic(
+              st.line,
+              st.col,
+              'metadata',
+              `Business actor '${id}' must use normal or hollow geometry`
+            );
+            break;
+          }
+        } else if ((st.shape ?? 'ellipse') === 'rect' && st.business) {
+          failSemantic(
+            st.line,
+            st.col,
+            'metadata',
+            `Rectangular use case '${id}' cannot be a business use case`
+          );
+          break;
+        }
+      }
+    }
+
+    // Notes
+    if (semanticValid) {
+      for (const note of draftNotes) {
+        const orig = symbols.get(note.target);
+        if (!orig) {
+          failSemantic(
+            note.line,
+            note.col,
+            'unresolved',
+            `Note target '${note.target}' is unresolved`
+          );
+          break;
+        }
+        if (orig.kind !== 'actor' && orig.kind !== 'usecase') {
+          failSemantic(
+            note.line,
+            note.col,
+            'conflict',
+            `Note target '${note.target}' must be an actor or use case, not ${orig.kind}`
+          );
+          break;
+        }
+      }
+    }
+
+    // Class & style assignments
+    if (semanticValid) {
+      for (const tRef of draftClassTargets) {
+        if (!symbols.has(tRef.id)) {
+          failSemantic(
+            tRef.line,
+            tRef.col,
+            'unresolved',
+            `Class/style target '${tRef.id}' is unresolved or anonymous`
+          );
+          break;
+        }
+      }
+    }
+    if (semanticValid) {
+      for (const tRef of draftStyleTargets) {
+        if (!symbols.has(tRef.id)) {
+          failSemantic(
+            tRef.line,
+            tRef.col,
+            'unresolved',
+            `Class/style target '${tRef.id}' is unresolved or anonymous`
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    headerIdx,
+    headerValid,
+    headerTrailingError,
+    lineContexts,
+    unclosedBoundaries: boundaryStack,
+    extraEnd,
+    nestedBoundary,
+    boundaryBraceError,
+    firstBoundaryDisallowed,
+    firstUnclosedDelimiter,
+    firstJsonError,
+    firstLexError,
+    firstSyntaxError,
+    firstSemanticError,
+    firstError,
+    validStatementLines,
+    actors,
+    useCases,
+    boundaries,
+    jsonNodes,
+    explicitEdges,
+    syntaxValid,
+    valid: headerValid && syntaxValid && semanticValid,
+  };
+}
+
+/**
+ * Evaluates a patched single Use Case line via `scanUsecaseStructure` and returns both whether
+ * the target line's error was resolved and the verified full-diagram suggestion (only emitted
+ * when `scanUsecaseStructure(...).valid === true`, guaranteeing 0% `TRY_FAIL`).
+ */
+const evaluateUsecasePatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  const check = scanUsecaseStructure(patched, headerIdx);
+  const resolved =
+    check.valid || (check.firstError !== undefined && check.firstError.line > targetLine);
+  return {
+    resolved,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+const findUniqueUsecaseFuzzySymbol = (
+  badId: string,
+  maps: readonly ReadonlyMap<string, number>[]
+): string | undefined => {
+  if (badId.length === 0 || badId.length > 64) {
+    return undefined;
+  }
+  const lowerBad = badId.toLowerCase();
+  const seen = new Set<string>();
+  let caseMatch: string | undefined;
+  let caseTie = false;
+  let bestFuzzy: string | undefined;
+  let bestDist = badId.length <= 3 ? 2 : 3;
+  let fuzzyTie = false;
+
+  for (const map of maps) {
+    for (const sym of map.keys()) {
+      if (seen.has(sym) || sym === badId) {
+        continue;
+      }
+      seen.add(sym);
+      if (sym.toLowerCase() === lowerBad) {
+        if (caseMatch === undefined) {
+          caseMatch = sym;
+        } else {
+          caseTie = true;
+        }
+        continue;
+      }
+      if (badId.length < 2 || Math.abs(sym.length - badId.length) >= bestDist) {
+        continue;
+      }
+      const dist = levenshteinDistance(lowerBad, sym.toLowerCase());
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestFuzzy = sym;
+        fuzzyTie = false;
+      } else if (dist === bestDist) {
+        fuzzyTie = true;
+      }
+    }
+  }
+  if (caseMatch !== undefined && !caseTie) {
+    return caseMatch;
+  }
+  if (bestFuzzy !== undefined && !fuzzyTie) {
+    return bestFuzzy;
+  }
+  return undefined;
+};
+
+const buildUsecaseTargetReplaceCandidate = (
+  rawLines: readonly string[],
+  line: number,
+  column: number,
+  badId: string,
+  replacementId: string
+): string | undefined => {
+  const origLine = rawLines[line - 1] ?? '';
+  if (origLine.length > MAX_SUGGESTION_LENGTH * 2) {
+    return undefined;
+  }
+  const startIdx = column - 1;
+  if (startIdx < 0 || origLine.slice(startIdx, startIdx + badId.length) !== badId) {
+    return undefined;
+  }
+  return `${origLine.slice(0, startIdx)}${replacementId}${origLine.slice(startIdx + badId.length)}`;
+};
+
+const buildUsecaseJsonFixCandidates = (origLine: string): string[] => {
+  if (origLine.length === 0 || origLine.length > MAX_SUGGESTION_LENGTH * 2) {
+    return [];
+  }
+  const candidates = new Set<string>();
+  // 1. Remove trailing comma before `}` or `]` on the same line
+  const trailingCommaFixed = origLine.replace(/,([\t ]*[\]}])/g, '$1');
+  if (trailingCommaFixed !== origLine) {
+    candidates.add(trailingCommaFixed);
+  }
+  // 2. Replace single-quoted JSON keys/values `'...'` with double quotes `"..."`
+  if (origLine.includes("'")) {
+    let out = '';
+    let inDouble = false;
+    let escaped = false;
+    let i = 0;
+    let changed = false;
+    while (i < origLine.length && out.length <= MAX_SUGGESTION_LENGTH * 2) {
+      const ch = origLine.charAt(i);
+      if (inDouble) {
+        out += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inDouble = false;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        const closeIdx = origLine.indexOf("'", i + 1);
+        if (closeIdx !== -1 && !origLine.slice(i + 1, closeIdx).includes('"')) {
+          out += `"${origLine.slice(i + 1, closeIdx)}"`;
+          i = closeIdx + 1;
+          changed = true;
+          continue;
+        }
+      }
+      out += ch;
+      i++;
+    }
+    if (changed && out.length <= MAX_SUGGESTION_LENGTH) {
+      candidates.add(out);
+    }
+  }
+  // 3. Quote unquoted object keys (`{ key:` or `, key:` or `  key:`) inside JSON
+  const braceIdx = origLine.indexOf('{');
+  const scanStart = braceIdx !== -1 ? braceIdx + 1 : 0;
+  const prefix = origLine.slice(0, scanStart);
+  const body = origLine.slice(scanStart);
+  const quotedKeysBody = body.replace(/((?:^|[,{])[\t ]*)([A-Z_a-z]\w*)([\t ]*:)/g, '$1"$2"$3');
+  if (quotedKeysBody !== body) {
+    candidates.add(`${prefix}${quotedKeysBody}`);
+  }
+  return [...candidates];
+};
+
+const detectUsecaseDomainErrors = (
+  error: unknown,
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  mappedColumn: number,
+  headerIdx: number,
+  structure: UsecaseDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `UsecaseJsonError` (`usecaseJson.ts:367,371`)
+  const isJsonErr =
+    (error instanceof Error && error.name === 'UsecaseJsonError') ||
+    message.startsWith('Invalid JSON:') ||
+    message.startsWith('JSON value must have an object root');
+  if (isJsonErr) {
+    const line = mappedLine;
+    const column = mappedColumn;
+    const origLine = rawLines[line - 1] ?? '';
+    const prevLine = line >= 2 ? (rawLines[line - 2] ?? '') : '';
+
+    let suggestion: string | undefined;
+    for (const candidate of buildUsecaseJsonFixCandidates(origLine)) {
+      const evalRes = evaluateUsecasePatchedLine(rawLines, headerIdx, line, candidate);
+      if (evalRes.suggestion !== undefined) {
+        suggestion = evalRes.suggestion;
+        break;
+      }
+    }
+
+    if (message.startsWith('JSON value must have an object root')) {
+      return {
+        code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+        line,
+        column,
+        hint: `On line ${line}, 'json' table payload must be a JSON object ('{ ... }').`,
+        suggestion,
+      };
+    }
+
+    const hasTrailingCommaToken =
+      /,[\t ]*[\]}]/.test(origLine) || (/^\s*[\]}]/.test(origLine) && /,[\t ]*$/.test(prevLine));
+    const hasSingleQuote =
+      origLine.includes("'") &&
+      (/unexpected token ["']?'/i.test(message) ||
+        /expected property name/i.test(message) ||
+        /expected double-quoted property name/i.test(message) ||
+        /not valid json/i.test(message) ||
+        /invalid json/i.test(message));
+    const hasUnquotedKey =
+      /(?:^|[,{])[\t ]*[A-Z_a-z]\w*[\t ]*:/.test(
+        origLine.includes('{') ? origLine.slice(origLine.indexOf('{') + 1) : origLine
+      ) && !origLine.includes("'");
+    const hasTrailingComma =
+      hasTrailingCommaToken ||
+      (!hasSingleQuote && !hasUnquotedKey && /expected double-quoted property name/i.test(message));
+
+    let hint: string;
+    if (hasSingleQuote) {
+      hint = `On line ${line}, invalid JSON inside 'json' block — JSON requires double quotes (") around keys and string values, not single quotes (').`;
+    } else if (hasTrailingComma) {
+      hint = `On line ${line}, invalid JSON inside 'json' block — JSON does not allow trailing commas before '}' or ']'. Remove the extra comma.`;
+    } else if (hasUnquotedKey) {
+      hint = `On line ${line}, invalid JSON inside 'json' block — all object property names must be wrapped in double quotes (for example, '"key": "value"').`;
+    } else {
+      const cleanDetail = message
+        .replace(/^invalid json:\s*/i, '')
+        .replace(/\(line \d+,\s*column \d+\)\s*$/, '')
+        .trimEnd();
+      hint = `On line ${line}, invalid JSON syntax inside 'json' block (${truncateHintExcerpt(cleanDetail, 48)}). Ensure double-quoted keys/strings and no trailing commas.`;
+    }
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line,
+      column,
+      hint,
+      suggestion,
+    };
+  }
+
+  // 2. Include / Extend non-use-case endpoint (`usecaseModelBuilder.ts:924`)
+  const incExtMatch = /^(include|extend) relationship requires use-case endpoints\b/i.exec(message);
+  if (incExtMatch) {
+    const relType = incExtMatch[1].toLowerCase();
+    return {
+      code: 'USECASE_INCLUDE_EXTEND_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, '${relType}' relationships ('..> : ${relType}') require both endpoints to be use cases (not actors or JSON tables). Use an association arrow ('-->') from an actor, or connect two use cases.`,
+    };
+  }
+
+  // 3. Invalid / incompatible / conflicting / unresolved metadata (`usecaseModelBuilder.ts`)
+  const invalidMetaMatch = /^Metadata property '([^']*)' is invalid for (\w+) '([^']*)'/.exec(
+    message
+  );
+  if (invalidMetaMatch) {
+    const propKey = truncateHintExcerpt(invalidMetaMatch[1], 24);
+    const kind = invalidMetaMatch[2];
+    const targetId = truncateHintExcerpt(invalidMetaMatch[3], 24);
+    const allowedDesc =
+      kind === 'actor'
+        ? "Allowed actor metadata properties: 'type' ('normal' | 'hollow' | 'awesome'), 'icon' (string), and 'business' (true | false)."
+        : kind === 'usecase'
+          ? "Allowed use-case metadata property: 'business' (true | false)."
+          : kind === 'boundary'
+            ? "Allowed boundary metadata property: 'type' ('rect' | 'package')."
+            : kind === 'edge'
+              ? "Allowed edge metadata properties: 'animate' (true | false) and 'animation' ('fast' | 'slow')."
+              : `Elements of kind '${kind}' do not accept '@{ ... }' metadata properties.`;
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, metadata property '${propKey}' is invalid for ${kind} '${targetId}'. ${allowedDesc}`,
+    };
+  }
+
+  const iconComboMatch = /^Actor '([^']*)' cannot combine icon with type '([^']*)'/.exec(message);
+  if (iconComboMatch) {
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, actor '${truncateHintExcerpt(iconComboMatch[1], 24)}' cannot combine 'icon' with 'type: ${truncateHintExcerpt(iconComboMatch[2], 16)}'. Remove either 'icon' or 'type' (only 'type: normal' may coexist with 'icon').`,
+    };
+  }
+
+  const bizActorMatch = /^Business actor '([^']*)' must use normal or hollow geometry/.exec(
+    message
+  );
+  if (bizActorMatch) {
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, business actor '${truncateHintExcerpt(bizActorMatch[1], 24)}' ('business: true') only supports 'type: normal' or 'type: hollow' (not 'awesome' or 'icon').`,
+    };
+  }
+
+  const rectBizMatch = /^Rectangular use case '([^']*)' cannot be a business use case/.exec(
+    message
+  );
+  if (rectBizMatch) {
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, rectangular use case '${truncateHintExcerpt(rectBizMatch[1], 24)}' ('[...]') cannot set 'business: true'. Use an ellipse use case '(...)' for business use cases, or remove 'business: true'.`,
+    };
+  }
+
+  const conflictMetaMatch =
+    /^(Actor|Use case) '([^']*)' has conflicting (type|icon|business) metadata/.exec(message);
+  if (conflictMetaMatch) {
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, ${conflictMetaMatch[1].toLowerCase()} '${truncateHintExcerpt(conflictMetaMatch[2], 24)}' has conflicting '${conflictMetaMatch[3]}' metadata across declarations. Keep one consistent value or override via a standalone '${truncateHintExcerpt(conflictMetaMatch[2], 24)}@{ ... }' statement.`,
+    };
+  }
+
+  const unresolvedMetaMatch =
+    /^Metadata target '([^']*)' is (unresolved|not an explicit edge)/.exec(message);
+  if (unresolvedMetaMatch) {
+    const badId = unresolvedMetaMatch[1];
+    const displayBad = truncateHintExcerpt(badId, 24);
+    const fuzzy = findUniqueUsecaseFuzzySymbol(badId, [
+      structure.actors,
+      structure.useCases,
+      structure.boundaries,
+      structure.explicitEdges,
+    ]);
+    const suggestion =
+      fuzzy !== undefined
+        ? evaluateUsecasePatchedLine(
+            rawLines,
+            headerIdx,
+            mappedLine,
+            buildUsecaseTargetReplaceCandidate(rawLines, mappedLine, mappedColumn, badId, fuzzy)
+          ).suggestion
+        : undefined;
+    return {
+      code: 'USECASE_METADATA_SYNTAX',
+      line: mappedLine,
+      column: mappedColumn,
+      hint:
+        fuzzy !== undefined
+          ? `On line ${mappedLine}, metadata target '${displayBad}' is unresolved. Did you mean '${truncateHintExcerpt(fuzzy, 24)}'?`
+          : `On line ${mappedLine}, metadata target '${displayBad}' is ${unresolvedMetaMatch[2]}. Declare the actor, use case, boundary, or explicit edge ID before attaching '@{ ... }' metadata.`,
+      suggestion,
+    };
+  }
+
+  // 4. CJK / Unicode / ASCII Generated-ID `'__'` collision (`usecaseModelBuilder.ts:376,461`)
+  const genCollisionMatch = /^Generated ID '([^']*)' collides with another declaration/.exec(
+    message
+  );
+  if (genCollisionMatch) {
+    const genId = genCollisionMatch[1];
+    const origLine = rawLines[mappedLine - 1] ?? '';
+    const isNonAsciiCollision = /^_+$/.test(genId) || /[^\t\n\r !-~]/.test(origLine);
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: isNonAsciiCollision
+        ? `On line ${mappedLine}, generated ID '${truncateHintExcerpt(genId, 24)}' collides with an earlier declaration because non-ASCII characters in bare quoted labels normalize to '_'. Assign explicit ASCII IDs (for example, 'actor Customer("客户")' or 'UC1("结账")').`
+        : `On line ${mappedLine}, generated ID '${truncateHintExcerpt(genId, 24)}' collides with an earlier declaration. Assign each element a distinct explicit ASCII ID (for example, 'UC1("...")').`,
+    };
+  }
+
+  // 5. Unresolved `note` target (`usecaseModelBuilder.ts:826`)
+  const unresolvedNoteMatch = /^Note target '([^']*)' is unresolved\b/.exec(message);
+  if (unresolvedNoteMatch) {
+    const badId = unresolvedNoteMatch[1];
+    const displayBad = truncateHintExcerpt(badId, 24);
+    const fuzzy = findUniqueUsecaseFuzzySymbol(badId, [structure.actors, structure.useCases]);
+    const suggestion =
+      fuzzy !== undefined
+        ? evaluateUsecasePatchedLine(
+            rawLines,
+            headerIdx,
+            mappedLine,
+            buildUsecaseTargetReplaceCandidate(rawLines, mappedLine, mappedColumn, badId, fuzzy)
+          ).suggestion
+        : undefined;
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint:
+        fuzzy !== undefined
+          ? `On line ${mappedLine}, 'note for' target '${displayBad}' is not declared. Did you mean '${truncateHintExcerpt(fuzzy, 24)}'?`
+          : `On line ${mappedLine}, 'note for' target '${displayBad}' is not declared. Declare an actor or use case with ID '${displayBad}' first (IDs are case-sensitive).`,
+      suggestion,
+    };
+  }
+
+  // 6. Unresolved `class` / `style` target (`usecaseModelBuilder.ts:892`)
+  const unresolvedStyleMatch = /^Class\/style target '([^']*)' is unresolved or anonymous\b/.exec(
+    message
+  );
+  if (unresolvedStyleMatch) {
+    const badId = unresolvedStyleMatch[1];
+    const displayBad = truncateHintExcerpt(badId, 24);
+    const fuzzy = findUniqueUsecaseFuzzySymbol(badId, [
+      structure.actors,
+      structure.useCases,
+      structure.boundaries,
+      structure.jsonNodes,
+      structure.explicitEdges,
+    ]);
+    const suggestion =
+      fuzzy !== undefined
+        ? evaluateUsecasePatchedLine(
+            rawLines,
+            headerIdx,
+            mappedLine,
+            buildUsecaseTargetReplaceCandidate(rawLines, mappedLine, mappedColumn, badId, fuzzy)
+          ).suggestion
+        : undefined;
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint:
+        fuzzy !== undefined
+          ? `On line ${mappedLine}, class/style target '${displayBad}' is not declared. Did you mean '${truncateHintExcerpt(fuzzy, 24)}'?`
+          : `On line ${mappedLine}, class/style target '${displayBad}' is not declared (or refers to an anonymous edge). Declare '${displayBad}' first, or give an edge an explicit ID ('e1@ -->').`,
+      suggestion,
+    };
+  }
+
+  // 7. Other `usecaseModelBuilder.ts` semantic conflicts
+  const noteKindMatch = /^Note target '([^']*)' must be an actor or use case, not (\w+)/.exec(
+    message
+  );
+  if (noteKindMatch) {
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, 'note for ${truncateHintExcerpt(noteKindMatch[1], 24)}' cannot attach to a ${noteKindMatch[2]}. Notes can only target an actor or a use case.`,
+    };
+  }
+
+  if (/^Generalization requires actor-to-actor or use-case-to-use-case endpoints\b/.test(message)) {
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, generalization ('--|>') must connect two actors or two use cases. Use an association arrow ('-->') between an actor and a use case.`,
+    };
+  }
+
+  if (/^JSON relationship '[^']*' to '[^']*' permits only/.test(message)) {
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, relationships connected to a 'json' table only support solid arrows ('-->', '<--', or '--'), not circle ('--o') or cross ('--x') endpoints.`,
+    };
+  }
+
+  const relKindMatch = /^Relationship (source|target) '([^']*)' cannot be (\w+)/.exec(message);
+  if (relKindMatch) {
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, relationship ${relKindMatch[1]} '${truncateHintExcerpt(relKindMatch[2], 24)}' cannot be a ${relKindMatch[3]}. Connect actors, use cases, or JSON tables instead.`,
+    };
+  }
+
+  const refClassMatch = /^Relationship endpoint '([^']*)' uses ::: without declaring the node/.exec(
+    message
+  );
+  if (refClassMatch) {
+    const id = truncateHintExcerpt(refClassMatch[1], 24);
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, ':::' class suffix on relationship endpoint '${id}' requires an inline declaration (e.g. '${id}(Label):::myClass') or a separate 'class ${id} myClass' statement.`,
+    };
+  }
+
+  const dupConflictMatch =
+    /^(?:ID '([^']*)' is declared (?:as both \w+ and \w+|more than once \([^)]+\))|ID '([^']*)' has conflicting labels|Use case '([^']*)' has conflicting shapes|Element '([^']*)' belongs to more than one system boundary|Element '([^']*)' has conflicting stereotypes|Boundary '([^']*)' has conflicting titles)/.exec(
+      message
+    );
+  if (dupConflictMatch) {
+    const conflictPrefix = message.split(' at line ')[0] ?? message;
+    return {
+      code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+      line: mappedLine,
+      column: mappedColumn,
+      hint: `On line ${mappedLine}, ${truncateHintExcerpt(conflictPrefix, 80)}. Use distinct IDs or keep repeated declarations consistent.`,
+    };
+  }
+
+  return undefined;
+};
+
+const buildUsecaseUnclosedDelimiterCandidates = (
+  openRaw: string,
+  delim: UsecaseUnclosedDelimiterInfo
+): string[] => {
+  if (openRaw.length === 0 || openRaw.length > MAX_SUGGESTION_LENGTH * 2) {
+    return [];
+  }
+  const trimmed = openRaw.trimEnd();
+  const openIdx = Math.max(0, delim.column - 1);
+  const candidates = new Set<string>();
+
+  const addCloseBeforeBoundaries = (closeStr: string, minPos: number): void => {
+    const markers = ['@{', '<<', ':::', '-->', '<--', '--|>', '..>', '--o', '--x', '%%'];
+    for (const marker of markers) {
+      const idx = trimmed.indexOf(marker, minPos);
+      if (idx !== -1) {
+        const before = trimmed.slice(0, idx).trimEnd();
+        if (before.length >= minPos) {
+          candidates.add(`${before}${closeStr}${trimmed.slice(before.length)}`);
+        }
+      }
+    }
+    candidates.add(`${trimmed}${closeStr}`);
+  };
+
+  if (delim.kind === '"' || delim.kind === "'") {
+    const q = delim.kind;
+    const minPos = openIdx + 1;
+    // Check if an outer `(` or `[` precedes this quote on the same line
+    const beforeQuote = trimmed.slice(0, openIdx);
+    const outerParen = beforeQuote.lastIndexOf('(');
+    const outerBracket = beforeQuote.lastIndexOf('[');
+    if (outerParen !== -1 && !beforeQuote.includes(')', outerParen + 1)) {
+      const closeParenIdx = trimmed.indexOf(')', minPos);
+      if (closeParenIdx !== -1) {
+        candidates.add(`${trimmed.slice(0, closeParenIdx)}${q}${trimmed.slice(closeParenIdx)}`);
+      }
+      // If `'` looks like an apostrophe inside unquoted `(User's Order)`, wrap whole label in `"..."`
+      if (q === "'" && closeParenIdx !== -1 && openIdx > outerParen + 1) {
+        const inner = trimmed.slice(outerParen + 1, closeParenIdx);
+        if (!inner.includes('"')) {
+          candidates.add(
+            `${trimmed.slice(0, outerParen + 1)}"${inner}"${trimmed.slice(closeParenIdx)}`
+          );
+        }
+      }
+      candidates.add(`${trimmed}${q})`);
+    }
+    if (outerBracket !== -1 && !beforeQuote.includes(']', outerBracket + 1)) {
+      const closeBrkIdx = trimmed.indexOf(']', minPos);
+      if (closeBrkIdx !== -1) {
+        candidates.add(`${trimmed.slice(0, closeBrkIdx)}${q}${trimmed.slice(closeBrkIdx)}`);
+      }
+      if (q === "'" && closeBrkIdx !== -1 && openIdx > outerBracket + 1) {
+        const inner = trimmed.slice(outerBracket + 1, closeBrkIdx);
+        if (!inner.includes('"')) {
+          candidates.add(
+            `${trimmed.slice(0, outerBracket + 1)}"${inner}"${trimmed.slice(closeBrkIdx)}`
+          );
+        }
+      }
+      candidates.add(`${trimmed}${q}]`);
+    }
+    addCloseBeforeBoundaries(q, minPos);
+  } else if (delim.kind === '"`') {
+    const minPos = openIdx + 2;
+    const beforeQuote = trimmed.slice(0, openIdx);
+    const outerParen = beforeQuote.lastIndexOf('(');
+    const outerBracket = beforeQuote.lastIndexOf('[');
+    if (outerParen !== -1 && !beforeQuote.includes(')', outerParen + 1)) {
+      const closeParenIdx = trimmed.indexOf(')', minPos);
+      if (closeParenIdx !== -1) {
+        candidates.add(`${trimmed.slice(0, closeParenIdx)}\`"${trimmed.slice(closeParenIdx)}`);
+      }
+      candidates.add(`${trimmed}\`")`);
+    }
+    if (outerBracket !== -1 && !beforeQuote.includes(']', outerBracket + 1)) {
+      const closeBrkIdx = trimmed.indexOf(']', minPos);
+      if (closeBrkIdx !== -1) {
+        candidates.add(`${trimmed.slice(0, closeBrkIdx)}\`"${trimmed.slice(closeBrkIdx)}`);
+      }
+      candidates.add(`${trimmed}\`"]`);
+    }
+    addCloseBeforeBoundaries('`"', minPos);
+  } else if (delim.kind === '(') {
+    addCloseBeforeBoundaries(')', openIdx + 1);
+  } else if (delim.kind === '[') {
+    addCloseBeforeBoundaries(']', openIdx + 1);
+  } else if (delim.kind === '@{') {
+    candidates.add(`${trimmed} }`);
+    candidates.add(`${trimmed}}`);
+  } else if (delim.kind === '<<') {
+    addCloseBeforeBoundaries('>>', openIdx + 2);
+  } else if (delim.kind === 'json' || delim.kind === 'accDescr') {
+    candidates.add(`${trimmed} }`);
+    candidates.add(`${trimmed}}`);
+  }
+
+  return [...candidates];
+};
+
+const buildUsecaseUnclosedDelimiterDiagnostic = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  delim: UsecaseUnclosedDelimiterInfo
+): DiagnosticMistakeMatch => {
+  const openRaw = rawLines[delim.line - 1] ?? '';
+  let suggestion: string | undefined;
+  for (const candidate of buildUsecaseUnclosedDelimiterCandidates(openRaw, delim)) {
+    const evalRes = evaluateUsecasePatchedLine(rawLines, headerIdx, delim.line, candidate);
+    if (evalRes.suggestion !== undefined) {
+      suggestion = evalRes.suggestion;
+      break;
+    }
+  }
+
+  let hint: string;
+  switch (delim.kind) {
+    case '"':
+      hint = `On line ${delim.line}, unclosed double quote ("). Add the matching closing '"' on the same line.`;
+      break;
+    case "'": {
+      const isApostrophe =
+        delim.column >= 2 &&
+        isUsecaseAsciiLetterCode(openRaw.charCodeAt(delim.column - 2)) &&
+        delim.column < openRaw.length &&
+        isUsecaseAsciiLetterCode(openRaw.charCodeAt(delim.column));
+      hint = isApostrophe
+        ? `On line ${delim.line}, unclosed single quote (') inside an unquoted label. Wrap labels containing apostrophes in double quotes (for example, 'UC1("User\\'s Order")').`
+        : `On line ${delim.line}, unclosed single quote ('). Add the matching closing "'" on the same line.`;
+      break;
+    }
+    case '"`':
+      hint = `On line ${delim.line}, unclosed Markdown string ('"\`...'). Close it with '\`"' to terminate the label.`;
+      break;
+    case '(':
+      hint = `On line ${delim.line}, unclosed parenthesis '(' in node label. Add the matching closing ')'.`;
+      break;
+    case '[':
+      hint = `On line ${delim.line}, unclosed bracket '[' in rectangular label. Add the matching closing ']'.`;
+      break;
+    case '@{':
+      hint = `On line ${delim.line}, unclosed metadata block '@{ ...'. Add the matching closing '}' to complete the metadata block.`;
+      break;
+    case '<<':
+      hint = `On line ${delim.line}, unclosed stereotype '<<...'. Close it with '>>' on the same line.`;
+      break;
+    case 'json':
+      hint = `On line ${delim.line}, unclosed JSON object literal '{' in 'json' declaration. Add the matching closing '}'.`;
+      break;
+    case 'accDescr':
+      hint = `On line ${delim.line}, unclosed 'accDescr {' block. Add the matching closing '}'.`;
+      break;
+  }
+
+  return {
+    code: 'USECASE_DELIMITERS_OR_SEMANTIC_CONFLICT',
+    line: delim.line,
+    column: delim.column,
+    hint,
+    suggestion,
+  };
+};
+
+const detectUsecaseSyntaxMistakes = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: UsecaseDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const { prefix: leadingDirPrefix, rest: headerNoLeadingDir } =
+    splitLeadingInlineDirectives(headerLine);
+  const hasMidLineDir = headerLine.includes('%%{') && headerNoLeadingDir.includes('%%{');
+  const indent = headerNoLeadingDir.slice(
+    0,
+    headerNoLeadingDir.length - headerNoLeadingDir.trimStart().length
+  );
+
+  // P0: Trailing noise / inline direction / inline comment on the `usecase-beta` header line
+  if (structure.headerValid && structure.headerTrailingError) {
+    const trailing = structure.headerTrailingError;
+    const rawRest = trailing.rest;
+    const firstChar = rawRest.charAt(0);
+    const firstCode = rawRest.charCodeAt(0);
+
+    if (
+      firstChar === '\u3000' ||
+      firstChar === '：' ||
+      firstChar === '；' ||
+      firstCode === 0x2013 ||
+      firstCode === 0x2014 ||
+      (firstCode >= 0xff01 && firstCode <= 0xff5e)
+    ) {
+      const restAfter = rawRest.slice(1);
+      const inlineDir = extractUsecaseInlineDirection(restAfter);
+      const normalizedRest = normalizeUsecaseHeaderRest(restAfter);
+      const candidate =
+        !hasMidLineDir && normalizedRest !== undefined
+          ? `${leadingDirPrefix}${indent}usecase-beta${normalizedRest}`
+          : undefined;
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint:
+          inlineDir !== undefined
+            ? `Full-width '${firstChar}' and inline direction '${inlineDir}' detected after 'usecase-beta'. Use 'usecase-beta' on line ${headerLineNumber}, and place 'direction ${inlineDir}' on its own line below it.`
+            : firstChar === '\u3000'
+              ? "Full-width space ('\\u3000') detected after 'usecase-beta'. Use 'usecase-beta' on its own line."
+              : `Full-width '${firstChar}' detected after 'usecase-beta'. Use 'usecase-beta' on its own line.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+
+    const inlineDir = extractUsecaseInlineDirection(rawRest);
+    if (inlineDir !== undefined) {
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: `Direction '${inlineDir}' cannot be placed on the 'usecase-beta' header line. Keep 'usecase-beta' on line ${headerLineNumber} and place 'direction ${inlineDir}' on its own line below it.`,
+      };
+    }
+
+    if (/^[:;]+/.test(rawRest)) {
+      const normalizedRest = normalizeUsecaseHeaderRest(rawRest);
+      const candidate =
+        !hasMidLineDir && normalizedRest !== undefined
+          ? `${leadingDirPrefix}${indent}usecase-beta${normalizedRest}`
+          : undefined;
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: `Remove the trailing '${firstChar}' after 'usecase-beta' — use 'usecase-beta' on its own line.`,
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+
+    if (rawRest.startsWith('%%') && !rawRest.startsWith('%%{')) {
+      const candidate = !hasMidLineDir ? `${leadingDirPrefix}${indent}usecase-beta` : undefined;
+      return {
+        code: 'USECASE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: trailing.col,
+        hint: "Inline '%%' comments are not supported on the 'usecase-beta' header line. Move the comment to its own line.",
+        suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+
+    return {
+      code: 'USECASE_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: trailing.col,
+      hint: `Unexpected trailing text '${truncateHintExcerpt(rawRest.trim(), 32)}' on the 'usecase-beta' header line. Use 'usecase-beta' on its own line.`,
+    };
+  }
+
+  // P1: Earliest structural / delimiter error (select by earliest `(line, col)` so downstream
+  // errors never hijack an earlier root cause!)
+  type StructuralKind =
+    | 'unclosedDelim'
+    | 'boundaryBrace'
+    | 'nestedBoundary'
+    | 'extraEnd'
+    | 'boundaryDisallowed';
+  let earliestKind: StructuralKind | undefined;
+  let earliestLine = Number.POSITIVE_INFINITY;
+  let earliestCol = Number.POSITIVE_INFINITY;
+
+  const consider = (kind: StructuralKind, line: number, col: number): void => {
+    if (line < earliestLine || (line === earliestLine && col < earliestCol)) {
+      earliestKind = kind;
+      earliestLine = line;
+      earliestCol = col;
+    }
+  };
+
+  if (structure.firstUnclosedDelimiter) {
+    consider(
+      'unclosedDelim',
+      structure.firstUnclosedDelimiter.line,
+      structure.firstUnclosedDelimiter.column
+    );
+  }
+  if (structure.boundaryBraceError) {
+    consider('boundaryBrace', structure.boundaryBraceError.line, structure.boundaryBraceError.col);
+  }
+  if (structure.nestedBoundary) {
+    consider('nestedBoundary', structure.nestedBoundary.line, structure.nestedBoundary.col);
+  }
+  if (structure.extraEnd) {
+    consider('extraEnd', structure.extraEnd.line, structure.extraEnd.col);
+  }
+  if (structure.firstBoundaryDisallowed) {
+    consider(
+      'boundaryDisallowed',
+      structure.firstBoundaryDisallowed.line,
+      structure.firstBoundaryDisallowed.col
+    );
+  }
+
+  const firstErrLine = structure.firstError?.line ?? Number.POSITIVE_INFINITY;
+
+  if (earliestKind !== undefined && earliestLine <= firstErrLine) {
+    if (earliestKind === 'unclosedDelim' && structure.firstUnclosedDelimiter) {
+      return buildUsecaseUnclosedDelimiterDiagnostic(
+        rawLines,
+        headerIdx,
+        structure.firstUnclosedDelimiter
+      );
+    }
+
+    if (earliestKind === 'boundaryBrace' && structure.boundaryBraceError) {
+      const brace = structure.boundaryBraceError;
+      const origLine = rawLines[brace.line - 1] ?? '';
+      let suggestion: string | undefined;
+      if (origLine.length <= MAX_SUGGESTION_LENGTH * 2 && origLine.charAt(brace.col - 1) === '{') {
+        const candidate =
+          `${origLine.slice(0, brace.col - 1)}${origLine.slice(brace.col)}`.trimEnd();
+        suggestion = evaluateUsecasePatchedLine(
+          rawLines,
+          headerIdx,
+          brace.line,
+          candidate
+        ).suggestion;
+      }
+      return {
+        code: 'USECASE_BOUNDARY_SYNTAX',
+        line: brace.line,
+        column: brace.col,
+        hint: `On line ${brace.line}, 'systemBoundary' blocks do not use '{ ... }' braces. Remove '{' and close the boundary with 'end' on its own line.`,
+        suggestion,
+      };
+    }
+
+    if (earliestKind === 'nestedBoundary' && structure.nestedBoundary) {
+      const nested = structure.nestedBoundary;
+      return {
+        code: 'USECASE_BOUNDARY_SYNTAX',
+        line: nested.line,
+        column: nested.col,
+        hint: `On line ${nested.line}, nested 'systemBoundary' is not allowed inside '${truncateHintExcerpt(nested.outerName, 24)}' (opened on line ${nested.outerLine}). Use Case diagrams support only one level of system boundaries — close the outer boundary with 'end' first.`,
+      };
+    }
+
+    if (earliestKind === 'extraEnd' && structure.extraEnd) {
+      return {
+        code: 'USECASE_BOUNDARY_SYNTAX',
+        line: structure.extraEnd.line,
+        column: structure.extraEnd.col,
+        hint: `On line ${structure.extraEnd.line}, unexpected 'end' with no matching open 'systemBoundary'. Remove this 'end' or add an opening 'systemBoundary <name>' above it.`,
+      };
+    }
+
+    if (earliestKind === 'boundaryDisallowed' && structure.firstBoundaryDisallowed) {
+      const disallowed = structure.firstBoundaryDisallowed;
+      const bName = truncateHintExcerpt(disallowed.boundaryName, 24);
+      const hint =
+        disallowed.kind === 'relationship'
+          ? `On line ${disallowed.line}, relationships are not allowed inside 'systemBoundary' '${bName}' (opened on line ${disallowed.boundaryLine}). Only 'actor' and use-case declarations belong inside a boundary — move relationships outside 'end'.`
+          : `On line ${disallowed.line}, '${disallowed.kind}' statements are not allowed inside 'systemBoundary' '${bName}' (opened on line ${disallowed.boundaryLine}). Only 'actor' and use-case declarations belong inside a boundary — move this statement outside 'end'.`;
+      return {
+        code: 'USECASE_BOUNDARY_SYNTAX',
+        line: disallowed.line,
+        column: disallowed.col,
+        hint,
+      };
+    }
+  }
+
+  // P2: Unclosed `systemBoundary ... end` at EOF (blame exact opening `systemBoundary` `(line, col)`!)
+  const isMissingEndEof =
+    structure.unclosedBoundaries.length > 0 &&
+    ((!structure.firstLexError && !structure.firstSyntaxError) ||
+      /expecting token of type --> end <--/i.test(message));
+  if (isMissingEndEof) {
+    const open = structure.unclosedBoundaries[structure.unclosedBoundaries.length - 1];
+    return {
+      code: 'USECASE_BOUNDARY_SYNTAX',
+      line: open.line,
+      column: open.col,
+      hint: `Unclosed 'systemBoundary' '${truncateHintExcerpt(open.label, 24)}' opened on line ${open.line}. Add a matching 'end' on its own line to close the boundary.`,
+    };
+  }
+
+  return undefined;
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -70264,6 +75216,7 @@ export function buildErrorDiagnostic(
   const isRadar = isRadarDiagram(options?.diagramType, headerLine);
   const isTreemap = isTreemapDiagram(options?.diagramType, headerLine);
   const isVenn = isVennDiagram(options?.diagramType, headerLine);
+  const isUsecase = isUsecaseDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -70454,6 +75407,31 @@ export function buildErrorDiagnostic(
       }
     }
   }
+  // In `usecase` (`Diagram.ts:81` appends `\n` before Chevrotain parsing), EOF errors land on
+  // `cleanedLines.length + 1` (column 1). Clamp back to the last non-empty line cleanly.
+  if (isUsecase && parsedPos.hasExplicitPosition) {
+    if (effectiveCleanedText !== undefined) {
+      const cleanedLines = normalizeNewlines(effectiveCleanedText).split('\n');
+      if (effectiveCleanedLine > cleanedLines.length) {
+        let lastNonEmpty = cleanedLines.length - 1;
+        while (lastNonEmpty > 0 && cleanedLines[lastNonEmpty].trim().length === 0) {
+          lastNonEmpty--;
+        }
+        effectiveCleanedLine = lastNonEmpty + 1;
+        effectiveParsedColumn = Math.max(1, cleanedLines[lastNonEmpty].trimEnd().length + 1);
+      }
+    } else if (effectiveCleanedLine + frontmatterLineOffset > rawLines.length) {
+      let lastNonEmpty = rawLines.length - 1;
+      while (
+        lastNonEmpty > headerIdx &&
+        (rawLines[lastNonEmpty].trim().length === 0 || isCommentRawLine(rawLines[lastNonEmpty]))
+      ) {
+        lastNonEmpty--;
+      }
+      effectiveCleanedLine = Math.max(1, lastNonEmpty + 1 - frontmatterLineOffset);
+      effectiveParsedColumn = Math.max(1, rawLines[lastNonEmpty].trimEnd().length + 1);
+    }
+  }
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
         effectiveCleanedLine,
@@ -70529,6 +75507,7 @@ export function buildErrorDiagnostic(
   const radarStructure = isRadar ? scanRadarStructure(rawLines, headerIdx) : undefined;
   const treemapStructure = isTreemap ? scanTreemapStructure(rawLines, headerIdx) : undefined;
   const vennStructure = isVenn ? scanVennStructure(rawLines, headerIdx) : undefined;
+  const usecaseStructure = isUsecase ? scanUsecaseStructure(rawLines, headerIdx) : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -70613,6 +75592,9 @@ export function buildErrorDiagnostic(
     isVenn,
     vennStructure,
     vennRawLines: rawLines,
+    isUsecase,
+    usecaseStructure,
+    usecaseRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -70770,6 +75752,17 @@ export function buildErrorDiagnostic(
           parsedPos.hasExplicitPosition,
           vennStructure
         )
+      : undefined) ??
+    (isUsecase && usecaseStructure
+      ? detectUsecaseDomainErrors(
+          error,
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          usecaseStructure
+        )
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -70782,7 +75775,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
       diagramType: options?.diagramType,
     });
   }
@@ -70803,7 +75796,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
       diagramType: options?.diagramType,
     });
   }
@@ -70933,6 +75926,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectTreemapSyntaxMistakes(rawLines, baseLine, headerIdx, treemapStructure);
   } else if (isVenn && vennStructure) {
     syntaxMistake = detectVennSyntaxMistakes(rawLines, baseLine, headerIdx, vennStructure);
+  } else if (isUsecase && usecaseStructure) {
+    syntaxMistake = detectUsecaseSyntaxMistakes(message, rawLines, headerIdx, usecaseStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -70945,7 +75940,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
       diagramType: options?.diagramType,
     });
   }
@@ -70966,7 +75961,7 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn,
+      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
       diagramType: options?.diagramType,
     });
   }
