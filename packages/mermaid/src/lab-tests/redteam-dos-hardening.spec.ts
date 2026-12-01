@@ -26,4 +26,16 @@ describe('Red-Team Audit P0/P1/P2 DoS & Memory Hardening Regressions', () => {
     expect(d1.line).toBe(253);
     expect(elapsed1).toBeLessThan(150);
   });
+
+  it('P1-1: prevents O(L^2) ReDoS in stateDiagram deriveStateAliasId (< 150ms)', () => {
+    const stateReDos = `stateDiagram-v2\n  state "a${'_'.repeat(45_000)}b"\n  a --> b`;
+    const t0 = performance.now();
+    const d0 = buildErrorDiagnostic(new Error('Parse error on line 2'), stateReDos, {
+      diagramType: 'stateDiagram-v2',
+    });
+    const elapsed0 = performance.now() - t0;
+    expect(d0.code).toBe('STATE_ALIAS_SYNTAX');
+    expect(d0.line).toBe(2);
+    expect(elapsed0).toBeLessThan(150);
+  });
 });

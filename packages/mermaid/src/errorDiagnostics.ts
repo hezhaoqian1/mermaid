@@ -18284,10 +18284,38 @@ const clampSuggestion = (candidate: string): string | undefined => {
 };
 
 const deriveStateAliasId = (words: string): string => {
-  const sanitized = words
-    .replace(/\W+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 40);
+  // Strictly O(L) equivalent of `words.replace(/\W+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40)`
+  // without unanchored `/^_+|_+$/g` backtracking on long `_` runs (P1-1 ReDoS fix).
+  let start = 0;
+  let end = words.length;
+  while (start < end) {
+    const c = words.charCodeAt(start);
+    if (!isAsciiWordCharCode(c) || c === 0x5f) {
+      start++;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const c = words.charCodeAt(end - 1);
+    if (!isAsciiWordCharCode(c) || c === 0x5f) {
+      end--;
+    } else {
+      break;
+    }
+  }
+  let sanitized = '';
+  let inNonWord = false;
+  for (let i = start; i < end && sanitized.length < 40; i++) {
+    const c = words.charCodeAt(i);
+    if (isAsciiWordCharCode(c)) {
+      sanitized += words.charAt(i);
+      inNonWord = false;
+    } else if (!inNonWord) {
+      sanitized += '_';
+      inNonWord = true;
+    }
+  }
   if (sanitized.length === 0) {
     return 's1';
   }
