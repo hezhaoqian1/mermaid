@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart refdoc refdocs requirementdiagram rgbacolor rgbcolor rightleft roundedrect sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1260,6 +1260,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'ishikawa-beta',
   'ishikawa',
   'wardley-beta',
+  'agentflow-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2254,6 +2255,63 @@ const normalizeWardleyHeaderRest = (headerRest: string | undefined): string | un
   return stripped.length === 0 ? '' : ` ${stripped}`;
 };
 
+const AGENTFLOW_EXCLUDED_HEADER_WORD_RE =
+  /^(?:agent(?!(?:[\t ]+|[_-])?flows?\b)(?:s|ic)?|agenc(?:y|ies)|agendas?|flow(?:s|ing|ed|ers?)?|workflows?)(?:$|[\s!,.:;?：；])/i;
+const AGENTFLOW_HEADER_ALIAS_TOKEN_RE =
+  /^agent[_-]?flow(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?)|s)?$/i;
+const AGENTFLOW_VALID_DIR_SET = new Set(['LR', 'RL', 'TB', 'BT', 'TD', 'BR', '<', '>', '^', 'v']);
+const AGENTFLOW_CASE_DIR_MAP = new Map<string, string>([
+  ['lr', 'LR'],
+  ['rl', 'RL'],
+  ['tb', 'TB'],
+  ['bt', 'BT'],
+  ['td', 'TD'],
+  ['br', 'BR'],
+]);
+
+const normalizeAgentflowHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[:;：；]+$/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const stripped = /^[:;：；]+[\t ]*(.+)$/.exec(trimmed)?.[1]?.trim() ?? trimmed;
+  if (stripped.length === 0) {
+    return '';
+  }
+  if (stripped.startsWith('%%')) {
+    return ` TB ${stripped}`;
+  }
+  const dirMatch = /^(lr|rl|tb|bt|td|br|[<>^v])(?=$|[\t ;]|%%)/i.exec(stripped);
+  if (!dirMatch) {
+    return undefined;
+  }
+  const rawDir = dirMatch[1];
+  const canonicalDir = AGENTFLOW_VALID_DIR_SET.has(rawDir)
+    ? rawDir
+    : AGENTFLOW_CASE_DIR_MAP.get(rawDir.toLowerCase());
+  if (canonicalDir === undefined) {
+    return undefined;
+  }
+  const afterDir = stripped.slice(rawDir.length);
+  if (afterDir.length === 0) {
+    return ` ${canonicalDir}`;
+  }
+  const afterTrim = afterDir.trim();
+  if (afterTrim.length === 0) {
+    return ` ${canonicalDir}`;
+  }
+  if (afterTrim.startsWith(';') || afterTrim.startsWith('%%')) {
+    return ` ${canonicalDir}${afterDir}`;
+  }
+  return undefined;
+};
+
 const isJsWhitespaceCode = (code: number): boolean =>
   code === 0x20 ||
   code === 0x09 ||
@@ -3184,6 +3242,23 @@ const detectUnknownDiagramHeader = (
             .suggestion,
         };
       }
+      if (
+        !AGENTFLOW_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        AGENTFLOW_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeAgentflowHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `agentflow-beta${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Agentflow diagram header '${displayToken}'. Use ASCII 'agentflow-beta'.`,
+          suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
     }
   }
 
@@ -3419,6 +3494,49 @@ const detectUnknownDiagramHeader = (
         column,
         hint: `Invalid Wardley diagram header '${displayToken}${truncateHintExcerpt(spacedWardley[0], 24)}'. Start the diagram with 'wardley-beta'.`,
         suggestion: evaluateWardleyPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+
+  // Spaced Agentflow headers (`agent flow`, `agent flow beta`, `agentflow beta`, `agentflow diagram`, `agentflow chart`)
+  if (lowerToken === 'agent' && headerRest !== undefined) {
+    const spacedAgentFlow =
+      /^[\t ]+flows?(?:(?:[\t ]+|[_-])(?:beta|alpha|v\d+|diagrams?|charts?))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedAgentFlow) {
+      const afterSpaced = headerRest.slice(spacedAgentFlow[0].length);
+      const normalizedRest = normalizeAgentflowHeaderRest(afterSpaced);
+      const candidate =
+        normalizedRest !== undefined ? `agentflow-beta${normalizedRest}` : undefined;
+      return {
+        code: 'AGENTFLOW_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Agentflow diagram header '${displayToken}${truncateHintExcerpt(spacedAgentFlow[0], 24)}'. Start the diagram with 'agentflow-beta'.`,
+        suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+  if (
+    (lowerToken === 'agentflow' || lowerToken === 'agentflows' || lowerToken === 'agent-flow') &&
+    headerRest !== undefined
+  ) {
+    const spacedAgentflowSuffix =
+      /^[\t ]+(?:beta|alpha|v\d+|diagrams?|charts?)(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedAgentflowSuffix) {
+      const afterSpaced = headerRest.slice(spacedAgentflowSuffix[0].length);
+      const normalizedRest = normalizeAgentflowHeaderRest(afterSpaced);
+      const candidate =
+        normalizedRest !== undefined ? `agentflow-beta${normalizedRest}` : undefined;
+      return {
+        code: 'AGENTFLOW_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Agentflow diagram header '${displayToken}${truncateHintExcerpt(spacedAgentflowSuffix[0], 24)}'. Start the diagram with 'agentflow-beta'.`,
+        suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
           .suggestion,
       };
     }
@@ -3712,7 +3830,9 @@ const detectUnknownDiagramHeader = (
                                                     ? normalizeTreeViewHeaderRest(headerRest)
                                                     : canonical === 'wardley-beta'
                                                       ? normalizeWardleyHeaderRest(headerRest)
-                                                      : headerRest;
+                                                      : canonical === 'agentflow-beta'
+                                                        ? normalizeAgentflowHeaderRest(headerRest)
+                                                        : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -3750,6 +3870,18 @@ const detectUnknownDiagramHeader = (
           column,
           hint: "Diagram headers are case-sensitive. Did you mean 'wardley-beta'?",
           suggestion: evaluateWardleyPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
+      if (canonical === 'agentflow-beta') {
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint: "Diagram headers are case-sensitive. Did you mean 'agentflow-beta'?",
+          suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
             .suggestion,
         };
       }
@@ -4066,6 +4198,25 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Agentflow aliases checked BEFORE fuzzy Levenshtein (`agentflow`, `agentflows`,
+  // `agentflow_beta`, `agentflowBeta`, `agent-flow`, `agent-flow-beta`, `agentflowDiagram`, `agentflowChart`, etc.)
+  if (
+    !AGENTFLOW_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'agentflow-beta' &&
+    AGENTFLOW_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeAgentflowHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `agentflow-beta${normalizedRest}` : undefined;
+    return {
+      code: 'AGENTFLOW_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Agentflow diagram header '${displayToken}'. Agentflow diagrams require the '-beta' suffix — start the diagram with 'agentflow-beta'.`,
+      suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -4114,6 +4265,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'wardley-beta' && WARDLEY_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'agentflow-beta' && AGENTFLOW_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -4187,7 +4341,9 @@ const detectUnknownDiagramHeader = (
                                                       ? normalizeIshikawaHeaderRest(headerRest)
                                                       : bestKeyword === 'wardley-beta'
                                                         ? normalizeWardleyHeaderRest(headerRest)
-                                                        : headerRest;
+                                                        : bestKeyword === 'agentflow-beta'
+                                                          ? normalizeAgentflowHeaderRest(headerRest)
+                                                          : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -4217,9 +4373,16 @@ const detectUnknownDiagramHeader = (
                     headerLineNumber,
                     normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
                   ).suggestion
-                : normalizedRest !== undefined
-                  ? `${bestKeyword}${normalizedRest}`
-                  : undefined;
+                : bestKeyword === 'agentflow-beta'
+                  ? evaluateAgentflowPatchedLine(
+                      rawLines,
+                      headerIdx,
+                      headerLineNumber,
+                      normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
+                    ).suggestion
+                  : normalizedRest !== undefined
+                    ? `${bestKeyword}${normalizedRest}`
+                    : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -4923,6 +5086,34 @@ export function isWardleyDiagram(diagramType?: string, headerLine?: string): boo
   return dt === 'wardley' || dt === 'wardley-beta';
 }
 
+const AGENTFLOW_HEADER_FALLBACK_RE =
+  /^agent(?:[_-]|[\t ]+)?flow(?:-beta|(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|diagrams?|charts?)|s)?(?=$|[\s:;：；]|%%))/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Agentflow diagram (`agentflow-beta`). Guards strictly against `diagramType === 'error'`,
+ * other known diagram types, and colliding English words (`agent*`, `agency`, `agenda`,
+ * `flow*`, `workflow*`).
+ */
+export function isAgentflowDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'agentflow' && dt !== 'agentflow-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (AGENTFLOW_EXCLUDED_HEADER_WORD_RE.test(afterLeadingDir)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return AGENTFLOW_HEADER_FALLBACK_RE.test(afterLeadingDir);
+    }
+  }
+  return dt === 'agentflow' || dt === 'agentflow-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -5034,6 +5225,9 @@ interface FullwidthScanOptions {
   isWardley?: boolean;
   wardleyStructure?: WardleyDiagramStructure;
   wardleyRawLines?: readonly string[];
+  isAgentflow?: boolean;
+  agentflowStructure?: AgentflowDiagramStructure;
+  agentflowRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -6001,6 +6195,18 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isWardley) {
+    return undefined;
+  }
+  if (options.isAgentflow && options.agentflowStructure) {
+    return scanAgentflowLineForFullwidth(
+      options.agentflowRawLines ?? [],
+      line,
+      lineNumber,
+      options.agentflowStructure.headerIdx,
+      options.agentflowStructure
+    );
+  }
+  if (options.isAgentflow) {
     return undefined;
   }
   if (
@@ -88844,6 +89050,4664 @@ const detectWardleySyntaxMistakes = (
   }
 };
 
+export interface AgentflowLineContext {
+  isHeaderLine: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  isBlank: boolean;
+  inAccDescr: boolean;
+  inMetadataBlock: boolean;
+  blockDepth: number;
+}
+
+export interface AgentflowLinkStyleOob {
+  line: number;
+  col: number;
+  badIndex: string;
+  maxIndex: number;
+  rawPrefix: string;
+  commentSuffix: string;
+  hadMidLineDirective: boolean;
+}
+
+type AgentflowStructureErrorKind =
+  | 'HEADER_SYNTAX'
+  | 'HEADER_FULLWIDTH'
+  | 'BODY_FULLWIDTH'
+  | 'UNSUPPORTED_EDGE'
+  | 'SUBGRAPH_UNSUPPORTED'
+  | 'INVALID_SHAPE'
+  | 'METADATA_YAML'
+  | 'UNCLOSED_METADATA'
+  | 'UNCLOSED_BLOCK'
+  | 'EXTRA_END'
+  | 'GLOBAL_SYNTAX'
+  | 'RESERVED_KEYWORD_ID'
+  | 'TITLE_SYNTAX'
+  | 'CONNECTOR_SYNTAX'
+  | 'ACCDESCR_SYNTAX'
+  | 'SYNTAX_ERROR';
+
+interface AgentflowFullwidthIssue {
+  column: number;
+  token: string;
+  ascii: string;
+}
+
+interface AgentflowStructureError {
+  kind: AgentflowStructureErrorKind;
+  line: number;
+  col: number;
+  detail?: string;
+  rawToken?: string;
+  extraToken?: string;
+  candidateLine?: string;
+  fwIssues?: AgentflowFullwidthIssue[];
+  fwTotal?: number;
+}
+
+export interface AgentflowDiagramStructure {
+  headerIdx: number;
+  scanStartIdx: number;
+  valid: boolean;
+  hasSemanticError: boolean;
+  lineContexts: AgentflowLineContext[];
+  validStatementLines: Set<number>;
+  edgeCount: number;
+  linkStyleOobList: AgentflowLinkStyleOob[];
+  firstError?: AgentflowStructureError;
+}
+
+interface AgentflowPostDirLine {
+  text: string;
+  rawLine: number;
+  colOffset: number;
+  rawPrefix: string;
+  hadMidLineDirective: boolean;
+  directiveOnly: boolean;
+}
+
+const AGENTFLOW_DOMAIN_SHAPES: readonly string[] = [
+  'task',
+  'tool',
+  'input',
+  'decision',
+  'refdoc',
+  'action',
+];
+
+const AGENTFLOW_ALLOWED_SUGGEST_SHAPES: readonly string[] = [
+  'task',
+  'tool',
+  'input',
+  'decision',
+  'refdoc',
+  'action',
+  'round',
+  'rect',
+  'rounded',
+  'subroutine',
+  'subprocess',
+  'subproc',
+  'framed-rectangle',
+  'lean-right',
+  'diamond',
+  'lin-doc',
+  'lined-document',
+  'hexagon',
+  'hex',
+];
+
+const AGENTFLOW_SHAPE_ALIAS_MAP = new Map<string, string>([
+  ['task', 'roundedRect'],
+  ['tool', 'subroutine'],
+  ['input', 'lean-right'],
+  ['lean_right', 'lean-right'],
+  ['decision', 'diamond'],
+  ['refdoc', 'lin-doc'],
+  ['action', 'hexagon'],
+  ['round', 'rect'],
+]);
+
+const AGENTFLOW_EXTRA_VALID_RESOLVED_SHAPES = new Set<string>([
+  'roundedRect',
+  'squareRect',
+  'collapsedGroup',
+  'connector',
+  'lin-doc',
+  'lined-document',
+  'lean-right',
+  'subroutine',
+  'subprocess',
+  'subproc',
+  'framed-rectangle',
+  'diamond',
+  'hexagon',
+  'hex',
+  'rect',
+  'rounded',
+]);
+
+const AGENTFLOW_CAMEL_SHAPE_MAP = new Map<string, string>([
+  ['roundedrect', 'task'],
+  ['squarerect', 'rect'],
+  ['leanright', 'lean-right'],
+  ['lindoc', 'refdoc'],
+  ['lineddocument', 'lined-document'],
+  ['framedrectangle', 'framed-rectangle'],
+  ['refdoc', 'refdoc'],
+]);
+
+const AGENTFLOW_RESERVED_NODE_KEYWORDS = new Set<string>([
+  'end',
+  'flow',
+  'global',
+  'connector',
+  'class',
+  'style',
+  'classDef',
+  'linkStyle',
+  'click',
+  'agentflow-beta',
+]);
+
+const isValidAgentflowAuthoredShape = (authored: unknown): boolean => {
+  if (typeof authored !== 'string') {
+    return false;
+  }
+  if (authored !== authored.toLowerCase() || authored.includes('_')) {
+    return false;
+  }
+  const resolved = AGENTFLOW_SHAPE_ALIAS_MAP.get(authored) ?? authored;
+  return AGENTFLOW_EXTRA_VALID_RESOLVED_SHAPES.has(resolved) || FLOW_KNOWN_SHAPES_SET.has(resolved);
+};
+
+const findClosestAgentflowShape = (badShape: string): string | undefined => {
+  const trimmed = badShape.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const lower = trimmed.toLowerCase();
+  if (isValidAgentflowAuthoredShape(lower)) {
+    return lower;
+  }
+  const hyphenated = lower.replaceAll('_', '-');
+  if (isValidAgentflowAuthoredShape(hyphenated)) {
+    return hyphenated;
+  }
+  const compact = lower.replaceAll(/[_-]/g, '');
+  const camelMatch = AGENTFLOW_CAMEL_SHAPE_MAP.get(compact);
+  if (camelMatch !== undefined) {
+    return camelMatch;
+  }
+  if (lower.length < 2 || lower.length > 64) {
+    return undefined;
+  }
+  let bestShape: string | undefined;
+  let bestDist = Infinity;
+  let ambiguous = false;
+  let fuzzyChecks = 0;
+  const maxAllowed = lower.length <= 5 ? 2 : 3;
+  for (const candidate of AGENTFLOW_ALLOWED_SUGGEST_SHAPES) {
+    if (fuzzyChecks >= 128) {
+      break;
+    }
+    if (Math.abs(candidate.length - lower.length) > maxAllowed) {
+      continue;
+    }
+    fuzzyChecks++;
+    const dist = levenshteinDistance(lower, candidate);
+    if (dist <= maxAllowed) {
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestShape = candidate;
+        ambiguous = false;
+      } else if (dist === bestDist) {
+        ambiguous = true;
+      }
+    }
+  }
+  return !ambiguous ? bestShape : undefined;
+};
+
+const AGENTFLOW_FULLWIDTH_MULTI_RULES: readonly { token: string; ascii: string }[] = [
+  { token: '——>', ascii: '-->' },
+  { token: '－－>', ascii: '-->' },
+  { token: '—>', ascii: '-->' },
+  { token: '–>', ascii: '-->' },
+  { token: '－>', ascii: '-->' },
+  { token: '→', ascii: '-->' },
+  { token: '－．－', ascii: '-.-' },
+  { token: '—.—', ascii: '-.-' },
+  { token: '－.－', ascii: '-.-' },
+  { token: '—.－', ascii: '-.-' },
+  { token: '－.—', ascii: '-.-' },
+  { token: '－－x', ascii: '--x' },
+  { token: '——x', ascii: '--x' },
+];
+
+const AGENTFLOW_FULLWIDTH_SINGLE_MAP = new Map<string, string>([
+  ['【', '['],
+  ['】', ']'],
+  ['［', '['],
+  ['］', ']'],
+  ['（', '('],
+  ['）', ')'],
+  ['｛', '{'],
+  ['｝', '}'],
+  ['“', '"'],
+  ['”', '"'],
+  ['‘', "'"],
+  ['’', "'"],
+  ['；', ';'],
+  ['：', ':'],
+  ['，', ','],
+  ['＠', '@'],
+  ['｜', '|'],
+]);
+
+const AGENTFLOW_YAML_FULLWIDTH_MAP = new Map<string, string>([
+  ['，', ','],
+  ['：', ':'],
+  ['；', ','],
+  ['【', '['],
+  ['】', ']'],
+  ['［', '['],
+  ['］', ']'],
+  ['｛', '{'],
+  ['｝', '}'],
+  ['“', '"'],
+  ['”', '"'],
+  ['‘', "'"],
+  ['’', "'"],
+  ['\u3000', ' '],
+]);
+
+const stripAgentflowLineTrailingCommas = (body: string): string => {
+  let inSingle = false;
+  let inDouble = false;
+  let flowDepth = 0;
+  let blockScalarIndent: number | undefined;
+  const out: string[] = [];
+  for (const line of body.split('\n')) {
+    if (blockScalarIndent !== undefined) {
+      const indent = line.length - line.trimStart().length;
+      if (line.trim().length === 0 || indent > blockScalarIndent) {
+        out.push(line);
+        continue;
+      }
+      blockScalarIndent = undefined;
+    }
+    let commentStart = -1;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line.charAt(i);
+      if (inDouble) {
+        if (ch === '\\') {
+          i++;
+        } else if (ch === '"') {
+          inDouble = false;
+        }
+      } else if (inSingle) {
+        if (ch === "'") {
+          inSingle = false;
+        }
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "'") {
+        inSingle = true;
+      } else if (
+        ch === '#' &&
+        (i === 0 || line.charAt(i - 1) === ' ' || line.charAt(i - 1) === '\t')
+      ) {
+        commentStart = i;
+        break;
+      } else if (ch === '[' || ch === '{') {
+        flowDepth++;
+      } else if (ch === ']' || ch === '}') {
+        flowDepth = Math.max(0, flowDepth - 1);
+      }
+    }
+    if (inSingle || inDouble || flowDepth > 0) {
+      out.push(line);
+      continue;
+    }
+    const code = commentStart >= 0 ? line.slice(0, commentStart) : line;
+    const comment = commentStart >= 0 ? line.slice(commentStart) : '';
+    if (/:\s*[>|][\d+-]*\s*$/.test(code)) {
+      blockScalarIndent = line.length - line.trimStart().length;
+      out.push(line);
+      continue;
+    }
+    out.push(code.replace(/,([\t ]*)$/, '$1') + comment);
+  }
+  return out.join('\n');
+};
+
+const collectAgentflowYamlFullwidthIssues = (
+  text: string,
+  colOffset: number
+): {
+  issues: AgentflowFullwidthIssue[];
+  total: number;
+  corrected: string;
+} => {
+  const issues: AgentflowFullwidthIssue[] = [];
+  let total = 0;
+  let corrected = '';
+  let copiedFrom = 0;
+  const buildCorrected = text.length <= MAX_SUGGESTION_LENGTH;
+  let inQuote: '"' | "'" | 'curlyDouble' | 'curlySingle' | null = null;
+
+  const record = (idx: number, token: string, ascii: string): void => {
+    total++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: colOffset + idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += text.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + token.length;
+    }
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && (inQuote === '"' || inQuote === 'curlyDouble')) {
+        i++;
+        continue;
+      }
+      if (inQuote === 'curlyDouble') {
+        if (ch === '”') {
+          record(i, '”', '"');
+          inQuote = null;
+        } else if (ch === '"') {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (inQuote === 'curlySingle') {
+        if (ch === '’') {
+          record(i, '’', "'");
+          inQuote = null;
+        } else if (ch === "'") {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '“') {
+      record(i, '“', '"');
+      inQuote = 'curlyDouble';
+      continue;
+    }
+    if (ch === '‘') {
+      record(i, '‘', "'");
+      inQuote = 'curlySingle';
+      continue;
+    }
+    if (ch === '#' && (i === 0 || text.charAt(i - 1) === ' ' || text.charAt(i - 1) === '\t')) {
+      break;
+    }
+    const mapped = AGENTFLOW_YAML_FULLWIDTH_MAP.get(ch);
+    if (mapped !== undefined) {
+      record(i, ch, mapped);
+    }
+  }
+
+  return {
+    issues,
+    total,
+    corrected: buildCorrected ? corrected + text.slice(copiedFrom) : text,
+  };
+};
+
+const collectAgentflowCodeFullwidthIssues = (
+  code: string,
+  colOffset: number
+): {
+  issues: AgentflowFullwidthIssue[];
+  total: number;
+  corrected: string;
+} => {
+  const issues: AgentflowFullwidthIssue[] = [];
+  let total = 0;
+  let corrected = '';
+  let copiedFrom = 0;
+  const buildCorrected = code.length <= MAX_SUGGESTION_LENGTH;
+  let inQuote: '"' | "'" | 'curlyDouble' | 'curlySingle' | null = null;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inPipe = false;
+  let inFullwidthBracket: '】' | '］' | null = null;
+  let inMetadata = false;
+
+  const record = (idx: number, token: string, ascii: string): void => {
+    total++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: colOffset + idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += code.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + token.length;
+    }
+  };
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && (inQuote === '"' || inQuote === 'curlyDouble')) {
+        i++;
+        continue;
+      }
+      if (inQuote === 'curlyDouble') {
+        if (ch === '”') {
+          record(i, '”', '"');
+          inQuote = null;
+        } else if (ch === '"') {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (inQuote === 'curlySingle') {
+        if (ch === '’') {
+          record(i, '’', "'");
+          inQuote = null;
+        } else if (ch === "'") {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+
+    if (inFullwidthBracket !== null) {
+      if (ch === inFullwidthBracket) {
+        record(i, ch, ']');
+        inFullwidthBracket = null;
+      }
+      continue;
+    }
+
+    if (inMetadata) {
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        continue;
+      }
+      if (ch === '“') {
+        record(i, '“', '"');
+        inQuote = 'curlyDouble';
+        continue;
+      }
+      if (ch === '‘') {
+        record(i, '‘', "'");
+        inQuote = 'curlySingle';
+        continue;
+      }
+      if (ch === '}') {
+        inMetadata = false;
+        continue;
+      }
+      const yamlMapped = AGENTFLOW_YAML_FULLWIDTH_MAP.get(ch);
+      if (yamlMapped !== undefined) {
+        record(i, ch, yamlMapped);
+        if (ch === '｝') {
+          inMetadata = false;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '@' && code.charAt(i + 1) === '{') {
+      inMetadata = true;
+      i++;
+      continue;
+    }
+    if (
+      (ch === '@' && code.charAt(i + 1) === '｛') ||
+      (ch === '＠' && (code.charAt(i + 1) === '{' || code.charAt(i + 1) === '｛'))
+    ) {
+      if (ch === '＠') {
+        record(i, '＠', '@');
+      }
+      if (code.charAt(i + 1) === '｛') {
+        record(i + 1, '｛', '{');
+      }
+      inMetadata = true;
+      i++;
+      continue;
+    }
+
+    // Preserve all CJK punctuation inside ASCII vertex labels (`[...]`, `(...)`, `{...}`) & `|...|`
+    if (bracketDepth > 0 || parenDepth > 0 || braceDepth > 0 || inPipe) {
+      if (ch === '[') {
+        bracketDepth++;
+      } else if (ch === ']' && bracketDepth > 0) {
+        bracketDepth--;
+      } else if (ch === '(') {
+        parenDepth++;
+      } else if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+      } else if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+      } else if (ch === '|' && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+        inPipe = false;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      bracketDepth = 1;
+      continue;
+    }
+    if (ch === '>' && i > 0 && isAgentflowUnicodeLetterCode(code.charCodeAt(i - 1))) {
+      bracketDepth = 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth = 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth = 1;
+      continue;
+    }
+    if (ch === '|') {
+      inPipe = true;
+      continue;
+    }
+    if (ch === '“') {
+      record(i, '“', '"');
+      inQuote = 'curlyDouble';
+      continue;
+    }
+    if (ch === '‘') {
+      record(i, '‘', "'");
+      inQuote = 'curlySingle';
+      continue;
+    }
+    if (ch === '【' || ch === '［') {
+      record(i, ch, '[');
+      inFullwidthBracket = ch === '【' ? '】' : '］';
+      continue;
+    }
+
+    let matchedMulti = false;
+    for (const rule of AGENTFLOW_FULLWIDTH_MULTI_RULES) {
+      if (code.startsWith(rule.token, i)) {
+        record(i, rule.token, rule.ascii);
+        i += rule.token.length - 1;
+        matchedMulti = true;
+        break;
+      }
+    }
+    if (matchedMulti) {
+      continue;
+    }
+
+    const mapped = AGENTFLOW_FULLWIDTH_SINGLE_MAP.get(ch);
+    if (mapped !== undefined) {
+      record(i, ch, mapped);
+    }
+  }
+
+  return {
+    issues,
+    total,
+    corrected: buildCorrected ? corrected + code.slice(copiedFrom) : code,
+  };
+};
+
+const stripAgentflowInlineComment = (text: string): { code: string; commentSuffix: string } => {
+  let inQuote: '"' | "'" | null = null;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inPipe = false;
+  let inMetadata = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && inQuote === '"' && !inMetadata) {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (inMetadata) {
+      if (ch === '"') {
+        inQuote = '"';
+      } else if (ch === '}') {
+        inMetadata = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = '"';
+      continue;
+    }
+    if (ch === '@' && text.charAt(i + 1) === '{') {
+      inMetadata = true;
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (
+      ch === '>' &&
+      bracketDepth === 0 &&
+      parenDepth === 0 &&
+      braceDepth === 0 &&
+      !inPipe &&
+      i > 0 &&
+      isAgentflowUnicodeLetterCode(text.charCodeAt(i - 1))
+    ) {
+      bracketDepth = 1;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      continue;
+    }
+    if (ch === '|' && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+      inPipe = !inPipe;
+      continue;
+    }
+    if (
+      bracketDepth === 0 &&
+      parenDepth === 0 &&
+      braceDepth === 0 &&
+      !inPipe &&
+      ch === '%' &&
+      text.charAt(i + 1) === '%' &&
+      text.charAt(i + 2) !== '{'
+    ) {
+      return { code: text.slice(0, i), commentSuffix: text.slice(i) };
+    }
+  }
+  return { code: text, commentSuffix: '' };
+};
+
+const isAgentflowHorizontalWs = (code: number): boolean =>
+  code === 0x20 || code === 0x09 || code === 0x3000 || code === 0x00a0 || code === 0xfeff;
+
+const skipAgentflowHorizontalWs = (text: string, from: number): number => {
+  let i = from;
+  while (i < text.length && isAgentflowHorizontalWs(text.charCodeAt(i))) {
+    i++;
+  }
+  return i;
+};
+
+const isAgentflowUnicodeLetterCode = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  (code >= 0x30 && code <= 0x39) ||
+  code === 0x5f ||
+  (code >= 0xc0 && code <= 0x24f) ||
+  (code >= 0x370 && code <= 0x1fff) ||
+  (code >= 0x3041 && code <= 0x30ff) ||
+  (code >= 0x3400 && code <= 0x9fff) ||
+  (code >= 0xac00 && code <= 0xd7af) ||
+  (code >= 0xf900 && code <= 0xfaff) ||
+  (code >= 0xff21 && code <= 0xff3a) ||
+  (code >= 0xff41 && code <= 0xff5a);
+
+const isAgentflowFullwidthBreakChar = (ch: string): boolean =>
+  AGENTFLOW_FULLWIDTH_SINGLE_MAP.has(ch) ||
+  ch === '—' ||
+  ch === '–' ||
+  ch === '－' ||
+  ch === '→' ||
+  ch === '．';
+
+const matchAgentflowValidArrowAt = (
+  code: string,
+  pos: number
+): { end: number; isSplit: boolean; linkId?: string } | undefined => {
+  let cur = pos;
+  let linkId: string | undefined;
+
+  // Optional `id@` link ID (`[^\s"]+@(?=[^{"])`), O(tokenLen) bounded token scan + allows `e1@ -->`
+  let scanId = cur;
+  while (scanId < code.length) {
+    const c = code.charAt(scanId);
+    if (c === '@') {
+      break;
+    }
+    if (
+      isAgentflowHorizontalWs(c.charCodeAt(0)) ||
+      c === '"' ||
+      c === ';' ||
+      c === '[' ||
+      c === '(' ||
+      c === '{' ||
+      c === '-' ||
+      c === '>' ||
+      c === '&'
+    ) {
+      scanId = -1;
+      break;
+    }
+    scanId++;
+  }
+  if (scanId > cur && scanId < code.length && code.charAt(scanId) === '@') {
+    const afterAt = code.charAt(scanId + 1);
+    if (afterAt !== '{' && afterAt !== '"') {
+      const afterAtWs = skipAgentflowHorizontalWs(code, scanId + 1);
+      if (code.charAt(afterAtWs) === '-') {
+        linkId = code.slice(cur, scanId);
+        cur = afterAtWs;
+      }
+    }
+  }
+
+  // Dotted non-directional reference edge: `-.-`, `-..-`, `-...-` (NOT `-.->`!)
+  if (code.charAt(cur) === '-' && code.charAt(cur + 1) === '.') {
+    let k = cur + 1;
+    while (k < code.length && code.charAt(k) === '.') {
+      k++;
+    }
+    if (code.charAt(k) === '-' && code.charAt(k + 1) !== '>' && code.charAt(k + 1) !== 'x') {
+      return { end: k + 1, isSplit: false, linkId };
+    }
+    return undefined;
+  }
+
+  // Normal/failure arrow: `-->`, `--->`, `--x`, `---x`
+  if (code.charAt(cur) === '-' && code.charAt(cur + 1) === '-') {
+    let k = cur + 2;
+    while (k < code.length && code.charAt(k) === '-') {
+      k++;
+    }
+    const tail = code.charAt(k);
+    if (tail === '>' || tail === 'x') {
+      return { end: k + 1, isSplit: false, linkId };
+    }
+    // Split-label arrow: `-- label -->`, `--label-->`, `-- label --x` (`agentflow.jison:181-183` allows 0+ spaces)
+    if (k === cur + 2 && k < code.length) {
+      let scan = isAgentflowHorizontalWs(tail.charCodeAt(0)) ? k + 1 : k;
+      let inQuote = false;
+      while (scan < code.length) {
+        const ch = code.charAt(scan);
+        if (inQuote) {
+          if (ch === '"') {
+            inQuote = false;
+          }
+          scan++;
+          continue;
+        }
+        if (ch === '"') {
+          inQuote = true;
+          scan++;
+          continue;
+        }
+        if (ch === '-' && code.charAt(scan + 1) === '-') {
+          let dashEnd = scan + 2;
+          while (dashEnd < code.length && code.charAt(dashEnd) === '-') {
+            dashEnd++;
+          }
+          const dashTail = code.charAt(dashEnd);
+          if (dashTail === '>' || dashTail === 'x') {
+            return { end: dashEnd + 1, isSplit: true, linkId };
+          }
+          scan = dashEnd;
+          continue;
+        }
+        scan++;
+      }
+    }
+  }
+
+  return undefined;
+};
+
+interface AgentflowUnsupportedEdgeHit {
+  index: number;
+  length: number;
+  rawToken: string;
+  replacement?: string;
+  detail: string;
+}
+
+const findAgentflowUnsupportedEdge = (
+  code: string,
+  from: number,
+  precededByNode = false,
+  onlyAtStart = false
+): AgentflowUnsupportedEdgeHit | undefined => {
+  let inQuote = false;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inPipe = false;
+  let inMetadata = false;
+  // Lazy O(L) monotonic sentinels so repeated `-. ` / `== ` / `--a ` floods stay strictly O(L) with zero slices
+  let lastDottedClose = -2;
+  let noThickClose = false;
+  let noSplitClose = false;
+
+  const isPrecededByNodeToken = (idx: number): boolean => {
+    if (idx <= from) {
+      return precededByNode;
+    }
+    if (!isAgentflowHorizontalWs(code.charCodeAt(idx - 1))) {
+      return false;
+    }
+    let prev = idx - 1;
+    while (prev >= from && isAgentflowHorizontalWs(code.charCodeAt(prev))) {
+      prev--;
+    }
+    if (prev < from) {
+      return precededByNode;
+    }
+    const prevCh = code.charAt(prev);
+    if (prevCh === '&' || prevCh === '|') {
+      return false;
+    }
+    if (
+      (prevCh === '>' || prevCh === 'x') &&
+      prev >= from + 2 &&
+      code.charAt(prev - 1) === '-' &&
+      code.charAt(prev - 2) === '-'
+    ) {
+      return false;
+    }
+    if (prevCh === '-' && prev >= from + 2 && code.charAt(prev - 1) === '.') {
+      return false;
+    }
+    return true;
+  };
+
+  const scanEnd = onlyAtStart ? Math.min(code.length, from + 1) : code.length;
+  for (let i = from; i < scanEnd; i++) {
+    const ch = code.charAt(i);
+    if (inQuote) {
+      if (ch === '"') {
+        inQuote = false;
+      }
+      continue;
+    }
+    if (inMetadata) {
+      if (ch === '"') {
+        inQuote = true;
+      } else if (ch === '}') {
+        inMetadata = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      continue;
+    }
+    if (ch === '@' && code.charAt(i + 1) === '{') {
+      inMetadata = true;
+      i++;
+      continue;
+    }
+    if (bracketDepth > 0 || parenDepth > 0 || braceDepth > 0 || inPipe) {
+      if (ch === '[') {
+        bracketDepth++;
+      } else if (ch === ']' && bracketDepth > 0) {
+        bracketDepth--;
+      } else if (ch === '(') {
+        parenDepth++;
+      } else if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+      } else if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+      } else if (ch === '|' && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+        inPipe = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth = 1;
+      continue;
+    }
+    if (ch === '>' && i > from && isAgentflowUnicodeLetterCode(code.charCodeAt(i - 1))) {
+      bracketDepth = 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth = 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth = 1;
+      continue;
+    }
+    if (ch === '|') {
+      inPipe = true;
+      continue;
+    }
+
+    // 1. Dotted arrows (`-.->`, `-..->`, `-. label .->`, `-. label .-`)
+    if (ch === '-' && code.charAt(i + 1) === '.') {
+      let k = i + 1;
+      while (k < code.length && code.charAt(k) === '.') {
+        k++;
+      }
+      if (code.charAt(k) === '-' && code.charAt(k + 1) === '>') {
+        return {
+          index: i,
+          length: k + 2 - i,
+          rawToken: code.slice(i, k + 2),
+          replacement: '-.-',
+          detail: 'DOTTED_ARROW',
+        };
+      }
+      if (code.charAt(k) === '-' && code.charAt(k + 1) === 'x') {
+        return {
+          index: i,
+          length: k + 2 - i,
+          rawToken: code.slice(i, k + 2),
+          replacement: '--x',
+          detail: 'DOTTED_CROSS',
+        };
+      }
+      if (k === i + 2 && isAgentflowHorizontalWs(code.charCodeAt(k))) {
+        if (lastDottedClose === -2) {
+          lastDottedClose = code.lastIndexOf('.-');
+        }
+        if (lastDottedClose > k) {
+          const closePos = code.indexOf('.-', k + 1);
+          if (closePos !== -1) {
+            let endPos = closePos + 2;
+            while (endPos < code.length && code.charAt(endPos) === '-') {
+              endPos++;
+            }
+            if (code.charAt(endPos) === '>') {
+              endPos++;
+            }
+            const labelText = code.slice(k + 1, closePos).trim();
+            const canPipe =
+              labelText.length > 0 && !labelText.includes('|') && !labelText.includes('\n');
+            return {
+              index: i,
+              length: endPos - i,
+              rawToken: code.slice(i, endPos),
+              replacement: canPipe ? `-->|${labelText}|` : undefined,
+              detail: 'DOTTED_SPLIT_EDGE',
+            };
+          }
+        }
+      }
+      if (code.charAt(k) === '-') {
+        i = k;
+        continue;
+      }
+    }
+
+    // 2. Thick arrows (`==>`, `===>`, `== label ==>`)
+    if (ch === '=' && code.charAt(i + 1) === '=') {
+      let k = i + 2;
+      while (k < code.length && code.charAt(k) === '=') {
+        k++;
+      }
+      if (code.charAt(k) === '>') {
+        return {
+          index: i,
+          length: k + 1 - i,
+          rawToken: code.slice(i, k + 1),
+          replacement: '-->',
+          detail: 'THICK_ARROW',
+        };
+      }
+      if (!noThickClose && isAgentflowHorizontalWs(code.charCodeAt(k))) {
+        let scan = code.indexOf('==', k + 1);
+        let foundCloseStart = -1;
+        let foundCloseEnd = -1;
+        while (scan !== -1) {
+          let eqEnd = scan + 2;
+          while (eqEnd < code.length && code.charAt(eqEnd) === '=') {
+            eqEnd++;
+          }
+          if (code.charAt(eqEnd) === '>') {
+            foundCloseStart = scan;
+            foundCloseEnd = eqEnd + 1;
+            break;
+          }
+          scan = code.indexOf('==', eqEnd);
+        }
+        if (foundCloseStart !== -1) {
+          const labelText = code.slice(k + 1, foundCloseStart).trim();
+          const canPipe = labelText.length > 0 && !labelText.includes('|');
+          return {
+            index: i,
+            length: foundCloseEnd - i,
+            rawToken: code.slice(i, foundCloseEnd),
+            replacement: canPipe ? `-->|${labelText}|` : undefined,
+            detail: 'THICK_ARROW',
+          };
+        }
+        noThickClose = true;
+      }
+      i = k - 1;
+      continue;
+    }
+
+    // 3. Invisible links (`~~~`)
+    if (ch === '~' && code.startsWith('~~~', i)) {
+      let k = i + 3;
+      while (k < code.length && code.charAt(k) === '~') {
+        k++;
+      }
+      return {
+        index: i,
+        length: k - i,
+        rawToken: code.slice(i, k),
+        replacement: '-->',
+        detail: 'INVISIBLE_EDGE',
+      };
+    }
+
+    // 4. Bidirectional or leading-marker arrows (`<-->`, `o--o`, `x--x`, `o-->`, `x-->`)
+    // Check leading operator FIRST so whitespace characters never trigger backward scans (strict O(L)),
+    // and only match when preceded by a node token (NEVER steal single-letter node IDs `x-->y`, `o-->p`!)
+    if (
+      ((ch === '<' && code.startsWith('<--', i)) ||
+        ((ch === 'o' || ch === 'x') && code.startsWith('--', i + 1))) &&
+      isPrecededByNodeToken(i)
+    ) {
+      if (ch === '<') {
+        let k = i + 3;
+        while (k < code.length && code.charAt(k) === '-') {
+          k++;
+        }
+        if (code.charAt(k) === '>') {
+          return {
+            index: i,
+            length: k + 1 - i,
+            rawToken: code.slice(i, k + 1),
+            replacement: '-->',
+            detail: 'BIDIRECTIONAL_ARROW',
+          };
+        }
+      } else {
+        let k = i + 3;
+        while (k < code.length && code.charAt(k) === '-') {
+          k++;
+        }
+        const tail = code.charAt(k);
+        if (tail === 'o' || tail === 'x' || tail === '>') {
+          return {
+            index: i,
+            length: k + 1 - i,
+            rawToken: code.slice(i, k + 1),
+            replacement: ch === 'x' && tail === 'x' ? '--x' : '-->',
+            detail: 'MARKER_ARROW',
+          };
+        }
+      }
+    }
+
+    // 5. Dash arrows: `--o`, `---`, `-->`/`--x` (valid — skip!), bare `--` without closing, single `->`
+    if (ch === '-') {
+      if (code.charAt(i + 1) === '>') {
+        return {
+          index: i,
+          length: 2,
+          rawToken: '->',
+          replacement: '-->',
+          detail: 'SINGLE_DASH_ARROW',
+        };
+      }
+      if (code.charAt(i + 1) === '-') {
+        let k = i + 2;
+        while (k < code.length && code.charAt(k) === '-') {
+          k++;
+        }
+        const tail = code.charAt(k);
+        if (tail === '>' || tail === 'x') {
+          i = k;
+          continue;
+        }
+        // Check valid split-label `-- label -->`, `--label-->`, `--ok-->` BEFORE rejecting `--o` or bare `--`
+        if (!noSplitClose && k === i + 2 && k < code.length) {
+          const validSplit = matchAgentflowValidArrowAt(code, i);
+          if (validSplit !== undefined) {
+            i = validSplit.end - 1;
+            continue;
+          }
+          noSplitClose = true;
+        }
+        if (tail === 'o') {
+          return {
+            index: i,
+            length: k + 1 - i,
+            rawToken: code.slice(i, k + 1),
+            replacement: '-->',
+            detail: 'CIRCLE_ARROW',
+          };
+        }
+        if (k >= i + 3 && (k >= code.length || isAgentflowHorizontalWs(code.charCodeAt(k)))) {
+          return {
+            index: i,
+            length: k - i,
+            rawToken: code.slice(i, k),
+            replacement: '-->',
+            detail: 'OPEN_EDGE',
+          };
+        }
+        if (k === i + 2 && isAgentflowHorizontalWs(tail.charCodeAt(0))) {
+          return {
+            index: i,
+            length: 2,
+            rawToken: '--',
+            replacement: '-->',
+            detail: 'OPEN_EDGE',
+          };
+        }
+        // Advance past the dash run (keeping final `-` before `.` so `---.->` is still caught)
+        i = tail === '.' ? k - 2 : k - 1;
+        continue;
+      }
+    }
+  }
+
+  return undefined;
+};
+
+const findAgentflowShapePropValueStart = (text: string): number => {
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && inQuote === '"') {
+        i++;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || text.charAt(i - 1) === ' ' || text.charAt(i - 1) === '\t')) {
+      break;
+    }
+    const prevCh = i > 0 ? text.charAt(i - 1) : '';
+    const isStartBoundary =
+      i === 0 || prevCh === ' ' || prevCh === '\t' || prevCh === ',' || prevCh === '{';
+    if (isStartBoundary && text.startsWith('shape', i)) {
+      const afterWord = skipWardleyHorizontalWs(text, i + 5);
+      if (text.charAt(afterWord) === ':') {
+        let valStart = skipWardleyHorizontalWs(text, afterWord + 1);
+        if (text.charAt(valStart) === '"' || text.charAt(valStart) === "'") {
+          valStart++;
+        }
+        return valStart;
+      }
+    }
+  }
+  return -1;
+};
+
+const replaceEqualsWithColonInYamlLine = (
+  text: string
+): { fixed: string; firstEqualsIdx: number } | undefined => {
+  let inQuote: '"' | "'" | null = null;
+  let fixed = '';
+  let copiedFrom = 0;
+  let firstEqualsIdx = -1;
+  let seenColonInEntry = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && inQuote === '"') {
+        i++;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || text.charAt(i - 1) === ' ' || text.charAt(i - 1) === '\t')) {
+      break;
+    }
+    if (ch === ',') {
+      seenColonInEntry = false;
+      continue;
+    }
+    if (ch === ':') {
+      seenColonInEntry = true;
+      continue;
+    }
+    if (ch === '=' && !seenColonInEntry) {
+      if (firstEqualsIdx === -1) {
+        firstEqualsIdx = i;
+      }
+      // Collapse spaces immediately before `=` (`shape = tool` -> `shape: tool`)
+      let beforeEnd = i;
+      while (beforeEnd > copiedFrom && isWardleyHorizontalWs(text.charCodeAt(beforeEnd - 1))) {
+        beforeEnd--;
+      }
+      const needsSpaceAfter = i + 1 < text.length && !isWardleyHorizontalWs(text.charCodeAt(i + 1));
+      fixed += `${text.slice(copiedFrom, beforeEnd)}:${needsSpaceAfter ? ' ' : ''}`;
+      copiedFrom = i + 1;
+      seenColonInEntry = true;
+    }
+  }
+  if (firstEqualsIdx === -1) {
+    return undefined;
+  }
+  return { fixed: fixed + text.slice(copiedFrom), firstEqualsIdx };
+};
+
+const replaceSemiWithCommaInYamlLine = (
+  text: string
+): { fixed: string; firstSemicolonIdx: number } | undefined => {
+  let inQuote: '"' | "'" | null = null;
+  let fixed = '';
+  let copiedFrom = 0;
+  let firstSemicolonIdx = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && inQuote === '"') {
+        i++;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === ';') {
+      if (firstSemicolonIdx === -1) {
+        firstSemicolonIdx = i;
+      }
+      fixed += `${text.slice(copiedFrom, i)},`;
+      copiedFrom = i + 1;
+    }
+  }
+  if (firstSemicolonIdx === -1) {
+    return undefined;
+  }
+  return { fixed: fixed + text.slice(copiedFrom), firstSemicolonIdx };
+};
+
+const insertMissingCommasInInlineYaml = (
+  text: string
+): { fixed: string; firstGapIdx: number } | undefined => {
+  // O(L) scan outside quotes for `<non-comma-value><ws><key>:` and insert `,` before `<ws>`
+  let inQuote: '"' | "'" | null = null;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let fixed = '';
+  let copiedFrom = 0;
+  let firstGapIdx = -1;
+  let seenColonInEntry = false;
+  let lastNonWsChar = '';
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\' && inQuote === '"') {
+        i++;
+      } else if (ch === inQuote) {
+        inQuote = null;
+        lastNonWsChar = ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (bracketDepth > 0 || braceDepth > 0) {
+      if (!isWardleyHorizontalWs(ch.charCodeAt(0))) {
+        lastNonWsChar = ch;
+      }
+      continue;
+    }
+    if (ch === ',') {
+      seenColonInEntry = false;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (ch === ':') {
+      seenColonInEntry = true;
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (seenColonInEntry && isWardleyHorizontalWs(ch.charCodeAt(0))) {
+      const wsEnd = skipWardleyHorizontalWs(text, i);
+      if (wsEnd < text.length && isWardleyAsciiLetter(text.charCodeAt(wsEnd))) {
+        let keyEnd = wsEnd + 1;
+        while (
+          keyEnd < text.length &&
+          (isWardleyAsciiLetter(text.charCodeAt(keyEnd)) ||
+            isWardleyAsciiDigit(text.charCodeAt(keyEnd)) ||
+            text.charAt(keyEnd) === '_' ||
+            text.charAt(keyEnd) === '-')
+        ) {
+          keyEnd++;
+        }
+        if (
+          text.charAt(keyEnd) === ':' &&
+          lastNonWsChar !== '' &&
+          lastNonWsChar !== ':' &&
+          lastNonWsChar !== ','
+        ) {
+          if (firstGapIdx === -1) {
+            firstGapIdx = wsEnd;
+          }
+          fixed += `${text.slice(copiedFrom, i)},`;
+          copiedFrom = i;
+          seenColonInEntry = false;
+          lastNonWsChar = ',';
+        }
+      }
+      i = wsEnd - 1;
+      continue;
+    }
+    if (!isWardleyHorizontalWs(ch.charCodeAt(0))) {
+      lastNonWsChar = ch;
+    }
+  }
+
+  if (firstGapIdx === -1) {
+    return undefined;
+  }
+  return { fixed: fixed + text.slice(copiedFrom), firstGapIdx };
+};
+
+/**
+ * Live-parity O(N) structural scanner for `agentflow-beta`, mirroring `removeDirectives`,
+ * `preserveCommentsWhenParsing = true`, `agentflow.jison`, and `agentflowDb.ts` metadata/shape
+ * validation and `linkStyle` bounds checking.
+ */
+const scanAgentflowStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  scanStartIdx = 0
+): AgentflowDiagramStructure => {
+  const safeStart = Math.max(0, Math.min(scanStartIdx, rawLines.length));
+  const lineContexts: AgentflowLineContext[] = rawLines.map((_, idx) => ({
+    isHeaderLine: idx === headerIdx,
+    inDirective: false,
+    isComment: false,
+    isBlank: false,
+    inAccDescr: false,
+    inMetadataBlock: false,
+    blockDepth: 0,
+  }));
+  const validStatementLines = new Set<number>();
+  const linkStyleOobList: AgentflowLinkStyleOob[] = [];
+  const flowIds = new Set<string>();
+  const connectorIds = new Set<string>();
+  const edgeIds = new Set<string>();
+  let edgeCount = 0;
+  let firstError: AgentflowStructureError | undefined;
+
+  const recordError = (err: AgentflowStructureError): void => {
+    firstError ??= err;
+  };
+
+  const cachedLastTokenLineIdx = new Map<string, number>();
+  const getLastLineWithToken = (token: string): number => {
+    const cached = cachedLastTokenLineIdx.get(token);
+    if (cached !== undefined) {
+      return cached;
+    }
+    let found = -1;
+    for (let k = rawLines.length - 1; k >= safeStart; k--) {
+      if ((rawLines[k] ?? '').includes(token)) {
+        found = k;
+        break;
+      }
+    }
+    cachedLastTokenLineIdx.set(token, found);
+    return found;
+  };
+  const getLastCloseBraceLineIdx = (): number => getLastLineWithToken('}');
+
+  // 1. O(N) `removeDirectives` mirror with O(1) `lineHadNonDirectiveNonWs` & exact raw-column tracking
+  let anyDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    if ((rawLines[i] ?? '').includes('%%{')) {
+      anyDirective = true;
+      break;
+    }
+  }
+
+  const postDirLines: AgentflowPostDirLine[] = [];
+  if (!anyDirective) {
+    for (let i = safeStart; i < rawLines.length; i++) {
+      postDirLines.push({
+        text: rawLines[i] ?? '',
+        rawLine: i + 1,
+        colOffset: 0,
+        rawPrefix: '',
+        hadMidLineDirective: false,
+        directiveOnly: false,
+      });
+    }
+  } else {
+    const sliceText = rawLines.slice(safeStart).join('\n');
+    const sliceLen = sliceText.length;
+    let pos = 0;
+    let curRawLine = safeStart + 1;
+    let curLineStartInSlice = 0;
+    let lineText = '';
+    let lineStartRawLine = curRawLine;
+    let lineColOffset = 0;
+    let lineHadDirective = false;
+    let lineHadMidLineDirective = false;
+    let lineHadNonDirectiveNonWs = false;
+
+    const pushLine = (): void => {
+      const isDirectiveOnly = lineHadDirective && !lineHadNonDirectiveNonWs;
+      if (isDirectiveOnly) {
+        const ctx = lineContexts[lineStartRawLine - 1];
+        if (ctx) {
+          ctx.inDirective = true;
+        }
+      }
+      const rawPrefix =
+        lineColOffset > 0 ? (rawLines[lineStartRawLine - 1] ?? '').slice(0, lineColOffset) : '';
+      postDirLines.push({
+        text: lineText,
+        rawLine: lineStartRawLine,
+        colOffset: lineColOffset,
+        rawPrefix,
+        hadMidLineDirective: lineHadMidLineDirective,
+        directiveOnly: isDirectiveOnly,
+      });
+    };
+
+    while (pos < sliceLen) {
+      const code = sliceText.charCodeAt(pos);
+      if (code === 0x0a) {
+        pushLine();
+        pos++;
+        curRawLine++;
+        curLineStartInSlice = pos;
+        lineText = '';
+        lineStartRawLine = curRawLine;
+        lineColOffset = 0;
+        lineHadDirective = false;
+        lineHadMidLineDirective = false;
+        lineHadNonDirectiveNonWs = false;
+        continue;
+      }
+
+      if (
+        code === 0x25 &&
+        sliceText.charCodeAt(pos + 1) === 0x25 &&
+        sliceText.charCodeAt(pos + 2) === 0x7b
+      ) {
+        let k = pos + 3;
+        while (k < sliceLen && isJsWhitespaceCode(sliceText.charCodeAt(k))) {
+          k++;
+        }
+        if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
+          lineHadDirective = true;
+          if (lineHadNonDirectiveNonWs) {
+            lineHadMidLineDirective = true;
+          }
+          const closeIdx = sliceText.indexOf('}%%', k);
+          const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
+          let crossedNewline = false;
+          for (let j = pos; j < dirEnd; j++) {
+            if (sliceText.charCodeAt(j) === 0x0a) {
+              crossedNewline = true;
+              const startCtx = lineContexts[curRawLine - 1];
+              if (startCtx && !lineHadNonDirectiveNonWs) {
+                startCtx.inDirective = true;
+              }
+              curRawLine++;
+              curLineStartInSlice = j + 1;
+              const ctx = lineContexts[curRawLine - 1];
+              if (ctx) {
+                ctx.inDirective = true;
+              }
+            }
+          }
+          if (!lineHadNonDirectiveNonWs) {
+            lineText = '';
+            if (crossedNewline) {
+              lineStartRawLine = curRawLine;
+            }
+            lineColOffset = dirEnd - curLineStartInSlice;
+          }
+          pos = dirEnd;
+          continue;
+        }
+        lineText += '%%{';
+        lineHadNonDirectiveNonWs = true;
+        pos += 3;
+        continue;
+      }
+
+      const chunkStart = pos;
+      while (pos < sliceLen) {
+        const c = sliceText.charCodeAt(pos);
+        if (
+          c === 0x0a ||
+          (c === 0x25 &&
+            sliceText.charCodeAt(pos + 1) === 0x25 &&
+            sliceText.charCodeAt(pos + 2) === 0x7b)
+        ) {
+          break;
+        }
+        if (!lineHadNonDirectiveNonWs && !isJsWhitespaceCode(c)) {
+          lineHadNonDirectiveNonWs = true;
+        }
+        pos++;
+      }
+      lineText += sliceText.slice(chunkStart, pos);
+    }
+    pushLine();
+  }
+
+  interface ActiveMetadataBlock {
+    ownerKind: 'vertex' | 'flow' | 'connector' | 'edge';
+    openLine: number;
+    openCol: number;
+    openLineContentCol0: number;
+    openLineHadMidDirective: boolean;
+    inString: boolean;
+    bodyLines: { text: string; rawLine: number; colOffset: number }[];
+    continueVertexChain?: { prevGroupCount: number; curGroupCount: number };
+  }
+
+  interface ActiveMultilineLabel {
+    closeSequence: string;
+    openLine: number;
+    openCol: number;
+    inQuote: boolean;
+    kind: 'vertex' | 'pipeEdge';
+    nodeId?: string;
+    prevGroupCount: number;
+    curGroupCount: number;
+  }
+
+  const MAX_AGENTFLOW_YAML_BLOCKS = 256;
+  const MAX_AGENTFLOW_YAML_BODY_LENGTH = 16_384;
+  const MAX_AGENTFLOW_YAML_FLOW_DEPTH = 64;
+  let yamlLoadCalls = 0;
+
+  const blockStack: { kind: 'flow' | 'global'; line: number; col: number; name?: string }[] = [];
+  let inAccDescr: { openLine: number; openCol: number } | undefined;
+  let inMetadata: ActiveMetadataBlock | undefined;
+  let inMultilineLabel: ActiveMultilineLabel | undefined;
+  let seenHeader = false;
+
+  const tryRecordFullwidth = (
+    code: string,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean
+  ): boolean => {
+    if (firstError !== undefined) {
+      return false;
+    }
+    const fw = collectAgentflowCodeFullwidthIssues(code, colOffset);
+    if (fw.issues.length === 0) {
+      return false;
+    }
+    recordError({
+      kind: 'BODY_FULLWIDTH',
+      line: rawLine,
+      col: fw.issues[0].column,
+      fwIssues: fw.issues,
+      fwTotal: fw.total,
+      candidateLine: hadMidLineDirective
+        ? undefined
+        : `${rawPrefix}${fw.corrected}${commentSuffix}`,
+    });
+    return true;
+  };
+
+  const validateMetadataBlock = (
+    meta: ActiveMetadataBlock,
+    closeRawLine: number,
+    closeEndAbsCol0: number
+  ): void => {
+    if (firstError !== undefined) {
+      return;
+    }
+    const rawBody = meta.bodyLines.map((b) => b.text).join('\n');
+    if (
+      yamlLoadCalls >= MAX_AGENTFLOW_YAML_BLOCKS ||
+      rawBody.length > MAX_AGENTFLOW_YAML_BODY_LENGTH
+    ) {
+      return;
+    }
+    // Guard against pathological deeply-nested flow collections causing js-yaml stack overflow
+    let flowNest = 0;
+    for (let i = 0; i < rawBody.length; i++) {
+      const ch = rawBody.charAt(i);
+      if (ch === '[' || ch === '{') {
+        flowNest++;
+        if (flowNest > MAX_AGENTFLOW_YAML_FLOW_DEPTH) {
+          return;
+        }
+      } else if ((ch === ']' || ch === '}') && flowNest > 0) {
+        flowNest--;
+      }
+    }
+    yamlLoadCalls++;
+    const isInline = meta.bodyLines.length === 1;
+    const getOpenPrefix = (): string =>
+      (rawLines[meta.openLine - 1] ?? '').slice(0, meta.openCol - 1);
+    const getCloseSuffix = (): string => (rawLines[closeRawLine - 1] ?? '').slice(closeEndAbsCol0);
+    let loadedDoc: unknown;
+    let yamlError: unknown;
+    let yamlFailed = false;
+
+    try {
+      const yamlData = isInline ? `{\n${rawBody}\n}` : `${rawBody}\n`;
+      loadedDoc = yaml.load(yamlData, { schema: yaml.JSON_SCHEMA }) ?? {};
+    } catch (err) {
+      if (!isInline) {
+        const stripped = stripAgentflowLineTrailingCommas(rawBody);
+        if (stripped !== rawBody) {
+          try {
+            loadedDoc = yaml.load(`${stripped}\n`, { schema: yaml.JSON_SCHEMA }) ?? {};
+          } catch {
+            yamlFailed = true;
+            yamlError = err;
+          }
+        } else {
+          yamlFailed = true;
+          yamlError = err;
+        }
+      } else {
+        yamlFailed = true;
+        yamlError = err;
+      }
+    }
+
+    if (yamlFailed) {
+      const ex = yamlError as {
+        reason?: string;
+        message?: string;
+        mark?: { line: number; column: number };
+      };
+      let errLine = meta.openLine;
+      let errCol = meta.openCol;
+      let targetBodyIdx = 0;
+      if (ex?.mark) {
+        if (isInline) {
+          errLine = meta.openLine;
+          errCol = meta.openLineContentCol0 + (ex.mark.line === 1 ? ex.mark.column : 0) + 1;
+          targetBodyIdx = 0;
+        } else {
+          targetBodyIdx = Math.max(0, Math.min(ex.mark.line, meta.bodyLines.length - 1));
+          const targetEntry = meta.bodyLines[targetBodyIdx];
+          errLine = targetEntry.rawLine;
+          errCol =
+            (targetBodyIdx === 0 ? meta.openLineContentCol0 : targetEntry.colOffset) +
+            ex.mark.column +
+            1;
+        }
+      }
+
+      // 1. Check fullwidth outside quotes on metadata body lines (preserving inner CJK in curly quotes!)
+      for (let bodyIndex = 0; bodyIndex < meta.bodyLines.length; bodyIndex++) {
+        const bodyEntry = meta.bodyLines[bodyIndex];
+        const bodyColOffset = bodyIndex === 0 ? meta.openLineContentCol0 : bodyEntry.colOffset;
+        const fw = collectAgentflowYamlFullwidthIssues(bodyEntry.text, bodyColOffset);
+        if (fw.issues.length > 0) {
+          let candidateLine: string | undefined;
+          if (!meta.openLineHadMidDirective) {
+            if (isInline) {
+              candidateLine = `${getOpenPrefix()}@{${fw.corrected}}${getCloseSuffix()}`;
+            } else if (bodyIndex > 0) {
+              const rawFull = rawLines[bodyEntry.rawLine - 1] ?? '';
+              candidateLine = `${rawFull.slice(0, bodyEntry.colOffset)}${fw.corrected}`;
+            } else {
+              candidateLine = `${getOpenPrefix()}@{${fw.corrected}`;
+            }
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: bodyEntry.rawLine,
+            col: fw.issues[0].column,
+            fwIssues: fw.issues,
+            fwTotal: fw.total,
+            candidateLine,
+          });
+          return;
+        }
+      }
+
+      const targetEntry = meta.bodyLines[targetBodyIdx] ?? meta.bodyLines[0];
+      const targetCol0 = targetBodyIdx === 0 ? meta.openLineContentCol0 : targetEntry.colOffset;
+
+      // 2. Leading tab in multi-line YAML body
+      if (!isInline && targetBodyIdx > 0 && targetEntry.text.startsWith('\t')) {
+        let tabCount = 0;
+        while (tabCount < targetEntry.text.length && targetEntry.text.charAt(tabCount) === '\t') {
+          tabCount++;
+        }
+        const rawFull = rawLines[targetEntry.rawLine - 1] ?? '';
+        const replaced = `${rawFull.slice(0, targetEntry.colOffset)}${'  '.repeat(tabCount)}${targetEntry.text.slice(tabCount)}`;
+        recordError({
+          kind: 'METADATA_YAML',
+          line: targetEntry.rawLine,
+          col: targetEntry.colOffset + 1,
+          detail: 'TAB_INDENT',
+          rawToken: '\\t',
+          candidateLine: meta.openLineHadMidDirective ? undefined : replaced,
+        });
+        return;
+      }
+
+      // 3. `key = value` instead of `key: value` (check `targetBodyIdx` and earlier body lines, because
+      // in multi-line YAML `js-yaml` often reports the error on the NEXT line after `shape = tool`)
+      let equalsBodyIdx = targetBodyIdx;
+      let equalsFix = replaceEqualsWithColonInYamlLine(targetEntry.text);
+      if (equalsFix === undefined && !isInline) {
+        for (let bi = 0; bi < targetBodyIdx; bi++) {
+          const candidateFix = replaceEqualsWithColonInYamlLine(meta.bodyLines[bi].text);
+          if (candidateFix !== undefined) {
+            equalsFix = candidateFix;
+            equalsBodyIdx = bi;
+            break;
+          }
+        }
+      }
+      if (equalsFix !== undefined) {
+        const eqEntry = meta.bodyLines[equalsBodyIdx];
+        const eqCol0 = equalsBodyIdx === 0 ? meta.openLineContentCol0 : eqEntry.colOffset;
+        let candidateLine: string | undefined;
+        if (!meta.openLineHadMidDirective) {
+          if (isInline) {
+            candidateLine = `${getOpenPrefix()}@{${equalsFix.fixed}}${getCloseSuffix()}`;
+          } else if (equalsBodyIdx > 0) {
+            const rawFull = rawLines[eqEntry.rawLine - 1] ?? '';
+            candidateLine = `${rawFull.slice(0, eqEntry.colOffset)}${equalsFix.fixed}`;
+          } else {
+            candidateLine = `${getOpenPrefix()}@{${equalsFix.fixed}`;
+          }
+        }
+        recordError({
+          kind: 'METADATA_YAML',
+          line: eqEntry.rawLine,
+          col: eqCol0 + equalsFix.firstEqualsIdx + 1,
+          detail: 'EQUALS_INSTEAD_OF_COLON',
+          rawToken: '=',
+          candidateLine,
+        });
+        return;
+      }
+
+      // 4. Semicolon separator on inline YAML (`@{ shape: tool; label: "X" }`)
+      if (isInline) {
+        const semicolonFix = replaceSemiWithCommaInYamlLine(targetEntry.text);
+        if (semicolonFix !== undefined) {
+          recordError({
+            kind: 'METADATA_YAML',
+            line: targetEntry.rawLine,
+            col: targetCol0 + semicolonFix.firstSemicolonIdx + 1,
+            detail: 'SEMICOLON_SEPARATOR',
+            rawToken: ';',
+            candidateLine: meta.openLineHadMidDirective
+              ? undefined
+              : `${getOpenPrefix()}@{${semicolonFix.fixed}}${getCloseSuffix()}`,
+          });
+          return;
+        }
+
+        // 5. Missing comma between key-value entries on inline YAML (`@{ shape: tool label: "X" }`)
+        const commaFix = insertMissingCommasInInlineYaml(targetEntry.text);
+        if (commaFix !== undefined) {
+          recordError({
+            kind: 'METADATA_YAML',
+            line: targetEntry.rawLine,
+            col: targetCol0 + commaFix.firstGapIdx + 1,
+            detail: 'MISSING_COMMA',
+            candidateLine: meta.openLineHadMidDirective
+              ? undefined
+              : `${getOpenPrefix()}@{${commaFix.fixed}}${getCloseSuffix()}`,
+          });
+          return;
+        }
+      }
+
+      const reason = ex?.reason ?? (ex?.message ?? 'invalid YAML metadata').split('\n')[0].trim();
+      recordError({
+        kind: 'METADATA_YAML',
+        line: errLine,
+        col: errCol,
+        detail: 'YAML_SYNTAX',
+        rawToken: reason,
+      });
+      return;
+    }
+
+    // YAML succeeded — validate `shape` for regular vertices (`agentflowDb.ts:495-518`)
+    if (
+      meta.ownerKind === 'vertex' &&
+      loadedDoc !== null &&
+      typeof loadedDoc === 'object' &&
+      !Array.isArray(loadedDoc) &&
+      Object.hasOwn(loadedDoc, 'shape')
+    ) {
+      const shapeEntry = Object.entries(loadedDoc).find(([k]) => k === 'shape');
+      const rawShape: unknown = shapeEntry?.[1];
+      if (
+        rawShape !== undefined &&
+        rawShape !== null &&
+        rawShape !== '' &&
+        rawShape !== false &&
+        rawShape !== 0
+      ) {
+        // Check curly quotes or fullwidth ideographic space around shape value (`shape: “task”`, `shape: \u3000tool`) before INVALID_SHAPE
+        if (
+          typeof rawShape === 'string' &&
+          (rawShape.startsWith('“') ||
+            rawShape.startsWith('‘') ||
+            rawShape.endsWith('”') ||
+            rawShape.endsWith('’') ||
+            rawShape.includes('\u3000'))
+        ) {
+          for (let bodyIndex = 0; bodyIndex < meta.bodyLines.length; bodyIndex++) {
+            const bodyEntry = meta.bodyLines[bodyIndex];
+            const bodyColOffset = bodyIndex === 0 ? meta.openLineContentCol0 : bodyEntry.colOffset;
+            const fw = collectAgentflowYamlFullwidthIssues(bodyEntry.text, bodyColOffset);
+            if (fw.issues.length > 0) {
+              let candidateLine: string | undefined;
+              if (!meta.openLineHadMidDirective) {
+                if (isInline) {
+                  candidateLine = `${getOpenPrefix()}@{${fw.corrected}}${getCloseSuffix()}`;
+                } else if (bodyIndex > 0) {
+                  const rawFull = rawLines[bodyEntry.rawLine - 1] ?? '';
+                  candidateLine = `${rawFull.slice(0, bodyEntry.colOffset)}${fw.corrected}`;
+                } else {
+                  candidateLine = `${getOpenPrefix()}@{${fw.corrected}`;
+                }
+              }
+              recordError({
+                kind: 'BODY_FULLWIDTH',
+                line: bodyEntry.rawLine,
+                col: fw.issues[0].column,
+                fwIssues: fw.issues,
+                fwTotal: fw.total,
+                candidateLine,
+              });
+              return;
+            }
+          }
+        }
+
+        if (!isValidAgentflowAuthoredShape(rawShape)) {
+          const shapeStr = typeof rawShape === 'string' ? rawShape : JSON.stringify(rawShape);
+          let shapeLine = meta.openLine;
+          let shapeCol = meta.openCol;
+          let candidateLine: string | undefined;
+          const closest =
+            typeof rawShape === 'string' ? findClosestAgentflowShape(rawShape) : undefined;
+
+          for (let bodyIndex = 0; bodyIndex < meta.bodyLines.length; bodyIndex++) {
+            const bodyEntry = meta.bodyLines[bodyIndex];
+            const afterColon = findAgentflowShapePropValueStart(bodyEntry.text);
+            if (afterColon !== -1) {
+              const valIdx = bodyEntry.text.indexOf(shapeStr, afterColon);
+              if (valIdx !== -1) {
+                const bodyColOffset =
+                  bodyIndex === 0 ? meta.openLineContentCol0 : bodyEntry.colOffset;
+                shapeLine = bodyEntry.rawLine;
+                shapeCol = bodyColOffset + valIdx + 1;
+                if (closest !== undefined && !meta.openLineHadMidDirective) {
+                  const rawFull = rawLines[shapeLine - 1] ?? '';
+                  const absoluteIndex = bodyColOffset + valIdx;
+                  if (rawFull.startsWith(shapeStr, absoluteIndex)) {
+                    candidateLine = `${rawFull.slice(0, absoluteIndex)}${closest}${rawFull.slice(absoluteIndex + shapeStr.length)}`;
+                  }
+                }
+                break;
+              }
+            }
+          }
+
+          const detail =
+            typeof rawShape !== 'string'
+              ? 'NON_STRING'
+              : rawShape !== rawShape.toLowerCase() || rawShape.includes('_')
+                ? 'CASE_OR_UNDERSCORE'
+                : 'UNKNOWN_SHAPE';
+          recordError({
+            kind: 'INVALID_SHAPE',
+            line: shapeLine,
+            col: shapeCol,
+            detail,
+            rawToken: shapeStr,
+            extraToken: closest,
+            candidateLine,
+          });
+        }
+      }
+    }
+  };
+
+  const scanMetadataOnLine = (
+    text: string,
+    startIdx: number,
+    meta: ActiveMetadataBlock,
+    rawLine: number,
+    colOffset: number
+  ): { closed: boolean; afterCloseIdx: number } => {
+    let i = startIdx;
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (meta.inString) {
+        if (ch === '"') {
+          meta.inString = false;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        meta.inString = true;
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        meta.bodyLines.push({ text: text.slice(startIdx, i), rawLine, colOffset });
+        validateMetadataBlock(meta, rawLine, colOffset + i + 1);
+        return { closed: true, afterCloseIdx: i + 1 };
+      }
+      i++;
+    }
+    meta.bodyLines.push({ text: text.slice(startIdx), rawLine, colOffset });
+    return { closed: false, afterCloseIdx: text.length };
+  };
+
+  const tryOpenMetadataAt = (
+    code: string,
+    atPos: number,
+    ownerKind: 'vertex' | 'flow' | 'connector' | 'edge',
+    rawLine: number,
+    colOffset: number,
+    hadMidLineDirective: boolean,
+    continueVertexChain?: { prevGroupCount: number; curGroupCount: number }
+  ): { closed: boolean; afterIdx: number } => {
+    const meta: ActiveMetadataBlock = {
+      ownerKind,
+      openLine: rawLine,
+      openCol: colOffset + atPos + 1,
+      openLineContentCol0: colOffset + atPos + 2,
+      openLineHadMidDirective: hadMidLineDirective,
+      inString: false,
+      bodyLines: [],
+      continueVertexChain,
+    };
+    const res = scanMetadataOnLine(code, atPos + 2, meta, rawLine, colOffset);
+    if (!res.closed) {
+      inMetadata = meta;
+      const ctx = lineContexts[rawLine - 1];
+      if (ctx) {
+        ctx.inMetadataBlock = true;
+      }
+    }
+    return { closed: res.closed, afterIdx: res.afterCloseIdx };
+  };
+
+  const skipShapeLabelAt = (
+    code: string,
+    pos: number,
+    rawLine: number,
+    colOffset: number,
+    continuation?: { nodeId?: string; prevGroupCount: number; curGroupCount: number }
+  ): { ok: boolean; end: number; multilineOpened?: boolean } => {
+    const ch = code.charAt(pos);
+    let openLength = 0;
+    let closeSequence = '';
+
+    if (code.startsWith('(((', pos)) {
+      openLength = 3;
+      closeSequence = ')))';
+    } else if (code.startsWith('((', pos)) {
+      openLength = 2;
+      closeSequence = '))';
+    } else if (code.startsWith('([', pos)) {
+      openLength = 2;
+      closeSequence = '])';
+    } else if (code.startsWith('(-', pos)) {
+      openLength = 2;
+      closeSequence = '-)';
+    } else if (code.startsWith('[[', pos)) {
+      openLength = 2;
+      closeSequence = ']]';
+    } else if (code.startsWith('[(', pos)) {
+      openLength = 2;
+      closeSequence = ')]';
+    } else if (code.startsWith('[/', pos)) {
+      openLength = 2;
+      closeSequence = '/]';
+    } else if (code.startsWith('[\\', pos)) {
+      openLength = 2;
+      closeSequence = '\\]';
+    } else if (code.startsWith('{{', pos)) {
+      openLength = 2;
+      closeSequence = '}}';
+    } else if (ch === '[') {
+      openLength = 1;
+      closeSequence = ']';
+    } else if (ch === '(') {
+      openLength = 1;
+      closeSequence = ')';
+    } else if (ch === '{') {
+      openLength = 1;
+      closeSequence = '}';
+    } else if (ch === '>') {
+      openLength = 1;
+      closeSequence = ']';
+    } else {
+      return { ok: false, end: pos };
+    }
+
+    // For `[/...\]` or `[\.../]`, allow either `/]` or `\]` as closing sequence
+    const isTrapezoid = code.startsWith('[/', pos) || code.startsWith('[\\', pos);
+    let i = pos + openLength;
+    let inQuote = false;
+    while (i < code.length) {
+      const currentChar = code.charAt(i);
+      if (inQuote) {
+        if (currentChar === '"') {
+          inQuote = false;
+        }
+        i++;
+        continue;
+      }
+      if (currentChar === '"') {
+        inQuote = true;
+        i++;
+        continue;
+      }
+      if (currentChar === '%' && code.charAt(i + 1) === '%' && code.charAt(i + 2) !== '{') {
+        // Inline comment inside label (`agentflow-comments.spec.ts:135-175`) — label stays open onto next line
+        break;
+      }
+      if (isTrapezoid && (code.startsWith('/]', i) || code.startsWith('\\]', i))) {
+        return { ok: true, end: i + 2 };
+      }
+      if (code.startsWith(closeSequence, i)) {
+        return { ok: true, end: i + closeSequence.length };
+      }
+      i++;
+    }
+
+    // O(1) amortized check for closing sequence on a later line (multi-line label)
+    const hasLaterClose =
+      getLastLineWithToken(closeSequence) >= rawLine ||
+      (isTrapezoid &&
+        (getLastLineWithToken('/]') >= rawLine || getLastLineWithToken('\\]') >= rawLine));
+    if (hasLaterClose) {
+      inMultilineLabel = {
+        closeSequence: isTrapezoid ? '/]' : closeSequence,
+        openLine: rawLine,
+        openCol: colOffset + pos + 1,
+        inQuote,
+        kind: 'vertex',
+        nodeId: continuation?.nodeId,
+        prevGroupCount: continuation?.prevGroupCount ?? 0,
+        curGroupCount: continuation?.curGroupCount ?? 0,
+      };
+      return { ok: true, end: code.length, multilineOpened: true };
+    }
+    return { ok: false, end: pos };
+  };
+
+  const skipPipeEdgeLabelAt = (
+    code: string,
+    pipePos: number,
+    rawLine: number,
+    colOffset: number,
+    prevGroupCount: number
+  ): { ok: boolean; end: number; multilineOpened?: boolean } => {
+    let i = pipePos + 1;
+    let inQuote = false;
+    while (i < code.length) {
+      const ch = code.charAt(i);
+      if (inQuote) {
+        if (ch === '"') {
+          inQuote = false;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = true;
+        i++;
+        continue;
+      }
+      if (ch === '%' && code.charAt(i + 1) === '%' && code.charAt(i + 2) !== '{') {
+        break;
+      }
+      if (ch === '|') {
+        return { ok: true, end: i + 1 };
+      }
+      i++;
+    }
+    if (getLastLineWithToken('|') >= rawLine) {
+      inMultilineLabel = {
+        closeSequence: '|',
+        openLine: rawLine,
+        openCol: colOffset + pipePos + 1,
+        inQuote,
+        kind: 'pipeEdge',
+        prevGroupCount,
+        curGroupCount: 0,
+      };
+      return { ok: true, end: code.length, multilineOpened: true };
+    }
+    return { ok: false, end: pipePos };
+  };
+
+  const readAgentflowIdAt = (code: string, pos: number): { id: string; end: number } => {
+    let i = pos;
+    while (i < code.length) {
+      const ch = code.charAt(i);
+      const cc = ch.charCodeAt(0);
+      if (
+        isAgentflowHorizontalWs(cc) ||
+        ch === ';' ||
+        ch === '[' ||
+        ch === ']' ||
+        ch === '(' ||
+        ch === ')' ||
+        ch === '{' ||
+        ch === '}' ||
+        ch === '|' ||
+        ch === '"' ||
+        ch === '<' ||
+        ch === '>' ||
+        ch === '&' ||
+        isAgentflowFullwidthBreakChar(ch)
+      ) {
+        break;
+      }
+      if (ch === '@' && code.charAt(i + 1) === '{') {
+        break;
+      }
+      if (ch === ':' && code.startsWith(':::', i)) {
+        break;
+      }
+      if (ch === '%' && code.charAt(i + 1) === '%' && code.charAt(i + 2) !== '{') {
+        break;
+      }
+      if (
+        ch === '-' &&
+        (code.charAt(i + 1) === '-' || code.charAt(i + 1) === '>' || code.charAt(i + 1) === '.')
+      ) {
+        break;
+      }
+      if (ch === '=' && code.charAt(i + 1) === '=') {
+        break;
+      }
+      if (ch === '~' && code.startsWith('~~~', i)) {
+        break;
+      }
+      if (
+        isAgentflowUnicodeLetterCode(cc) ||
+        ch === '-' ||
+        ch === '.' ||
+        ch === ':' ||
+        ch === '/' ||
+        ch === '!' ||
+        ch === '#' ||
+        ch === '$' ||
+        ch === '%' ||
+        ch === "'" ||
+        ch === '*' ||
+        ch === '+' ||
+        ch === '`' ||
+        ch === '?' ||
+        ch === '\\' ||
+        ch === '=' ||
+        ch === ','
+      ) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    return { id: code.slice(pos, i), end: i };
+  };
+
+  const splitStatementsBySemicolon = (code: string): { text: string; start: number }[] => {
+    const segments: { text: string; start: number }[] = [];
+    let segmentStart = 0;
+    let inQuote = false;
+    let bracketDepth = 0;
+    let parenDepth = 0;
+    let braceDepth = 0;
+    let inPipe = false;
+    let inMetaBlock = false;
+    for (let i = 0; i < code.length; i++) {
+      const ch = code.charAt(i);
+      if (inQuote) {
+        if (ch === '"') {
+          inQuote = false;
+        }
+        continue;
+      }
+      if (inMetaBlock) {
+        if (ch === '"') {
+          inQuote = true;
+        } else if (ch === '}') {
+          inMetaBlock = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = true;
+        continue;
+      }
+      if (ch === '@' && code.charAt(i + 1) === '{') {
+        inMetaBlock = true;
+        i++;
+        continue;
+      }
+      if (ch === '[') {
+        bracketDepth++;
+        continue;
+      }
+      if (
+        ch === '>' &&
+        bracketDepth === 0 &&
+        parenDepth === 0 &&
+        braceDepth === 0 &&
+        !inPipe &&
+        i > 0 &&
+        isAgentflowUnicodeLetterCode(code.charCodeAt(i - 1))
+      ) {
+        bracketDepth = 1;
+        continue;
+      }
+      if (ch === ']' && bracketDepth > 0) {
+        bracketDepth--;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+        continue;
+      }
+      if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+        continue;
+      }
+      if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+        continue;
+      }
+      if (ch === '|' && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+        inPipe = !inPipe;
+        continue;
+      }
+      if (ch === ';' && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0 && !inPipe) {
+        segments.push({ text: code.slice(segmentStart, i), start: segmentStart });
+        segmentStart = i + 1;
+      }
+    }
+    segments.push({ text: code.slice(segmentStart), start: segmentStart });
+    return segments;
+  };
+
+  const parseStatement = (
+    fullCode: string,
+    statementStart: number,
+    statementEnd: number,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean
+  ): boolean => {
+    const segStartWs = skipAgentflowHorizontalWs(fullCode, statementStart);
+    if (segStartWs >= statementEnd) {
+      return true;
+    }
+    const code = fullCode.slice(statementStart, statementEnd);
+    const segColOffset = colOffset + statementStart;
+    const buildCandidate = (
+      localStart: number,
+      localEnd: number,
+      replacement: string
+    ): string | undefined =>
+      hadMidLineDirective
+        ? undefined
+        : `${rawPrefix}${fullCode.slice(0, statementStart + localStart)}${replacement}${fullCode.slice(statementStart + localEnd)}${commentSuffix}`;
+
+    let p = segStartWs - statementStart;
+    while (p < code.length) {
+      p = skipAgentflowHorizontalWs(code, p);
+      if (p >= code.length) {
+        return true;
+      }
+
+      // 1. `accTitle:` & `accDescr:` / `accDescr { ... }`
+      if (code.startsWith('accTitle', p)) {
+        const afterAcc = skipAgentflowHorizontalWs(code, p + 8);
+        if (code.charAt(afterAcc) === ':') {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(afterAcc) === '：') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: segColOffset + afterAcc + 1,
+            fwIssues: [{ column: segColOffset + afterAcc + 1, token: '：', ascii: ':' }],
+            fwTotal: 1,
+            candidateLine: buildCandidate(afterAcc, afterAcc + 1, ':'),
+          });
+          return false;
+        }
+      }
+      if (code.startsWith('accDescr', p)) {
+        const afterAcc = skipAgentflowHorizontalWs(code, p + 8);
+        if (code.charAt(afterAcc) === ':') {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(afterAcc) === '{') {
+          const closeBrace = code.indexOf('}', afterAcc + 1);
+          if (closeBrace !== -1) {
+            const afterClose = skipAgentflowHorizontalWs(code, closeBrace + 1);
+            if (afterClose < code.length) {
+              p = afterClose;
+              continue;
+            }
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          if (getLastCloseBraceLineIdx() >= rawLine) {
+            inAccDescr = { openLine: rawLine, openCol: segColOffset + afterAcc + 1 };
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          recordError({
+            kind: 'ACCDESCR_SYNTAX',
+            line: rawLine,
+            col: segColOffset + afterAcc + 1,
+            detail: 'UNCLOSED_ACCDESCR',
+            rawToken: '{',
+          });
+          return false;
+        }
+        if (code.charAt(afterAcc) === '：' || code.charAt(afterAcc) === '｛') {
+          const tok = code.charAt(afterAcc);
+          const ascii = tok === '：' ? ':' : '{';
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: segColOffset + afterAcc + 1,
+            fwIssues: [{ column: segColOffset + afterAcc + 1, token: tok, ascii }],
+            fwTotal: 1,
+            candidateLine: buildCandidate(afterAcc, afterAcc + 1, ascii),
+          });
+          return false;
+        }
+      }
+
+      // 2. `direction TB|BT|RL|LR|TD` (`agentflow.jison:165-169`)
+      if (
+        code.startsWith('direction', p) &&
+        /^direction[\t \u3000]+(?:TB|BT|RL|LR|TD)(?=$|[\t ;\u3000])/.test(code.slice(p).trimEnd())
+      ) {
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      // 3. Unsupported `subgraph ...` -> `Try: flow ...`
+      if (
+        code.startsWith('subgraph', p) &&
+        (p + 8 >= code.length || isAgentflowHorizontalWs(code.charCodeAt(p + 8)))
+      ) {
+        recordError({
+          kind: 'SUBGRAPH_UNSUPPORTED',
+          line: rawLine,
+          col: segColOffset + p + 1,
+          rawToken: 'subgraph',
+          candidateLine: buildCandidate(p, p + 8, 'flow'),
+        });
+        return false;
+      }
+
+      // 4. Bare `title ...` (`agentflow.jison` has no `title` statement!)
+      if (code.startsWith('title', p)) {
+        const nextCh = code.charAt(p + 5);
+        const isBareTitleWithWs =
+          isAgentflowHorizontalWs(nextCh.charCodeAt(0)) &&
+          (() => {
+            const afterWs = skipAgentflowHorizontalWs(code, p + 5);
+            if (afterWs >= code.length) {
+              return false;
+            }
+            if (code.charAt(afterWs) === '&') {
+              return false;
+            }
+            if (matchAgentflowValidArrowAt(code, afterWs) !== undefined) {
+              return false;
+            }
+            const badEdge = findAgentflowUnsupportedEdge(code, afterWs, false, true);
+            if (badEdge !== undefined) {
+              return false;
+            }
+            return true;
+          })();
+        const isTitleColonSpace =
+          nextCh === ':' && p + 6 < code.length && isAgentflowHorizontalWs(code.charCodeAt(p + 6));
+        if (isBareTitleWithWs || isTitleColonSpace) {
+          recordError({
+            kind: 'TITLE_SYNTAX',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: code.slice(p).trimEnd(),
+          });
+          return false;
+        }
+      }
+
+      // 5. `flow` block (`flow`, `flow id`, `flow id[Title]`, `flow id[Title]@{...}`, `flow id@{...}`)
+      if (matchWardleyKeywordAt(code, p, 'flow')) {
+        const afterKwRaw = p + 4;
+        const nextCh = code.charAt(afterKwRaw);
+        // `flow["Step"]` or `flow@{...}` or `flow --> b` => reserved keyword used as node ID!
+        if (
+          nextCh === '[' ||
+          nextCh === '(' ||
+          nextCh === '{' ||
+          code.startsWith('@{', afterKwRaw) ||
+          code.startsWith(':::', afterKwRaw)
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'flow',
+            candidateLine: buildCandidate(p, afterKwRaw, 'flowNode'),
+          });
+          return false;
+        }
+        const afterFlow = skipAgentflowHorizontalWs(code, afterKwRaw);
+        if (afterFlow >= code.length) {
+          blockStack.push({ kind: 'flow', line: rawLine, col: segColOffset + p + 1 });
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (
+          matchAgentflowValidArrowAt(code, afterFlow) !== undefined ||
+          findAgentflowUnsupportedEdge(code, afterFlow, false, true) !== undefined
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'flow',
+            candidateLine: buildCandidate(p, afterKwRaw, 'flowNode["flow"]'),
+          });
+          return false;
+        }
+
+        // Parse `flow <textNoTags> ([<text>])? (@{...})?`
+        let cur = afterFlow;
+        let flowName = '';
+        if (code.charAt(cur) === '"') {
+          const closeQ = code.indexOf('"', cur + 1);
+          if (closeQ === -1) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'UNCLOSED_STRING',
+              rawToken: '"',
+            });
+            return false;
+          }
+          flowName = code.slice(cur + 1, closeQ);
+          cur = closeQ + 1;
+        } else {
+          const idStart = cur;
+          while (cur < code.length) {
+            const ch = code.charAt(cur);
+            if (
+              ch === '[' ||
+              ch === '(' ||
+              ch === '{' ||
+              (ch === '@' && code.charAt(cur + 1) === '{') ||
+              isAgentflowFullwidthBreakChar(ch)
+            ) {
+              break;
+            }
+            cur++;
+          }
+          flowName = code.slice(idStart, cur).trim();
+        }
+        if (flowName.length > 0) {
+          flowIds.add(flowName);
+        }
+        const afterNameWs = skipAgentflowHorizontalWs(code, cur);
+        if (afterNameWs < code.length && code.charAt(cur) === '[') {
+          const labelRes = skipShapeLabelAt(code, cur, rawLine, segColOffset);
+          if (!labelRes.ok) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'UNCLOSED_LABEL',
+              rawToken: '[',
+            });
+            return false;
+          }
+          cur = labelRes.end;
+        } else if (cur < code.length && (code.charAt(cur) === '(' || code.charAt(cur) === '{')) {
+          // Invalid delimiter on flow title, e.g. `flow f("Title")`
+          const badStart = cur;
+          const closeCh = code.charAt(cur) === '(' ? ')' : '}';
+          const closeIdx = code.indexOf(closeCh, badStart + 1);
+          const candidateLine =
+            closeIdx !== -1
+              ? buildCandidate(badStart, closeIdx + 1, `[${code.slice(badStart + 1, closeIdx)}]`)
+              : undefined;
+          recordError({
+            kind: 'SYNTAX_ERROR',
+            line: rawLine,
+            col: segColOffset + badStart + 1,
+            detail: 'FLOW_TITLE_DELIMITERS',
+            rawToken: code.slice(badStart, closeIdx !== -1 ? closeIdx + 1 : code.length),
+            candidateLine,
+          });
+          return false;
+        }
+        const beforeMeta = skipAgentflowHorizontalWs(code, cur);
+        if (code.startsWith('@{', beforeMeta)) {
+          const metaRes = tryOpenMetadataAt(
+            code,
+            beforeMeta,
+            'flow',
+            rawLine,
+            segColOffset,
+            hadMidLineDirective
+          );
+          cur = metaRes.afterIdx;
+        }
+        const tailWs = skipAgentflowHorizontalWs(code, cur);
+        if (tailWs < code.length && !inMetadata) {
+          if (
+            tryRecordFullwidth(
+              fullCode,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'SYNTAX_ERROR',
+            line: rawLine,
+            col: segColOffset + tailWs + 1,
+            detail: 'UNEXPECTED_FLOW_TAIL',
+            rawToken: code.slice(tailWs).trim(),
+          });
+          return false;
+        }
+        blockStack.push({ kind: 'flow', line: rawLine, col: segColOffset + p + 1, name: flowName });
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      // 6. `global` block (`agentflow.jison:145, 415`: `global separator document end` — NO id/title!)
+      if (matchWardleyKeywordAt(code, p, 'global')) {
+        const afterKwRaw = p + 6;
+        const nextCh = code.charAt(afterKwRaw);
+        if (
+          nextCh === '[' ||
+          nextCh === '(' ||
+          nextCh === '{' ||
+          code.startsWith('@{', afterKwRaw) ||
+          code.startsWith(':::', afterKwRaw)
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'global',
+            candidateLine: buildCandidate(p, afterKwRaw, 'globalNode'),
+          });
+          return false;
+        }
+        const afterGlobal = skipWardleyHorizontalWs(code, afterKwRaw);
+        if (afterGlobal >= code.length) {
+          blockStack.push({ kind: 'global', line: rawLine, col: segColOffset + p + 1 });
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        // `agentflow.jison:145` matches `"global"\b[ \t]*` (ASCII space/tab only), so trailing `\u3000` fails Jison!
+        if (
+          code.charAt(afterGlobal) === '\u3000' &&
+          skipAgentflowHorizontalWs(code, afterGlobal) >= code.length
+        ) {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: segColOffset + afterGlobal + 1,
+            fwIssues: [{ column: segColOffset + afterGlobal + 1, token: '\u3000', ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: buildCandidate(afterKwRaw, code.length, ''),
+          });
+          return false;
+        }
+        const afterGlobalAnyWs = skipAgentflowHorizontalWs(code, afterKwRaw);
+        if (
+          matchAgentflowValidArrowAt(code, afterGlobalAnyWs) !== undefined ||
+          findAgentflowUnsupportedEdge(code, afterGlobalAnyWs, false, true) !== undefined
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'global',
+            candidateLine: buildCandidate(p, afterKwRaw, 'globalNode["global"]'),
+          });
+          return false;
+        }
+        recordError({
+          kind: 'GLOBAL_SYNTAX',
+          line: rawLine,
+          col: segColOffset + afterGlobalAnyWs + 1,
+          rawToken: code.slice(afterGlobalAnyWs).trim(),
+          candidateLine: buildCandidate(afterKwRaw, code.length, ''),
+        });
+        return false;
+      }
+
+      // 7. `end` (`agentflow.jison:146`)
+      if (matchWardleyKeywordAt(code, p, 'end')) {
+        const afterKwRaw = p + 3;
+        const nextCh = code.charAt(afterKwRaw);
+        if (
+          nextCh === '[' ||
+          nextCh === '(' ||
+          nextCh === '{' ||
+          code.startsWith('@{', afterKwRaw) ||
+          code.startsWith(':::', afterKwRaw)
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'end',
+            candidateLine: buildCandidate(p, afterKwRaw, 'endNode'),
+          });
+          return false;
+        }
+        const afterEnd = skipAgentflowHorizontalWs(code, afterKwRaw);
+        if (
+          afterEnd < code.length &&
+          (matchAgentflowValidArrowAt(code, afterEnd) !== undefined ||
+            findAgentflowUnsupportedEdge(code, afterEnd, false, true) !== undefined)
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'end',
+            candidateLine: buildCandidate(p, afterKwRaw, 'endNode["end"]'),
+          });
+          return false;
+        }
+        if (blockStack.length === 0) {
+          recordError({
+            kind: 'EXTRA_END',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'end',
+          });
+          return false;
+        }
+        blockStack.pop();
+        if (afterEnd < code.length) {
+          p = afterEnd;
+          continue;
+        }
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      // 8. `connector <id> ([<text>])? (@{...})?` (`agentflow.jison:417-424`)
+      if (matchWardleyKeywordAt(code, p, 'connector')) {
+        const afterKwRaw = p + 9;
+        const nextCh = code.charAt(afterKwRaw);
+        if (
+          nextCh === '[' ||
+          nextCh === '(' ||
+          nextCh === '{' ||
+          code.startsWith('@{', afterKwRaw) ||
+          code.startsWith(':::', afterKwRaw)
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'connector',
+            candidateLine: buildCandidate(p, afterKwRaw, 'connectorNode'),
+          });
+          return false;
+        }
+        const afterConnector = skipAgentflowHorizontalWs(code, afterKwRaw);
+        if (afterConnector >= code.length) {
+          recordError({
+            kind: 'CONNECTOR_SYNTAX',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            detail: 'MISSING_ID',
+            rawToken: 'connector',
+          });
+          return false;
+        }
+        if (
+          matchAgentflowValidArrowAt(code, afterConnector) !== undefined ||
+          findAgentflowUnsupportedEdge(code, afterConnector, false, true) !== undefined
+        ) {
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            rawToken: 'connector',
+            candidateLine: buildCandidate(p, afterKwRaw, 'connectorNode["connector"]'),
+          });
+          return false;
+        }
+
+        // Check for edge operator on a connector declaration line (`connector gh --> a`)
+        let cur = afterConnector;
+        let connectorName = '';
+        if (code.charAt(cur) === '"') {
+          const closeQuote = code.indexOf('"', cur + 1);
+          if (closeQuote === -1) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'UNCLOSED_STRING',
+              rawToken: '"',
+            });
+            return false;
+          }
+          connectorName = code.slice(cur + 1, closeQuote);
+          cur = closeQuote + 1;
+        } else {
+          const idStart = cur;
+          while (cur < code.length) {
+            const ch = code.charAt(cur);
+            if (
+              ch === '[' ||
+              ch === '(' ||
+              ch === '{' ||
+              (ch === '@' && code.charAt(cur + 1) === '{') ||
+              isAgentflowFullwidthBreakChar(ch)
+            ) {
+              break;
+            }
+            if (
+              (ch === '-' && (code.charAt(cur + 1) === '-' || code.charAt(cur + 1) === '.')) ||
+              (ch === '=' && code.charAt(cur + 1) === '=')
+            ) {
+              recordError({
+                kind: 'CONNECTOR_SYNTAX',
+                line: rawLine,
+                col: segColOffset + cur + 1,
+                detail: 'EDGE_ON_DECLARATION',
+                rawToken: code.slice(cur).trim(),
+              });
+              return false;
+            }
+            cur++;
+          }
+          connectorName = code.slice(idStart, cur).trim();
+        }
+        if (connectorName.length > 0) {
+          connectorIds.add(connectorName);
+        }
+
+        if (cur < code.length) {
+          const delimiter = code.charAt(cur);
+          if (
+            code.startsWith('[[', cur) ||
+            code.startsWith('([', cur) ||
+            code.startsWith('[(', cur)
+          ) {
+            const closeDouble = code.startsWith('[[', cur)
+              ? ']]'
+              : code.startsWith('([', cur)
+                ? '])'
+                : ')]';
+            const closeIdx = code.indexOf(closeDouble, cur + 2);
+            const candidateLine =
+              closeIdx !== -1
+                ? buildCandidate(cur, closeIdx + 2, `[${code.slice(cur + 2, closeIdx)}]`)
+                : undefined;
+            recordError({
+              kind: 'CONNECTOR_SYNTAX',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'WRONG_DELIMITERS',
+              rawToken: code.slice(cur, closeIdx !== -1 ? closeIdx + 2 : code.length),
+              candidateLine,
+            });
+            return false;
+          }
+          if (delimiter === '(' || delimiter === '{') {
+            const closeSingle = delimiter === '(' ? ')' : '}';
+            const closeIdx = code.indexOf(closeSingle, cur + 1);
+            const candidateLine =
+              closeIdx !== -1
+                ? buildCandidate(cur, closeIdx + 1, `[${code.slice(cur + 1, closeIdx)}]`)
+                : undefined;
+            recordError({
+              kind: 'CONNECTOR_SYNTAX',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'WRONG_DELIMITERS',
+              rawToken: code.slice(cur, closeIdx !== -1 ? closeIdx + 1 : code.length),
+              candidateLine,
+            });
+            return false;
+          }
+          if (delimiter === '[') {
+            const labelRes = skipShapeLabelAt(code, cur, rawLine, segColOffset);
+            if (!labelRes.ok) {
+              recordError({
+                kind: 'CONNECTOR_SYNTAX',
+                line: rawLine,
+                col: segColOffset + cur + 1,
+                detail: 'UNCLOSED_LABEL',
+                rawToken: '[',
+              });
+              return false;
+            }
+            cur = labelRes.end;
+          }
+        }
+
+        const beforeMeta = skipAgentflowHorizontalWs(code, cur);
+        if (code.startsWith('@{', beforeMeta)) {
+          const metaRes = tryOpenMetadataAt(
+            code,
+            beforeMeta,
+            'connector',
+            rawLine,
+            segColOffset,
+            hadMidLineDirective
+          );
+          cur = metaRes.afterIdx;
+        }
+        const tailWs = skipAgentflowHorizontalWs(code, cur);
+        if (tailWs < code.length && !inMetadata) {
+          if (
+            tryRecordFullwidth(
+              fullCode,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'CONNECTOR_SYNTAX',
+            line: rawLine,
+            col: segColOffset + tailWs + 1,
+            detail: 'INVALID_TAIL',
+            rawToken: code.slice(tailWs).trim(),
+          });
+          return false;
+        }
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      // 9. `linkStyle` statement (`agentflow.jison:600-613`, `agentflowDb.ts:800-845`)
+      if (matchWardleyKeywordAt(code, p, 'linkStyle')) {
+        const afterKw = skipAgentflowHorizontalWs(code, p + 9);
+        if (afterKw < code.length) {
+          if (matchAgentflowValidArrowAt(code, afterKw) !== undefined) {
+            recordError({
+              kind: 'RESERVED_KEYWORD_ID',
+              line: rawLine,
+              col: segColOffset + p + 1,
+              rawToken: 'linkStyle',
+              candidateLine: buildCandidate(p, p + 9, 'linkStyleNode["linkStyle"]'),
+            });
+            return false;
+          }
+          let targetEnd = afterKw;
+          while (targetEnd < code.length && !isAgentflowHorizontalWs(code.charCodeAt(targetEnd))) {
+            targetEnd++;
+          }
+          const targetToken = code.slice(afterKw, targetEnd);
+          if (targetToken !== 'default' && !/^\d+(?:,\d+)*$/.test(targetToken)) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + afterKw + 1,
+              detail: 'INVALID_LINKSTYLE_TARGET',
+              rawToken: targetToken,
+            });
+            return false;
+          }
+          const afterTarget = skipAgentflowHorizontalWs(code, targetEnd);
+          if (afterTarget >= code.length) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + targetEnd + 1,
+              detail: 'INCOMPLETE_STATEMENT',
+              rawToken: 'linkStyle',
+            });
+            return false;
+          }
+          if (matchWardleyKeywordAt(code, afterTarget, 'interpolate')) {
+            const afterInterp = skipAgentflowHorizontalWs(code, afterTarget + 11);
+            if (afterInterp >= code.length) {
+              recordError({
+                kind: 'SYNTAX_ERROR',
+                line: rawLine,
+                col: segColOffset + afterTarget + 1,
+                detail: 'INCOMPLETE_STATEMENT',
+                rawToken: 'interpolate',
+              });
+              return false;
+            }
+          }
+          if (targetToken !== 'default') {
+            let offset = 0;
+            for (const part of targetToken.split(',')) {
+              const indexNum = Number.parseInt(part, 10);
+              if (indexNum >= edgeCount) {
+                linkStyleOobList.push({
+                  line: rawLine,
+                  col: segColOffset + afterKw + offset + 1,
+                  badIndex: part,
+                  maxIndex: edgeCount - 1,
+                  rawPrefix,
+                  commentSuffix,
+                  hadMidLineDirective,
+                });
+              }
+              offset += part.length + 1;
+            }
+          }
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        recordError({
+          kind: 'SYNTAX_ERROR',
+          line: rawLine,
+          col: segColOffset + p + 1,
+          detail: 'INCOMPLETE_STATEMENT',
+          rawToken: 'linkStyle',
+        });
+        return false;
+      }
+
+      // 10. `style`, `classDef`, `class`, `click` (`agentflow.jison:571-598` all require `<id> <arg2>`)
+      for (const styleKeyword of ['style', 'classDef', 'class', 'click'] as const) {
+        if (matchWardleyKeywordAt(code, p, styleKeyword)) {
+          const afterKwRaw = p + styleKeyword.length;
+          const afterKw = skipAgentflowHorizontalWs(code, afterKwRaw);
+          const nextCh = code.charAt(afterKwRaw);
+          if (
+            nextCh === '[' ||
+            nextCh === '(' ||
+            nextCh === '{' ||
+            code.startsWith('@{', afterKwRaw)
+          ) {
+            recordError({
+              kind: 'RESERVED_KEYWORD_ID',
+              line: rawLine,
+              col: segColOffset + p + 1,
+              rawToken: styleKeyword,
+              candidateLine: buildCandidate(p, afterKwRaw, `${styleKeyword}Node`),
+            });
+            return false;
+          }
+          if (
+            afterKw < code.length &&
+            (matchAgentflowValidArrowAt(code, afterKw) !== undefined ||
+              findAgentflowUnsupportedEdge(code, afterKw, false, true) !== undefined)
+          ) {
+            recordError({
+              kind: 'RESERVED_KEYWORD_ID',
+              line: rawLine,
+              col: segColOffset + p + 1,
+              rawToken: styleKeyword,
+              candidateLine: buildCandidate(
+                p,
+                afterKwRaw,
+                `${styleKeyword}Node["${styleKeyword}"]`
+              ),
+            });
+            return false;
+          }
+          if (afterKw < code.length) {
+            if (firstError === undefined) {
+              const styleFw = collectAgentflowCodeFullwidthIssues(code.slice(p), segColOffset + p);
+              if (styleFw.issues.length > 0) {
+                recordError({
+                  kind: 'BODY_FULLWIDTH',
+                  line: rawLine,
+                  col: styleFw.issues[0].column,
+                  fwIssues: styleFw.issues,
+                  fwTotal: styleFw.total,
+                  candidateLine: buildCandidate(p, code.length, styleFw.corrected),
+                });
+                return false;
+              }
+            }
+            // Require both target ID and non-empty second argument (`agentflow.jison:571-598`)
+            let firstArgEnd = afterKw;
+            while (
+              firstArgEnd < code.length &&
+              !isAgentflowHorizontalWs(code.charCodeAt(firstArgEnd))
+            ) {
+              firstArgEnd++;
+            }
+            const secondArgStart = skipAgentflowHorizontalWs(code, firstArgEnd);
+            if (secondArgStart >= code.length) {
+              recordError({
+                kind: 'SYNTAX_ERROR',
+                line: rawLine,
+                col: segColOffset + firstArgEnd + 1,
+                detail: 'INCOMPLETE_STATEMENT',
+                rawToken: styleKeyword,
+              });
+              return false;
+            }
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          recordError({
+            kind: 'SYNTAX_ERROR',
+            line: rawLine,
+            col: segColOffset + p + 1,
+            detail: 'INCOMPLETE_STATEMENT',
+            rawToken: styleKeyword,
+          });
+          return false;
+        }
+      }
+
+      // 11. Check for unsupported edge operators BEFORE vertex walk (`-.->`, `==>`, `---`, `--o`, `->`, `-. label .->`, etc.)
+      const badEdge = findAgentflowUnsupportedEdge(code, p);
+      if (badEdge !== undefined) {
+        const candidateLine =
+          badEdge.replacement !== undefined
+            ? buildCandidate(badEdge.index, badEdge.index + badEdge.length, badEdge.replacement)
+            : undefined;
+        recordError({
+          kind: 'UNSUPPORTED_EDGE',
+          line: rawLine,
+          col: segColOffset + badEdge.index + 1,
+          detail: badEdge.detail,
+          rawToken: badEdge.rawToken,
+          candidateLine,
+        });
+        return false;
+      }
+
+      // 12. Vertex / Edge chain statement (`node (link node)*`)
+      return parseVertexChain(
+        fullCode,
+        statementStart + p,
+        statementEnd,
+        rawLine,
+        colOffset,
+        rawPrefix,
+        commentSuffix,
+        hadMidLineDirective,
+        true,
+        0,
+        0,
+        false,
+        undefined
+      );
+    }
+
+    return true;
+  };
+
+  const parseVertexChain = (
+    fullCode: string,
+    chainStart: number,
+    statementEnd: number,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean,
+    initialExpectNode: boolean,
+    initialPrevGroupCount: number,
+    initialCurGroupCount: number,
+    allowLeadingNodeModifiers: boolean,
+    leadingNodeId: string | undefined
+  ): boolean => {
+    const code = fullCode.slice(chainStart, statementEnd);
+    const segColOffset = colOffset + chainStart;
+    let cur = 0;
+    let prevGroupCount = initialPrevGroupCount;
+    let curGroupCount = initialCurGroupCount;
+    let expectNode = initialExpectNode;
+    const buildCandidate = (
+      localStart: number,
+      localEnd: number,
+      replacement: string
+    ): string | undefined =>
+      hadMidLineDirective
+        ? undefined
+        : `${rawPrefix}${fullCode.slice(0, chainStart + localStart)}${replacement}${fullCode.slice(chainStart + localEnd)}${commentSuffix}`;
+
+    // Optional `:::className` and/or `@{ ... }` right after a multi-line vertex label closes (`a["L1\nL2"]@{ shape: Task }`)
+    if (allowLeadingNodeModifiers && !expectNode) {
+      if (code.startsWith(':::', cur)) {
+        const classResult = readAgentflowIdAt(code, cur + 3);
+        if (classResult.id.length === 0) {
+          recordError({
+            kind: 'SYNTAX_ERROR',
+            line: rawLine,
+            col: segColOffset + cur + 1,
+            detail: 'MISSING_CLASS_NAME',
+            rawToken: ':::',
+          });
+          return false;
+        }
+        cur = classResult.end;
+      }
+      if (code.startsWith('@{', cur)) {
+        const ownerKind: 'vertex' | 'flow' | 'connector' | 'edge' =
+          leadingNodeId !== undefined && flowIds.has(leadingNodeId)
+            ? 'flow'
+            : leadingNodeId !== undefined && connectorIds.has(leadingNodeId)
+              ? 'connector'
+              : leadingNodeId !== undefined && edgeIds.has(leadingNodeId)
+                ? 'edge'
+                : 'vertex';
+        const metaRes = tryOpenMetadataAt(
+          code,
+          cur,
+          ownerKind,
+          rawLine,
+          segColOffset,
+          hadMidLineDirective,
+          { prevGroupCount, curGroupCount }
+        );
+        cur = metaRes.afterIdx;
+        if (!metaRes.closed) {
+          return firstError === undefined;
+        }
+        if (firstError !== undefined) {
+          return false;
+        }
+      }
+    }
+
+    while (cur < code.length) {
+      cur = skipAgentflowHorizontalWs(code, cur);
+      if (cur >= code.length) {
+        break;
+      }
+
+      if (expectNode) {
+        const idRes = readAgentflowIdAt(code, cur);
+        if (idRes.id.length === 0) {
+          if (
+            tryRecordFullwidth(
+              fullCode,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'SYNTAX_ERROR',
+            line: rawLine,
+            col: segColOffset + cur + 1,
+            detail: 'UNEXPECTED_TOKEN',
+            rawToken: code.slice(cur).trim(),
+          });
+          return false;
+        }
+
+        if (AGENTFLOW_RESERVED_NODE_KEYWORDS.has(idRes.id)) {
+          const afterIdChar = code.charAt(idRes.end);
+          const hasShapeOrMeta =
+            afterIdChar === '[' ||
+            afterIdChar === '(' ||
+            afterIdChar === '{' ||
+            code.startsWith('@{', idRes.end);
+          const replacement = hasShapeOrMeta ? `${idRes.id}Node` : `${idRes.id}Node["${idRes.id}"]`;
+          recordError({
+            kind: 'RESERVED_KEYWORD_ID',
+            line: rawLine,
+            col: segColOffset + cur + 1,
+            rawToken: idRes.id,
+            candidateLine: buildCandidate(cur, idRes.end, replacement),
+          });
+          return false;
+        }
+
+        const nodeId = idRes.id;
+        cur = idRes.end;
+
+        // Optional vertex shape (`[...]`, `(...)`, `{...}`, `{{...}}`, `[[...]]`, `([...])`, `[(...)]`, `(-...-)`, `[/.../]`, `>...]`, etc.)
+        if (cur < code.length) {
+          const sc = code.charAt(cur);
+          if (sc === '[' || sc === '(' || sc === '{' || sc === '>') {
+            const shapeRes = skipShapeLabelAt(code, cur, rawLine, segColOffset, {
+              nodeId,
+              prevGroupCount,
+              curGroupCount,
+            });
+            if (!shapeRes.ok) {
+              if (
+                tryRecordFullwidth(
+                  fullCode,
+                  rawLine,
+                  colOffset,
+                  rawPrefix,
+                  commentSuffix,
+                  hadMidLineDirective
+                )
+              ) {
+                return false;
+              }
+              recordError({
+                kind: 'SYNTAX_ERROR',
+                line: rawLine,
+                col: segColOffset + cur + 1,
+                detail: 'UNCLOSED_LABEL',
+                rawToken: sc,
+              });
+              return false;
+            }
+            cur = shapeRes.end;
+            if (shapeRes.multilineOpened) {
+              validStatementLines.add(rawLine);
+              return true;
+            }
+          }
+        }
+
+        // Optional `:::className`
+        if (code.startsWith(':::', cur)) {
+          const classResult = readAgentflowIdAt(code, cur + 3);
+          if (classResult.id.length === 0) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'MISSING_CLASS_NAME',
+              rawToken: ':::',
+            });
+            return false;
+          }
+          cur = classResult.end;
+        }
+
+        // Optional `@{ ... }` metadata block
+        if (code.startsWith('@{', cur)) {
+          const ownerKind: 'vertex' | 'flow' | 'connector' | 'edge' = flowIds.has(nodeId)
+            ? 'flow'
+            : connectorIds.has(nodeId)
+              ? 'connector'
+              : edgeIds.has(nodeId)
+                ? 'edge'
+                : 'vertex';
+          const metaRes = tryOpenMetadataAt(
+            code,
+            cur,
+            ownerKind,
+            rawLine,
+            segColOffset,
+            hadMidLineDirective,
+            { prevGroupCount, curGroupCount: curGroupCount + 1 }
+          );
+          cur = metaRes.afterIdx;
+          if (!metaRes.closed) {
+            return firstError === undefined;
+          }
+          if (firstError !== undefined) {
+            return false;
+          }
+        }
+
+        curGroupCount++;
+        expectNode = false;
+        continue;
+      }
+
+      // After a node: expect `&`, a valid link arrow, or end of statement
+      if (code.charAt(cur) === '&') {
+        cur++;
+        expectNode = true;
+        continue;
+      }
+
+      const validArrow = matchAgentflowValidArrowAt(code, cur);
+      if (validArrow !== undefined) {
+        if (prevGroupCount > 0) {
+          edgeCount += prevGroupCount * curGroupCount;
+        }
+        prevGroupCount = curGroupCount;
+        curGroupCount = 0;
+        if (validArrow.linkId !== undefined) {
+          edgeIds.add(validArrow.linkId);
+        }
+        cur = skipAgentflowHorizontalWs(code, validArrow.end);
+        // Optional `|label|` after non-split arrow (quote-aware & multi-line aware)
+        if (!validArrow.isSplit && code.charAt(cur) === '|') {
+          const pipeRes = skipPipeEdgeLabelAt(code, cur, rawLine, segColOffset, prevGroupCount);
+          if (!pipeRes.ok) {
+            recordError({
+              kind: 'SYNTAX_ERROR',
+              line: rawLine,
+              col: segColOffset + cur + 1,
+              detail: 'UNCLOSED_EDGE_LABEL',
+              rawToken: '|',
+            });
+            return false;
+          }
+          cur = pipeRes.end;
+          if (pipeRes.multilineOpened) {
+            validStatementLines.add(rawLine);
+            return true;
+          }
+        }
+        expectNode = true;
+        continue;
+      }
+
+      // Unexpected trailing token after a node — check fullwidth first (`审核 ——> 发布`, `a【文本】`, `a --> b；`)
+      if (
+        tryRecordFullwidth(
+          fullCode,
+          rawLine,
+          colOffset,
+          rawPrefix,
+          commentSuffix,
+          hadMidLineDirective
+        )
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'SYNTAX_ERROR',
+        line: rawLine,
+        col: segColOffset + cur + 1,
+        detail: 'UNEXPECTED_TOKEN',
+        rawToken: code.slice(cur).trim(),
+      });
+      return false;
+    }
+
+    if (expectNode) {
+      if (
+        tryRecordFullwidth(
+          fullCode,
+          rawLine,
+          colOffset,
+          rawPrefix,
+          commentSuffix,
+          hadMidLineDirective
+        )
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'SYNTAX_ERROR',
+        line: rawLine,
+        col: segColOffset + code.trimEnd().length + 1,
+        detail: 'MISSING_TARGET',
+        rawToken: code.trimEnd(),
+      });
+      return false;
+    }
+
+    if (prevGroupCount > 0) {
+      edgeCount += prevGroupCount * curGroupCount;
+    }
+    validStatementLines.add(rawLine);
+    return true;
+  };
+
+  // 2. Walk post-directive lines mirroring `preserveCommentsWhenParsing = true` & `agentflow.jison`
+  for (const entry of postDirLines) {
+    const rawLine = entry.rawLine;
+    const ctx = lineContexts[rawLine - 1];
+    if (ctx) {
+      ctx.blockDepth = blockStack.length;
+    }
+
+    if (inMetadata !== undefined) {
+      if (ctx) {
+        ctx.inMetadataBlock = true;
+      }
+      const activeMeta = inMetadata;
+      const res = scanMetadataOnLine(entry.text, 0, activeMeta, rawLine, entry.colOffset);
+      if (res.closed) {
+        inMetadata = undefined;
+        const closeEnd = res.afterCloseIdx;
+        const rawAfterClose = entry.text.slice(closeEnd);
+        const { code: tailCode, commentSuffix: tailComment } =
+          stripAgentflowInlineComment(rawAfterClose);
+        const tailSegments = splitStatementsBySemicolon(tailCode);
+        const tailPrefix = `${entry.rawPrefix}${entry.text.slice(0, closeEnd)}`;
+        const tailColOffset = entry.colOffset + closeEnd;
+        const firstSegText = tailSegments[0]?.text ?? '';
+        const firstSegNonWs = skipAgentflowHorizontalWs(firstSegText, 0);
+
+        if (activeMeta.continueVertexChain !== undefined) {
+          if (firstSegNonWs < firstSegText.length) {
+            const firstSegEnd = tailSegments[0].start + firstSegText.length;
+            const badEdge = findAgentflowUnsupportedEdge(
+              tailCode.slice(0, firstSegEnd),
+              tailSegments[0].start + firstSegNonWs,
+              true
+            );
+            if (badEdge !== undefined) {
+              const candidateLine =
+                !entry.hadMidLineDirective && badEdge.replacement !== undefined
+                  ? `${tailPrefix}${tailCode.slice(0, badEdge.index)}${badEdge.replacement}${tailCode.slice(badEdge.index + badEdge.length)}${tailComment}`
+                  : undefined;
+              recordError({
+                kind: 'UNSUPPORTED_EDGE',
+                line: rawLine,
+                col: tailColOffset + badEdge.index + 1,
+                detail: badEdge.detail,
+                rawToken: badEdge.rawToken,
+                candidateLine,
+              });
+            } else {
+              parseVertexChain(
+                tailCode,
+                tailSegments[0].start + firstSegNonWs,
+                firstSegEnd,
+                rawLine,
+                tailColOffset,
+                tailPrefix,
+                tailComment,
+                entry.hadMidLineDirective,
+                false,
+                activeMeta.continueVertexChain.prevGroupCount,
+                activeMeta.continueVertexChain.curGroupCount,
+                false,
+                undefined
+              );
+            }
+          } else if (activeMeta.continueVertexChain.prevGroupCount > 0) {
+            edgeCount +=
+              activeMeta.continueVertexChain.prevGroupCount *
+              activeMeta.continueVertexChain.curGroupCount;
+          }
+          for (let segIdx = 1; segIdx < tailSegments.length; segIdx++) {
+            if (
+              inMetadata !== undefined ||
+              inMultilineLabel !== undefined ||
+              inAccDescr !== undefined
+            ) {
+              break;
+            }
+            const seg = tailSegments[segIdx];
+            parseStatement(
+              tailCode,
+              seg.start,
+              seg.start + seg.text.length,
+              rawLine,
+              tailColOffset,
+              tailPrefix,
+              tailComment,
+              entry.hadMidLineDirective
+            );
+          }
+        } else {
+          for (const seg of tailSegments) {
+            if (
+              inMetadata !== undefined ||
+              inMultilineLabel !== undefined ||
+              inAccDescr !== undefined
+            ) {
+              break;
+            }
+            parseStatement(
+              tailCode,
+              seg.start,
+              seg.start + seg.text.length,
+              rawLine,
+              tailColOffset,
+              tailPrefix,
+              tailComment,
+              entry.hadMidLineDirective
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    if (inMultilineLabel !== undefined) {
+      const activeLabel = inMultilineLabel;
+      let i = 0;
+      let closedEnd = -1;
+      while (i < entry.text.length) {
+        const ch = entry.text.charAt(i);
+        if (activeLabel.inQuote) {
+          if (ch === '"') {
+            activeLabel.inQuote = false;
+          }
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          activeLabel.inQuote = true;
+          i++;
+          continue;
+        }
+        if (ch === '%' && entry.text.charAt(i + 1) === '%' && entry.text.charAt(i + 2) !== '{') {
+          break;
+        }
+        if (entry.text.startsWith(activeLabel.closeSequence, i)) {
+          closedEnd = i + activeLabel.closeSequence.length;
+          break;
+        }
+        if (activeLabel.closeSequence === '/]' && entry.text.startsWith('\\]', i)) {
+          closedEnd = i + 2;
+          break;
+        }
+        i++;
+      }
+      if (closedEnd !== -1) {
+        inMultilineLabel = undefined;
+        const rawAfterClose = entry.text.slice(closedEnd);
+        const { code: tailCode, commentSuffix: tailComment } =
+          stripAgentflowInlineComment(rawAfterClose);
+        const tailSegments = splitStatementsBySemicolon(tailCode);
+        const tailPrefix = `${entry.rawPrefix}${entry.text.slice(0, closedEnd)}`;
+        const tailColOffset = entry.colOffset + closedEnd;
+        const firstSeg = tailSegments[0];
+        const firstSegText = firstSeg?.text ?? '';
+        const firstSegNonWs = skipAgentflowHorizontalWs(firstSegText, 0);
+
+        if (activeLabel.kind === 'vertex') {
+          const nextCurGroup = activeLabel.curGroupCount + 1;
+          if (firstSegNonWs < firstSegText.length) {
+            const firstSegEnd = firstSeg.start + firstSegText.length;
+            const badEdge = findAgentflowUnsupportedEdge(
+              tailCode.slice(0, firstSegEnd),
+              firstSeg.start + firstSegNonWs,
+              true
+            );
+            if (badEdge !== undefined) {
+              const candidateLine =
+                !entry.hadMidLineDirective && badEdge.replacement !== undefined
+                  ? `${tailPrefix}${tailCode.slice(0, badEdge.index)}${badEdge.replacement}${tailCode.slice(badEdge.index + badEdge.length)}${tailComment}`
+                  : undefined;
+              recordError({
+                kind: 'UNSUPPORTED_EDGE',
+                line: rawLine,
+                col: tailColOffset + badEdge.index + 1,
+                detail: badEdge.detail,
+                rawToken: badEdge.rawToken,
+                candidateLine,
+              });
+            } else {
+              parseVertexChain(
+                tailCode,
+                firstSeg.start + firstSegNonWs,
+                firstSegEnd,
+                rawLine,
+                tailColOffset,
+                tailPrefix,
+                tailComment,
+                entry.hadMidLineDirective,
+                false,
+                activeLabel.prevGroupCount,
+                nextCurGroup,
+                true,
+                activeLabel.nodeId
+              );
+            }
+          } else {
+            if (activeLabel.prevGroupCount > 0) {
+              edgeCount += activeLabel.prevGroupCount * nextCurGroup;
+            }
+            validStatementLines.add(rawLine);
+          }
+        } else {
+          // Multi-line `|label|` closed — target node is required after `|`
+          const firstSegEnd = firstSeg ? firstSeg.start + firstSegText.length : 0;
+          const badEdge = findAgentflowUnsupportedEdge(
+            tailCode.slice(0, firstSegEnd),
+            firstSeg ? firstSeg.start + firstSegNonWs : 0,
+            false
+          );
+          if (badEdge !== undefined) {
+            const candidateLine =
+              !entry.hadMidLineDirective && badEdge.replacement !== undefined
+                ? `${tailPrefix}${tailCode.slice(0, badEdge.index)}${badEdge.replacement}${tailCode.slice(badEdge.index + badEdge.length)}${tailComment}`
+                : undefined;
+            recordError({
+              kind: 'UNSUPPORTED_EDGE',
+              line: rawLine,
+              col: tailColOffset + badEdge.index + 1,
+              detail: badEdge.detail,
+              rawToken: badEdge.rawToken,
+              candidateLine,
+            });
+          } else {
+            parseVertexChain(
+              tailCode,
+              firstSeg ? firstSeg.start + firstSegNonWs : 0,
+              firstSegEnd,
+              rawLine,
+              tailColOffset,
+              tailPrefix,
+              tailComment,
+              entry.hadMidLineDirective,
+              true,
+              activeLabel.prevGroupCount,
+              0,
+              false,
+              undefined
+            );
+          }
+        }
+
+        for (let segIdx = 1; segIdx < tailSegments.length; segIdx++) {
+          if (
+            inMetadata !== undefined ||
+            inMultilineLabel !== undefined ||
+            inAccDescr !== undefined
+          ) {
+            break;
+          }
+          const seg = tailSegments[segIdx];
+          parseStatement(
+            tailCode,
+            seg.start,
+            seg.start + seg.text.length,
+            rawLine,
+            tailColOffset,
+            tailPrefix,
+            tailComment,
+            entry.hadMidLineDirective
+          );
+        }
+      }
+      continue;
+    }
+
+    if (inAccDescr !== undefined) {
+      if (ctx) {
+        ctx.inAccDescr = true;
+      }
+      const closeBrace = entry.text.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = undefined;
+        const afterClose = skipAgentflowHorizontalWs(entry.text, closeBrace + 1);
+        if (
+          afterClose < entry.text.length &&
+          !entry.text.startsWith('%%', afterClose) &&
+          !isIshikawaAllWhitespace(entry.text.slice(afterClose))
+        ) {
+          const { code: remainderCode, commentSuffix: remainderComment } =
+            stripAgentflowInlineComment(entry.text);
+          parseStatement(
+            remainderCode,
+            afterClose,
+            remainderCode.length,
+            rawLine,
+            entry.colOffset,
+            entry.rawPrefix,
+            remainderComment,
+            entry.hadMidLineDirective
+          );
+        }
+      }
+      continue;
+    }
+
+    const firstNonWs = skipAgentflowHorizontalWs(entry.text, 0);
+    if (firstNonWs >= entry.text.length || isIshikawaAllWhitespace(entry.text)) {
+      if (ctx && !entry.directiveOnly) {
+        ctx.isBlank = true;
+      }
+      continue;
+    }
+
+    if (entry.text.startsWith('%%', firstNonWs) && !entry.text.startsWith('%%{', firstNonWs)) {
+      if (ctx) {
+        ctx.isComment = true;
+      }
+      continue;
+    }
+
+    // Header line (`agentflow-beta [DIR] [FirstStmtSeparator]`)
+    if (!seenHeader) {
+      seenHeader = true;
+      const afterLead = entry.text.slice(firstNonWs);
+      if (afterLead.startsWith('agentflow-beta')) {
+        const afterKw = afterLead.slice(14);
+        if (afterKw.length === 0 || isIshikawaAllWhitespace(afterKw)) {
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        const firstAfter = afterKw.charAt(0);
+        // Immediate non-whitespace punctuation right after `agentflow-beta` (`agentflow-beta:`, `agentflow-beta：`, `agentflow-beta;`)
+        if (!isAgentflowHorizontalWs(firstAfter.charCodeAt(0))) {
+          const errCol = entry.colOffset + firstNonWs + 14 + 1;
+          const fwAscii =
+            firstAfter === '：'
+              ? ':'
+              : firstAfter === '；'
+                ? ';'
+                : firstAfter === '，'
+                  ? ','
+                  : firstAfter === '－' || firstAfter === '—' || firstAfter === '–'
+                    ? '-'
+                    : undefined;
+          if (fwAscii !== undefined) {
+            const afterRest = normalizeAgentflowHeaderRest(afterKw.slice(1));
+            const candidate =
+              !entry.hadMidLineDirective && afterRest !== undefined
+                ? `${entry.rawPrefix}${entry.text.slice(0, firstNonWs)}agentflow-beta${afterRest}`
+                : undefined;
+            recordError({
+              kind: 'HEADER_FULLWIDTH',
+              line: rawLine,
+              col: errCol,
+              rawToken: firstAfter,
+              fwIssues: [{ column: errCol, token: firstAfter, ascii: fwAscii }],
+              fwTotal: 1,
+              candidateLine: candidate,
+            });
+          } else if (firstAfter === ';') {
+            const afterSemi = afterKw.slice(1).trim();
+            const candidate = !entry.hadMidLineDirective
+              ? `${entry.rawPrefix}${entry.text.slice(0, firstNonWs)}agentflow-beta TB${afterSemi.length > 0 ? `; ${afterSemi}` : ''}`
+              : undefined;
+            recordError({
+              kind: 'HEADER_SYNTAX',
+              line: rawLine,
+              col: errCol,
+              detail: 'MISSING_DIR_BEFORE_SEMI',
+              rawToken: ';',
+              candidateLine: candidate,
+            });
+          } else if (firstAfter === ':') {
+            const afterRest = normalizeAgentflowHeaderRest(afterKw.slice(1));
+            const candidate =
+              !entry.hadMidLineDirective && afterRest !== undefined
+                ? `${entry.rawPrefix}${entry.text.slice(0, firstNonWs)}agentflow-beta${afterRest}`
+                : undefined;
+            recordError({
+              kind: 'HEADER_SYNTAX',
+              line: rawLine,
+              col: errCol,
+              detail: 'TRAILING_COLON',
+              rawToken: ':',
+              candidateLine: candidate,
+            });
+          } else {
+            recordError({
+              kind: 'HEADER_SYNTAX',
+              line: rawLine,
+              col: errCol,
+              detail: 'INVALID_HEADER_SUFFIX',
+              rawToken: afterKw.trim(),
+            });
+          }
+          continue;
+        }
+
+        // Horizontal whitespace after `agentflow-beta` — check `<dir>` rules!
+        const dirStartInAfterKw = skipAgentflowHorizontalWs(afterKw, 0);
+        const dirTail = afterKw.slice(dirStartInAfterKw);
+        const dirAbsCol = entry.colOffset + firstNonWs + 14 + dirStartInAfterKw + 1;
+
+        if (dirTail.startsWith('%%') && !dirTail.startsWith('%%{')) {
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: dirAbsCol,
+            detail: 'MISSING_DIR_BEFORE_COMMENT',
+            rawToken: dirTail.trim(),
+            candidateLine: entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${entry.text.slice(0, firstNonWs)}agentflow-beta TB ${dirTail}`,
+          });
+          continue;
+        }
+        if (dirTail.startsWith(';')) {
+          const afterSemi = dirTail.slice(1).trim();
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: dirAbsCol,
+            detail: 'MISSING_DIR_BEFORE_SEMI',
+            rawToken: ';',
+            candidateLine: entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${entry.text.slice(0, firstNonWs)}agentflow-beta TB${afterSemi.length > 0 ? `; ${afterSemi}` : ''}`,
+          });
+          continue;
+        }
+
+        const tokenMatch = /^([^\s;]+)/.exec(dirTail);
+        const dirTok = tokenMatch ? tokenMatch[1] : '';
+        const afterDirInLine = dirTail.slice(dirTok.length);
+
+        if (AGENTFLOW_VALID_DIR_SET.has(dirTok)) {
+          const afterDirWs = skipAgentflowHorizontalWs(afterDirInLine, 0);
+          if (afterDirWs >= afterDirInLine.length) {
+            validStatementLines.add(rawLine);
+            continue;
+          }
+          const restAfterDir = afterDirInLine.slice(afterDirWs);
+          if (restAfterDir.startsWith('%%') && !restAfterDir.startsWith('%%{')) {
+            validStatementLines.add(rawLine);
+            continue;
+          }
+          if (restAfterDir.startsWith(';')) {
+            const semiPosInEntry = firstNonWs + 14 + dirStartInAfterKw + dirTok.length + afterDirWs;
+            const { code: headerCode, commentSuffix: headerComment } = stripAgentflowInlineComment(
+              entry.text
+            );
+            const inlineSegments = splitStatementsBySemicolon(headerCode.slice(semiPosInEntry + 1));
+            for (const segment of inlineSegments) {
+              parseStatement(
+                headerCode,
+                semiPosInEntry + 1 + segment.start,
+                semiPosInEntry + 1 + segment.start + segment.text.length,
+                rawLine,
+                entry.colOffset,
+                entry.rawPrefix,
+                headerComment,
+                entry.hadMidLineDirective
+              );
+            }
+            continue;
+          }
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: dirAbsCol + dirTok.length + afterDirWs,
+            detail: 'TRAILING_HEADER_TEXT',
+            rawToken: restAfterDir.trim(),
+          });
+          continue;
+        }
+
+        const fixedUpperDir = AGENTFLOW_CASE_DIR_MAP.get(dirTok.toLowerCase());
+        if (fixedUpperDir !== undefined) {
+          const afterTrim = afterDirInLine.trim();
+          const canKeepAfter =
+            afterTrim.length === 0 || afterTrim.startsWith(';') || afterTrim.startsWith('%%');
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: dirAbsCol,
+            detail: 'LOWERCASE_DIR',
+            rawToken: dirTok,
+            extraToken: fixedUpperDir,
+            candidateLine:
+              !entry.hadMidLineDirective && canKeepAfter
+                ? `${entry.rawPrefix}${entry.text.slice(0, firstNonWs + 14 + dirStartInAfterKw)}${fixedUpperDir}${afterDirInLine}`
+                : undefined,
+          });
+          continue;
+        }
+
+        if (
+          tryRecordFullwidth(
+            entry.text,
+            rawLine,
+            entry.colOffset,
+            entry.rawPrefix,
+            '',
+            entry.hadMidLineDirective
+          )
+        ) {
+          continue;
+        }
+
+        recordError({
+          kind: 'HEADER_SYNTAX',
+          line: rawLine,
+          col: dirAbsCol,
+          detail: 'INVALID_DIR',
+          rawToken: dirTok,
+        });
+        continue;
+      }
+
+      recordError({
+        kind: 'HEADER_SYNTAX',
+        line: rawLine,
+        col: entry.colOffset + firstNonWs + 1,
+        detail: 'INVALID_HEADER',
+        rawToken: afterLead.trim(),
+      });
+      continue;
+    }
+
+    // Single-line `accTitle:` / `accDescr:` consume the entire line (`agentflow.jison:58,60`), including `;` and `%%`
+    if (
+      entry.text.startsWith('accTitle', firstNonWs) ||
+      entry.text.startsWith('accDescr', firstNonWs)
+    ) {
+      const afterAcc = skipAgentflowHorizontalWs(entry.text, firstNonWs + 8);
+      const accDelim = entry.text.charAt(afterAcc);
+      if (accDelim === ':' || accDelim === '：') {
+        parseStatement(
+          entry.text,
+          firstNonWs,
+          entry.text.length,
+          rawLine,
+          entry.colOffset,
+          entry.rawPrefix,
+          '',
+          entry.hadMidLineDirective
+        );
+        continue;
+      }
+    }
+
+    const { code, commentSuffix } = stripAgentflowInlineComment(entry.text);
+    const segments = splitStatementsBySemicolon(code);
+    for (const segment of segments) {
+      if (
+        firstError !== undefined ||
+        inMetadata !== undefined ||
+        inMultilineLabel !== undefined ||
+        inAccDescr !== undefined
+      ) {
+        break;
+      }
+      parseStatement(
+        code,
+        segment.start,
+        segment.start + segment.text.length,
+        rawLine,
+        entry.colOffset,
+        entry.rawPrefix,
+        commentSuffix,
+        entry.hadMidLineDirective
+      );
+    }
+  }
+
+  // 3. EOF checks
+  if (inMetadata !== undefined) {
+    recordError({
+      kind: 'UNCLOSED_METADATA',
+      line: inMetadata.openLine,
+      col: inMetadata.openCol,
+      rawToken: '@{',
+    });
+  }
+  if (inAccDescr !== undefined) {
+    recordError({
+      kind: 'ACCDESCR_SYNTAX',
+      line: inAccDescr.openLine,
+      col: inAccDescr.openCol,
+      detail: 'UNCLOSED_ACCDESCR',
+      rawToken: '{',
+    });
+  }
+  if (blockStack.length > 0) {
+    const unclosed = blockStack[blockStack.length - 1];
+    recordError({
+      kind: 'UNCLOSED_BLOCK',
+      line: unclosed.line,
+      col: unclosed.col,
+      detail: unclosed.kind === 'global' ? 'UNCLOSED_GLOBAL' : 'UNCLOSED_FLOW',
+      rawToken: unclosed.kind,
+      extraToken: unclosed.name,
+    });
+  }
+
+  const hasSemanticError = linkStyleOobList.length > 0;
+
+  return {
+    headerIdx,
+    scanStartIdx: safeStart,
+    valid: seenHeader && firstError === undefined,
+    hasSemanticError,
+    lineContexts,
+    validStatementLines,
+    edgeCount,
+    linkStyleOobList,
+    firstError,
+  };
+};
+
+const MAX_AGENTFLOW_PATCH_LINES = 2_000;
+
+const evaluateAgentflowPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  scanStartIdx = headerIdx
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined || rawLines.length > MAX_AGENTFLOW_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const lineIdx = targetLine - 1;
+  if (lineIdx < 0 || lineIdx >= rawLines.length) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (lineIdx === headerIdx) {
+    const afterDir = clean.includes('%%{') ? splitLeadingInlineDirectives(clean).rest : clean;
+    if (!/^\s*agentflow-beta\b/.test(afterDir)) {
+      return { resolved: false, suggestion: undefined };
+    }
+  }
+  const patched = [...rawLines];
+  patched[lineIdx] = clean;
+  const check = scanAgentflowStructure(patched, headerIdx, scanStartIdx);
+  return {
+    resolved: check.valid && !check.hasSemanticError,
+    suggestion: check.valid && !check.hasSemanticError ? clean : undefined,
+  };
+};
+
+/**
+ * Zero-FP O(L) CJK full-width scanner for `agentflow-beta`, strictly gated by P0-1 O(1)
+ * `structure.firstError`. Preserves all valid CJK/full-width punctuation in frontmatter,
+ * `%%` comments, `%%{...}%%` directives, `accTitle`/`accDescr`, quoted strings, vertex labels,
+ * pipe/split edge labels, quoted YAML strings, and unquoted CJK node IDs.
+ */
+const scanAgentflowLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: AgentflowDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (
+    err === undefined ||
+    err.line !== lineNumber ||
+    line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH
+  ) {
+    return undefined;
+  }
+  if (err.kind !== 'HEADER_FULLWIDTH' && err.kind !== 'BODY_FULLWIDTH') {
+    return undefined;
+  }
+  const issues = err.fwIssues;
+  if (!issues || issues.length === 0) {
+    return undefined;
+  }
+  const totalIssues = err.fwTotal ?? issues.length;
+  const issueLines =
+    err.kind === 'HEADER_FULLWIDTH'
+      ? issues.map((issue) =>
+          issue.token === '\u3000'
+            ? `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+            : `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> remove '${issue.token}'`
+        )
+      : issues.map(
+          (issue) =>
+            `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+        );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+  const suggestion = evaluateAgentflowPatchedLine(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  const leadHint =
+    err.kind === 'HEADER_FULLWIDTH'
+      ? 'Full-width punctuation detected in Agentflow header:'
+      : 'Full-width punctuation detected outside quotes and labels:';
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `${leadHint}\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const detectAgentflowDomainErrors = (
+  error: unknown,
+  message: string,
+  rawLines: readonly string[],
+  baseLine: number,
+  baseColumn: number,
+  headerIdx: number,
+  structure: AgentflowDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. `linkStyle` edge index out of bounds (`agentflowDb.ts:808-835`)
+  // Handles BOTH the explicit Error message AND upstream v12.3.0's TypeError when Jison passes
+  // string `$NUM` to `updateLink`/`updateLinkInterpolate` (whose `typeof pos === 'number'` guard
+  // skips string indices and crashes on `this.edges[pos].style = style`).
+  const oobMatch = /the index (\S+) for linkstyle is out of bounds.*between 0 and (-?\d+)/i.exec(
+    message
+  );
+  const isLinkStyleTypeError =
+    oobMatch === null &&
+    error instanceof TypeError &&
+    /cannot set properties of undefined|is undefined|undefined is not an object/i.test(message) &&
+    structure.linkStyleOobList.length > 0;
+  if (oobMatch !== null || isLinkStyleTypeError) {
+    const targetOob =
+      oobMatch !== null
+        ? (structure.linkStyleOobList.find((item) => item.badIndex === oobMatch[1]) ??
+          structure.linkStyleOobList[0])
+        : structure.linkStyleOobList[0];
+    const badIndex = oobMatch !== null ? oobMatch[1] : (targetOob?.badIndex ?? '0');
+    const maxIndex =
+      oobMatch !== null ? Number.parseInt(oobMatch[2], 10) : (targetOob?.maxIndex ?? -1);
+    const targetLine = targetOob?.line ?? Math.max(headerIdx + 1, baseLine);
+    const targetCol = targetOob?.col ?? 1;
+    if (maxIndex < 0) {
+      return {
+        code: 'AGENTFLOW_LINKSTYLE_OUT_OF_BOUNDS',
+        line: targetLine,
+        column: targetCol,
+        hint: `Cannot apply 'linkStyle ${truncateHintExcerpt(badIndex, 16)}' because the diagram has no edges yet. Add an edge (for example, 'a --> b') before styling links.`,
+      };
+    }
+    let suggestion: string | undefined;
+    if (targetOob !== undefined && !targetOob.hadMidLineDirective) {
+      const rawLine = rawLines[targetLine - 1] ?? '';
+      const indexStart = targetCol - 1;
+      if (rawLine.startsWith(badIndex, indexStart)) {
+        const candidate = `${rawLine.slice(0, indexStart)}0${rawLine.slice(indexStart + badIndex.length)}`;
+        suggestion = evaluateAgentflowPatchedLine(
+          rawLines,
+          headerIdx,
+          targetLine,
+          candidate,
+          structure.scanStartIdx
+        ).suggestion;
+      }
+    }
+    return {
+      code: 'AGENTFLOW_LINKSTYLE_OUT_OF_BOUNDS',
+      line: targetLine,
+      column: targetCol,
+      hint: `Edge index ${truncateHintExcerpt(badIndex, 16)} for 'linkStyle' is out of bounds (valid indices: 0 to ${maxIndex}). Did you mean 'linkStyle 0 ...'?`,
+      suggestion,
+    };
+  }
+
+  // 2. Invalid shape (`agentflowDb.ts:504-517` -> `positionedShapeError`)
+  const noSuchShapeMatch = /no such shape:\s*(.+?)\.(?:\s|$)/i.exec(message);
+  if (noSuchShapeMatch) {
+    if (structure.firstError?.kind === 'BODY_FULLWIDTH') {
+      return scanAgentflowLineForFullwidth(
+        rawLines,
+        rawLines[structure.firstError.line - 1] ?? '',
+        structure.firstError.line,
+        headerIdx,
+        structure
+      );
+    }
+    if (structure.firstError?.kind === 'INVALID_SHAPE') {
+      return detectAgentflowSyntaxMistakes(rawLines, headerIdx, structure);
+    }
+    const badShape = noSuchShapeMatch[1].trim();
+    const closest = findClosestAgentflowShape(badShape);
+    let safeLine = Math.max(headerIdx + 1, Math.min(baseLine, rawLines.length));
+    let rawLine = rawLines[safeLine - 1] ?? '';
+    let afterColon = findAgentflowShapePropValueStart(rawLine);
+    if (afterColon === -1) {
+      const probePrefix = badShape.slice(0, 64);
+      const scanLimit = Math.min(rawLines.length, headerIdx + 256);
+      for (let li = headerIdx + 1; li < scanLimit; li++) {
+        const lineCandidate = rawLines[li] ?? '';
+        if (!lineCandidate.includes('shape')) {
+          continue;
+        }
+        const colCandidate = findAgentflowShapePropValueStart(lineCandidate);
+        if (
+          colCandidate !== -1 &&
+          (probePrefix.length === 0 || lineCandidate.startsWith(probePrefix, colCandidate))
+        ) {
+          safeLine = li + 1;
+          rawLine = lineCandidate;
+          afterColon = colCandidate;
+          break;
+        }
+      }
+    }
+    let targetCol = baseColumn;
+    let suggestion: string | undefined;
+    if (afterColon !== -1) {
+      const valIdx =
+        badShape.length <= 256
+          ? rawLine.indexOf(badShape, afterColon)
+          : rawLine.startsWith(badShape.slice(0, 64), afterColon)
+            ? afterColon
+            : -1;
+      if (valIdx !== -1) {
+        targetCol = valIdx + 1;
+        if (closest !== undefined && badShape.length <= 256) {
+          const candidate = `${rawLine.slice(0, valIdx)}${closest}${rawLine.slice(valIdx + badShape.length)}`;
+          suggestion = evaluateAgentflowPatchedLine(
+            rawLines,
+            headerIdx,
+            safeLine,
+            candidate,
+            structure.scanStartIdx
+          ).suggestion;
+        }
+      }
+    }
+    const displayBad = truncateHintExcerpt(badShape, 24);
+    const hint =
+      closest !== undefined
+        ? `Invalid Agentflow shape '${displayBad}'. Shape names must be lowercase without underscores — did you mean '${closest}'? Valid Agentflow shapes include ${AGENTFLOW_DOMAIN_SHAPES.map((s) => `'${s}'`).join(', ')}.`
+        : `Invalid Agentflow shape '${displayBad}'. Use a lowercase Agentflow shape alias such as ${AGENTFLOW_DOMAIN_SHAPES.map((s) => `'${s}'`).join(', ')}.`;
+    return {
+      code: 'AGENTFLOW_INVALID_SHAPE',
+      line: safeLine,
+      column: targetCol,
+      hint,
+      suggestion,
+    };
+  }
+
+  // 3. `YAMLException` from `@{ ... }` metadata (`agentflowDb.ts:586-697` -> `rethrowMetadataYamlError`)
+  if (error instanceof Error && error.name === 'YAMLException') {
+    if (structure.firstError?.kind === 'BODY_FULLWIDTH') {
+      return scanAgentflowLineForFullwidth(
+        rawLines,
+        rawLines[structure.firstError.line - 1] ?? '',
+        structure.firstError.line,
+        headerIdx,
+        structure
+      );
+    }
+    if (
+      structure.firstError?.kind === 'METADATA_YAML' ||
+      structure.firstError?.kind === 'UNCLOSED_METADATA'
+    ) {
+      return detectAgentflowSyntaxMistakes(rawLines, headerIdx, structure);
+    }
+    let safeLine = Math.max(headerIdx + 1, Math.min(baseLine, rawLines.length));
+    let safeCol = Math.max(1, baseColumn);
+    const firstMsgLine = message.split('\n')[0] ?? '';
+    const yamlCoordMatch = /\((\d+):(\d+)\)\s*$/.exec(firstMsgLine);
+    if (yamlCoordMatch && safeLine === headerIdx + 1) {
+      const parsedYamlLine = Number.parseInt(yamlCoordMatch[1], 10);
+      const parsedYamlCol = Number.parseInt(yamlCoordMatch[2], 10);
+      if (parsedYamlLine >= headerIdx + 1 && parsedYamlLine <= rawLines.length) {
+        safeLine = parsedYamlLine;
+        safeCol = Math.max(1, parsedYamlCol);
+      }
+    }
+    const reason = firstMsgLine.replace(/\s*\(\d+:\d+\)\s*$/, '').trim();
+    return {
+      code: 'AGENTFLOW_METADATA_YAML',
+      line: safeLine,
+      column: safeCol,
+      hint: `Invalid YAML inside '@{ ... }' metadata block (${truncateHintExcerpt(reason, 64)}). Use comma-separated 'key: value' pairs on a single line or indented 'key: value' lines in a multi-line block.`,
+    };
+  }
+
+  // 4. Edge limit exceeded (`agentflowDb.ts:757`)
+  if (/edge limit exceeded/i.test(message)) {
+    return {
+      code: 'AGENTFLOW_EDGE_LIMIT',
+      line: Math.max(headerIdx + 1, Math.min(baseLine, rawLines.length)),
+      column: 1,
+      hint: 'Agentflow edge limit exceeded. Increase `maxEdges` in `mermaid.initialize({ maxEdges: ... })` or reduce the number of edges.',
+    };
+  }
+
+  return undefined;
+};
+
+const detectAgentflowSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: AgentflowDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    return undefined;
+  }
+
+  if (err.kind === 'HEADER_FULLWIDTH' || err.kind === 'BODY_FULLWIDTH') {
+    return scanAgentflowLineForFullwidth(
+      rawLines,
+      rawLines[err.line - 1] ?? '',
+      err.line,
+      headerIdx,
+      structure
+    );
+  }
+
+  const suggestion = evaluateAgentflowPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+
+  switch (err.kind) {
+    case 'HEADER_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'LOWERCASE_DIR') {
+        hint = `Agentflow direction '${displayTok}' must be uppercase. Use '${err.extraToken ?? displayTok.toUpperCase()}' (valid directions: LR, RL, TB, BT, TD, BR, <, >, ^, v).`;
+      } else if (err.detail === 'MISSING_DIR_BEFORE_COMMENT') {
+        hint =
+          "Comments on the 'agentflow-beta' header line require an explicit direction first (for example, 'agentflow-beta TB %% comment'), or move the comment onto its own line.";
+      } else if (err.detail === 'MISSING_DIR_BEFORE_SEMI') {
+        hint =
+          "A ';' after 'agentflow-beta' requires an explicit direction first (for example, 'agentflow-beta TB; ...'), or start statements on the next line.";
+      } else if (err.detail === 'TRAILING_COLON') {
+        hint =
+          "Remove the trailing ':' from 'agentflow-beta'. Start the diagram with 'agentflow-beta' or 'agentflow-beta TB'.";
+      } else if (err.detail === 'INVALID_DIR') {
+        hint = `Invalid Agentflow direction '${displayTok}'. Use one of LR, RL, TB, BT, TD, BR, <, >, ^, or v (or omit direction to default to TB).`;
+      } else {
+        hint = `Invalid Agentflow header text '${displayTok}'. Start with 'agentflow-beta' optionally followed by an uppercase direction (for example, 'agentflow-beta TB').`;
+      }
+      return {
+        code: 'AGENTFLOW_HEADER_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'UNSUPPORTED_EDGE': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'DOTTED_ARROW' || err.detail === 'DOTTED_CROSS') {
+        hint = `Edge operator '${displayTok}' is not supported in Agentflow. Use '-.-' for reference edges, '-->' for sequence edges, or '--x' for failure edges.`;
+      } else if (err.detail === 'DOTTED_SPLIT_EDGE') {
+        hint = `Split dotted edge '${displayTok}' is not supported in Agentflow. Use '-.-' for reference edges or '-->|label|' / '-- label -->' for labeled sequence edges.`;
+      } else if (err.detail === 'THICK_ARROW') {
+        hint = `Thick arrow '${displayTok}' was removed in Agentflow. Use '-->' (sequence), '-.-' (reference), or '--x' (failure).`;
+      } else if (err.detail === 'SINGLE_DASH_ARROW') {
+        hint =
+          "Single-dash '->' is not a valid Agentflow edge. Use '-->' (sequence), '-.-' (reference), or '--x' (failure).";
+      } else {
+        hint = `Edge operator '${displayTok}' is not supported in Agentflow. Only '-->' (sequence), '-.-' (reference), and '--x' (failure) are supported.`;
+      }
+      return {
+        code: 'AGENTFLOW_UNSUPPORTED_EDGE',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'SUBGRAPH_UNSUPPORTED':
+      return {
+        code: 'AGENTFLOW_SUBGRAPH_UNSUPPORTED',
+        line: err.line,
+        column: err.col,
+        hint: "Agentflow uses 'flow' containers instead of 'subgraph'. Replace 'subgraph' with 'flow' (for example, 'flow my_flow[\"My Flow\"]').",
+        suggestion,
+      };
+    case 'INVALID_SHAPE': {
+      const displayShape = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const validList = AGENTFLOW_DOMAIN_SHAPES.map((s) => `'${s}'`).join(', ');
+      let hint: string;
+      if (err.detail === 'NON_STRING') {
+        hint = `Agentflow shape '${displayShape}' must be a lowercase shape name string (such as ${validList}).`;
+      } else if (err.detail === 'CASE_OR_UNDERSCORE') {
+        hint =
+          err.extraToken !== undefined
+            ? `Invalid Agentflow shape '${displayShape}'. Shape names must be lowercase without underscores — did you mean '${err.extraToken}'?`
+            : `Invalid Agentflow shape '${displayShape}'. Shape names must be lowercase without underscores (valid Agentflow shapes include ${validList}).`;
+      } else {
+        hint =
+          err.extraToken !== undefined
+            ? `Unknown Agentflow shape '${displayShape}'. Did you mean '${err.extraToken}'? Valid Agentflow shapes include ${validList}.`
+            : `Unknown Agentflow shape '${displayShape}'. Use a valid lowercase Agentflow shape alias such as ${validList}.`;
+      }
+      return {
+        code: 'AGENTFLOW_INVALID_SHAPE',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'METADATA_YAML': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 48);
+      let hint: string;
+      if (err.detail === 'EQUALS_INSTEAD_OF_COLON') {
+        hint =
+          "Use ':' instead of '=' for key-value pairs inside '@{ ... }' metadata blocks (for example, '@{ shape: tool }').";
+      } else if (err.detail === 'MISSING_COMMA') {
+        hint =
+          "Separate single-line '@{ ... }' metadata properties with commas (for example, '@{ shape: tool, label: \"Search\" }').";
+      } else if (err.detail === 'SEMICOLON_SEPARATOR') {
+        hint =
+          "Separate single-line '@{ ... }' metadata properties with commas ',' instead of semicolons ';'.";
+      } else if (err.detail === 'TAB_INDENT') {
+        hint =
+          "YAML metadata blocks inside '@{ ... }' cannot use tabs for indentation. Replace leading tabs with spaces.";
+      } else {
+        hint = `Invalid YAML inside '@{ ... }' metadata block (${displayTok}). Use comma-separated 'key: value' pairs on a single line or space-indented 'key: value' lines in a multi-line block.`;
+      }
+      return {
+        code: 'AGENTFLOW_METADATA_YAML',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'UNCLOSED_METADATA':
+      return {
+        code: 'AGENTFLOW_UNCLOSED_METADATA',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed '@{' metadata block starting at line ${err.line}, column ${err.col}. Close it with '}'.`,
+      };
+    case 'UNCLOSED_BLOCK': {
+      const kw = err.rawToken === 'global' ? 'global' : 'flow';
+      const labelSuffix =
+        err.extraToken && err.extraToken.length > 0
+          ? ` '${truncateHintExcerpt(err.extraToken, 24)}'`
+          : '';
+      return {
+        code: 'AGENTFLOW_UNCLOSED_BLOCK',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed '${kw}' block${labelSuffix} starting on line ${err.line}. Add a matching 'end' line to close it.`,
+      };
+    }
+    case 'EXTRA_END':
+      return {
+        code: 'AGENTFLOW_EXTRA_END',
+        line: err.line,
+        column: err.col,
+        hint: "Unexpected 'end' without a matching 'flow' or 'global' block. Remove the extra 'end' or open a 'flow' / 'global' block first.",
+      };
+    case 'GLOBAL_SYNTAX':
+      return {
+        code: 'AGENTFLOW_GLOBAL_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `The 'global' block takes no ID or title (found '${truncateHintExcerpt(err.rawToken ?? '', 24)}'). Write 'global' alone on its line, followed by nodes and 'end'.`,
+        suggestion,
+      };
+    case 'RESERVED_KEYWORD_ID': {
+      const kw = truncateHintExcerpt(err.rawToken ?? '', 20);
+      return {
+        code: 'AGENTFLOW_RESERVED_KEYWORD_ID',
+        line: err.line,
+        column: err.col,
+        hint: `'${kw}' is a reserved Agentflow keyword and cannot be used directly as a node ID. Rename it (for example, '${kw}Node["${kw}"]').`,
+        suggestion,
+      };
+    }
+    case 'TITLE_SYNTAX':
+      return {
+        code: 'AGENTFLOW_TITLE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Agentflow does not support a standalone 'title' statement. Add YAML frontmatter ('---\\ntitle: ...\\n---') at the top of the diagram, or use 'accTitle: ...' for an accessible title.",
+      };
+    case 'CONNECTOR_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'WRONG_DELIMITERS') {
+        hint = `Connector labels must use square brackets '[...]' instead of '${displayTok}' (for example, 'connector gh["GitHub"]').`;
+      } else if (err.detail === 'MISSING_ID') {
+        hint =
+          "Missing connector ID after 'connector'. Write 'connector <id>[\"Label\"]' (for example, 'connector gh[\"GitHub\"]').";
+      } else if (err.detail === 'EDGE_ON_DECLARATION') {
+        hint =
+          "Cannot attach an edge directly to a 'connector' declaration. Declare 'connector <id>[\"Label\"]' on its own line, then link it on a separate line.";
+      } else {
+        hint = `Invalid 'connector' declaration '${displayTok}'. Use 'connector <id>["Label"]' optionally followed by '@{ ... }'.`;
+      }
+      return {
+        code: 'AGENTFLOW_CONNECTOR_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'ACCDESCR_SYNTAX':
+      return {
+        code: 'AGENTFLOW_ACCDESCR_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed 'accDescr {' block starting at line ${err.line}, column ${err.col}. Close it with '}'.`,
+      };
+    case 'SYNTAX_ERROR': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'FLOW_TITLE_DELIMITERS'
+          ? `Flow titles must use square brackets '[...]' instead of '${displayTok}' (for example, 'flow my_flow["My Flow"]').`
+          : err.detail === 'UNCLOSED_LABEL'
+            ? `Unclosed node label '${displayTok}' starting at line ${err.line}, column ${err.col}. Close the label delimiter.`
+            : err.detail === 'UNCLOSED_EDGE_LABEL'
+              ? "Unclosed pipe edge label '|...'. Close the label with a matching '|'."
+              : err.detail === 'UNCLOSED_STRING'
+                ? `Unclosed quote '${displayTok}' starting at line ${err.line}, column ${err.col}.`
+                : `Unexpected syntax '${displayTok}' in Agentflow diagram.`;
+      return {
+        code: 'AGENTFLOW_SYNTAX_ERROR',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -88882,16 +93746,30 @@ export function buildErrorDiagnostic(
   const rawLines = normalizedRaw.split('\n');
 
   // 1. YAML frontmatter parse error (`js-yaml` YAMLException)
-  // Guard against Sequence `participant A@{...}`, Flowchart `A@{...}`, and Kanban `id@{...}` YAML metadata errors so they are never hijacked as frontmatter!
+  // Guard against Sequence `participant A@{...}`, Flowchart `A@{...}`, Kanban `id@{...}`,
+  // and Agentflow `id@{...}` YAML metadata errors so they are never hijacked as frontmatter!
   if (error instanceof Error && error.name === 'YAMLException') {
     const fmMatch = matchFrontMatter(normalizedRaw);
     const firstNonFmHeader = rawLines[findFirstDiagramHeaderLineIndex(rawLines, 0)] ?? '';
+    const yamlJisonHash = extractJisonHash(error);
+    const earlyFmOffset = computeFrontmatterLineOffset(
+      normalizedRaw,
+      options?.frontmatterLineOffset
+    );
+    const postFmHeader = rawLines[findFirstDiagramHeaderLineIndex(rawLines, earlyFmOffset)] ?? '';
+    const isAgentflowMetadataYamlError =
+      yamlJisonHash !== undefined &&
+      yamlJisonHash.token === null &&
+      yamlJisonHash.text === '' &&
+      isAgentflowDiagram(options?.diagramType, postFmHeader);
     const isDiagramYamlConfigError =
       diagnosticLocations.has(error) ||
+      isAgentflowMetadataYamlError ||
       (!fmMatch &&
         (isSequenceDiagram(options?.diagramType, firstNonFmHeader) ||
           isFlowchartDiagram(options?.diagramType, firstNonFmHeader) ||
-          isKanbanDiagram(options?.diagramType, firstNonFmHeader)));
+          isKanbanDiagram(options?.diagramType, firstNonFmHeader) ||
+          isAgentflowDiagram(options?.diagramType, firstNonFmHeader)));
     if (!isDiagramYamlConfigError) {
       const mark = extractYamlMark(error);
       if (mark && fmMatch) {
@@ -88972,6 +93850,7 @@ export function buildErrorDiagnostic(
   const isTreeView = isTreeViewDiagram(options?.diagramType, headerLine);
   const isIshikawa = isIshikawaDiagram(options?.diagramType, headerLine);
   const isWardley = isWardleyDiagram(options?.diagramType, headerLine);
+  const isAgentflow = isAgentflowDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -88988,6 +93867,7 @@ export function buildErrorDiagnostic(
   const kanbanJisonHash = isKanban ? extractJisonHash(error) : undefined;
   const vennJisonHash = isVenn ? extractJisonHash(error) : undefined;
   const ishikawaJisonHash = isIshikawa ? extractJisonHash(error) : undefined;
+  const agentflowJisonHash = isAgentflow ? extractJisonHash(error) : undefined;
   const rawSequenceToken = sequenceJisonHash?.token;
   const rawSequenceTextHasNewline =
     typeof sequenceJisonHash?.text === 'string' && /[\n\r]/.test(sequenceJisonHash.text);
@@ -89002,6 +93882,8 @@ export function buildErrorDiagnostic(
     typeof c4JisonHash?.text === 'string' && /[\n\r]/.test(c4JisonHash.text);
   const rawVennTextHasNewline =
     typeof vennJisonHash?.text === 'string' && /[\n\r]/.test(vennJisonHash.text);
+  const rawAgentflowTextHasNewline =
+    typeof agentflowJisonHash?.text === 'string' && /[\n\r]/.test(agentflowJisonHash.text);
   const isSequenceStatementBoundary =
     Array.isArray(sequenceJisonHash?.expected) &&
     sequenceJisonHash.expected.includes("'NEWLINE'") &&
@@ -89057,6 +93939,12 @@ export function buildErrorDiagnostic(
     vennJisonHash.expected.includes("'STYLE'");
   const isIshikawaStatementBoundary =
     Array.isArray(ishikawaJisonHash?.expected) && ishikawaJisonHash.expected.includes("'TEXT'");
+  const isAgentflowStatementBoundary =
+    Array.isArray(agentflowJisonHash?.expected) &&
+    ((agentflowJisonHash.expected.includes("'flow'") &&
+      agentflowJisonHash.expected.includes("'connector'") &&
+      agentflowJisonHash.expected.includes("'global'")) ||
+      (agentflowJisonHash.expected.length === 1 && agentflowJisonHash.expected[0] === "'EOF'"));
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -89077,7 +93965,8 @@ export function buildErrorDiagnostic(
     (isC4 && isC4StatementBoundary && !rawC4TextHasNewline) ||
     (isKanban && isKanbanStatementBoundary) ||
     (isVenn && isVennStatementBoundary && !rawVennTextHasNewline) ||
-    (isIshikawa && isIshikawaStatementBoundary);
+    (isIshikawa && isIshikawaStatementBoundary) ||
+    (isAgentflow && isAgentflowStatementBoundary && !rawAgentflowTextHasNewline);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
@@ -89202,13 +94091,23 @@ export function buildErrorDiagnostic(
       }
     }
   }
+  // `AgentFlowDB`'s `positionedShapeError` & `rethrowMetadataYamlError` already include
+  // `+ this.frontmatterLineOffset` in `hash.loc` (with `token: null, text: ''`), so treat
+  // `effectiveCleanedLine` directly as raw-source space to avoid double-counting frontmatter!
+  const isAgentflowPreMappedPos =
+    isAgentflow && agentflowJisonHash?.token === null && agentflowJisonHash.text === '';
   const mapped = parsedPos.hasExplicitPosition
-    ? mapCleanedLineToRawLine(
-        effectiveCleanedLine,
-        rawLines,
-        effectiveCleanedText,
-        frontmatterLineOffset
-      )
+    ? isAgentflowPreMappedPos
+      ? {
+          line: Math.max(1, Math.min(effectiveCleanedLine, rawLines.length)),
+          columnShift: 0,
+        }
+      : mapCleanedLineToRawLine(
+          effectiveCleanedLine,
+          rawLines,
+          effectiveCleanedText,
+          frontmatterLineOffset
+        )
     : {
         line: headerIdx + 1,
         columnShift: 0,
@@ -89220,12 +94119,14 @@ export function buildErrorDiagnostic(
     mappedEndLine =
       parsedPos.endLine === parsedPos.cleanedLine
         ? baseLine
-        : mapCleanedLineToRawLine(
-            parsedPos.endLine,
-            rawLines,
-            effectiveCleanedText,
-            frontmatterLineOffset
-          ).line;
+        : isAgentflowPreMappedPos
+          ? Math.max(1, Math.min(parsedPos.endLine, rawLines.length))
+          : mapCleanedLineToRawLine(
+              parsedPos.endLine,
+              rawLines,
+              effectiveCleanedText,
+              frontmatterLineOffset
+            ).line;
   }
 
   // 4. Missing header space (`graphTD`) & unknown diagram typo / case-sensitivity mismatch
@@ -89287,6 +94188,9 @@ export function buildErrorDiagnostic(
     : undefined;
   const wardleyStructure = isWardley
     ? scanWardleyStructure(rawLines, headerIdx, frontmatterLineOffset)
+    : undefined;
+  const agentflowStructure = isAgentflow
+    ? scanAgentflowStructure(rawLines, headerIdx, frontmatterLineOffset)
     : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
@@ -89384,13 +94288,27 @@ export function buildErrorDiagnostic(
     isWardley,
     wardleyStructure,
     wardleyRawLines: rawLines,
+    isAgentflow,
+    agentflowStructure,
+    agentflowRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
   };
 
-  // 5. Domain errors (Flowchart, Sequence, Class, State, Gantt, gitGraph, mindmap, pie, timeline)
+  // 5. Domain errors (Agentflow, Flowchart, Sequence, Class, State, Gantt, gitGraph, mindmap, pie, timeline, ...)
   const domainMistake =
+    (isAgentflow && agentflowStructure
+      ? detectAgentflowDomainErrors(
+          error,
+          message,
+          rawLines,
+          baseLine,
+          baseColumn,
+          headerIdx,
+          agentflowStructure
+        )
+      : undefined) ??
     detectFlowchartDomainErrors(
       error,
       message,
@@ -89575,7 +94493,8 @@ export function buildErrorDiagnostic(
         isUsecase ||
         isTreeView ||
         isIshikawa ||
-        isWardley,
+        isWardley ||
+        isAgentflow,
       diagramType: options?.diagramType,
     });
   }
@@ -89604,7 +94523,8 @@ export function buildErrorDiagnostic(
         isUsecase ||
         isTreeView ||
         isIshikawa ||
-        isWardley,
+        isWardley ||
+        isAgentflow,
       diagramType: options?.diagramType,
     });
   }
@@ -89755,6 +94675,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectIshikawaSyntaxMistakes(rawLines, headerIdx, ishikawaStructure);
   } else if (isWardley && wardleyStructure) {
     syntaxMistake = detectWardleySyntaxMistakes(rawLines, headerIdx, wardleyStructure);
+  } else if (isAgentflow && agentflowStructure) {
+    syntaxMistake = detectAgentflowSyntaxMistakes(rawLines, headerIdx, agentflowStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -89775,7 +94697,8 @@ export function buildErrorDiagnostic(
         isUsecase ||
         isTreeView ||
         isIshikawa ||
-        isWardley,
+        isWardley ||
+        isAgentflow,
       diagramType: options?.diagramType,
     });
   }
@@ -89804,7 +94727,8 @@ export function buildErrorDiagnostic(
         isUsecase ||
         isTreeView ||
         isIshikawa ||
-        isWardley,
+        isWardley ||
+        isAgentflow,
       diagramType: options?.diagramType,
     });
   }
