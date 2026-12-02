@@ -1,5 +1,6 @@
 import { arc as d3arc } from 'd3';
 import * as svgDrawCommon from '../common/svgDrawCommon.js';
+import { computeActorCircleStep } from './journeyLayout.js';
 
 export const drawRect = function (elem, rectData) {
   return svgDrawCommon.drawRect(elem, rectData);
@@ -173,7 +174,7 @@ export const drawSection = function (elem, section, conf) {
   rect.class = 'journey-section section-type-' + section.num;
   rect.rx = 3;
   rect.ry = 3;
-  drawRect(g, rect);
+  const rectSel = drawRect(g, rect);
 
   _drawTextCandidateFunc(conf)(
     section.text,
@@ -186,6 +187,16 @@ export const drawSection = function (elem, section, conf) {
     conf,
     section.colour
   );
+
+  return {
+    g,
+    rectSel,
+    rect,
+    text: section.text,
+    textAttrs: { class: 'journey-section section-type-' + section.num },
+    colour: section.colour,
+    hasActors: false,
+  };
 };
 
 let taskCount = -1;
@@ -202,7 +213,8 @@ export const drawTask = function (elem, task, conf, diagramId) {
   const g = elem.append('g');
   taskCount++;
   const maxHeight = 300 + 5 * 30;
-  g.append('line')
+  const lineSel = g
+    .append('line')
     .attr('id', diagramId + '-task' + taskCount)
     .attr('x1', center)
     .attr('y1', task.y)
@@ -213,11 +225,12 @@ export const drawTask = function (elem, task, conf, diagramId) {
     .attr('stroke-dasharray', '4 2')
     .attr('stroke', '#666');
 
-  drawFace(g, {
+  const faceCircle = drawFace(g, {
     cx: center,
     cy: 300 + (5 - task.score) * 30,
     score: task.score,
   });
+  const faceGroup = g.select('g');
 
   const rect = svgDrawCommon.getNoteRect();
   rect.x = task.x;
@@ -228,24 +241,31 @@ export const drawTask = function (elem, task, conf, diagramId) {
   rect.class = 'task task-type-' + task.num;
   rect.rx = 3;
   rect.ry = 3;
-  drawRect(g, rect);
+  const rectSel = drawRect(g, rect);
 
+  const actorCircles = [];
+  const actorStep = computeActorCircleStep(rect.width, task.people.length);
   let xPos = task.x + 14;
   task.people.forEach((person) => {
-    const colour = task.actors[person].color;
+    const actorInfo = Object.prototype.hasOwnProperty.call(task.actors, person)
+      ? task.actors[person]
+      : undefined;
+    if (!actorInfo) {
+      return;
+    }
 
     const circle = {
       cx: xPos,
       cy: task.y,
       r: 7,
-      fill: colour,
+      fill: actorInfo.color,
       stroke: '#000',
       title: person,
-      pos: task.actors[person].position,
+      pos: actorInfo.position,
     };
 
-    drawCircle(g, circle);
-    xPos += 10;
+    actorCircles.push(drawCircle(g, circle));
+    xPos += actorStep;
   });
 
   _drawTextCandidateFunc(conf)(
@@ -259,6 +279,20 @@ export const drawTask = function (elem, task, conf, diagramId) {
     conf,
     task.colour
   );
+
+  return {
+    g,
+    lineSel,
+    faceCircle,
+    faceGroup,
+    rectSel,
+    rect,
+    actorCircles,
+    hasActors: actorCircles.length > 0,
+    text: task.task,
+    textAttrs: { class: 'task' },
+    colour: task.colour,
+  };
 };
 
 /**
@@ -404,6 +438,89 @@ const initGraphics = function (graphics, id) {
     .attr('d', 'M 0,0 V 4 L6,2 Z'); // this is actual shape for arrowhead
 };
 
+/**
+ * Updates a rendered card's text placement (`foreignObject`, `tspan`, or `old` text)
+ * when multi-line CJK wrapping or actor-circle clearance requires a larger or inset box.
+ *
+ * @param {any} g Card group selection
+ * @param {string} content Card text content
+ * @param {number} x Inner text box left coordinate
+ * @param {number} y Inner text box top coordinate
+ * @param {number} width Inner text box width
+ * @param {number} height Inner text box height
+ * @param {Record<string, string>} textAttrs Attributes applied to text elements
+ * @param {any} conf Journey configuration
+ * @param {string} colour Text fill color
+ * @param {string[]} [wrappedLines] Optional pre-wrapped lines for tspan rendering
+ */
+export const updateCardTextLayout = function (
+  g,
+  content,
+  x,
+  y,
+  width,
+  height,
+  textAttrs,
+  conf,
+  colour,
+  wrappedLines
+) {
+  const renderTspanLines = (parent, lines) => {
+    const { taskFontSize, taskFontFamily } = conf;
+    const fontSize =
+      Number.isFinite(Number(taskFontSize)) && Number(taskFontSize) > 0 ? Number(taskFontSize) : 14;
+    const lineStep = Math.round(fontSize * 1.25);
+    for (let i = 0; i < lines.length; i++) {
+      const dy = i * lineStep - (lineStep * (lines.length - 1)) / 2;
+      const text = parent
+        .append('text')
+        .attr('x', x + width / 2)
+        .attr('y', y + height / 2.0)
+        .attr('fill', colour)
+        .style('text-anchor', 'middle')
+        .style('font-size', taskFontSize)
+        .style('font-family', taskFontFamily)
+        .attr('dominant-baseline', 'central')
+        .attr('alignment-baseline', 'central');
+      text
+        .append('tspan')
+        .attr('x', x + width / 2)
+        .attr('dy', dy)
+        .text(lines[i]);
+      for (const key in textAttrs) {
+        if (Object.prototype.hasOwnProperty.call(textAttrs, key)) {
+          text.attr(key, textAttrs[key]);
+        }
+      }
+    }
+  };
+
+  const fo = g.select('foreignObject');
+  if (!fo.empty()) {
+    fo.attr('x', x).attr('y', y).attr('width', width).attr('height', height);
+    const sw = g.select('switch');
+    if (!sw.empty()) {
+      sw.selectAll('text').remove();
+      const lines =
+        wrappedLines && wrappedLines.length > 0 ? wrappedLines : content.split(/<br\s*\/?>/gi);
+      renderTspanLines(sw, lines);
+    }
+    return;
+  }
+
+  if (conf.textPlacement === 'old') {
+    g.select('text')
+      .attr('x', x + width / 2)
+      .attr('y', y + height / 2 + 5);
+    return;
+  }
+
+  g.selectAll('text').remove();
+  const lines =
+    wrappedLines && wrappedLines.length > 0 ? wrappedLines : content.split(/<br\s*\/?>/gi);
+  renderTspanLines(g, lines);
+};
+
 export default {
   drawRect,
   drawCircle,
@@ -413,4 +530,5 @@ export default {
   drawTask,
   drawBackgroundRect,
   initGraphics,
+  updateCardTextLayout,
 };
