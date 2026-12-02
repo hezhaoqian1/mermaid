@@ -123,8 +123,10 @@ export const draw = function (text: string, id: string, _version: string, diagOb
     return;
   }
 
-  // Get alignment function
-  const nodeAlign = alignmentsMap[nodeAlignment] ?? d3SankeyJustify;
+  // Get alignment function (prototype-safe lookup)
+  const nodeAlign = Object.prototype.hasOwnProperty.call(alignmentsMap, nodeAlignment)
+    ? alignmentsMap[nodeAlignment]
+    : d3SankeyJustify;
 
   // Construct and configure a Sankey generator
   // That will be a function that calculates nodes and links dimensions

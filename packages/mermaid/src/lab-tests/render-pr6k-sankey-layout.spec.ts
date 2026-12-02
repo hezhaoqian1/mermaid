@@ -188,6 +188,76 @@ describe('PR #R6K: Sankey layout, tspan value rendering, paint order & prototype
       expect(densePlacements[3].valueLine).toBe('470k');
       expect(formatSankeyValue(Number.NaN, '$', 'M')).toBe('$0M');
     });
+
+    it('runs linear-time 2-line wrapping on 2000-char text and 500x500 bipartite layout well under 100ms', () => {
+      // 2,000-char text where estimatedLines === 2 exercises the O(T) prefix-width balanced splitter.
+      const words = Array.from({ length: 200 }, (_, i) => `segment${i}`).join(' ');
+      expect(words.length).toBeGreaterThanOrEqual(1900);
+      const fullWidth = estimateSankeyTextWidth(words, 14);
+
+      const t0 = performance.now();
+      const wrapped = wrapSankeyLabelLines(words, fullWidth, fullWidth * 0.6);
+      const wrapMs = performance.now() - t0;
+      expect(wrapped.length).toBe(2);
+      expect(wrapMs).toBeLessThan(100);
+
+      // 500x500 bipartite graph + 500-column chain verifying O(N log N) buildColumns & O(1) opposing lookup.
+      const bipartiteNodes = [
+        ...Array.from({ length: 500 }, (_, i) => ({
+          id: `Source_${i}`,
+          value: 10,
+          x0: 0,
+          x1: 10,
+          y0: i * 10,
+          y1: i * 10 + 8,
+          layer: 0,
+        })),
+        ...Array.from({ length: 500 }, (_, i) => ({
+          id: `Target_${i}`,
+          value: 10,
+          x0: 590,
+          x1: 600,
+          y0: i * 10,
+          y1: i * 10 + 8,
+          layer: 1,
+        })),
+      ];
+
+      const chainNodes = Array.from({ length: 500 }, (_, i) => ({
+        id: `Col_${i}`,
+        value: 10,
+        x0: i * 100,
+        x1: i * 100 + 10,
+        y0: 0,
+        y1: 20,
+        layer: i,
+      }));
+
+      const t1 = performance.now();
+      const biPlacements = computeSankeyLabelPlacements(bipartiteNodes, {
+        width: 600,
+        height: 5000,
+        labelStyle: 'legacy',
+        centralNodeLayer: 0,
+        showValues: true,
+        prefix: '',
+        suffix: '',
+      });
+      const chainPlacements = computeSankeyLabelPlacements(chainNodes, {
+        width: 50000,
+        height: 200,
+        labelStyle: 'legacy',
+        centralNodeLayer: 0,
+        showValues: false,
+        prefix: '',
+        suffix: '',
+      });
+      const layoutMs = performance.now() - t1;
+
+      expect(biPlacements).toHaveLength(1000);
+      expect(chainPlacements).toHaveLength(500);
+      expect(layoutMs).toBeLessThan(100);
+    });
   });
 
   describe('Sankey end-to-end rendering', () => {

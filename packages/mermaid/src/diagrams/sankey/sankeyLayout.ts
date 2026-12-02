@@ -176,53 +176,63 @@ export function wrapSankeyLabelLines(
 
   const estimatedLines = Math.max(2, Math.ceil(measuredWidth / maxWidth));
   if (estimatedLines === 2 && flatTokens.length >= 2) {
-    // Find the most visually balanced 2-line split whose both halves fit within maxWidth.
-    let bestIdx = -1;
+    // O(T) prefix-width scan to find the most balanced 2-line split whose both halves fit maxWidth.
+    const tokenCount = flatTokens.length;
+    const prefixWidths = new Float64Array(tokenCount + 1);
+    const prevNonSpace = new Int32Array(tokenCount);
+    const nextNonSpace = new Int32Array(tokenCount);
+
+    let lastNonSpaceSeen = -1;
+    for (let i = 0; i < tokenCount; i++) {
+      prefixWidths[i + 1] = prefixWidths[i] + flatTokens[i].width;
+      if (!flatTokens[i].isSpace) {
+        lastNonSpaceSeen = i;
+      }
+      prevNonSpace[i] = lastNonSpaceSeen;
+    }
+
+    let nextNonSpaceSeen = tokenCount;
+    for (let i = tokenCount - 1; i >= 0; i--) {
+      if (!flatTokens[i].isSpace) {
+        nextNonSpaceSeen = i;
+      }
+      nextNonSpace[i] = nextNonSpaceSeen;
+    }
+
+    const firstNonSpace = nextNonSpace[0];
+    const lastNonSpace = prevNonSpace[tokenCount - 1];
+    let bestLeftEnd = -1;
+    let bestRightStart = -1;
     let bestMaxHalf = Infinity;
-    let prefixW = 0;
-    for (let i = 0; i < flatTokens.length - 1; i++) {
-      prefixW += flatTokens[i].width;
-      const rightStart = flatTokens[i + 1].isSpace ? i + 2 : i + 1;
-      if (rightStart >= flatTokens.length) {
-        continue;
-      }
-      const leftEnd = flatTokens[i].isSpace ? i - 1 : i;
-      if (leftEnd < 0) {
-        continue;
-      }
-      const leftText = flatTokens
-        .slice(0, leftEnd + 1)
-        .map((t) => t.text)
-        .join('')
-        .trim();
-      const rightText = flatTokens
-        .slice(rightStart)
-        .map((t) => t.text)
-        .join('')
-        .trim();
-      if (!leftText || !rightText) {
-        continue;
-      }
-      const leftW = measureLocal(leftText);
-      const rightW = measureLocal(rightText);
-      if (leftW <= maxWidth && rightW <= maxWidth) {
-        const worst = Math.max(leftW, rightW);
-        if (worst < bestMaxHalf) {
-          bestMaxHalf = worst;
-          bestIdx = i;
+
+    if (firstNonSpace < lastNonSpace) {
+      for (let i = firstNonSpace; i < lastNonSpace; i++) {
+        const leftEnd = prevNonSpace[i];
+        const rightStart = nextNonSpace[i + 1];
+        if (leftEnd < firstNonSpace || rightStart > lastNonSpace || leftEnd >= rightStart) {
+          continue;
+        }
+        const leftW = prefixWidths[leftEnd + 1] - prefixWidths[firstNonSpace];
+        const rightW = prefixWidths[lastNonSpace + 1] - prefixWidths[rightStart];
+        if (leftW <= maxWidth && rightW <= maxWidth) {
+          const worst = Math.max(leftW, rightW);
+          if (worst < bestMaxHalf) {
+            bestMaxHalf = worst;
+            bestLeftEnd = leftEnd;
+            bestRightStart = rightStart;
+          }
         }
       }
     }
-    if (bestIdx >= 0 && prefixW > 0) {
-      const leftEnd = flatTokens[bestIdx].isSpace ? bestIdx - 1 : bestIdx;
-      const rightStart = flatTokens[bestIdx + 1].isSpace ? bestIdx + 2 : bestIdx + 1;
+
+    if (bestLeftEnd >= firstNonSpace && bestRightStart <= lastNonSpace) {
       const leftText = flatTokens
-        .slice(0, leftEnd + 1)
+        .slice(firstNonSpace, bestLeftEnd + 1)
         .map((t) => t.text)
         .join('')
         .trim();
       const rightText = flatTokens
-        .slice(rightStart)
+        .slice(bestRightStart, lastNonSpace + 1)
         .map((t) => t.text)
         .join('')
         .trim();
@@ -294,27 +304,34 @@ function buildColumns(nodes: readonly SankeyLayoutNodeInput[]): {
 } {
   const columns: ColumnBucket[] = [];
   const nodeColumnIndex = Array.from<number>({ length: nodes.length }).fill(0);
+  if (nodes.length === 0) {
+    return { columns, nodeColumnIndex };
+  }
 
-  for (const [idx, node] of nodes.entries()) {
+  // O(N log N) sort by x0 followed by a single linear merge pass into column buckets.
+  const order = Array.from({ length: nodes.length }, (_, idx) => idx);
+  order.sort((a, b) => {
+    const ax = Number.isFinite(nodes[a].x0) ? nodes[a].x0 : 0;
+    const bx = Number.isFinite(nodes[b].x0) ? nodes[b].x0 : 0;
+    return ax - bx || a - b;
+  });
+
+  for (const idx of order) {
+    const node = nodes[idx];
     const x0 = Number.isFinite(node.x0) ? node.x0 : 0;
     const x1 = Number.isFinite(node.x1) ? node.x1 : x0;
-    let bucketIdx = columns.findIndex((col) => Math.abs(col.x0 - x0) <= 2);
-    if (bucketIdx === -1) {
-      bucketIdx = columns.length;
-      columns.push({ x0, x1, nodeIndices: [] });
+    const lastCol = columns.at(-1);
+    if (lastCol && Math.abs(x0 - lastCol.x0) <= 2) {
+      lastCol.x1 = Math.max(lastCol.x1, x1);
+      lastCol.nodeIndices.push(idx);
+      nodeColumnIndex[idx] = columns.length - 1;
     } else {
-      columns[bucketIdx].x0 = Math.min(columns[bucketIdx].x0, x0);
-      columns[bucketIdx].x1 = Math.max(columns[bucketIdx].x1, x1);
+      const colIdx = columns.length;
+      columns.push({ x0, x1, nodeIndices: [idx] });
+      nodeColumnIndex[idx] = colIdx;
     }
-    columns[bucketIdx].nodeIndices.push(idx);
   }
 
-  columns.sort((a, b) => a.x0 - b.x0);
-  for (const [colIdx, col] of columns.entries()) {
-    for (const nodeIdx of col.nodeIndices) {
-      nodeColumnIndex[nodeIdx] = colIdx;
-    }
-  }
   return { columns, nodeColumnIndex };
 }
 
@@ -365,23 +382,27 @@ export function resolveSankeyColumnLabelYs(
     }
   }
 
-  // Gentle upward relaxation if the stack pushed past the bottom of the canvas.
+  // Gentle upward relaxation if the bottom cluster pushed past the bottom of the canvas:
+  // tighten only the colliding bottom cluster so isolated upper labels stay anchored.
   const maxBottom = Number.isFinite(canvasHeight) && canvasHeight > 0 ? canvasHeight : Infinity;
   const lastIdx = sorted.length - 1;
   const bottomOverflow = ys[lastIdx] + sorted[lastIdx].halfHeight - maxBottom;
   if (bottomOverflow > 0) {
-    const topRoom = Math.max(0, ys[0] - sorted[0].halfHeight);
-    const shiftUp = Math.min(bottomOverflow, topRoom);
-    if (shiftUp > 0) {
-      for (let i = 0; i < ys.length; i++) {
-        ys[i] -= shiftUp;
-      }
-    }
-    // Pull upper labels smoothly toward their anchors from bottom-up where gaps allow.
+    ys[lastIdx] = Math.max(sorted[lastIdx].halfHeight, maxBottom - sorted[lastIdx].halfHeight);
     for (let i = lastIdx - 1; i >= 0; i--) {
       const maxY = ys[i + 1] - sorted[i + 1].halfHeight - minGap - sorted[i].halfHeight;
       if (ys[i] > maxY) {
         ys[i] = maxY;
+      }
+    }
+    // If tightening pushed the top label above y=0, clamp top back to halfHeight and sweep down.
+    if (ys[0] < sorted[0].halfHeight) {
+      ys[0] = sorted[0].halfHeight;
+      for (let i = 1; i < sorted.length; i++) {
+        const minY = ys[i - 1] + sorted[i - 1].halfHeight + minGap + sorted[i].halfHeight;
+        if (ys[i] < minY) {
+          ys[i] = minY;
+        }
       }
     }
   }
@@ -482,7 +503,17 @@ export function computeSankeyLabelPlacements(
     }
   }
 
-  // Step 3: Compute available corridor width for each node and wrap titles only when needed.
+  // Step 3: Precompute per-column opposing-side presence in O(N) for O(1) corridor checks.
+  const colHasLeft = Array.from<boolean>({ length: colCount }).fill(false);
+  const colHasRight = Array.from<boolean>({ length: colCount }).fill(false);
+  for (let i = 0; i < nodes.length; i++) {
+    if (sides[i] === 'left') {
+      colHasLeft[nodeColumnIndex[i]] = true;
+    } else {
+      colHasRight[nodeColumnIndex[i]] = true;
+    }
+  }
+
   const placements: SankeyLabelPlacement[] = [];
   const laneBuckets = new Map<string, VerticalLabelEntry[]>();
 
@@ -496,14 +527,14 @@ export function computeSankeyLabelPlacements(
     if (side === 'right' && colIdx < colCount - 1) {
       const nextCol = columns[colIdx + 1];
       const rawCorridor = nextCol.x0 - node.x1 - 2 * labelGap;
-      const opposingInNextCol = nextCol.nodeIndices.some((idx) => sides[idx] === 'left');
+      const opposingInNextCol = colHasLeft[colIdx + 1];
       maxCorridorWidth = opposingInNextCol
         ? Math.max(MIN_WRAP_WIDTH, Math.floor((rawCorridor - SHARED_CORRIDOR_GAP) / 2))
         : Math.max(MIN_WRAP_WIDTH, Math.floor(rawCorridor - CORRIDOR_SAFETY_MARGIN));
     } else if (side === 'left' && colIdx > 0) {
       const prevCol = columns[colIdx - 1];
       const rawCorridor = node.x0 - prevCol.x1 - 2 * labelGap;
-      const opposingInPrevCol = prevCol.nodeIndices.some((idx) => sides[idx] === 'right');
+      const opposingInPrevCol = colHasRight[colIdx - 1];
       maxCorridorWidth = opposingInPrevCol
         ? Math.max(MIN_WRAP_WIDTH, Math.floor((rawCorridor - SHARED_CORRIDOR_GAP) / 2))
         : Math.max(MIN_WRAP_WIDTH, Math.floor(rawCorridor - CORRIDOR_SAFETY_MARGIN));
