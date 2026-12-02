@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { reset, setConfig } from '../config.js';
 import { diagram as quadrantDiagram } from '../diagrams/quadrant-chart/quadrantDiagram.js';
 import {
@@ -87,6 +87,12 @@ function parseTranslate(el: Element): { x: number; y: number } {
 
 describe('PR #R6E QuadrantChart CJK title/header wrapping & point label collision avoidance', () => {
   beforeEach(() => {
+    reset();
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
     reset();
     document.body.innerHTML = '';
     vi.restoreAllMocks();
@@ -326,6 +332,14 @@ describe('PR #R6E QuadrantChart CJK title/header wrapping & point label collisio
     const clampedYLeft = clampAxisLabelPosition(5, 60, 100, 16, -90, 'left', 500, 500);
     expect(clampedYLeft.changed).toBe(true);
     expect(clampedYLeft.y - 100).toBeGreaterThanOrEqual(4);
+
+    // Ultra-wide axis label (> chartWidth - 2*pad) centers symmetrically instead of going negative
+    const ultraWideX = clampAxisLabelPosition(20, 20, 600, 16, 0, 'center', 500, 500);
+    expect(ultraWideX.changed).toBe(true);
+    expect(ultraWideX.x).toBe(250);
+    const ultraWideY = clampAxisLabelPosition(5, 30, 600, 16, -90, 'center', 500, 500);
+    expect(ultraWideY.changed).toBe(true);
+    expect(ultraWideY.y).toBe(250);
   });
 
   it('stays NaN-free in geometry attributes when getBBox throws or returns non-finite values', async () => {
@@ -493,5 +507,45 @@ describe('PR #R6E QuadrantChart CJK title/header wrapping & point label collisio
 
     expect(res).toHaveLength(500);
     expect(elapsedMs).toBeLessThan(150);
+
+    // 500 coincident points stacked at identical [0.5, 0.5] must stay O(N) (< 150ms)
+    const coincidentPts: PointLabelInput[] = Array.from({ length: 500 }, () => ({
+      x: 250,
+      y: 250,
+      radius: 5,
+      defaultLabelX: 250,
+      defaultLabelY: 255,
+      labelW: 60,
+      labelH: 14,
+      textPadding: 5,
+    }));
+    const tCoinc = performance.now();
+    const coincRes = resolvePointLabelPlacements(
+      coincidentPts,
+      { x1: 30, y1: 50, x2: 495, y2: 495 },
+      []
+    );
+    expect(coincRes).toHaveLength(500);
+    expect(performance.now() - tCoinc).toBeLessThan(150);
+
+    // Huge 10_000 x 10_000 boxes stay O(1) per insert/query (< 50ms)
+    const hugeBoxes: PointLabelInput[] = Array.from({ length: 40 }, (_, i) => ({
+      x: 250 + i,
+      y: 250,
+      radius: 5,
+      defaultLabelX: 250 + i,
+      defaultLabelY: 255,
+      labelW: 10_000,
+      labelH: 10_000,
+      textPadding: 5,
+    }));
+    const tHugeBox = performance.now();
+    const hugeBoxRes = resolvePointLabelPlacements(
+      hugeBoxes,
+      { x1: 30, y1: 50, x2: 495, y2: 495 },
+      []
+    );
+    expect(hugeBoxRes).toHaveLength(40);
+    expect(performance.now() - tHugeBox).toBeLessThan(50);
   });
 });

@@ -67,7 +67,8 @@ const PLOT_EDGE_PADDING = 4;
 const LABEL_SEPARATION = 2;
 const DOT_CLEARANCE = 2;
 const GRID_CELL_SIZE = 64;
-const MAX_GRID_CELLS_PER_AXIS = 64;
+const MAX_GRID_CELLS_PER_AXIS = 16;
+const MAX_ITEMS_PER_CELL = 48;
 
 function charWeight(ch: string): number {
   if (CJK_WIDE_RE.test(ch)) {
@@ -339,7 +340,9 @@ class SpatialGrid {
           bucket = [];
           this.cells.set(key, bucket);
         }
-        bucket.push(id);
+        if (bucket.length < MAX_ITEMS_PER_CELL) {
+          bucket.push(id);
+        }
       }
     }
   }
@@ -621,6 +624,9 @@ export function resolvePointLabelPlacements(
     let bestBox = makeLabelBox(bestCandidate.cx, bestCandidate.topY, w, h);
 
     for (const candidate of candidates) {
+      if (candidate.pref >= bestScore) {
+        break;
+      }
       const box = makeLabelBox(candidate.cx, candidate.topY, w, h);
       const paddedBox: RectBox = {
         x1: box.x1 - LABEL_SEPARATION,
@@ -631,11 +637,17 @@ export function resolvePointLabelPlacements(
 
       let score = candidate.pref;
       score += overflowOutsideBounds(box, safeBounds) * 600;
+      if (score >= bestScore) {
+        continue;
+      }
 
       // Penalize overlapping ANY point's dot (including own dot!)
       dotGrid.query(paddedBox, queryBuf);
       for (const j of queryBuf) {
         score += overlapArea(paddedBox, dotBoxes[j]) * 1000;
+      }
+      if (score >= bestScore) {
+        continue;
       }
 
       // Penalize overlapping already-placed labels
@@ -645,6 +657,9 @@ export function resolvePointLabelPlacements(
         if (pb) {
           score += overlapArea(paddedBox, pb) * 500;
         }
+      }
+      if (score >= bestScore) {
+        continue;
       }
 
       // Penalize overlapping quadrant headers
@@ -712,32 +727,20 @@ export function clampAxisLabelPosition(
   const pad = PLOT_EDGE_PADDING;
   // Matches quadrantRenderer's getTextAnchor: 'left' -> 'start', all others -> 'middle'
   if (rotation === 0) {
-    const left = verticalPos === 'left' ? x : x - width / 2;
-    const right = left + width;
-    let dx = 0;
-    if (left < pad) {
-      dx = pad - left;
-    } else if (right > chartWidth - pad) {
-      dx = chartWidth - pad - right;
-    }
-    if (Math.abs(dx) > 0.5) {
-      return { x: Math.round((x + dx) * 100) / 100, y, changed: true };
+    const anchorOffset = verticalPos === 'left' ? 0 : width / 2;
+    const clampedX = clampFinite(x, pad + anchorOffset, chartWidth - pad - width + anchorOffset);
+    if (Math.abs(clampedX - x) > 0.5) {
+      return { x: Math.round(clampedX * 100) / 100, y, changed: true };
     }
     return { x, y, changed: false };
   }
 
   // -90deg rotated Y-axis label: width extends along Y (upward for text-anchor=start, centered for middle)
   if (rotation === -90) {
-    const top = verticalPos === 'left' ? y - width : y - width / 2;
-    const bottom = top + width;
-    let dy = 0;
-    if (top < pad) {
-      dy = pad - top;
-    } else if (bottom > chartHeight - pad) {
-      dy = chartHeight - pad - bottom;
-    }
-    if (Math.abs(dy) > 0.5) {
-      return { x, y: Math.round((y + dy) * 100) / 100, changed: true };
+    const topOffset = verticalPos === 'left' ? width : width / 2;
+    const clampedY = clampFinite(y, pad + topOffset, chartHeight - pad - width + topOffset);
+    if (Math.abs(clampedY - y) > 0.5) {
+      return { x, y: Math.round(clampedY * 100) / 100, changed: true };
     }
   }
 
