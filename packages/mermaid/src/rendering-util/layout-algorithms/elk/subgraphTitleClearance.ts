@@ -229,6 +229,130 @@ function computeEdgeBounds(points: readonly Point[]): Bounds2D | null {
 }
 
 /**
+ * Coordinate-compressed 1D closed-interval segment tree supporting:
+ * - `add(id, l, r)` / `remove(id, l, r)` in O(log M)
+ * - `query(l, r, cb)` reporting every active item overlapping `[l, r]`
+ *   at most once in O(log M + k log M) time.
+ * Paired with a Y-axis sweep-line, 2D box pairing runs in strict
+ * O((C + E + L) log(C + E + L) + K log(C + E + L)) for BOTH vertically
+ * stacked TB pipelines and horizontally arranged LR graphs.
+ */
+class IntervalSegTree {
+  private readonly n: number;
+  private readonly cover: (Set<number> | undefined)[];
+  private readonly subCount: Int32Array;
+  private readonly seenStamp: Int32Array;
+  private stamp = 0;
+
+  constructor(coordCount: number, maxItemId: number) {
+    this.n = coordCount;
+    const size = Math.max(1, coordCount * 4);
+    this.cover = Array.from({ length: size }, () => undefined);
+    this.subCount = new Int32Array(size);
+    this.seenStamp = new Int32Array(Math.max(1, maxItemId + 1));
+  }
+
+  add(id: number, ql: number, qr: number): void {
+    if (this.n === 0 || ql > qr) {
+      return;
+    }
+    this.update(1, 0, this.n - 1, ql, qr, id, true);
+  }
+
+  remove(id: number, ql: number, qr: number): void {
+    if (this.n === 0 || ql > qr) {
+      return;
+    }
+    this.update(1, 0, this.n - 1, ql, qr, id, false);
+  }
+
+  query(ql: number, qr: number, cb: (id: number) => void): void {
+    if (this.n === 0 || ql > qr || this.subCount[1] === 0) {
+      return;
+    }
+    this.stamp++;
+    if (this.stamp >= 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.stamp = 1;
+    }
+    this.queryNode(1, 0, this.n - 1, ql, qr, cb);
+  }
+
+  private update(
+    node: number,
+    l: number,
+    r: number,
+    ql: number,
+    qr: number,
+    id: number,
+    inserting: boolean
+  ): number {
+    if (ql <= l && r <= qr) {
+      let bucket = this.cover[node];
+      if (inserting) {
+        if (!bucket) {
+          bucket = new Set<number>();
+          this.cover[node] = bucket;
+        }
+        if (bucket.has(id)) {
+          return 0;
+        }
+        bucket.add(id);
+        this.subCount[node] += 1;
+        return 1;
+      }
+      if (!bucket?.delete(id)) {
+        return 0;
+      }
+      this.subCount[node] -= 1;
+      return -1;
+    }
+    const mid = (l + r) >> 1;
+    let delta = 0;
+    if (ql <= mid) {
+      delta += this.update(node << 1, l, mid, ql, qr, id, inserting);
+    }
+    if (qr > mid) {
+      delta += this.update((node << 1) | 1, mid + 1, r, ql, qr, id, inserting);
+    }
+    this.subCount[node] += delta;
+    return delta;
+  }
+
+  private queryNode(
+    node: number,
+    l: number,
+    r: number,
+    ql: number,
+    qr: number,
+    cb: (id: number) => void
+  ): void {
+    if (this.subCount[node] === 0) {
+      return;
+    }
+    const bucket = this.cover[node];
+    if (bucket) {
+      for (const id of bucket) {
+        if (this.seenStamp[id] !== this.stamp) {
+          this.seenStamp[id] = this.stamp;
+          cb(id);
+        }
+      }
+    }
+    if (l === r) {
+      return;
+    }
+    const mid = (l + r) >> 1;
+    if (ql <= mid && this.subCount[node << 1] > 0) {
+      this.queryNode(node << 1, l, mid, ql, qr, cb);
+    }
+    if (qr > mid && this.subCount[(node << 1) | 1] > 0) {
+      this.queryNode((node << 1) | 1, mid + 1, r, ql, qr, cb);
+    }
+  }
+}
+
+/**
  * Pure two-tier ELK subgraph title clearance solver:
  * - Tier 1: Shifts pierced top-bar titles horizontally into the nearest unobstructed
  *   free slot inside the subgraph frame (preserving continuous unbroken arrows).
@@ -236,8 +360,9 @@ function computeEdgeBounds(points: readonly Point[]): Bounds2D | null {
  *   or multi-edge fan-ins leaving no room), emits padded gap boxes for the crossing
  *   edge(s) so the stroke cleanly breaks across the title text without touching glyphs.
  *
- * Uses a 1D X-sweep line to find candidate cluster-edge pairs in
- * O((C + E) log(C + E) + overlaps) time instead of O(C * E).
+ * Uses a 2D Y-sweep paired with coordinate-compressed X interval segment trees to
+ * find candidate (clusterStrip, edge) and (clusterStrip, edgeLabel) pairs in strict
+ * O((C + E + L) log(C + E + L) + K log(C + E + L)) time in both TB and LR layouts.
  */
 export function computeSubgraphTitleClearance(
   clusters: readonly ClusterTitleGeometry[],
@@ -258,16 +383,18 @@ export function computeSubgraphTitleClearance(
     y2: c.titleBottom + TITLE_HIT_PAD_Y,
   }));
 
-  // 1D sweep-line along X to pair only horizontally overlapping (clusterStrip, edge)
-  // and (clusterStrip, edgeLabel) entries in O((C + E + L) log(C + E + L) + overlaps).
-  interface SweepEvent {
-    x: number;
-    kind: 0 | 1; // 0 = start, 1 = end (process starts before ends at identical X)
+  interface SweepEventY {
+    y: number;
+    kind: 0 | 1; // 0 = start, 1 = end (starts before ends at identical Y)
     itemType: 'cluster' | 'edge' | 'label';
     idx: number;
+    x1: number;
+    x2: number;
   }
 
-  const events: SweepEvent[] = [];
+  const events: SweepEventY[] = [];
+  const rawXs: number[] = [];
+
   for (const [i, cluster] of clusters.entries()) {
     const box = clusterStripBoxes[i];
     if (
@@ -278,14 +405,16 @@ export function computeSubgraphTitleClearance(
       cluster.titleRight > cluster.titleLeft &&
       cluster.titleBottom > cluster.titleTop
     ) {
-      events.push({ x: box.x1, kind: 0, itemType: 'cluster', idx: i });
-      events.push({ x: box.x2, kind: 1, itemType: 'cluster', idx: i });
+      rawXs.push(box.x1, box.x2);
+      events.push({ y: box.y1, kind: 0, itemType: 'cluster', idx: i, x1: box.x1, x2: box.x2 });
+      events.push({ y: box.y2, kind: 1, itemType: 'cluster', idx: i, x1: box.x1, x2: box.x2 });
     }
   }
   for (const [i, b] of edgeBounds.entries()) {
     if (b) {
-      events.push({ x: b.minX, kind: 0, itemType: 'edge', idx: i });
-      events.push({ x: b.maxX, kind: 1, itemType: 'edge', idx: i });
+      rawXs.push(b.minX, b.maxX);
+      events.push({ y: b.minY, kind: 0, itemType: 'edge', idx: i, x1: b.minX, x2: b.maxX });
+      events.push({ y: b.maxY, kind: 1, itemType: 'edge', idx: i, x1: b.minX, x2: b.maxX });
     }
   }
   for (const [i, lbl] of edgeLabelBoxes.entries()) {
@@ -297,16 +426,33 @@ export function computeSubgraphTitleClearance(
       lbl.x2 >= lbl.x1 &&
       lbl.y2 >= lbl.y1
     ) {
-      events.push({ x: lbl.x1 - SHIFT_LABEL_CLEARANCE_X, kind: 0, itemType: 'label', idx: i });
-      events.push({ x: lbl.x2 + SHIFT_LABEL_CLEARANCE_X, kind: 1, itemType: 'label', idx: i });
+      const lx1 = lbl.x1 - SHIFT_LABEL_CLEARANCE_X;
+      const lx2 = lbl.x2 + SHIFT_LABEL_CLEARANCE_X;
+      rawXs.push(lx1, lx2);
+      events.push({ y: lbl.y1, kind: 0, itemType: 'label', idx: i, x1: lx1, x2: lx2 });
+      events.push({ y: lbl.y2, kind: 1, itemType: 'label', idx: i, x1: lx1, x2: lx2 });
     }
   }
 
-  events.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.kind - b.kind));
+  if (events.length === 0) {
+    return { titleShifts, gapBoxesByEdge };
+  }
 
-  const activeClusters = new Set<number>();
-  const activeEdges = new Set<number>();
-  const activeLabels = new Set<number>();
+  // Coordinate-compress X endpoints into [0, coordCount - 1].
+  rawXs.sort((a, b) => a - b);
+  const xToIdx = new Map<number, number>();
+  let coordCount = 0;
+  for (const x of rawXs) {
+    if (!xToIdx.has(x)) {
+      xToIdx.set(x, coordCount++);
+    }
+  }
+
+  events.sort((a, b) => (a.y !== b.y ? a.y - b.y : a.kind - b.kind));
+
+  const clusterTree = new IntervalSegTree(coordCount, clusters.length);
+  const edgeTree = new IntervalSegTree(coordCount, edges.length);
+  const labelTree = new IntervalSegTree(coordCount, edgeLabelBoxes.length);
   const candidateEdgesByCluster = new Map<number, number[]>();
   const candidateLabelsByCluster = new Map<number, number[]>();
 
@@ -315,11 +461,6 @@ export function computeSubgraphTitleClearance(
     const cluster = clusters[cIdx];
     // Edges terminating on the cluster's own frame stop at the border and never pierce its title.
     if (edge.start === cluster.id || edge.end === cluster.id) {
-      return;
-    }
-    const eb = edgeBounds[eIdx]!;
-    const cb = clusterStripBoxes[cIdx];
-    if (eb.maxY < cb.y1 || eb.minY > cb.y2) {
       return;
     }
     let list = candidateEdgesByCluster.get(cIdx);
@@ -331,11 +472,6 @@ export function computeSubgraphTitleClearance(
   };
 
   const recordLabelCandidate = (cIdx: number, lIdx: number) => {
-    const lbl = edgeLabelBoxes[lIdx];
-    const cb = clusterStripBoxes[cIdx];
-    if (lbl.y2 < cb.y1 || lbl.y1 > cb.y2) {
-      return;
-    }
     let list = candidateLabelsByCluster.get(cIdx);
     if (!list) {
       list = [];
@@ -345,35 +481,29 @@ export function computeSubgraphTitleClearance(
   };
 
   for (const ev of events) {
+    const xl = xToIdx.get(ev.x1)!;
+    const xr = xToIdx.get(ev.x2)!;
     if (ev.itemType === 'cluster') {
       if (ev.kind === 0) {
-        for (const eIdx of activeEdges) {
-          recordEdgeCandidate(ev.idx, eIdx);
-        }
-        for (const lIdx of activeLabels) {
-          recordLabelCandidate(ev.idx, lIdx);
-        }
-        activeClusters.add(ev.idx);
+        edgeTree.query(xl, xr, (eIdx) => recordEdgeCandidate(ev.idx, eIdx));
+        labelTree.query(xl, xr, (lIdx) => recordLabelCandidate(ev.idx, lIdx));
+        clusterTree.add(ev.idx, xl, xr);
       } else {
-        activeClusters.delete(ev.idx);
+        clusterTree.remove(ev.idx, xl, xr);
       }
     } else if (ev.itemType === 'edge') {
       if (ev.kind === 0) {
-        for (const cIdx of activeClusters) {
-          recordEdgeCandidate(cIdx, ev.idx);
-        }
-        activeEdges.add(ev.idx);
+        clusterTree.query(xl, xr, (cIdx) => recordEdgeCandidate(cIdx, ev.idx));
+        edgeTree.add(ev.idx, xl, xr);
       } else {
-        activeEdges.delete(ev.idx);
+        edgeTree.remove(ev.idx, xl, xr);
       }
     } else {
       if (ev.kind === 0) {
-        for (const cIdx of activeClusters) {
-          recordLabelCandidate(cIdx, ev.idx);
-        }
-        activeLabels.add(ev.idx);
+        clusterTree.query(xl, xr, (cIdx) => recordLabelCandidate(cIdx, ev.idx));
+        labelTree.add(ev.idx, xl, xr);
       } else {
-        activeLabels.delete(ev.idx);
+        labelTree.remove(ev.idx, xl, xr);
       }
     }
   }
@@ -404,9 +534,9 @@ export function computeSubgraphTitleClearance(
     // Tier 1: Try shifting the title horizontally into an unobstructed free slot.
     if (c.canShift) {
       const bandBox: GapBox = {
-        x1: c.frameLeft,
+        x1: c.frameLeft - SHIFT_EDGE_CLEARANCE_X,
         y1: c.titleTop - TITLE_HIT_PAD_Y,
-        x2: c.frameRight,
+        x2: c.frameRight + SHIFT_EDGE_CLEARANCE_X,
         y2: c.titleBottom + TITLE_HIT_PAD_Y,
       };
       const blocking: Interval1D[] = [];

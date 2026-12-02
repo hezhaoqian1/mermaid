@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { select } from 'd3';
 import {
   applyLineJumpsToSvg,
@@ -114,6 +114,10 @@ function appendEdgePathDom(
 }
 
 describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Tier 2 gap)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
   it('Tier 1: shifts wide subgraph title symmetrically into nearest unobstructed free slot and avoids edge labels', () => {
     const wideCluster: ClusterTitleGeometry = {
       id: 'WIDE',
@@ -174,6 +178,38 @@ describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Ti
     expect(wideCluster.titleLeft + dxRight!).toBeGreaterThanOrEqual(380 + 10);
     expect(wideCluster.titleRight + dxRight!).toBeLessThanOrEqual(605 - 10);
     expect(resWithLabel.gapBoxesByEdge.size).toBe(0);
+
+    // Near-border outer edge at x = frameLeft - 2 must be accounted for in Tier-1 bandBox
+    // (within SHIFT_EDGE_CLEARANCE_X = 10px): here usableLeft = 104, usableRight = 200 (96px = titleW).
+    // Without ±SHIFT_EDGE_CLEARANCE_X on bandBox, x=98 would be ignored and Tier 1 would spuriously
+    // shift titleLeft 102 -> 104 (leaving finalHitBox.x1 = 98 still grazing the edge!).
+    // With the bandBox fix, x=98 blocks [88, 108] so Tier 1 declines the bogus shift and emits Tier 2 gap.
+    const borderTestCluster: ClusterTitleGeometry = {
+      id: 'BORDER_C',
+      frameLeft: 100,
+      frameRight: 204,
+      titleLeft: 102,
+      titleRight: 198,
+      titleTop: 100,
+      titleBottom: 124,
+      canShift: true,
+    };
+    const borderRes = computeSubgraphTitleClearance(
+      [borderTestCluster],
+      [
+        {
+          id: 'e-outer-left',
+          start: 'C',
+          end: 'D',
+          points: [
+            { x: 98, y: 40 },
+            { x: 98, y: 200 },
+          ],
+        },
+      ]
+    );
+    expect(borderRes.titleShifts.has('BORDER_C')).toBe(false);
+    expect(borderRes.gapBoxesByEdge.get('e-outer-left')).toHaveLength(1);
   });
 
   it('Tier 2: emits clean transparent path gaps on narrow subgraphs while preserving rounded corners and arrowhead stub', () => {
@@ -366,6 +402,68 @@ describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Ti
 
     expect((pathV.getAttribute('d') ?? '').match(/M/g)).toHaveLength(2);
     expect(pathH.getAttribute('d')).toBe(origH);
+
+    // P1: neo dashed/dotted stroke-dasharray (0 4 2 2 2 2 2 2 4;) must NOT be flattened to solid,
+    // and non-neo custom stroke-dasharray (5 5;) must stay untouched.
+    const dashedPath = appendEdgePathDom(edgePathsEl, {
+      id: 'eDash',
+      points: [
+        { x: 200, y: 50 },
+        { x: 200, y: 230 },
+      ],
+      style: 'stroke-dasharray: 0 4 2 2 2 2 2 2 4;',
+    });
+    Object.defineProperty(dashedPath, 'getTotalLength', {
+      configurable: true,
+      value: () => 40, // middle = 40 - 4 - 4 = 32 => 8 pairs of "2 2"
+    });
+    const customPath = appendEdgePathDom(edgePathsEl, {
+      id: 'eCustom',
+      points: [
+        { x: 200, y: 50 },
+        { x: 200, y: 230 },
+      ],
+      style: 'stroke-dasharray: 5 5;',
+    });
+    Object.defineProperty(customPath, 'getTotalLength', {
+      configurable: true,
+      value: () => 40,
+    });
+    const gapBox = [{ x1: 112, y1: 146, x2: 288, y2: 178 }];
+    applyLineJumpsToSvg(
+      edgePathsSel,
+      [
+        {
+          id: 'eDash',
+          points: [
+            { x: 200, y: 50 },
+            { x: 200, y: 230 },
+          ],
+          curve: 'linear',
+          arrowTypeStart: 'none',
+          arrowTypeEnd: 'arrow_point',
+        },
+        {
+          id: 'eCustom',
+          points: [
+            { x: 200, y: 50 },
+            { x: 200, y: 230 },
+          ],
+          curve: 'linear',
+          arrowTypeStart: 'none',
+          arrowTypeEnd: 'arrow_point',
+        },
+      ],
+      { enabled: false, jumpRadius: 6, jumpStyle: 'arc' },
+      new Map([
+        ['eDash', gapBox],
+        ['eCustom', gapBox],
+      ])
+    );
+    expect(dashedPath.getAttribute('style')).toContain(
+      'stroke-dasharray: 0 4 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 4;'
+    );
+    expect(customPath.getAttribute('style')).toBe('stroke-dasharray: 5 5;');
   });
 
   it('skips Tier 1 shift on flowGroup tabs and falls back to labelBBox when getBBox throws on SVG labels', () => {
@@ -483,6 +581,10 @@ describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Ti
     expect(
       clipSegmentToBox({ x: 0, y: 0 }, { x: 10, y: 0 }, { x1: 10, y1: -5, x2: 0, y2: 5 })
     ).toBeNull();
+    // P2: zero-length degenerate segment inside box must return null
+    expect(
+      clipSegmentToBox({ x: 5, y: 0 }, { x: 5, y: 0 }, { x1: 0, y1: -5, x2: 10, y2: 5 })
+    ).toBeNull();
   });
 
   it('omits stranded Q bends inside gap boxes and collapses boundary-aligned M commands', () => {
@@ -545,10 +647,37 @@ describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Ti
     expect(boundaryD).not.toMatch(/M[\d,.-]+\s+M/);
     expect(boundaryD).not.toMatch(/M[\d,.-]+$/);
     expect(boundaryD).toBe('M400,120 L400,180');
+
+    // 3. Large rounded bend where ctrl is just outside the gap box, but quadratic Bezier midpoint
+    // (0.25*start + 0.5*ctrl + 0.25*end) grazes inside the gap box -> Q must be omitted.
+    const grazePts = [
+      { x: 100, y: 100 },
+      { x: 100, y: 200 },
+      { x: 200, y: 200 },
+    ];
+    // For corner at (100, 200) with default radius 10: start=(100,190), ctrl=(100,200), end=(110,200)
+    // Bezier midpoint = (102.5, 197.5). Put gapBox covering [101.5..108] x [194..199] (excludes ctrl (100,200)).
+    const grazePath = appendEdgePathDom(edgePathsEl, { id: 'e-graze', points: grazePts });
+    applyLineJumpsToSvg(
+      edgePathsSel,
+      [
+        {
+          id: 'e-graze',
+          points: grazePts,
+          curve: 'rounded',
+          arrowTypeStart: 'none',
+          arrowTypeEnd: 'none',
+        },
+      ],
+      { enabled: false, jumpRadius: 6, jumpStyle: 'arc' },
+      new Map([['e-graze', [{ x1: 101.5, y1: 194, x2: 108, y2: 199 }]]])
+    );
+    expect(grazePath.getAttribute('d') ?? '').not.toContain('Q');
   });
 
-  it('scales cleanly in O((C + E + L) log(C + E + L)) on 500 clusters x 1500 labeled edges without quadratic blowup', () => {
-    const clusters: ClusterTitleGeometry[] = Array.from({ length: 500 }, (_, i) => ({
+  it('scales cleanly in O((C + E + L) log(C + E + L)) on BOTH LR horizontal and TB vertical 500 x 1500 stress graphs', () => {
+    // 1. LR horizontally distributed clusters
+    const lrClusters: ClusterTitleGeometry[] = Array.from({ length: 500 }, (_, i) => ({
       id: `C${i}`,
       frameLeft: i * 400,
       frameRight: i * 400 + 360,
@@ -558,7 +687,7 @@ describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Ti
       titleBottom: 124,
       canShift: true,
     }));
-    const edges: ClearanceEdgeInput[] = Array.from({ length: 1500 }, (_, i) => {
+    const lrEdges: ClearanceEdgeInput[] = Array.from({ length: 1500 }, (_, i) => {
       const cIdx = i % 500;
       const x = cIdx * 400 + 180 + (i % 3) * 20 - 20;
       return {
@@ -571,18 +700,55 @@ describe('PR #R6D ELK cross-boundary subgraph title clearance (Tier 1 shift + Ti
         ],
       };
     });
-    const edgeLabels = Array.from({ length: 1500 }, (_, i) => {
+    const lrLabels = Array.from({ length: 1500 }, (_, i) => {
       const cIdx = i % 500;
       const cx = cIdx * 400 + 40;
       return { x1: cx - 20, y1: 100, x2: cx + 20, y2: 124 };
     });
 
     const t0 = performance.now();
-    const res = computeSubgraphTitleClearance(clusters, edges, edgeLabels);
-    const elapsedMs = performance.now() - t0;
+    const lrRes = computeSubgraphTitleClearance(lrClusters, lrEdges, lrLabels);
+    const lrElapsedMs = performance.now() - t0;
 
-    expect(res.titleShifts.size).toBe(500);
-    expect(res.gapBoxesByEdge.size).toBe(0);
-    expect(elapsedMs).toBeLessThan(100);
+    expect(lrRes.titleShifts.size).toBe(500);
+    expect(lrRes.gapBoxesByEdge.size).toBe(0);
+    expect(lrElapsedMs).toBeLessThan(100);
+
+    // 2. TB vertically stacked clusters sharing identical X range [0, 360]
+    const tbClusters: ClusterTitleGeometry[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `TB_C${i}`,
+      frameLeft: 0,
+      frameRight: 360,
+      titleLeft: 130,
+      titleRight: 230,
+      titleTop: i * 200 + 100,
+      titleBottom: i * 200 + 124,
+      canShift: true,
+    }));
+    const tbEdges: ClearanceEdgeInput[] = Array.from({ length: 1500 }, (_, i) => {
+      const cIdx = i % 500;
+      const x = 180 + (i % 3) * 20 - 20;
+      return {
+        id: `TB_E${i}`,
+        start: `TB_S${i}`,
+        end: `TB_T${i}`,
+        points: [
+          { x, y: cIdx * 200 + 40 },
+          { x, y: cIdx * 200 + 180 },
+        ],
+      };
+    });
+    const tbLabels = Array.from({ length: 1500 }, (_, i) => {
+      const cIdx = i % 500;
+      return { x1: 20, y1: cIdx * 200 + 100, x2: 60, y2: cIdx * 200 + 124 };
+    });
+
+    const t1 = performance.now();
+    const tbRes = computeSubgraphTitleClearance(tbClusters, tbEdges, tbLabels);
+    const tbElapsedMs = performance.now() - t1;
+
+    expect(tbRes.titleShifts.size).toBe(500);
+    expect(tbRes.gapBoxesByEdge.size).toBe(0);
+    expect(tbElapsedMs).toBeLessThan(100);
   });
 });

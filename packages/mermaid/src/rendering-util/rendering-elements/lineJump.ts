@@ -83,6 +83,9 @@ export function clipSegmentToBox(a: Point, b: Point, box: GapBox): [number, numb
   let t1 = 1;
   const dx = b.x - a.x;
   const dy = b.y - a.y;
+  if (Math.hypot(dx, dy) <= ENDPOINT_EPSILON) {
+    return null;
+  }
   const checks: readonly [number, number][] = [
     [-dx, a.x - box.x1],
     [dx, box.x2 - a.x],
@@ -811,8 +814,18 @@ function rewriteEdgePath(
       if (segEndStop > cursor + 1e-4) {
         parts.push(`L${fmt(upcomingCorner.startX)},${fmt(upcomingCorner.startY)}`);
       }
+      const cornerMidX =
+        0.25 * upcomingCorner.startX + 0.5 * upcomingCorner.ctrlX + 0.25 * upcomingCorner.endX;
+      const cornerMidY =
+        0.25 * upcomingCorner.startY + 0.5 * upcomingCorner.ctrlY + 0.25 * upcomingCorner.endY;
       const cornerCoveredByGap = Boolean(
-        gapBoxes?.some((box) => pointInGapBox(upcomingCorner.ctrlX, upcomingCorner.ctrlY, box))
+        gapBoxes?.some(
+          (box) =>
+            pointInGapBox(upcomingCorner.ctrlX, upcomingCorner.ctrlY, box) ||
+            pointInGapBox(cornerMidX, cornerMidY, box) ||
+            pointInGapBox(upcomingCorner.startX, upcomingCorner.startY, box) ||
+            pointInGapBox(upcomingCorner.endX, upcomingCorner.endY, box)
+        )
       );
       if (cornerCoveredByGap) {
         pushMove(parts, { x: upcomingCorner.endX, y: upcomingCorner.endY });
@@ -1045,30 +1058,21 @@ export function applyLineJumpsToSvg(
 
     // Read the ORIGINAL stroke-dasharray before rewriting so we can
     // recompute it against the new total length. The `neo` look emits:
-    //   stroke-dasharray: 0 <oValueS> <len - oValueS - oValueE> <oValueE>;
+    //   solid:  stroke-dasharray: 0 <oValueS> <len - oValueS - oValueE> <oValueE>;
+    //   dashed: stroke-dasharray: 0 <oValueS> <dash> <gap> ... <dash> <gap> <oValueE>;
     // which hides the first oValueS and last oValueE pixels of the stroke
-    // — this is what actually prevents the stroke from poking into the arrow
-    // marker body. Our rewritten path has a different length, so without
-    // updating the "on" portion the hidden tail ends up in the wrong place.
+    // so it does not poke into the arrow marker body. Parse the full
+    // property value so dashed/dotted neo strokes are never flattened into solid.
     const originalStyle = pathEl.getAttribute('style') ?? '';
-    const dasharrayMatch = /stroke-dasharray\s*:\s*0\s+([\d.]+)\s+[\d.]+\s+([\d.]+)/.exec(
-      originalStyle
-    );
-    const preservedOValueS = dasharrayMatch ? Number.parseFloat(dasharrayMatch[1]) : null;
-    const preservedOValueE = dasharrayMatch ? Number.parseFloat(dasharrayMatch[2]) : null;
+    const neoDashSpec = parseNeoStrokeDasharray(originalStyle);
 
     const newD = rewriteEdgePath(renderedEdge, jumps, config, gapBoxes);
     pathEl.setAttribute('d', newD);
 
-    if (
-      preservedOValueS !== null &&
-      preservedOValueE !== null &&
-      typeof (pathEl as SVGPathElement).getTotalLength === 'function'
-    ) {
+    if (neoDashSpec && typeof (pathEl as SVGPathElement).getTotalLength === 'function') {
       const newLen = (pathEl as SVGPathElement).getTotalLength();
       if (Number.isFinite(newLen) && newLen >= 0) {
-        const onLen = Math.max(0, newLen - preservedOValueS - preservedOValueE);
-        const newDasharray = `0 ${preservedOValueS} ${onLen} ${preservedOValueE}`;
+        const newDasharray = formatNeoStrokeDasharray(neoDashSpec, newLen);
         const cleaned = originalStyle
           .replace(/stroke-dasharray\s*:[^;]*;?/g, `stroke-dasharray: ${newDasharray};`)
           .replace(/;\s*;+/g, ';');
@@ -1076,4 +1080,68 @@ export function applyLineJumpsToSvg(
       }
     }
   }
+}
+
+interface NeoStrokeDashSpec {
+  kind: 'solid' | 'dashed';
+  oValueS: number;
+  oValueE: number;
+  dashLen: number;
+  gapLen: number;
+}
+
+const NUMERIC_TOKEN_RE = /^\d+(?:\.\d+)?$/;
+
+function parseNeoStrokeDasharray(styleAttr: string): NeoStrokeDashSpec | null {
+  const match = /stroke-dasharray\s*:\s*([^;]+)/.exec(styleAttr);
+  if (!match) {
+    return null;
+  }
+  const tokens = match[1].trim().split(/\s+/);
+  // Solid neo:  "0 <oValueS> <onLen> <oValueE>" (4 tokens)
+  // Dashed neo: "0 <oValueS> (<dash> <gap>)*k <oValueE>" (3 + 2k tokens, odd >= 5)
+  const isSolidLen = tokens.length === 4;
+  const isDashedLen = tokens.length >= 5 && tokens.length % 2 === 1;
+  if (!isSolidLen && !isDashedLen) {
+    return null;
+  }
+  for (const tok of tokens) {
+    if (!NUMERIC_TOKEN_RE.test(tok)) {
+      return null;
+    }
+  }
+  const values = tokens.map(Number);
+  if (values[0] !== 0) {
+    return null;
+  }
+  const oValueS = values[1];
+  const oValueE = values[values.length - 1];
+  if (isSolidLen) {
+    return { kind: 'solid', oValueS, oValueE, dashLen: 0, gapLen: 0 };
+  }
+  const dashLen = values[2];
+  const gapLen = values[3];
+  if (dashLen <= 0 || gapLen <= 0) {
+    return null;
+  }
+  for (let k = 2; k < values.length - 2; k += 2) {
+    if (values[k] !== dashLen || values[k + 1] !== gapLen) {
+      return null;
+    }
+  }
+  return { kind: 'dashed', oValueS, oValueE, dashLen, gapLen };
+}
+
+function formatNeoStrokeDasharray(spec: NeoStrokeDashSpec, newLen: number): string {
+  const middleLen = Math.max(0, newLen - spec.oValueS - spec.oValueE);
+  if (spec.kind === 'solid') {
+    return `0 ${spec.oValueS} ${middleLen} ${spec.oValueE}`;
+  }
+  const pairLen = spec.dashLen + spec.gapLen;
+  const pairs = Math.max(0, Math.floor(middleLen / pairLen));
+  if (pairs === 0) {
+    return `0 ${spec.oValueS} ${spec.oValueE}`;
+  }
+  const middle = Array<string>(pairs).fill(`${spec.dashLen} ${spec.gapLen}`).join(' ');
+  return `0 ${spec.oValueS} ${middle} ${spec.oValueE}`;
 }
