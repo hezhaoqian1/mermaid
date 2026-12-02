@@ -17,6 +17,12 @@ import {
 import { setupGraphViewbox } from '../../setupGraphViewbox.js';
 import { Uid } from '../../rendering-util/uid.js';
 import type { SankeyNodeAlignment } from '../../config.type.js';
+import type { SankeyLabelPlacement } from './sankeyLayout.js';
+import {
+  computeSankeyLabelPlacements,
+  estimateSankeyTextWidth,
+  formatSankeyValue,
+} from './sankeyLayout.js';
 
 /** d3-sankey computes `layer` at runtime but it's not in the type definitions */
 interface SankeyNodeWithLayer extends d3SankeyNode<{ id: string }, Record<string, unknown>> {
@@ -88,7 +94,7 @@ export const draw = function (text: string, id: string, _version: string, diagOb
   // Establish svg dimensions and get width and height
   //
   const width = conf?.width ?? defaultSankeyConfig.width!;
-  const height = conf?.height ?? defaultSankeyConfig.width!;
+  const height = conf?.height ?? defaultSankeyConfig.height!;
   const useMaxWidth = conf?.useMaxWidth ?? defaultSankeyConfig.useMaxWidth!;
   const nodeAlignment = conf?.nodeAlignment ?? defaultSankeyConfig.nodeAlignment!;
   const prefix = conf?.prefix ?? defaultSankeyConfig.prefix!;
@@ -112,8 +118,13 @@ export const draw = function (text: string, id: string, _version: string, diagOb
   // @ts-ignore TODO: db should be coerced to sankey DB type
   const graph = diagObj.db.getGraph();
 
+  if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length === 0) {
+    setupGraphViewbox(undefined, svg, 8, useMaxWidth);
+    return;
+  }
+
   // Get alignment function
-  const nodeAlign = alignmentsMap[nodeAlignment];
+  const nodeAlign = alignmentsMap[nodeAlignment] ?? d3SankeyJustify;
 
   // Construct and configure a Sankey generator
   // That will be a function that calculates nodes and links dimensions
@@ -147,84 +158,12 @@ export const draw = function (text: string, id: string, _version: string, diagOb
    * @returns The color for the node
    */
   const getNodeColor = (nodeId: string): string => {
-    return nodeColors[nodeId] ?? colorScheme(nodeId);
+    return Object.prototype.hasOwnProperty.call(nodeColors, nodeId)
+      ? nodeColors[nodeId]
+      : colorScheme(nodeId);
   };
 
-  // Create rectangles for nodes
-  svg
-    .append('g')
-    .attr('class', 'nodes')
-    .selectAll('.node')
-    .data(graph.nodes)
-    .join('g')
-    .attr('class', 'node')
-    .attr('id', (d: any) => (d.uid = Uid.next('node-')).id)
-    .attr('transform', function (d: any) {
-      return 'translate(' + d.x0 + ',' + d.y0 + ')';
-    })
-    .attr('x', (d: any) => d.x0)
-    .attr('y', (d: any) => d.y0)
-    .append('rect')
-    .attr('height', (d: any) => {
-      return d.y1 - d.y0;
-    })
-    .attr('width', (d: any) => d.x1 - d.x0)
-    .attr('fill', (d: any) => getNodeColor(d.id));
-
-  const getText = ({ id, value }: { id: string; value: number }) => {
-    if (!showValues) {
-      return id;
-    }
-    return `${id}\n${prefix}${Math.round(value * 100) / 100}${suffix}`;
-  };
-
-  /**
-   * Determines label position based on node position or layer.
-   * For 'outlined' style, uses layer-based positioning relative to central node.
-   * For 'legacy' style, uses position-based positioning (original behavior).
-   *
-   * @param d - Node data with layer/position information
-   * @returns Object with x position and text-anchor
-   */
-  const getLabelPosition = (d: any): { x: number; anchor: string } => {
-    if (labelStyle === 'outlined') {
-      // Layer-based: left-of-center nodes get labels on the left
-      const nodeLayer = d.layer ?? 0;
-      if (nodeLayer < centralNodeLayer) {
-        return { x: d.x0 - 6, anchor: 'end' };
-      }
-      return { x: d.x1 + 6, anchor: 'start' };
-    }
-    // Legacy: position-based (original behavior)
-    if (d.x0 < width / 2) {
-      return { x: d.x1 + 6, anchor: 'start' };
-    }
-    return { x: d.x0 - 6, anchor: 'end' };
-  };
-
-  // Create labels for nodes
-  const labelsGroup = svg.append('g').attr('class', 'node-labels').attr('font-size', 14);
-
-  const appendLabel = (className?: string) =>
-    labelsGroup
-      .selectAll(className ? `.${className}` : 'text')
-      .data(graph.nodes)
-      .join('text')
-      .attr('class', className ?? null)
-      .attr('x', (d: any) => getLabelPosition(d).x)
-      .attr('y', (d: any) => (d.y1 + d.y0) / 2)
-      .attr('dy', `${showValues ? '0' : '0.35'}em`)
-      .attr('text-anchor', (d: any) => getLabelPosition(d).anchor)
-      .text(getText);
-
-  if (labelStyle === 'outlined') {
-    appendLabel('sankey-label-bg');
-    appendLabel('sankey-label-fg');
-  } else {
-    appendLabel();
-  }
-
-  // Creates the paths that represent the links.
+  // Creates the paths that represent the links (painted beneath nodes & labels for legibility).
   const link = svg
     .append('g')
     .attr('class', 'links')
@@ -278,7 +217,159 @@ export const draw = function (text: string, id: string, _version: string, diagOb
     .attr('stroke', coloring)
     .attr('stroke-width', (d: any) => Math.max(1, d.width));
 
-  setupGraphViewbox(undefined, svg, 0, useMaxWidth);
+  // Create rectangles for nodes
+  svg
+    .append('g')
+    .attr('class', 'nodes')
+    .selectAll('.node')
+    .data(graph.nodes)
+    .join('g')
+    .attr('class', 'node')
+    .attr('id', (d: any) => (d.uid = Uid.next('node-')).id)
+    .attr('transform', function (d: any) {
+      return 'translate(' + d.x0 + ',' + d.y0 + ')';
+    })
+    .attr('x', (d: any) => d.x0)
+    .attr('y', (d: any) => d.y0)
+    .append('rect')
+    .attr('height', (d: any) => {
+      return Math.max(0, d.y1 - d.y0);
+    })
+    .attr('width', (d: any) => Math.max(0, d.x1 - d.x0))
+    .attr('fill', (d: any) => getNodeColor(d.id));
+
+  // Batch-measure all node titles & formatted values in a single hidden SVG group (<= 1 reflow).
+  const LABEL_FONT_SIZE = 14;
+  const VALUE_FONT_SIZE = 12;
+  const measuredWidthCache = new Map<string, number>();
+  const tmpMeasureGroup = svg.append('g').attr('visibility', 'hidden').attr('class', 'node-labels');
+  try {
+    const uniqueInputs: { key: string; text: string; fontSize: number }[] = [];
+    const seenKeys = new Set<string>();
+    const enqueueMeasure = (labelText: string, fontSize: number) => {
+      const key = `${fontSize}\0${labelText}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        uniqueInputs.push({ key, text: labelText, fontSize });
+      }
+    };
+    for (const node of graph.nodes as SankeyNodeWithLayer[]) {
+      enqueueMeasure(node.id, LABEL_FONT_SIZE);
+      if (showValues) {
+        enqueueMeasure(formatSankeyValue(node.value ?? 0, prefix, suffix), VALUE_FONT_SIZE);
+      }
+    }
+    const textNodes = uniqueInputs.map((item) =>
+      tmpMeasureGroup.append('text').attr('font-size', item.fontSize).text(item.text).node()
+    );
+    for (const [idx, el] of textNodes.entries()) {
+      const item = uniqueInputs[idx];
+      let measured = 0;
+      if (el && typeof el.getBBox === 'function') {
+        try {
+          const bbox = el.getBBox();
+          if (bbox && Number.isFinite(bbox.width) && bbox.width > 0) {
+            measured = bbox.width;
+          }
+        } catch {
+          // Fall back to proportional width estimate below.
+        }
+      }
+      measuredWidthCache.set(
+        item.key,
+        measured > 0 ? measured : estimateSankeyTextWidth(item.text, item.fontSize)
+      );
+    }
+  } finally {
+    tmpMeasureGroup.remove();
+  }
+
+  const measureLabelWidth = (labelText: string, fontSize: number): number => {
+    const cached = measuredWidthCache.get(`${fontSize}\0${labelText}`);
+    return cached ?? estimateSankeyTextWidth(labelText, fontSize);
+  };
+
+  const placements: SankeyLabelPlacement[] = computeSankeyLabelPlacements(
+    (graph.nodes as SankeyNodeWithLayer[]).map((node) => ({
+      id: node.id,
+      value: node.value ?? 0,
+      x0: node.x0 ?? 0,
+      x1: node.x1 ?? 0,
+      y0: node.y0 ?? 0,
+      y1: node.y1 ?? 0,
+      layer: node.layer,
+    })),
+    {
+      width,
+      height,
+      labelStyle,
+      centralNodeLayer,
+      showValues,
+      prefix,
+      suffix,
+      fontSize: LABEL_FONT_SIZE,
+      valueFontSize: VALUE_FONT_SIZE,
+      measureWidth: measureLabelWidth,
+    }
+  );
+
+  // Create labels for nodes (painted above links & nodes so text stays legible).
+  const labelsGroup = svg
+    .append('g')
+    .attr('class', 'node-labels')
+    .attr('font-size', LABEL_FONT_SIZE);
+
+  const appendLabel = (className?: string) =>
+    labelsGroup
+      .selectAll(className ? `.${className}` : 'text')
+      .data(placements)
+      .join('text')
+      .attr('class', className ?? null)
+      .attr('x', (placement: SankeyLabelPlacement) => placement.x)
+      .attr('y', (placement: SankeyLabelPlacement) => placement.y)
+      .attr('text-anchor', (placement: SankeyLabelPlacement) => placement.anchor)
+      .each(function (this: SVGTextElement, placement: SankeyLabelPlacement) {
+        const textEl = d3select(this);
+        const hasMultipleLines =
+          placement.titleLines.length > 1 || placement.valueLine !== undefined;
+        if (!hasMultipleLines) {
+          textEl.attr('dy', '0.35em').text(placement.titleLines[0] ?? '');
+          return;
+        }
+        textEl.attr('dominant-baseline', 'middle');
+        const topY = placement.y - placement.blockHeight / 2;
+        for (const [lineIdx, line] of placement.titleLines.entries()) {
+          textEl
+            .append('tspan')
+            .attr('x', placement.x)
+            .attr('y', topY + lineIdx * placement.titleLineHeight + placement.titleLineHeight / 2)
+            .attr('font-size', placement.fontSize)
+            .text(line);
+        }
+        if (placement.valueLine !== undefined) {
+          textEl
+            .append('tspan')
+            .attr('class', 'sankey-value-label')
+            .attr('x', placement.x)
+            .attr(
+              'y',
+              topY +
+                placement.titleLines.length * placement.titleLineHeight +
+                placement.valueLineHeight / 2
+            )
+            .attr('font-size', placement.valueFontSize)
+            .text(placement.valueLine);
+        }
+      });
+
+  if (labelStyle === 'outlined') {
+    appendLabel('sankey-label-bg');
+    appendLabel('sankey-label-fg');
+  } else {
+    appendLabel();
+  }
+
+  setupGraphViewbox(undefined, svg, 8, useMaxWidth);
 };
 
 export default {
