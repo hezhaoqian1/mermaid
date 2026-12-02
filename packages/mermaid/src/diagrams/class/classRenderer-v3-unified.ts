@@ -41,7 +41,7 @@ export const getClasses = function (
 export const draw = async function (text: string, id: string, _version: string, diag: any) {
   log.info('REF0:');
   log.info('Drawing class diagram (v3)', id);
-  const { securityLevel, state: conf, layout } = getConfig();
+  const { securityLevel, class: classConf, state: stateConf, layout } = getConfig();
   // Extracting the data from the parsed structure into a more usable form
   // Not related to the refactoring, but this is the first step in the rendering process
   // diag.db.extract(diag.db.getRootDocV2());
@@ -59,20 +59,27 @@ export const draw = async function (text: string, id: string, _version: string, 
   data4Layout.type = diag.type;
   data4Layout.layoutAlgorithm = getRegisteredLayoutAlgorithm(layout);
 
-  data4Layout.nodeSpacing = conf?.nodeSpacing || 50;
-  data4Layout.rankSpacing = conf?.rankSpacing || 50;
+  // Honor config.class spacing first, falling back to config.state for backward compatibility
+  // with existing callers that configure class layout via state.rankSpacing / state.nodeSpacing.
+  data4Layout.nodeSpacing = classConf?.nodeSpacing ?? stateConf?.nodeSpacing ?? 50;
+  data4Layout.rankSpacing = classConf?.rankSpacing ?? stateConf?.rankSpacing ?? 50;
   data4Layout.markers = ['aggregation', 'extension', 'composition', 'dependency', 'lollipop'];
   data4Layout.diagramId = id;
   await render(data4Layout, svg);
-  const padding = 8;
+  const padding = classConf?.diagramPadding ?? 8;
   utils.insertTitle(
     svg,
     'classDiagramTitleText',
-    conf?.titleTopMargin ?? 25,
+    classConf?.titleTopMargin ?? stateConf?.titleTopMargin ?? 25,
     diag.db.getDiagramTitle()
   );
 
-  setupViewPortForSVG(svg, padding, 'classDiagram', conf?.useMaxWidth ?? true);
+  setupViewPortForSVG(
+    svg,
+    padding,
+    'classDiagram',
+    classConf?.useMaxWidth ?? stateConf?.useMaxWidth ?? true
+  );
 };
 
 export default {

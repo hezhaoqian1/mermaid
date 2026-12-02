@@ -153,7 +153,11 @@ describe('hexagon shape geometry and padding', () => {
       width: Number.NaN,
       height: Number.POSITIVE_INFINITY,
     };
+    labelHelperMock.mockClear();
     await hexagon(createParent(), nonFiniteNode);
+    expect(labelHelperMock).toHaveBeenCalledTimes(1);
+    expect(labelHelperMock.mock.calls[0][1].width).toBeUndefined();
+    expect(labelHelperMock.mock.calls[0][1].height).toBeUndefined();
     expect(nonFiniteNode.height).toBeCloseTo(minH, 5);
     expect(nonFiniteNode.width).toBeCloseTo(minW, 5);
   });

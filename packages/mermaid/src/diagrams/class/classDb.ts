@@ -1,7 +1,7 @@
 import { select } from 'd3';
 import { log } from '../../logger.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
-import common from '../common/common.js';
+import common, { parseGenericTypes } from '../common/common.js';
 import utils, { getEdgeId, splitCallbackArgs } from '../../utils.js';
 import {
   setAccTitle,
@@ -78,15 +78,29 @@ export class ClassDB implements DiagramDB {
     this.setCssStyle = this.setCssStyle.bind(this);
   }
 
+  private formatClassText(label: string, type: string): string {
+    if (!type) {
+      return label;
+    }
+    const escapedType = type.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    return `${label}&lt;${escapedType}&gt;`;
+  }
+
   private splitClassNameAndType(_id: string) {
     const id = common.sanitizeText(_id, getConfig());
     let genericType = '';
     let className = id;
 
-    if (id.indexOf('~') > 0) {
-      const split = id.split('~');
-      className = sanitizeText(split[0]);
-      genericType = sanitizeText(split[1]);
+    const firstTilde = id.indexOf('~');
+    if (firstTilde > 0) {
+      const lastTilde = id.lastIndexOf('~');
+      const rawGeneric =
+        lastTilde > firstTilde ? id.slice(firstTilde + 1, lastTilde) : id.slice(firstTilde + 1);
+      className = sanitizeText(id.slice(0, firstTilde));
+      // Sanitize raw '~'-delimited generic first so DOMPurify strips real HTML tags
+      // without eating valid nested '<Type>' parameters produced by parseGenericTypes;
+      // formatClassText then entity-escapes '<' and '>' for safe HTML/SVG rendering.
+      genericType = parseGenericTypes(sanitizeText(rawGeneric));
     }
 
     return { className: className, type: genericType };
@@ -99,9 +113,12 @@ export class ClassDB implements DiagramDB {
     }
 
     const { className } = this.splitClassNameAndType(id);
-    this.classes.get(className)!.label = label;
-    this.classes.get(className)!.text =
-      `${label}${this.classes.get(className)!.type ? `<${this.classes.get(className)!.type}>` : ''}`;
+    const classNode = this.classes.get(className);
+    if (!classNode) {
+      return;
+    }
+    classNode.label = label;
+    classNode.text = this.formatClassText(label, classNode.type);
   }
 
   /**
@@ -124,7 +141,7 @@ export class ClassDB implements DiagramDB {
       id: name,
       type: type,
       label: name,
-      text: `${name}${type ? `&lt;${type}&gt;` : ''}`,
+      text: this.formatClassText(name, type),
       shape: 'classBox',
       cssClasses: 'default',
       methods: [],
