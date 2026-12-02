@@ -380,15 +380,18 @@ describe('PR #R6C Gantt CJK section leftPadding, unified label placement & clipp
       expect(Number(v1Text.getAttribute('x')) + v1WidthAt15 / 2).toBeLessThanOrEqual(finalW);
 
       // 2. w === 0 (jsdom default offsetWidth without useWidth) renders cleanly without NaN
+      // and guards fitsOutsideLeft on non-positive plot widths so overflowing labels stay >= 0
       setConfig({ gantt: { useWidth: undefined } });
       const svgZeroW = await renderGantt(
         'gantt-zero-w',
         `gantt
     dateFormat YYYY-MM-DD
     section 零宽容器校验
-    任务 :t0, 2026-01-01, 2d`
+    零宽容器超长中文任务名称校验 :t0, 2026-01-01, 2d`
       );
       expect(svgZeroW.outerHTML).not.toContain('NaN');
+      const zeroWText = svgZeroW.querySelector('text#gantt-zero-w-t0-text')!;
+      expect(Number(zeroWText.getAttribute('x'))).toBeGreaterThanOrEqual(0);
 
       // 3. NaN useWidth falls back safely without NaN viewBox or transform
       setConfig({ gantt: { useWidth: Number.NaN } });

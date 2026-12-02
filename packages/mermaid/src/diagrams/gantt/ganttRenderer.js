@@ -568,7 +568,10 @@ export const draw = function (text, id, version, diagObj) {
       // Place non-empty milestone labels outside the rotated diamond, and overflowed task labels outside their bar
       if ((d.milestone && textWidth > 0) || textWidth > endX - startX) {
         const overflowsRight = endX + textWidth + rightOverflowThreshold > w;
-        const fitsOutsideLeft = startX - 5 >= textWidth;
+        // Guard non-positive plot widths (e.g. w === 0 in jsdom/hidden containers where timeScale
+        // produces negative endX) so outsideRight never emits negative x coordinates.
+        const fitsOutsideLeft =
+          w <= effectiveLeftPadding + baseRightPadding || startX - 5 >= textWidth;
         if (overflowsRight && fitsOutsideLeft) {
           x = startX + theSidePad - 5;
           mode = 'outsideLeft';
