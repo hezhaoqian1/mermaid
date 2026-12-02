@@ -548,4 +548,163 @@ describe('PR #R6E QuadrantChart CJK title/header wrapping & point label collisio
     expect(hugeBoxRes).toHaveLength(40);
     expect(performance.now() - tHugeBox).toBeLessThan(50);
   });
+
+  it('prevents opposing long CJK X/Y axis labels from colliding and keeps closing punctuation strictly within maxWidth (CROSS-P1-3)', async () => {
+    // 1. Closing punctuation must NEVER overflow maxWidth via 1.06x slack (would clip 500px viewBox!)
+    // Exact boundary: 24 CJK chars (480px <= 484) immediately followed by `），` (+40px > 484)
+    const boundaryPunctText = '一二三四五六七八九十一二三四五六七八九十一二三四），尾';
+    const boundaryW = estimateLineWidth(boundaryPunctText, 20);
+    const wrappedBoundary = wrapQuadrantTextLines(boundaryPunctText, boundaryW, 484);
+    expect(wrappedBoundary.length).toBeGreaterThanOrEqual(2);
+    for (const line of wrappedBoundary) {
+      expect(line.startsWith('）')).toBe(false);
+      expect(line.startsWith('，')).toBe(false);
+      expect(estimateLineWidth(line, 20)).toBeLessThanOrEqual(484 + 0.5);
+    }
+
+    const titleText = '跨境电商核心履约系统高可用架构演进规划（含多活容灾），全链路压测验收标准';
+    const titleW = estimateLineWidth(titleText, 20);
+    const wrapped = wrapQuadrantTextLines(titleText, titleW, 484);
+    expect(wrapped.length).toBeGreaterThanOrEqual(2);
+    for (const line of wrapped) {
+      expect(line.startsWith('）')).toBe(false);
+      expect(line.startsWith('，')).toBe(false);
+      expect(estimateLineWidth(line, 20)).toBeLessThanOrEqual(484 + 0.5);
+    }
+
+    // 2. Opposing 16-char CJK X-axis and 15-char CJK Y-axis labels on default 500x500 chart
+    const restore = installSvgBBoxMock();
+    try {
+      setConfig({});
+      const svg = await renderQuadrant(
+        'quad-opposing-axes',
+        `quadrantChart
+    title 对向超长中文轴标签防碰撞校验
+    x-axis 研发基础设施改造成本极低的一侧 --> 研发基础设施改造成本极高的一侧
+    y-axis 业务稳定性与核心收益偏低的一侧 --> 业务稳定性与核心收益极高的一侧
+    quadrant-1 象限一
+    quadrant-2 象限二
+    quadrant-3 象限三
+    quadrant-4 象限四
+    节点甲: [0.5, 0.5]`
+      );
+
+      const vb = (svg.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+      const vbW = vb[2];
+      const vbH = vb[3];
+
+      const axisNodes = [...svg.querySelectorAll('g.labels g.label text')];
+      expect(axisNodes).toHaveLength(4);
+
+      const measureAxisSpan = (node: Element) => {
+        const fontSize = Number(node.getAttribute('font-size') ?? 16) || 16;
+        const tspans = [...node.querySelectorAll('tspan')];
+        const lineW =
+          tspans.length > 0
+            ? Math.max(...tspans.map((t) => estimateLineWidth(t.textContent ?? '', fontSize)))
+            : estimateLineWidth(node.textContent ?? '', fontSize);
+        const tr = parseTranslate(node);
+        const rotMatch = /rotate\(\s*([+-]?\d+(?:\.\d+)?)\s*\)/.exec(
+          node.getAttribute('transform') ?? ''
+        );
+        const rot = rotMatch ? Number(rotMatch[1]) : 0;
+        return { x: tr.x, y: tr.y, rot, lineW, lines: Math.max(1, tspans.length) };
+      };
+
+      const xLabels = axisNodes.map(measureAxisSpan).filter((a) => a.rot === 0);
+      const yLabels = axisNodes.map(measureAxisSpan).filter((a) => a.rot === -90);
+      expect(xLabels).toHaveLength(2);
+      expect(yLabels).toHaveLength(2);
+
+      // X-axis pair: strictly separated and inside [4, vbW - 4]
+      xLabels.sort((a, b) => a.x - b.x);
+      expect(xLabels[0].x - xLabels[0].lineW / 2).toBeGreaterThanOrEqual(3);
+      expect(xLabels[1].x + xLabels[1].lineW / 2).toBeLessThanOrEqual(vbW - 3);
+      expect(xLabels[0].x + xLabels[0].lineW / 2 + 4).toBeLessThanOrEqual(
+        xLabels[1].x - xLabels[1].lineW / 2
+      );
+
+      // Y-axis pair: strictly separated and inside [4, vbH - 4]
+      yLabels.sort((a, b) => a.y - b.y);
+      expect(yLabels[0].y - yLabels[0].lineW / 2).toBeGreaterThanOrEqual(3);
+      expect(yLabels[1].y + yLabels[1].lineW / 2).toBeLessThanOrEqual(vbH - 3);
+      expect(yLabels[0].y + yLabels[0].lineW / 2 + 4).toBeLessThanOrEqual(
+        yLabels[1].y - yLabels[1].lineW / 2
+      );
+
+      // 3. Asymmetric opposing pair (sum fits single-line within 492px): separates cleanly without wrapping!
+      setConfig({});
+      const svgAsym = await renderQuadrant(
+        'quad-asym-axes',
+        `quadrantChart
+    title 非对称对向轴推开验证
+    x-axis 研发基础设施改造成本极低的一侧说明文字 --> 改造成本偏高的一侧
+    y-axis 低 --> 高
+    节点乙: [0.5, 0.5]`
+      );
+      expect(svgAsym.getAttribute('viewBox')).toBe('0 0 500 500');
+      const asymXNodes = [...svgAsym.querySelectorAll('g.labels g.label text')]
+        .map(measureAxisSpan)
+        .filter((a) => a.rot === 0)
+        .sort((a, b) => a.x - b.x);
+      expect(asymXNodes).toHaveLength(2);
+      expect(asymXNodes[0].lines).toBe(1);
+      expect(asymXNodes[1].lines).toBe(1);
+      expect(asymXNodes[0].x + asymXNodes[0].lineW / 2 + 4).toBeLessThanOrEqual(
+        asymXNodes[1].x - asymXNodes[1].lineW / 2
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it('keeps 1500 distributed points and 800 single-quadrant points fast in 500x500 plot bounds (CROSS-P1-4)', () => {
+    const distPts: PointLabelInput[] = Array.from({ length: 1500 }, (_, i) => {
+      const col = i % 50;
+      const row = Math.floor(i / 50);
+      const x = 35 + col * 9;
+      const y = 55 + row * 14;
+      return {
+        x,
+        y,
+        radius: 5,
+        defaultLabelX: x,
+        defaultLabelY: y + 5,
+        labelW: 48,
+        labelH: 14,
+        textPadding: 5,
+      };
+    });
+    const tDist = performance.now();
+    const distRes = resolvePointLabelPlacements(distPts, { x1: 30, y1: 50, x2: 495, y2: 495 }, []);
+    const distElapsed = performance.now() - tDist;
+    expect(distRes).toHaveLength(1500);
+    expect(distElapsed).toBeLessThan(120);
+
+    const singleQuadPts: PointLabelInput[] = Array.from({ length: 800 }, (_, i) => {
+      const col = i % 32;
+      const row = Math.floor(i / 32);
+      const x = 40 + col * 7;
+      const y = 60 + row * 8;
+      return {
+        x,
+        y,
+        radius: 5,
+        defaultLabelX: x,
+        defaultLabelY: y + 5,
+        labelW: 48,
+        labelH: 14,
+        textPadding: 5,
+      };
+    });
+    const tQuad = performance.now();
+    const quadRes = resolvePointLabelPlacements(
+      singleQuadPts,
+      { x1: 30, y1: 50, x2: 495, y2: 495 },
+      []
+    );
+    const quadElapsed = performance.now() - tQuad;
+    expect(quadRes).toHaveLength(800);
+    expect(quadElapsed).toBeLessThan(100);
+  });
 });
