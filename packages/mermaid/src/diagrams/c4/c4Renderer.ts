@@ -27,6 +27,15 @@ import type {
 import { shapes } from '../../rendering-util/rendering-elements/shapes.js';
 import { buildC4Node } from './c4ShapeAdapter.js';
 import intersect from '../../rendering-util/rendering-elements/intersect/index.js';
+import {
+  computeC4RelWrapLimit,
+  computeC4ViewBox,
+  estimateC4TextWidth,
+  resolveC4RelLabelPlacements,
+  wrapC4TextLines,
+  type C4RectBox,
+  type C4RelLayoutInput,
+} from './c4Layout.js';
 
 type C4DB = typeof c4Db;
 
@@ -279,11 +288,50 @@ export const drawBoundary = function (diagram: SVG, boundary: C4Boundary, bounds
   svgDraw.drawBoundary(diagram, boundary, conf);
 };
 
+interface C4RenderObstacles {
+  shapeBoxes: C4RectBox[];
+  boundaryBoxes: C4RectBox[];
+  boundaryHeaderBoxes: C4RectBox[];
+  boundaryTopBorders: C4RectBox[];
+}
+
+function measureLinesWidth(lines: readonly string[], textConf: C4Font): number {
+  let maxW = 0;
+  for (const line of lines) {
+    const measured = calculateTextWidth(line, textConf as TextDimensionConfig);
+    const est = estimateC4TextWidth(line, textConf.fontSize);
+    const w = Number.isFinite(measured) && measured > 0 ? Math.max(measured, est * 0.92) : est;
+    if (w > maxW) {
+      maxW = w;
+    }
+  }
+  return maxW;
+}
+
+function safeReadSvgTextWidth(
+  node: SVGTextElement | null,
+  fallbackText: string,
+  fontSize: number
+): number {
+  if (node && typeof node.getBBox === 'function') {
+    try {
+      const bbox = node.getBBox();
+      if (bbox && Number.isFinite(bbox.width) && bbox.width > 0) {
+        return bbox.width;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  return estimateC4TextWidth(fallbackText, fontSize);
+}
+
 export const drawC4ShapeArray = async function (
   currentBounds: Bounds,
   diagram: SVG,
   c4ShapeArray: C4Shape[],
-  c4ShapeKeys: string[]
+  c4ShapeKeys: string[],
+  obstacles?: C4RenderObstacles
 ) {
   const mermaidConfig = getConfig();
   const look = mermaidConfig.look ?? 'classic';
@@ -323,6 +371,12 @@ export const drawC4ShapeArray = async function (
   // Position with the legacy grid.
   for (const c4Shape of c4Shapes) {
     currentBounds.insert(c4Shape);
+    obstacles?.shapeBoxes.push({
+      x1: c4Shape.x,
+      y1: c4Shape.y,
+      x2: c4Shape.x + c4Shape.width,
+      y2: c4Shape.y + c4Shape.height,
+    });
   }
 
   // Pass 2 (draw): render each shape into a group already translated to its grid position
@@ -389,28 +443,22 @@ export const drawRels = function (
   rels: C4Rel[],
   getC4ShapeObj: (alias: string) => C4Element | undefined,
   diagObj: Diagram,
-  diagramId: string
-) {
+  diagramId: string,
+  obstacles?: C4RenderObstacles
+): C4RectBox[] {
   const diagramType = (diagObj.db as C4DB).getC4Type();
+  const relLayoutInputs: C4RelLayoutInput[] = [];
   let i = 0;
-  for (const rel of rels) {
+  for (const [relIdx, rel] of rels.entries()) {
     i = i + 1;
-    const relTextWrap = rel.wrap && conf.wrap;
+    const relTextWrap = Boolean(rel.wrap || conf.wrap);
     const relConf = messageFont(conf);
+    const fontSize =
+      Number.isFinite(relConf.fontSize) && relConf.fontSize > 0 ? relConf.fontSize : 12;
+    const lineStep = Math.round(fontSize * 1.25);
+
     if (diagramType === 'C4Dynamic') {
       rel.label.text = i + ': ' + rel.label.text;
-    }
-    let textLimitWidth = calculateTextWidth(rel.label.text, relConf as TextDimensionConfig);
-    calcC4ShapeTextWH('label', rel, relTextWrap, relConf, textLimitWidth);
-
-    if (rel.techn && rel.techn.text !== '') {
-      textLimitWidth = calculateTextWidth(rel.techn.text, relConf as TextDimensionConfig);
-      calcC4ShapeTextWH('techn', rel, relTextWrap, relConf, textLimitWidth);
-    }
-
-    if (rel.descr && rel.descr.text !== '') {
-      textLimitWidth = calculateTextWidth(rel.descr.text, relConf as TextDimensionConfig);
-      calcC4ShapeTextWH('descr', rel, relTextWrap, relConf, textLimitWidth);
     }
 
     const fromNode = getC4ShapeObj(rel.from);
@@ -428,8 +476,83 @@ export const drawRels = function (
     }
     rel.startPoint = points.startPoint;
     rel.endPoint = points.endPoint;
+
+    const wrapLimit = computeC4RelWrapLimit(points.startPoint, points.endPoint);
+
+    // Measure and wrap rel.label cleanly for CJK & short horizontal corridors
+    const rawMeasuredLabelW = calculateTextWidth(rel.label.text, relConf as TextDimensionConfig);
+    const estLabelW = estimateC4TextWidth(rel.label.text, fontSize);
+    const rawLabelW =
+      Number.isFinite(rawMeasuredLabelW) && rawMeasuredLabelW > 0
+        ? Math.max(rawMeasuredLabelW, estLabelW * 0.95)
+        : estLabelW;
+    const labelLines = relTextWrap
+      ? wrapC4TextLines(rel.label.text, fontSize, wrapLimit, rawLabelW)
+      : rel.label.text.split(common.lineBreakRegex);
+    rel.label.text = labelLines.join('<br/>');
+    rel.label.textLines = labelLines.length;
+    rel.label.width = measureLinesWidth(labelLines, relConf);
+    rel.label.height =
+      labelLines.length > 1 ? (labelLines.length - 1) * lineStep + fontSize : fontSize + 2;
+
+    let technW = 0;
+    let technH = 0;
+    if (rel.techn && rel.techn.text !== '') {
+      const bracketedTechn = '[' + rel.techn.text + ']';
+      const rawMeasuredTechnW = calculateTextWidth(bracketedTechn, relConf as TextDimensionConfig);
+      const estTechnW = estimateC4TextWidth(bracketedTechn, fontSize);
+      const rawTechnW =
+        Number.isFinite(rawMeasuredTechnW) && rawMeasuredTechnW > 0
+          ? Math.max(rawMeasuredTechnW, estTechnW * 0.95)
+          : estTechnW;
+      const technLines = relTextWrap
+        ? wrapC4TextLines(rel.techn.text, fontSize, Math.max(wrapLimit, 110), rawTechnW)
+        : rel.techn.text.split(common.lineBreakRegex);
+      rel.techn.text = technLines.join('<br/>');
+      rel.techn.textLines = technLines.length;
+      const measuredBracketLines = technLines.map((line, idx) =>
+        idx === 0 && idx === technLines.length - 1
+          ? `[${line}]`
+          : idx === 0
+            ? `[${line}`
+            : idx === technLines.length - 1
+              ? `${line}]`
+              : line
+      );
+      technW = measureLinesWidth(measuredBracketLines, relConf);
+      technH = technLines.length > 1 ? (technLines.length - 1) * lineStep + fontSize : fontSize + 2;
+      rel.techn.width = technW;
+      rel.techn.height = technH;
+    }
+
+    if (rel.descr && rel.descr.text !== '') {
+      const descrLimitWidth = calculateTextWidth(rel.descr.text, relConf as TextDimensionConfig);
+      calcC4ShapeTextWH('descr', rel, relTextWrap, relConf, descrLimitWidth);
+    }
+
+    const offsetX = rel.offsetX ? parseInt(String(rel.offsetX)) : 0;
+    const offsetY = rel.offsetY ? parseInt(String(rel.offsetY)) : 0;
+    relLayoutInputs.push({
+      start: points.startPoint,
+      end: points.endPoint,
+      curved: relIdx > 0,
+      labelW: rel.label.width,
+      labelH: rel.label.height,
+      technW,
+      technH,
+      manualOffsetX: Number.isFinite(offsetX) ? offsetX : 0,
+      manualOffsetY: Number.isFinite(offsetY) ? offsetY : 0,
+    });
   }
-  svgDraw.drawRels(diagram, rels, conf, diagramId);
+
+  const placements = resolveC4RelLabelPlacements(
+    relLayoutInputs,
+    obstacles?.shapeBoxes ?? [],
+    obstacles?.boundaryHeaderBoxes ?? [],
+    obstacles?.boundaryTopBorders ?? []
+  );
+  svgDraw.drawRels(diagram, rels, conf, diagramId, placements);
+  return placements.map((p) => p.box);
 };
 
 async function drawInsideBoundary(
@@ -437,7 +560,8 @@ async function drawInsideBoundary(
   parentBoundaryAlias: string,
   parentBounds: Bounds,
   currentBoundaries: C4Boundary[],
-  diagObj: Diagram
+  diagObj: Diagram,
+  obstacles?: C4RenderObstacles
 ) {
   const db = diagObj.db as C4DB;
   const currentBounds = new Bounds(diagObj);
@@ -463,42 +587,44 @@ async function drawInsideBoundary(
     const currentBoundaryLabelConf = boundaryFont(conf);
     currentBoundaryLabelConf.fontSize = currentBoundaryLabelConf.fontSize + 2;
     currentBoundaryLabelConf.fontWeight = 'bold';
-    const label = calcC4ShapeTextWH(
-      'label',
-      currentBoundary,
-      currentBoundaryTextWrap,
-      currentBoundaryLabelConf,
-      currentBounds.data.widthLimit
-    );
-    label.Y = Y + 8;
-    Y = label.Y + label.height;
-
-    if (currentBoundary.type && currentBoundary.type.text !== '') {
-      currentBoundary.type.text = '[' + currentBoundary.type.text + ']';
-      const currentBoundaryTypeConf = boundaryFont(conf);
-      const type = calcC4ShapeTextWH(
-        'type',
+    if (currentBoundary.alias !== 'global') {
+      const label = calcC4ShapeTextWH(
+        'label',
         currentBoundary,
         currentBoundaryTextWrap,
-        currentBoundaryTypeConf,
+        currentBoundaryLabelConf,
         currentBounds.data.widthLimit
       );
-      type.Y = Y + 5;
-      Y = type.Y + type.height;
-    }
+      label.Y = Y + 16;
+      Y = label.Y + label.height;
 
-    if (currentBoundary.descr && currentBoundary.descr.text !== '') {
-      const currentBoundaryDescrConf = boundaryFont(conf);
-      currentBoundaryDescrConf.fontSize = currentBoundaryDescrConf.fontSize - 2;
-      const descr = calcC4ShapeTextWH(
-        'descr',
-        currentBoundary,
-        currentBoundaryTextWrap,
-        currentBoundaryDescrConf,
-        currentBounds.data.widthLimit
-      );
-      descr.Y = Y + 20;
-      Y = descr.Y + descr.height;
+      if (currentBoundary.type && currentBoundary.type.text !== '') {
+        currentBoundary.type.text = '[' + currentBoundary.type.text + ']';
+        const currentBoundaryTypeConf = boundaryFont(conf);
+        const type = calcC4ShapeTextWH(
+          'type',
+          currentBoundary,
+          currentBoundaryTextWrap,
+          currentBoundaryTypeConf,
+          currentBounds.data.widthLimit
+        );
+        type.Y = Y + 8;
+        Y = type.Y + type.height;
+      }
+
+      if (currentBoundary.descr && currentBoundary.descr.text !== '') {
+        const currentBoundaryDescrConf = boundaryFont(conf);
+        currentBoundaryDescrConf.fontSize = currentBoundaryDescrConf.fontSize - 2;
+        const descr = calcC4ShapeTextWH(
+          'descr',
+          currentBoundary,
+          currentBoundaryTextWrap,
+          currentBoundaryDescrConf,
+          currentBounds.data.widthLimit
+        );
+        descr.Y = Y + 20;
+        Y = descr.Y + descr.height;
+      }
     }
 
     if (i == 0 || i % c4BoundaryInRow === 0) {
@@ -526,7 +652,8 @@ async function drawInsideBoundary(
         currentBounds,
         diagram,
         currentPersonOrSystemArray,
-        currentPersonOrSystemKeys
+        currentPersonOrSystemKeys,
+        obstacles
       );
     }
     parentBoundaryAlias = currentBoundary.alias;
@@ -539,12 +666,42 @@ async function drawInsideBoundary(
         parentBoundaryAlias,
         currentBounds,
         nextCurrentBoundaries,
-        diagObj
+        diagObj,
+        obstacles
       );
     }
     // draw boundary
     if (currentBoundary.alias !== 'global') {
       drawBoundary(diagram, currentBoundary, currentBounds);
+      if (obstacles) {
+        obstacles.boundaryBoxes.push({
+          x1: currentBoundary.x,
+          y1: currentBoundary.y,
+          x2: currentBoundary.x + currentBoundary.width,
+          y2: currentBoundary.y + currentBoundary.height,
+        });
+        const labelW = Math.max(
+          estimateC4TextWidth(currentBoundary.label.text, currentBoundaryLabelConf.fontSize),
+          currentBoundary.type?.text
+            ? estimateC4TextWidth(currentBoundary.type.text, boundaryFont(conf).fontSize)
+            : 0
+        );
+        const hdrHalfW = Math.min(currentBoundary.width / 2, Math.max(40, labelW / 2 + 10));
+        const hdrCenterX = currentBoundary.x + currentBoundary.width / 2;
+        const hdrBottomY = currentBoundary.y + Math.max(Y + 8, 44);
+        obstacles.boundaryHeaderBoxes.push({
+          x1: hdrCenterX - hdrHalfW,
+          y1: currentBoundary.y,
+          x2: hdrCenterX + hdrHalfW,
+          y2: hdrBottomY,
+        });
+        obstacles.boundaryTopBorders.push({
+          x1: currentBoundary.x,
+          y1: currentBoundary.y - 4,
+          x2: currentBoundary.x + currentBoundary.width,
+          y2: currentBoundary.y + 4,
+        });
+      }
     }
     parentBounds.data.stopy = Math.max(
       currentBounds.data.stopy! + conf.c4ShapeMargin,
@@ -592,17 +749,24 @@ export const draw = async function (_text: string, id: string, _version: string,
     conf.diagramMarginY
   );
 
-  screenBounds.data.widthLimit = screen.availWidth;
+  const minRowWidth = conf.width * c4ShapeInRow + conf.c4ShapeMargin * c4ShapeInRow * 2;
+  const availWidth =
+    typeof screen !== 'undefined' && Number.isFinite(screen.availWidth) && screen.availWidth > 0
+      ? screen.availWidth
+      : minRowWidth;
+  screenBounds.data.widthLimit = Math.max(availWidth, minRowWidth);
   globalBoundaryMaxX = conf.diagramMarginX;
   globalBoundaryMaxY = conf.diagramMarginY;
 
   const title = db.getTitle();
   const currentBoundaries = db.getBoundaries('');
-  // switch (c4type) {
-  //   case 'C4Context':
-  await drawInsideBoundary(diagram, '', screenBounds, currentBoundaries, diagObj);
-  //     break;
-  // }
+  const obstacles: C4RenderObstacles = {
+    shapeBoxes: [],
+    boundaryBoxes: [],
+    boundaryHeaderBoxes: [],
+    boundaryTopBorders: [],
+  };
+  await drawInsideBoundary(diagram, '', screenBounds, currentBoundaries, diagObj, obstacles);
 
   // The arrow head definition is attached to the svg once
   svgDraw.insertArrowHead(diagram, id);
@@ -610,47 +774,63 @@ export const draw = async function (_text: string, id: string, _version: string,
   svgDraw.insertArrowCrossHead(diagram, id);
   svgDraw.insertArrowFilledHead(diagram, id);
 
-  drawRels(diagram, db.getRels(), db.getC4Shape, diagObj, id);
+  const relLabelBoxes = drawRels(diagram, db.getRels(), db.getC4Shape, diagObj, id, obstacles);
 
   screenBounds.data.stopx = globalBoundaryMaxX;
   screenBounds.data.stopy = globalBoundaryMaxY;
 
   const box = screenBounds.data;
-  // `setData()` above seeded the start coordinates.
   const boxStartx = box.startx!;
   const boxStarty = box.starty!;
-
-  // Make sure the height of the diagram supports long menus.
   const boxHeight = globalBoundaryMaxY - boxStarty;
-
-  const height = boxHeight + 2 * conf.diagramMarginY;
-
-  // Make sure the width of the diagram supports wide menus.
+  const fallbackHeight = boxHeight + 2 * conf.diagramMarginY;
   const boxWidth = globalBoundaryMaxX - boxStartx;
-  const width = boxWidth + 2 * conf.diagramMarginX;
+  const fallbackWidth = boxWidth + 2 * conf.diagramMarginX;
+
+  const contentBoxes: C4RectBox[] = [
+    ...obstacles.shapeBoxes,
+    ...obstacles.boundaryBoxes,
+    ...relLabelBoxes,
+  ];
+
+  let titleNode: SVGTextElement | null = null;
+  let titleWidth = title ? estimateC4TextWidth(title, 18) : 0;
+  let viewBox = computeC4ViewBox({
+    contentBoxes,
+    hasTitle: Boolean(title),
+    titleWidth,
+    marginX: conf.diagramMarginX,
+    marginY: conf.diagramMarginY,
+    fallbackWidth,
+    fallbackHeight,
+  });
 
   if (title) {
-    diagram
+    const titleSel = diagram
       .append('text')
       .text(title)
-      .attr('x', boxWidth / 2 - 4 * conf.diagramMarginX)
-      .attr('y', boxStarty + conf.diagramMarginY);
+      .attr('x', viewBox.titleX)
+      .attr('y', viewBox.titleY)
+      .attr('text-anchor', 'middle');
+    titleNode = titleSel.node();
+    const measuredTitleW = safeReadSvgTextWidth(titleNode, title, 18);
+    if (measuredTitleW > titleWidth) {
+      titleWidth = measuredTitleW;
+      viewBox = computeC4ViewBox({
+        contentBoxes,
+        hasTitle: true,
+        titleWidth,
+        marginX: conf.diagramMarginX,
+        marginY: conf.diagramMarginY,
+        fallbackWidth,
+        fallbackHeight,
+      });
+      titleSel.attr('x', viewBox.titleX).attr('y', viewBox.titleY);
+    }
   }
 
-  configureSvgSize(diagram, height, width, conf.useMaxWidth);
-
-  const extraVertForTitle = title ? 60 : 0;
-  diagram.attr(
-    'viewBox',
-    boxStartx -
-      conf.diagramMarginX +
-      ' -' +
-      (conf.diagramMarginY + extraVertForTitle) +
-      ' ' +
-      width +
-      ' ' +
-      (height + extraVertForTitle)
-  );
+  configureSvgSize(diagram, viewBox.height, viewBox.width, conf.useMaxWidth);
+  diagram.attr('viewBox', `${viewBox.minX} ${viewBox.minY} ${viewBox.width} ${viewBox.height}`);
 
   log.debug(`models:`, box);
 };
