@@ -3,7 +3,28 @@ import type { RadarDiagramConfig } from '../../config.type.js';
 import type { DiagramRenderer, DrawDefinition, SVG, SVGGroup } from '../../diagram-api/types.js';
 import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
+import {
+  computeRadarLayout,
+  estimateRadarTextWidth,
+  type RadarAxisLabelPlacement,
+  type RadarLegendLayout,
+  type RadarTitleLayout,
+} from './radarLayout.js';
+import { buildRadarStyleOptions } from './styles.js';
 import type { RadarDB, RadarAxis, RadarCurve } from './types.js';
+
+function parseFontSizePx(raw: unknown, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return fallback;
+}
 
 const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   const db = diagram.db as RadarDB;
@@ -14,51 +35,157 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   const title = db.getDiagramTitle();
 
   const svg: SVG = selectSvgElement(id);
+  const { themeVariables, radarOptions } = buildRadarStyleOptions();
+  const axisFontSize = parseFontSizePx(radarOptions.axisLabelFontSize, 12);
+  const legendFontSize = parseFontSizePx(radarOptions.legendFontSize, 12);
+  const titleFontSize = parseFontSizePx(themeVariables.fontSize, 16);
 
-  // 🖼️ Draw the main frame
-  const g = drawFrame(svg, config);
+  // Batch-measure all axis labels, legend labels & title in a single hidden <g> (<= 1 reflow).
+  const measuredCache = new Map<string, number>();
+  const measureItems: { key: string; text: string; fontSize: number; className: string }[] = [];
+  const seenKeys = new Set<string>();
+  const enqueue = (text: string, fontSize: number, className: string) => {
+    if (!text) {
+      return;
+    }
+    const key = `${fontSize}\0${text}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      measureItems.push({ key, text, fontSize, className });
+    }
+  };
+
+  for (const axis of axes) {
+    enqueue(axis.label, axisFontSize, 'radarAxisLabel');
+  }
+  if (options.showLegend) {
+    for (const curve of curves) {
+      enqueue(curve.label, legendFontSize, 'radarLegendText');
+    }
+  }
+  if (title) {
+    enqueue(title, titleFontSize, 'radarTitle');
+  }
+
+  let fontCalibrationRatio = 1;
+  if (measureItems.length > 0 && typeof svg.append === 'function') {
+    const tmpGroup = svg.append('g').attr('visibility', 'hidden');
+    try {
+      const nodes = measureItems.map((item) =>
+        tmpGroup
+          .append('text')
+          .attr('class', item.className)
+          .attr('font-size', item.fontSize)
+          .text(item.text)
+          .node()
+      );
+      let measuredSum = 0;
+      let estimatedSum = 0;
+      for (const [idx, node] of nodes.entries()) {
+        const item = measureItems[idx];
+        const est = estimateRadarTextWidth(item.text, item.fontSize);
+        let width = 0;
+        if (node && typeof node.getBBox === 'function') {
+          try {
+            const bbox = node.getBBox();
+            if (bbox && Number.isFinite(bbox.width) && bbox.width > 0) {
+              width = bbox.width;
+            }
+          } catch {
+            // Fall back to proportional estimator below.
+          }
+        }
+        if (width > 0) {
+          measuredCache.set(item.key, width);
+          measuredSum += width;
+          estimatedSum += est;
+        } else {
+          measuredCache.set(item.key, est);
+        }
+      }
+      if (measuredSum > 0 && estimatedSum > 0) {
+        fontCalibrationRatio = measuredSum / estimatedSum;
+      }
+    } finally {
+      tmpGroup.remove();
+    }
+  }
+
+  const measureWidth = (text: string, fontSize: number): number => {
+    const cached = measuredCache.get(`${fontSize}\0${text}`);
+    if (cached !== undefined) {
+      return cached;
+    }
+    return estimateRadarTextWidth(text, fontSize) * fontCalibrationRatio;
+  };
+
+  const layout = computeRadarLayout({
+    axes,
+    curves,
+    title,
+    showLegend: options.showLegend,
+    width: config.width,
+    height: config.height,
+    marginTop: config.marginTop,
+    marginRight: config.marginRight,
+    marginBottom: config.marginBottom,
+    marginLeft: config.marginLeft,
+    axisScaleFactor: config.axisScaleFactor,
+    axisLabelFactor: config.axisLabelFactor,
+    axisFontSize,
+    legendFontSize,
+    titleFontSize,
+    measureWidth,
+  });
+
+  // Draw the main frame with viewBox hugging all wrapped labels, legend & title
+  const g = drawFrame(svg, layout, config.useMaxWidth ?? true);
 
   // The maximum value for the radar chart is the 'max' option if it exists,
-  // otherwise it is the maximum value of the curves
+  // otherwise it is the maximum finite value of the curves.
+  const minValue: number = Number.isFinite(options.min) ? options.min : 0;
+  let computedMax = -Infinity;
+  for (const curve of curves) {
+    for (const entry of curve.entries) {
+      if (Number.isFinite(entry) && entry > computedMax) {
+        computedMax = entry;
+      }
+    }
+  }
   const maxValue: number =
-    options.max ?? Math.max(...curves.map((curve) => Math.max(...curve.entries)));
-  const minValue: number = options.min;
-  const radius = Math.min(config.width, config.height) / 2;
+    options.max !== null && Number.isFinite(options.max)
+      ? options.max
+      : Number.isFinite(computedMax) && computedMax > minValue
+        ? computedMax
+        : minValue + 1;
+  const radius = layout.radius;
 
-  // 🕸️ Draw graticule
+  // Draw graticule
   drawGraticule(g, axes, radius, options.ticks, options.graticule);
 
-  // 🪓 Draw the axes
-  drawAxes(g, axes, radius, config);
+  // Draw the axes and wrapped labels
+  drawAxes(g, axes, layout.axisLabels, radius, config);
 
-  // 📊 Draw the curves
+  // Draw the curves
   drawCurves(g, axes, curves, minValue, maxValue, options.graticule, config);
 
-  // 🏷 Draw Legend
-  drawLegend(g, curves, options.showLegend, config);
+  // Draw Legend
+  drawLegend(g, curves, layout.legend);
 
-  // 🏷 Draw Title
-  g.append('text')
-    .attr('class', 'radarTitle')
-    .text(title)
-    .attr('x', 0)
-    .attr('y', -config.height / 2 - config.marginTop);
+  // Draw Title
+  drawTitle(g, layout.titleLayout);
 };
 
-// Returns a g element to center the radar chart
-// it is of type SVGElement
-const drawFrame = (svg: SVG, config: Required<RadarDiagramConfig>): SVGGroup => {
-  const totalWidth = config.width + config.marginLeft + config.marginRight;
-  const totalHeight = config.height + config.marginTop + config.marginBottom;
-  const center = {
-    x: config.marginLeft + config.width / 2,
-    y: config.marginTop + config.height / 2,
-  };
-  configureSvgSize(svg, totalHeight, totalWidth, config.useMaxWidth ?? true);
+const drawFrame = (
+  svg: SVG,
+  layout: { totalWidth: number; totalHeight: number; centerX: number; centerY: number },
+  useMaxWidth: boolean
+): SVGGroup => {
+  configureSvgSize(svg, layout.totalHeight, layout.totalWidth, useMaxWidth);
 
-  svg.attr('viewBox', `0 0 ${totalWidth} ${totalHeight}`).attr('overflow', 'visible');
+  svg.attr('viewBox', `0 0 ${layout.totalWidth} ${layout.totalHeight}`).attr('overflow', 'visible');
   // g element to center the radar chart
-  return svg.append('g').attr('transform', `translate(${center.x}, ${center.y})`);
+  return svg.append('g').attr('transform', `translate(${layout.centerX}, ${layout.centerY})`);
 };
 
 const drawGraticule = (
@@ -68,6 +195,9 @@ const drawGraticule = (
   ticks: number,
   graticule: string
 ) => {
+  if (ticks <= 0) {
+    return;
+  }
   if (graticule === 'circle') {
     // Draw a circle for each tick
     for (let i = 0; i < ticks; i++) {
@@ -77,6 +207,9 @@ const drawGraticule = (
   } else if (graticule === 'polygon') {
     // Draw a polygon
     const numAxes = axes.length;
+    if (numAxes === 0) {
+      return;
+    }
     for (let i = 0; i < ticks; i++) {
       const r = (radius * (i + 1)) / ticks;
       const points = axes
@@ -95,13 +228,16 @@ const drawGraticule = (
 const drawAxes = (
   g: SVGGroup,
   axes: RadarAxis[],
+  axisLabels: readonly RadarAxisLabelPlacement[],
   radius: number,
   config: Required<RadarDiagramConfig>
 ) => {
   const numAxes = axes.length;
+  if (numAxes === 0) {
+    return;
+  }
 
   for (let i = 0; i < numAxes; i++) {
-    const label = axes[i].label;
     const angle = (2 * i * Math.PI) / numAxes - Math.PI / 2;
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
@@ -113,22 +249,35 @@ const drawAxes = (
       .attr('y2', radius * config.axisScaleFactor * sinA)
       .attr('class', 'radarAxisLine');
 
-    // Anchor labels based on their angular position so that text extends
-    // away from the chart center rather than overflowing the viewBox.
-    const textAnchor = cosA > 0.01 ? 'start' : cosA < -0.01 ? 'end' : 'middle';
-    const dominantBaseline = sinA > 0.01 ? 'hanging' : sinA < -0.01 ? 'auto' : 'central';
+    const placement = axisLabels[i];
+    if (!placement) {
+      continue;
+    }
 
-    // Small pixel offset to push labels slightly outward from the axis endpoint,
-    // giving extra clearance so text doesn't sit right at the chart boundary.
-    const labelPad = 4;
-
-    g.append('text')
-      .text(label)
-      .attr('x', radius * config.axisLabelFactor * cosA + labelPad * cosA)
-      .attr('y', radius * config.axisLabelFactor * sinA + labelPad * sinA)
-      .attr('text-anchor', textAnchor)
-      .attr('dominant-baseline', dominantBaseline)
+    const textEl = g
+      .append('text')
+      .attr('x', placement.x)
+      .attr('y', placement.y)
+      .attr('text-anchor', placement.textAnchor)
+      .attr('dominant-baseline', placement.dominantBaseline)
       .attr('class', 'radarAxisLabel');
+
+    if (placement.lines.length <= 1) {
+      textEl.text(placement.lines[0] ?? axes[i].label);
+    } else {
+      const lineCount = placement.lines.length;
+      for (const [lineIdx, line] of placement.lines.entries()) {
+        let lineY = placement.y;
+        if (placement.dominantBaseline === 'auto') {
+          lineY = placement.y - (lineCount - 1 - lineIdx) * placement.lineHeight;
+        } else if (placement.dominantBaseline === 'hanging') {
+          lineY = placement.y + lineIdx * placement.lineHeight;
+        } else {
+          lineY = placement.y + (lineIdx - (lineCount - 1) / 2) * placement.lineHeight;
+        }
+        textEl.append('tspan').attr('x', placement.x).attr('y', lineY).text(line);
+      }
+    }
   }
 };
 
@@ -142,6 +291,9 @@ function drawCurves(
   config: Required<RadarDiagramConfig>
 ) {
   const numAxes = axes.length;
+  if (numAxes === 0) {
+    return;
+  }
   const radius = Math.min(config.width, config.height) / 2;
 
   curves.forEach((curve, index) => {
@@ -178,13 +330,20 @@ export function relativeRadius(
   maxValue: number,
   radius: number
 ): number {
+  const span = maxValue - minValue;
+  if (!Number.isFinite(span) || span <= 0 || !Number.isFinite(value) || !Number.isFinite(radius)) {
+    return 0;
+  }
   const clippedValue = Math.min(Math.max(value, minValue), maxValue);
-  return (radius * (clippedValue - minValue)) / (maxValue - minValue);
+  return (radius * (clippedValue - minValue)) / span;
 }
 
 export function closedRoundCurve(points: { x: number; y: number }[], tension: number): string {
   // Catmull-Rom spline helper function
   const numPoints = points.length;
+  if (numPoints === 0) {
+    return '';
+  }
   let d = `M${points[0].x},${points[0].y}`;
   // For each segment from point i to point (i+1) mod n, compute control points.
   for (let i = 0; i < numPoints; i++) {
@@ -206,25 +365,15 @@ export function closedRoundCurve(points: { x: number; y: number }[], tension: nu
   return `${d} Z`;
 }
 
-function drawLegend(
-  g: SVGGroup,
-  curves: RadarCurve[],
-  showLegend: boolean,
-  config: Required<RadarDiagramConfig>
-) {
-  if (!showLegend) {
+function drawLegend(g: SVGGroup, curves: RadarCurve[], legend: RadarLegendLayout | null) {
+  if (!legend) {
     return;
   }
-
-  // Create a legend group and position it in the top-right corner of the chart.
-  const legendX = ((config.width / 2 + config.marginRight) * 3) / 4;
-  const legendY = (-(config.height / 2 + config.marginTop) * 3) / 4;
-  const lineHeight = 20;
 
   curves.forEach((curve, index) => {
     const itemGroup = g
       .append('g')
-      .attr('transform', `translate(${legendX}, ${legendY + index * lineHeight})`);
+      .attr('transform', `translate(${legend.x}, ${legend.y + index * legend.lineHeight})`);
 
     // Draw a square marker for this curve.
     itemGroup
@@ -241,6 +390,29 @@ function drawLegend(
       .attr('class', 'radarLegendText')
       .text(curve.label);
   });
+}
+
+function drawTitle(g: SVGGroup, titleLayout: RadarTitleLayout | null) {
+  if (!titleLayout) {
+    return;
+  }
+  const titleEl = g
+    .append('text')
+    .attr('class', 'radarTitle')
+    .attr('x', titleLayout.x)
+    .attr('y', titleLayout.y);
+
+  if (titleLayout.lines.length <= 1) {
+    titleEl.text(titleLayout.lines[0] ?? '');
+  } else {
+    for (const [lineIdx, line] of titleLayout.lines.entries()) {
+      titleEl
+        .append('tspan')
+        .attr('x', titleLayout.x)
+        .attr('y', titleLayout.y + lineIdx * titleLayout.lineHeight)
+        .text(line);
+    }
+  }
 }
 
 export const renderer: DiagramRenderer = { draw };
