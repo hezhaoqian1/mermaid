@@ -1,4 +1,5 @@
 import { updateNodeBounds, getNodeClasses } from './util.js';
+import { clearNodeBoundsKnown } from './knownBounds.js';
 import intersect from '../intersect/index.js';
 import type { Node } from '../../types.js';
 import { userNodeOverrides, styles2String } from './handDrawnShapeStyles.js';
@@ -8,6 +9,7 @@ import { getConfig } from '../../../config.js';
 import type { EntityNode } from '../../../diagrams/er/erTypes.js';
 import { createText } from '../../createText.js';
 import { evaluate, parseGenericTypes } from '../../../diagrams/common/common.js';
+import fastdom from '../../fastdom.js';
 import { select } from 'd3';
 import { calculateTextWidth } from '../../../utils.js';
 import type { MermaidConfig } from '../../../config.type.js';
@@ -15,6 +17,61 @@ import type { D3Selection } from '../../../types.js';
 
 const COLOR_THEMES = new Set(['redux-color', 'redux-dark-color']);
 const REDUX_THEMES = new Set(['redux', 'redux-dark', 'redux-color', 'redux-dark-color']);
+
+// Cap long ER attribute comments so verbose CJK/English descriptions wrap cleanly
+// instead of inflating entities into 700px+ wide single-line banners, while short comments stay single-line.
+const ER_COMMENT_WRAP_WIDTH = 240;
+
+interface MeasuredCellBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface PendingErText {
+  label: D3Selection<SVGGElement>;
+  textEl: SVGGraphicsElement;
+  useHtmlLabels: boolean;
+}
+
+interface PendingErRow {
+  typeCell: PendingErText;
+  nameCell: PendingErText;
+  keysCell: PendingErText;
+  commentCell: PendingErText;
+}
+
+const toNonNegativeFinite = (value: number): number =>
+  Number.isFinite(value) && value > 0 ? value : 0;
+
+/**
+ * Convert tilde generics (`Map~String,List~User~~`) and HTML-escape ONLY the
+ * `<` / `>` brackets introduced by tilde conversion, preserving authored HTML
+ * markup (`<br/>`, inline formatting, or untrusted tags for DOMPurify to strip).
+ */
+function formatErGenerics(labelText: string): string {
+  if (!labelText.includes('~')) {
+    return labelText;
+  }
+  const parsedGeneric = parseGenericTypes(labelText);
+  if (parsedGeneric === labelText) {
+    return labelText;
+  }
+  const origChars = [...labelText];
+  const parsedChars = [...parsedGeneric];
+  const out: string[] = [];
+  for (const [i, ch] of parsedChars.entries()) {
+    if (origChars[i] === '~' && ch === '<') {
+      out.push('&lt;');
+    } else if (origChars[i] === '~' && ch === '>') {
+      out.push('&gt;');
+    } else {
+      out.push(ch);
+    }
+  }
+  return out.join('');
+}
 
 export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>, node: Node) {
   // Treat node as entityNode for certain entityNode checks
@@ -41,15 +98,27 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
   }
 
   const config = getConfig();
+  const useHtmlLabels = evaluate(config.htmlLabels);
   node.useHtmlLabels = config.htmlLabels;
-  let PADDING = config.er?.diagramPadding ?? 10;
-  let TEXT_PADDING = config.er?.entityPadding ?? 6;
+  let PADDING =
+    typeof config.er?.diagramPadding === 'number' &&
+    Number.isFinite(config.er.diagramPadding) &&
+    config.er.diagramPadding >= 0
+      ? config.er.diagramPadding
+      : 10;
+  let TEXT_PADDING =
+    typeof config.er?.entityPadding === 'number' &&
+    Number.isFinite(config.er.entityPadding) &&
+    config.er.entityPadding >= 0
+      ? config.er.entityPadding
+      : 6;
 
   const { cssStyles } = node;
   const { labelStyles, nodeStyles } = styles2String(node);
+  const attributes = Array.isArray(entityNode.attributes) ? entityNode.attributes : [];
 
   // Draw rect if no attributes are found
-  if (entityNode.attributes.length === 0 && node.label) {
+  if (attributes.length === 0 && node.label) {
     const options = {
       rx: 0,
       ry: 0,
@@ -57,29 +126,47 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
       labelPaddingY: PADDING * 1.5,
       classes: '',
     };
+    const minEntityWidth =
+      typeof config.er?.minEntityWidth === 'number' &&
+      Number.isFinite(config.er.minEntityWidth) &&
+      config.er.minEntityWidth >= 0
+        ? config.er.minEntityWidth
+        : 100;
     // Set minimum width
-    if (
-      calculateTextWidth(node.label, config) + options.labelPaddingX * 2 <
-      config.er!.minEntityWidth!
-    ) {
-      node.width = config.er!.minEntityWidth;
+    if (calculateTextWidth(node.label, config) + options.labelPaddingX * 2 < minEntityWidth) {
+      node.width = minEntityWidth;
     }
     const shapeSvg = await drawRect(parent, node, options);
-    if (theme != null && COLOR_THEMES.has(theme)) {
+    if (theme != null && COLOR_THEMES.has(theme) && borderColorArray?.length) {
       const colorIndex = entityNode.colorIndex ?? 0;
       shapeSvg.attr('data-color-id', `color-${colorIndex % borderColorArray.length}`);
     }
 
-    // drawRect doesn't center non-htmlLabels correctly as of now, so translate label
-    if (!evaluate(config.htmlLabels)) {
-      const textElement = shapeSvg.select('text');
-      const bbox = (textElement.node() as SVGTextElement)?.getBBox();
-      textElement.attr('transform', `translate(${-bbox.width / 2}, 0)`);
+    // Center single-line and wrapped multi-line SVG labels cleanly inside the entity rect
+    if (!useHtmlLabels) {
+      const labelGroup = shapeSvg.select<SVGGElement>('g.label');
+      const textElement = shapeSvg.select<SVGTextElement>('text');
+      const textNode = textElement.node();
+      if (textNode) {
+        textElement.attr('text-anchor', 'middle');
+        textElement.selectAll('tspan.text-outer-tspan').attr('text-anchor', 'middle');
+        if (typeof textNode.getBBox === 'function') {
+          const bbox = await fastdom.measure(() => textNode.getBBox());
+          const bboxX = Number.isFinite(bbox.x) ? bbox.x : 0;
+          const bboxW = toNonNegativeFinite(bbox.width);
+          const bboxY = Number.isFinite(bbox.y) ? bbox.y : 0;
+          const bboxH = toNonNegativeFinite(bbox.height);
+          if (!labelGroup.empty()) {
+            labelGroup.attr('transform', `translate(0, ${-bboxH / 2 - bboxY})`);
+          }
+          textElement.attr('transform', `translate(${-(bboxX + bboxW / 2)}, 0)`);
+        }
+      }
     }
     return shapeSvg;
   }
 
-  if (!config.htmlLabels) {
+  if (!useHtmlLabels) {
     PADDING *= 1.25;
     TEXT_PADDING *= 1.25;
   }
@@ -95,67 +182,110 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
     .attr('class', cssClasses)
     .attr('id', node.domId || node.id);
 
-  const nameBBox = await addText(shapeSvg, node.label ?? '', config, 0, 0, ['name'], labelStyles);
-  nameBBox.height += TEXT_PADDING;
+  const commentWrapWidth =
+    config.markdownAutoWrap === false ? Number.POSITIVE_INFINITY : ER_COMMENT_WRAP_WIDTH;
+
+  // Phase 1a: Synchronously insert all <g class="label ..."> wrappers in canonical DOM order
+  // (header first, then row-by-row type/name/keys/comment) before any await so concurrent
+  // createText calls collapse htmlLabels: true fastdom.measure flushes from O(R) into O(1).
+  const nameGroup = createErLabelGroup(shapeSvg, ['name'], labelStyles);
+  const rowGroups = attributes.map(() => ({
+    typeGroup: createErLabelGroup(shapeSvg, ['attribute-type'], labelStyles),
+    nameGroup: createErLabelGroup(shapeSvg, ['attribute-name'], labelStyles),
+    keysGroup: createErLabelGroup(shapeSvg, ['attribute-keys'], labelStyles),
+    commentGroup: createErLabelGroup(shapeSvg, ['attribute-comment'], labelStyles),
+  }));
+
+  // Phase 1b: Populate all label elements concurrently before measuring in a single batch.
+  const [namePending, pendingRows] = await Promise.all([
+    populateErText(nameGroup, node.label ?? '', config, {
+      style: labelStyles,
+      center: true,
+      wrapWidth: Number.POSITIVE_INFINITY,
+      useHtmlLabels,
+    }),
+    Promise.all(
+      attributes.map(async (attribute, i): Promise<PendingErRow> => {
+        const groups = rowGroups[i];
+        const [typeCell, nameCell, keysCell, commentCell] = await Promise.all([
+          populateErText(groups.typeGroup, attribute.type ?? '', config, {
+            style: labelStyles,
+            center: false,
+            wrapWidth: Number.POSITIVE_INFINITY,
+            useHtmlLabels,
+          }),
+          populateErText(groups.nameGroup, attribute.name ?? '', config, {
+            style: labelStyles,
+            center: false,
+            wrapWidth: Number.POSITIVE_INFINITY,
+            useHtmlLabels,
+          }),
+          populateErText(groups.keysGroup, (attribute.keys ?? []).join(), config, {
+            style: labelStyles,
+            center: false,
+            wrapWidth: Number.POSITIVE_INFINITY,
+            useHtmlLabels,
+          }),
+          populateErText(groups.commentGroup, attribute.comment ?? '', config, {
+            style: labelStyles,
+            center: false,
+            wrapWidth: commentWrapWidth,
+            useHtmlLabels,
+          }),
+        ]);
+        return { typeCell, nameCell, keysCell, commentCell };
+      })
+    ),
+  ]);
+
+  // Phase 2: Batch all DOM geometry reads in a single fastdom.measure pass.
+  const measured = await fastdom.measure(() => ({
+    nameBox: measurePendingText(namePending),
+    rows: pendingRows.map((row) => ({
+      typeBox: measurePendingText(row.typeCell),
+      nameBox: measurePendingText(row.nameCell),
+      keysBox: measurePendingText(row.keysCell),
+      commentBox: measurePendingText(row.commentCell),
+    })),
+  }));
+
+  // Apply foreignObject dimensions after all reads complete (write phase).
+  if (useHtmlLabels) {
+    applyHtmlTextDimensions(namePending, measured.nameBox);
+    for (const [i, row] of pendingRows.entries()) {
+      const m = measured.rows[i];
+      applyHtmlTextDimensions(row.typeCell, m.typeBox);
+      applyHtmlTextDimensions(row.nameCell, m.nameBox);
+      applyHtmlTextDimensions(row.keysCell, m.keysBox);
+      applyHtmlTextDimensions(row.commentCell, m.commentBox);
+    }
+  }
+
+  const nameBox = measured.nameBox;
+  const nameHeight = nameBox.height + TEXT_PADDING;
   let yOffset = 0;
-  const yOffsets = [];
-  const rows = [];
+  const rows: { yOffset: number; rowHeight: number }[] = [];
   let maxTypeWidth = 0;
   let maxNameWidth = 0;
   let maxKeysWidth = 0;
   let maxCommentWidth = 0;
   let keysPresent = true;
   let commentPresent = true;
-  for (const attribute of entityNode.attributes) {
-    const typeBBox = await addText(
-      shapeSvg,
-      attribute.type,
-      config,
-      0,
-      yOffset,
-      ['attribute-type'],
-      labelStyles
-    );
-    maxTypeWidth = Math.max(maxTypeWidth, typeBBox.width + PADDING);
-    const nameBBox = await addText(
-      shapeSvg,
-      attribute.name,
-      config,
-      0,
-      yOffset,
-      ['attribute-name'],
-      labelStyles
-    );
-    maxNameWidth = Math.max(maxNameWidth, nameBBox.width + PADDING);
-    const keysBBox = await addText(
-      shapeSvg,
-      attribute.keys.join(),
-      config,
-      0,
-      yOffset,
-      ['attribute-keys'],
-      labelStyles
-    );
-    maxKeysWidth = Math.max(maxKeysWidth, keysBBox.width + PADDING);
-    const commentBBox = await addText(
-      shapeSvg,
-      attribute.comment,
-      config,
-      0,
-      yOffset,
-      ['attribute-comment'],
-      labelStyles
-    );
-    maxCommentWidth = Math.max(maxCommentWidth, commentBBox.width + PADDING);
+
+  for (const m of measured.rows) {
+    maxTypeWidth = Math.max(maxTypeWidth, m.typeBox.width + PADDING);
+    maxNameWidth = Math.max(maxNameWidth, m.nameBox.width + PADDING);
+    maxKeysWidth = Math.max(maxKeysWidth, m.keysBox.width + PADDING);
+    maxCommentWidth = Math.max(maxCommentWidth, m.commentBox.width + PADDING);
 
     const rowHeight =
-      Math.max(typeBBox.height, nameBBox.height, keysBBox.height, commentBBox.height) +
+      Math.max(m.typeBox.height, m.nameBox.height, m.keysBox.height, m.commentBox.height) +
       TEXT_PADDING;
     rows.push({ yOffset, rowHeight });
     yOffset += rowHeight;
   }
-  let totalWidthSections = 4;
 
+  let totalWidthSections = 4;
   if (maxKeysWidth <= PADDING) {
     keysPresent = false;
     maxKeysWidth = 0;
@@ -167,14 +297,11 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
     totalWidthSections--;
   }
 
-  const shapeBBox = shapeSvg.node()!.getBBox();
-  // Add extra padding to attribute components to accommodate for difference in width
-  if (
-    nameBBox.width + PADDING * 2 - (maxTypeWidth + maxNameWidth + maxKeysWidth + maxCommentWidth) >
-    0
-  ) {
-    const difference =
-      nameBBox.width + PADDING * 2 - (maxTypeWidth + maxNameWidth + maxKeysWidth + maxCommentWidth);
+  // Add extra padding to attribute components when the entity title is wider than all columns combined
+  const headerMinWidth = nameBox.width + PADDING * 2;
+  const colsWidth = maxTypeWidth + maxNameWidth + maxKeysWidth + maxCommentWidth;
+  if (headerMinWidth > colsWidth && totalWidthSections > 0) {
+    const difference = headerMinWidth - colsWidth;
     maxTypeWidth += difference / totalWidthSections;
     maxNameWidth += difference / totalWidthSections;
     if (maxKeysWidth > 0) {
@@ -196,126 +323,118 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
     options.fillStyle = 'solid';
   }
 
-  let totalShapeBBoxHeight = 0;
-  if (rows.length > 0) {
-    totalShapeBBoxHeight = rows.reduce((sum, row) => sum + (row?.rowHeight ?? 0), 0);
-  }
-  const w = Math.max(shapeBBox.width + PADDING * 2, node?.width || 0, maxWidth);
-  const h = Math.max((totalShapeBBoxHeight ?? 0) + nameBBox.height, node?.height || 0);
+  const totalRowsHeight = rows.reduce((sum, row) => sum + row.rowHeight, 0);
+  const explicitW = typeof node?.width === 'number' && Number.isFinite(node.width) ? node.width : 0;
+  const explicitH =
+    typeof node?.height === 'number' && Number.isFinite(node.height) ? node.height : 0;
+  const w = Math.max(headerMinWidth, explicitW, maxWidth);
+  const h = Math.max(totalRowsHeight + nameHeight, explicitH);
   const x = -w / 2;
   const y = -h / 2;
 
-  // Translate attribute text labels
-  shapeSvg.selectAll('g:not(:first-child)').each((_: any, i: number, nodes: any) => {
-    const text = select<any, unknown>(nodes[i]);
-    const transform = text.attr('transform');
-    let translateX = 0;
-    let translateY = 0;
-
-    if (transform) {
-      const regex = RegExp(/translate\(([^,]+),([^)]+)\)/);
-      const translate = regex.exec(transform);
-      if (translate) {
-        translateX = parseFloat(translate[1]);
-        translateY = parseFloat(translate[2]);
-        if (text.attr('class').includes('attribute-name')) {
-          translateX += maxTypeWidth;
-        } else if (text.attr('class').includes('attribute-keys')) {
-          translateX += maxTypeWidth + maxNameWidth;
-        } else if (text.attr('class').includes('attribute-comment')) {
-          translateX += maxTypeWidth + maxNameWidth + maxKeysWidth;
-        }
-      }
-    }
-
-    text.attr(
-      'transform',
-      `translate(${x + PADDING / 2 + translateX}, ${translateY + y + nameBBox.height + TEXT_PADDING / 2})`
+  // Position every attribute cell directly via its stored group reference (avoids matching nested <g> descendants)
+  for (const [i, row] of pendingRows.entries()) {
+    const rowMeta = rows[i];
+    const m = measured.rows[i];
+    const baseRowY = y + nameHeight + rowMeta.yOffset + TEXT_PADDING / 2;
+    positionCell(row.typeCell, m.typeBox, x + PADDING / 2, baseRowY, useHtmlLabels);
+    positionCell(row.nameCell, m.nameBox, x + PADDING / 2 + maxTypeWidth, baseRowY, useHtmlLabels);
+    positionCell(
+      row.keysCell,
+      m.keysBox,
+      x + PADDING / 2 + maxTypeWidth + maxNameWidth,
+      baseRowY,
+      useHtmlLabels
     );
-  });
-  // Center the name
-  shapeSvg
-    .select('.name')
-    .attr('transform', 'translate(' + -nameBBox.width / 2 + ', ' + (y + TEXT_PADDING / 2) + ')');
+    positionCell(
+      row.commentCell,
+      m.commentBox,
+      x + PADDING / 2 + maxTypeWidth + maxNameWidth + maxKeysWidth,
+      baseRowY,
+      useHtmlLabels
+    );
+  }
 
-  if (theme != null && COLOR_THEMES.has(theme)) {
+  // Center the entity name header cleanly in both HTML and SVG export modes
+  const nameTranslateX = useHtmlLabels ? -nameBox.width / 2 : -(nameBox.x + nameBox.width / 2);
+  const nameTranslateY = y + TEXT_PADDING / 2 - (useHtmlLabels ? 0 : nameBox.y);
+  namePending.label.attr('transform', `translate(${nameTranslateX}, ${nameTranslateY})`);
+
+  if (theme != null && COLOR_THEMES.has(theme) && borderColorArray?.length) {
     const colorIndex = entityNode.colorIndex ?? 0;
     shapeSvg.attr('data-color-id', `color-${colorIndex % borderColorArray.length}`);
   }
-  // Draw shape
+  // Draw outer rect
   const roughRect = rc.rectangle(x, y, w, h, options);
   const rect = shapeSvg
     .insert(() => roughRect, ':first-child')
     .attr('class', 'outer-path')
-    .attr('style', cssStyles!.join(''));
+    .attr('style', (cssStyles ?? []).join(''));
 
-  yOffsets.push(0);
-  // Draw row rects
+  // Draw alternating row background rects
   for (const [i, row] of rows.entries()) {
     const contentRowIndex = i + 1; // Adjusted index to skip the header (name) row
     const isEven = contentRowIndex % 2 === 0 && row.yOffset !== 0;
-    const roughRect = rc.rectangle(x, nameBBox.height + y + row?.yOffset, w, row?.rowHeight, {
+    const rowRect = rc.rectangle(x, nameHeight + y + row.yOffset, w, row.rowHeight, {
       ...options,
       fill: isEven ? rowEven : rowOdd,
       stroke: nodeBorder,
     });
     shapeSvg
-      .insert(() => roughRect, 'g.label')
-      .attr('style', cssStyles!.join(''))
+      .insert(() => rowRect, 'g.label')
+      .attr('style', (cssStyles ?? []).join(''))
       .attr('class', `row-rect-${isEven ? 'even' : 'odd'}`);
   }
 
-  // Draw divider lines
-  // Name line
-  const thickness = 0.0001;
+  // Draw divider lines (single horizontal header separator + vertical column dividers)
+  if (rows.length > 0) {
+    const thickness = 0.0001;
 
-  // 1. Top horizontal line
-  let points = lineToPolygon(x, nameBBox.height + y, w + x, nameBBox.height + y, thickness);
-  let roughLine = rc.polygon(
-    points.map((p) => [p.x, p.y]),
-    options
-  );
-  shapeSvg.insert(() => roughLine).attr('class', 'divider');
-  // First line
-  points = lineToPolygon(maxTypeWidth + x, nameBBox.height + y, maxTypeWidth + x, h + y, thickness);
-  roughLine = rc.polygon(
-    points.map((p) => [p.x, p.y]),
-    options
-  );
-  shapeSvg.insert(() => roughLine).attr('class', 'divider');
-  // Second line
-  if (keysPresent) {
-    const xCoord = maxTypeWidth + maxNameWidth + x;
-    points = lineToPolygon(xCoord, nameBBox.height + y, xCoord, h + y, thickness);
+    // 1. Top horizontal divider separating header from attributes
+    let points = lineToPolygon(x, nameHeight + y, w + x, nameHeight + y, thickness);
+    let roughLine = rc.polygon(
+      points.map((p) => [p.x, p.y]),
+      options
+    );
+    shapeSvg.insert(() => roughLine).attr('class', 'divider');
+
+    // 2. First vertical divider (type | name)
+    points = lineToPolygon(maxTypeWidth + x, nameHeight + y, maxTypeWidth + x, h + y, thickness);
     roughLine = rc.polygon(
       points.map((p) => [p.x, p.y]),
       options
     );
     shapeSvg.insert(() => roughLine).attr('class', 'divider');
-  }
-  // Third line
-  if (commentPresent) {
-    const xCoord = maxTypeWidth + maxNameWidth + maxKeysWidth + x;
-    points = lineToPolygon(xCoord, nameBBox.height + y, xCoord, h + y, thickness);
-    roughLine = rc.polygon(
-      points.map((p) => [p.x, p.y]),
-      options
-    );
-    shapeSvg.insert(() => roughLine).attr('class', 'divider');
+
+    // 3. Second vertical divider (name | keys)
+    if (keysPresent) {
+      const xCoord = maxTypeWidth + maxNameWidth + x;
+      points = lineToPolygon(xCoord, nameHeight + y, xCoord, h + y, thickness);
+      roughLine = rc.polygon(
+        points.map((p) => [p.x, p.y]),
+        options
+      );
+      shapeSvg.insert(() => roughLine).attr('class', 'divider');
+    }
+
+    // 4. Third vertical divider (keys | comment)
+    if (commentPresent) {
+      const xCoord = maxTypeWidth + maxNameWidth + maxKeysWidth + x;
+      points = lineToPolygon(xCoord, nameHeight + y, xCoord, h + y, thickness);
+      roughLine = rc.polygon(
+        points.map((p) => [p.x, p.y]),
+        options
+      );
+      shapeSvg.insert(() => roughLine).attr('class', 'divider');
+    }
   }
 
-  // Attribute divider lines
-  for (const yOffset of yOffsets) {
-    const yCoord = nameBBox.height + y + yOffset;
-    points = lineToPolygon(x, yCoord, w + x, yCoord, thickness);
-    roughLine = rc.polygon(
-      points.map((p) => [p.x, p.y]),
-      options
-    );
-    shapeSvg.insert(() => roughLine).attr('class', 'divider');
+  if (node.look === 'handDrawn') {
+    updateNodeBounds(node, rect);
+    clearNodeBoundsKnown(node);
+  } else {
+    updateNodeBounds(node, rect, { width: w, height: h });
   }
-
-  updateNodeBounds(node, rect);
 
   if (nodeStyles && node.look !== 'handDrawn') {
     if (theme != null && REDUX_THEMES.has(theme)) {
@@ -323,9 +442,7 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
     } else {
       const allStyle = nodeStyles.split(';');
       const strokeStyles = allStyle
-        ?.filter((e) => {
-          return e.includes('stroke');
-        })
+        ?.filter((e) => e.includes('stroke'))
         ?.map((s) => `${s}`)
         .join('; ');
       shapeSvg.selectAll('path').attr('style', strokeStyles ?? '');
@@ -339,63 +456,107 @@ export async function erBox<T extends SVGGraphicsElement>(parent: D3Selection<T>
   return shapeSvg;
 }
 
-// Helper function to add label text g with translate position and style
-async function addText<T extends SVGGraphicsElement>(
+function positionCell(
+  cell: PendingErText,
+  box: MeasuredCellBox,
+  targetX: number,
+  targetY: number,
+  useHtmlLabels: boolean
+): void {
+  const tx = targetX - (useHtmlLabels ? 0 : box.x);
+  const ty = targetY - (useHtmlLabels ? 0 : box.y);
+  cell.label.attr('transform', `translate(${tx}, ${ty})`);
+}
+
+function measurePendingText(pending: PendingErText): MeasuredCellBox {
+  if (pending.useHtmlLabels) {
+    const div = pending.textEl.children[0] as HTMLElement | undefined;
+    const rect = div
+      ? div.getBoundingClientRect()
+      : typeof pending.textEl.getBBox === 'function'
+        ? pending.textEl.getBBox()
+        : { width: 0, height: 0 };
+    return {
+      x: 0,
+      y: 0,
+      width: toNonNegativeFinite(rect.width),
+      height: toNonNegativeFinite(rect.height),
+    };
+  }
+  const bbox =
+    typeof pending.textEl.getBBox === 'function'
+      ? pending.textEl.getBBox()
+      : { x: 0, y: 0, width: 0, height: 0 };
+  return {
+    x: Number.isFinite(bbox.x) ? bbox.x : 0,
+    y: Number.isFinite(bbox.y) ? bbox.y : 0,
+    width: toNonNegativeFinite(bbox.width),
+    height: toNonNegativeFinite(bbox.height),
+  };
+}
+
+function applyHtmlTextDimensions(pending: PendingErText, box: MeasuredCellBox): void {
+  const dv = select(pending.textEl);
+  dv.attr('width', box.width);
+  dv.attr('height', box.height);
+}
+
+function createErLabelGroup<T extends SVGGraphicsElement>(
   shapeSvg: D3Selection<T>,
-  labelText: string,
-  config: MermaidConfig,
-  translateX = 0,
-  translateY = 0,
-  classes: string[] = [],
-  style = ''
-) {
-  const label = shapeSvg
+  classes: string[],
+  style: string
+): D3Selection<SVGGElement> {
+  return shapeSvg
     .insert('g')
     .attr('class', `label ${classes.join(' ')}`)
-    .attr('transform', `translate(${translateX}, ${translateY})`)
-    .attr('style', style);
+    .attr('transform', 'translate(0, 0)')
+    .attr('style', style) as unknown as D3Selection<SVGGElement>;
+}
 
-  // Return types need to be parsed
-  if (labelText !== parseGenericTypes(labelText)) {
-    labelText = parseGenericTypes(labelText);
-    // Work around
-    labelText = labelText.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+// Helper function to populate a pre-created label group without triggering immediate ER box measurement
+async function populateErText(
+  label: D3Selection<SVGGElement>,
+  labelText: string,
+  config: MermaidConfig,
+  {
+    style = '',
+    center = false,
+    wrapWidth = Number.POSITIVE_INFINITY,
+    useHtmlLabels = true,
+  }: {
+    style?: string;
+    center?: boolean;
+    wrapWidth?: number;
+    useHtmlLabels?: boolean;
   }
+): Promise<PendingErText> {
+  const effectiveText = labelText ? formatErGenerics(labelText) : labelText;
 
-  const text = label.node()!.appendChild(
+  const textEl = label.node()!.appendChild(
     await createText(
       label,
-      labelText,
+      effectiveText,
       {
-        width: calculateTextWidth(labelText, config) + 100,
+        width: wrapWidth,
         style,
-        useHtmlLabels: config.htmlLabels,
+        useHtmlLabels,
       },
       config
     )
-  );
-  // Undo work around now that text passed through correctly
-  if (labelText.includes('&lt;') || labelText.includes('&gt;')) {
-    let child: Element | ChildNode = text.children[0];
-    child.textContent = child.textContent!.replaceAll('&lt;', '<').replaceAll('&gt;', '>');
-    while (child.childNodes[0]) {
-      child = child.childNodes[0];
-      // Replace its text content
-      child.textContent = child.textContent!.replaceAll('&lt;', '<').replaceAll('&gt;', '>');
+  ) as SVGGraphicsElement;
+
+  if (useHtmlLabels) {
+    const div = textEl.children[0] as HTMLDivElement | undefined;
+    if (div) {
+      div.style.textAlign = center ? 'center' : 'start';
     }
+  } else if (center) {
+    const textSel = select(textEl);
+    textSel.attr('text-anchor', 'middle');
+    textSel.selectAll('tspan.text-outer-tspan').attr('text-anchor', 'middle');
   }
 
-  let bbox = text.getBBox();
-  if (evaluate(config.htmlLabels)) {
-    const div = text.children[0] as HTMLDivElement;
-    div.style.textAlign = 'start';
-    const dv = select(text);
-    bbox = div.getBoundingClientRect();
-    dv.attr('width', bbox.width);
-    dv.attr('height', bbox.height);
-  }
-
-  return bbox;
+  return { label, textEl, useHtmlLabels };
 }
 
 function lineToPolygon(
