@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1255,6 +1255,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'treemap',
   'venn-beta',
   'usecase-beta',
+  'swimlane-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2207,6 +2208,10 @@ const USECASE_EXCLUDED_HEADER_WORD_RE =
   /^(?:use(?!(?:[\t ]+|[_-])case\b)(?:d|rs?|ful(?:ly|ness)?|less(?:ly|ness)?)?|using|usages?|usual(?:ly)?|usurp(?:s|ed|ing|er)?|cases?|cased|casing)(?:$|[\s!,.:;?：；])/i;
 const USECASE_HEADER_ALIAS_TOKEN_RE =
   /^(?:use[_-]?case(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|use[_-]?cases)$/i;
+const SWIMLANE_EXCLUDED_HEADER_WORD_RE =
+  /^(?:swim(?:s|m(?:er|ing)s?|suits?|wear)?|lanes?|(?:air|bi|sea|hydro|mono)planes?)(?:$|[\s!,.:;?：；])/i;
+const SWIMLANE_HEADER_ALIAS_TOKEN_RE =
+  /^swim[_-]?lanes?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?$/i;
 
 const extractUsecaseInlineDirection = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -2696,7 +2701,7 @@ const normalizeFlowchartHeaderRest = (headerRest: string | undefined): string | 
     return comment ? ` ${comment}` : '';
   }
   const dirMatch =
-    /^([\t ]*)(td|tb|bt|rl|lr|br|[<>^v])(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
+    /^([\t ]*)(?:[:;：；][\t ]*)?(td|tb|bt|rl|lr|br|[<>^v])(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
       headerRest
     );
   if (dirMatch) {
@@ -2704,8 +2709,18 @@ const normalizeFlowchartHeaderRest = (headerRest: string | undefined): string | 
     const comment = dirMatch[3]?.trim();
     return comment ? ` ${dir} ${comment}` : ` ${dir}`;
   }
+  const dirSemiMatch =
+    /^[\t ]*(?:[:;：；][\t ]*)?(td|tb|bt|rl|lr|br|[<>^v])[\t ]*;[\t ]*(.+)$/i.exec(headerRest);
+  if (dirSemiMatch) {
+    const dir = dirSemiMatch[1].length === 1 ? dirSemiMatch[1] : dirSemiMatch[1].toUpperCase();
+    const inlineStmt = dirSemiMatch[2].trim();
+    if (inlineStmt.length > 0 && isCleanFlowchartSuggestion(inlineStmt)) {
+      return ` ${dir}; ${inlineStmt}`;
+    }
+    return undefined;
+  }
   const aliasDirMatch =
-    /^([\t ]*)(up|down|left|right|horizontal|horiz|vertical|vert|top-?down|top-?bottom|bottom-?top|left-?right|right-?left)(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
+    /^([\t ]*)(?:[:;：；][\t ]*)?(up|down|left|right|horizontal|horiz|vertical|vert|top-?down|top-?bottom|bottom-?top|left-?right|right-?left)(?:[\t ]*[:;：；])?(?:[\t ]*(%%(?!{).*))?$/i.exec(
       headerRest
     );
   if (aliasDirMatch) {
@@ -2769,19 +2784,23 @@ const detectUnknownDiagramHeader = (
   const headerLine = rawLines[headerIdx] ?? '';
   const headerLineNumber = headerIdx + 1;
 
-  // Missing space between `graph`/`flowchart` and direction (e.g. `graphTD`, `flowchartLR`)
-  const missingSpaceMatch = /^(\s*)(graph|flowchart)(td|tb|bt|rl|lr)(?=\s|;|$)/i.exec(headerLine);
+  // Missing space between `graph`/`flowchart`/`swimlane-beta` and direction (e.g. `graphTD`, `flowchartLR`, `swimlane-betaLR`)
+  const missingSpaceMatch =
+    /^(\s*)(graph|flowchart|swimlane-beta)(td|tb|bt|rl|lr)(?=\s|[:;：；]|$)/i.exec(headerLine);
   if (missingSpaceMatch) {
-    const keyword = missingSpaceMatch[2];
-    const dir = missingSpaceMatch[3];
-    const fixedHeader =
-      headerLine.length <= MAX_SUGGESTION_LENGTH
-        ? `${keyword} ${dir}${headerLine.slice(missingSpaceMatch[0].length)}`
-        : undefined;
+    const rawKeyword = missingSpaceMatch[2];
+    const keyword = rawKeyword.toLowerCase();
+    const dir = missingSpaceMatch[3].toUpperCase();
+    let fixedHeader: string | undefined;
+    if (headerLine.length <= MAX_SUGGESTION_LENGTH) {
+      const restAfterDir = headerLine.slice(missingSpaceMatch[0].length);
+      const normalizedRest = normalizeFlowchartHeaderRest(` ${dir}${restAfterDir}`);
+      fixedHeader = normalizedRest !== undefined ? `${keyword}${normalizedRest}` : undefined;
+    }
     return {
       code: 'HEADER_MISSING_SPACE',
       line: headerLineNumber,
-      column: missingSpaceMatch[1].length + keyword.length + 1,
+      column: missingSpaceMatch[1].length + rawKeyword.length + 1,
       hint: `Missing space between diagram keyword and direction. Did you mean '${keyword} ${dir}'?`,
       suggestion: fixedHeader,
     };
@@ -2983,6 +3002,20 @@ const detectUnknownDiagramHeader = (
             .suggestion,
         };
       }
+      if (
+        !SWIMLANE_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        SWIMLANE_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeFlowchartHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Swimlane diagram header '${displayToken}'. Use ASCII 'swimlane-beta'.`,
+          suggestion: normalizedRest !== undefined ? `swimlane-beta${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -3056,6 +3089,41 @@ const detectUnknownDiagramHeader = (
         column,
         hint: "Invalid Flowchart header. Start the diagram with 'flowchart TD' (or 'flowchart LR').",
         suggestion: normalizedRest !== undefined ? `flowchart${normalizedRest}` : undefined,
+      };
+    }
+  }
+
+  // Spaced Swimlane headers (`swimlane beta`, `swimlanes beta`, `swimlane diagram`, `swimlane chart`, `swim lane`, `swim lanes`)
+  if ((lowerToken === 'swimlane' || lowerToken === 'swimlanes') && headerRest !== undefined) {
+    const spacedSwimlane = /^[\t ]+(?:beta|alpha|v\d+|diagram|chart)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedSwimlane) {
+      const afterSpaced = headerRest.slice(spacedSwimlane[0].length);
+      const normalizedRest = normalizeFlowchartHeaderRest(afterSpaced);
+      return {
+        code: 'SWIMLANE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Swimlane diagram header '${displayToken}${truncateHintExcerpt(spacedSwimlane[0], 24)}'. Use 'swimlane-beta' (optionally followed by a direction such as 'LR' or 'TB').`,
+        suggestion: normalizedRest !== undefined ? `swimlane-beta${normalizedRest}` : undefined,
+      };
+    }
+  }
+  if (lowerToken === 'swim' && headerRest !== undefined) {
+    const spacedSwim =
+      /^[\t ]+lanes?(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedSwim) {
+      const afterSpaced = headerRest.slice(spacedSwim[0].length);
+      const normalizedRest = normalizeFlowchartHeaderRest(afterSpaced);
+      return {
+        code: 'SWIMLANE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Swimlane diagram header '${displayToken}${truncateHintExcerpt(spacedSwim[0], 24)}'. Use 'swimlane-beta' (optionally followed by a direction such as 'LR' or 'TB').`,
+        suggestion: normalizedRest !== undefined ? `swimlane-beta${normalizedRest}` : undefined,
       };
     }
   }
@@ -3320,7 +3388,10 @@ const detectUnknownDiagramHeader = (
                                 ? normalizeArchitectureHeaderRest(headerRest)
                                 : canonical === 'sequenceDiagram'
                                   ? normalizeSequenceHeaderRest(headerRest)
-                                  : canonical === 'flowchart' || canonical === 'graph'
+                                  : canonical === 'flowchart' ||
+                                      canonical === 'flowchart-elk' ||
+                                      canonical === 'graph' ||
+                                      canonical === 'swimlane-beta'
                                     ? normalizeFlowchartHeaderRest(headerRest)
                                     : canonical === 'classDiagram' ||
                                         canonical === 'classDiagram-v2'
@@ -3592,6 +3663,23 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Swimlane aliases checked BEFORE fuzzy Levenshtein (`swimlane`, `swimlanes`, `swimlanes-beta`,
+  // `swimlane_beta`, `swimlaneBeta`, `swimlaneDiagram`, `swimlane-diagram`, `swimlanesDiagram`, `swimlaneChart`)
+  if (
+    !SWIMLANE_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'swimlane-beta' &&
+    SWIMLANE_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeFlowchartHeaderRest(headerRest);
+    return {
+      code: 'SWIMLANE_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Swimlane diagram header '${displayToken}'. Swimlane diagrams currently require the '-beta' suffix — use 'swimlane-beta' (optionally followed by a direction such as 'LR' or 'TB').`,
+      suggestion: normalizedRest !== undefined ? `swimlane-beta${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -3625,6 +3713,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'usecase-beta' && USECASE_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'swimlane-beta' && SWIMLANE_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -3667,7 +3758,10 @@ const detectUnknownDiagramHeader = (
                                 ? normalizeArchitectureHeaderRest(headerRest)
                                 : bestKeyword === 'sequenceDiagram'
                                   ? normalizeSequenceHeaderRest(headerRest)
-                                  : bestKeyword === 'flowchart' || bestKeyword === 'graph'
+                                  : bestKeyword === 'flowchart' ||
+                                      bestKeyword === 'flowchart-elk' ||
+                                      bestKeyword === 'graph' ||
+                                      bestKeyword === 'swimlane-beta'
                                     ? normalizeFlowchartHeaderRest(headerRest)
                                     : bestKeyword === 'classDiagram' ||
                                         bestKeyword === 'classDiagram-v2'
@@ -3766,15 +3860,30 @@ const detectUnknownDiagramHeader = (
   };
 };
 
+/**
+ * Returns `true` when `diagramType` (or an optional `headerLine` fallback) identifies a
+ * Mermaid Swimlane diagram (`swimlane` or `swimlane-beta`).
+ */
+export function isSwimlaneDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'swimlane' || dt === 'swimlane-beta') {
+    return true;
+  }
+  if (dt.length === 0 && headerLine !== undefined) {
+    return /^swimlane-beta(?:\b|(?:td|tb|bt|rl|lr)\b)/i.test(headerLine.trimStart());
+  }
+  return false;
+}
+
 const isFlowchartDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   const dt = (diagramType ?? '').toLowerCase();
-  if (dt.startsWith('flowchart') || dt === 'graph') {
+  if (dt.startsWith('flowchart') || dt === 'graph' || dt === 'swimlane' || dt === 'swimlane-beta') {
     return true;
   }
   const trimmed = headerLine.trimStart();
   return (
-    /^(?:flowchart|graph)\b/i.test(trimmed) ||
-    /^(?:flowchart|graph)(?:td|tb|bt|rl|lr)\b/i.test(trimmed)
+    /^(?:flowchart|graph|swimlane-beta)\b/i.test(trimmed) ||
+    /^(?:flowchart|graph|swimlane-beta)(?:td|tb|bt|rl|lr)\b/i.test(trimmed)
   );
 };
 
@@ -4338,6 +4447,7 @@ const isIdentifierCharCode = (code: number): boolean =>
 
 interface FullwidthScanOptions {
   isFlowchart: boolean;
+  isSwimlane?: boolean;
   isSequence: boolean;
   isClass: boolean;
   stopAtAsciiColon: boolean;
@@ -5248,7 +5358,8 @@ const scanLineForFullwidth = (
       line,
       lineNumber,
       options.flowchartStructure.headerIdx,
-      options.flowchartStructure
+      options.flowchartStructure,
+      options.isSwimlane
     );
   }
   if (options.isFlowchart) {
@@ -6806,7 +6917,8 @@ const scanFlowchartLineForFullwidth = (
   line: string,
   lineNumber: number,
   headerIdx: number,
-  structure: FlowchartDiagramStructure
+  structure: FlowchartDiagramStructure,
+  isSwimlane = false
 ): DiagnosticMistakeMatch | undefined => {
   const ctx = structure.lineContexts[lineNumber - 1];
   if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
@@ -6824,34 +6936,52 @@ const scanFlowchartLineForFullwidth = (
     return undefined;
   }
 
-  // Case 1: Header line trailing full-width punctuation (`flowchart TD：`, `graph LR；`)
+  // Case 1: Header line full-width punctuation (`flowchart TD：`, `graph LR；`, `swimlane-beta：`, `swimlane-beta：LR`)
   if (lineNumber === headerIdx + 1) {
     const hdrFw =
-      /^([\t ]*)(flowchart(?:-elk)?|graph)([\t ]+(?:td|tb|bt|rl|lr|br|[<>^v]))?([\t ]*)([，：；])[\t ]*(?:%%.*)?$/i.exec(
+      /^([\t ]*)(flowchart(?:-elk)?|graph|swimlane-beta)([\t ]+(?:td|tb|bt|rl|lr|br|[<>^v]))?([\t ]*)([，：；])(.*)$/i.exec(
         effectiveLine
       );
     if (hdrFw) {
-      const badChar = hdrFw[5];
-      const badCol =
-        leadingDirPrefix.length +
-        hdrFw[1].length +
-        hdrFw[2].length +
-        (hdrFw[3]?.length ?? 0) +
-        hdrFw[4].length +
-        1;
-      const dirPart = hdrFw[3] ? ` ${hdrFw[3].trim()}` : '';
-      const suggestion =
-        line.length <= MAX_SUGGESTION_LENGTH
-          ? `${leadingDirPrefix}${hdrFw[2]}${dirPart}`.trimStart()
-          : undefined;
-      return {
-        code: 'FULLWIDTH_PUNCTUATION',
-        line: lineNumber,
-        column: badCol,
-        hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${badCol}: full-width '${badChar}' -> remove '${badChar}'`,
-        suggestion,
-      };
+      const afterFw = hdrFw[6].trim();
+      const afterFwClean = afterFw.length === 0 || afterFw.startsWith('%%');
+      const hasDirBefore = hdrFw[3] !== undefined;
+      const inlineDirRest =
+        !hasDirBefore && !afterFwClean ? normalizeFlowchartHeaderRest(afterFw) : undefined;
+      if (afterFwClean || inlineDirRest !== undefined) {
+        const badChar = hdrFw[5];
+        const badCol =
+          leadingDirPrefix.length +
+          hdrFw[1].length +
+          hdrFw[2].length +
+          (hdrFw[3]?.length ?? 0) +
+          hdrFw[4].length +
+          1;
+        const rawDirBefore = hdrFw[3]?.trim();
+        const dirPart =
+          rawDirBefore !== undefined
+            ? ` ${rawDirBefore.length === 1 ? rawDirBefore : rawDirBefore.toUpperCase()}`
+            : (inlineDirRest ?? '');
+        const suggestion =
+          line.length <= MAX_SUGGESTION_LENGTH
+            ? `${leadingDirPrefix}${hdrFw[2]}${dirPart}`.trimStart()
+            : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: badCol,
+          hint: `Full-width punctuation detected outside quotes:\n  line ${lineNumber}, col ${badCol}: full-width '${badChar}' -> remove '${badChar}'`,
+          suggestion,
+        };
+      }
     }
+    return undefined;
+  }
+
+  // Swimlane body lines using the invalid `lane` / `swimlane` block keyword (e.g., `lane 前端（组）`,
+  // `lane：Customer`, `lane Customer｛`) must yield to Step 7 `P1c` `SWIMLANE_LANE_KEYWORD` so
+  // full-width normalization never hijacks them with broken `Try: lane ...` suggestions (`TRY_FAIL`).
+  if (isSwimlane && matchSwimlaneLaneLine(effectiveLine) !== undefined) {
     return undefined;
   }
 
@@ -7192,7 +7322,7 @@ const scanFlowchartLineForFullwidth = (
   if (buildCorrected) {
     const candidate =
       `${leadingDirPrefix}${corrected}${effectiveLine.slice(copiedFrom)}`.trimStart();
-    if (!replacedFullwidthArrow || isCleanFlowchartSuggestion(candidate)) {
+    if ((!replacedFullwidthArrow && !isSwimlane) || isCleanFlowchartSuggestion(candidate)) {
       suggestion = candidate;
     }
   }
@@ -10382,15 +10512,252 @@ const buildFlowUnclosedSubgraphDiagnostic = (
   };
 };
 
+const SWIMLANE_FLOW_OP_START_RE =
+  /^(?:[&;|＆；｜]|[–—－-]{1,3}>|[=＝]{1,3}>|[–—－-]{2,}|[=＝]{2,}|[<＜][=–—－＝-])/;
+const SWIMLANE_FLOW_OX_LINK_START_RE = /^[ox](?:--|-\.|==|[–—－-]{2}|[=＝]{2})/;
+const SWIMLANE_FLOW_LINK_ID_START_RE =
+  /^[^\s"()@[\]{|}]+@(?:--|-\.|==|~~|<|[ox][=–—－＝-]|->|[–—－-]{2}|[=＝]{2}|[–—－-]>|[=＝]>)/;
+const SWIMLANE_LANE_COLON_RE =
+  /^([\t ]*)(swimlane|lane)([\t ]*)(?:(:)(?:[\t ]+(.*)|[\t ]*)|(：)(?!：)[\t ]*(.*))$/i;
+
+/**
+ * Checks whether a single swimlane body line looks like an invalid `lane <name>` / `swimlane <name>`
+ * block opener (instead of `subgraph <name> ... end`), returning `{ kw, col, titleRaw }` or `undefined`.
+ * Zero FP on valid Flowchart nodes/edges named `lane` / `swimlane` (`lane --> B`, `lane[L]`, bare `lane`,
+ * `lane @{ shape: rect }`, `lane e1@--> B`, `lane o-- hi --o B`, `lane ::: cls`).
+ */
+const matchSwimlaneLaneLine = (
+  effectiveLine: string
+): { kw: string; col: number; titleRaw: string } | undefined => {
+  const codeEnd = findFlowCodeEnd(effectiveLine);
+  const code = codeEnd === effectiveLine.length ? effectiveLine : effectiveLine.slice(0, codeEnd);
+
+  const startsWithFlowOperator = (text: string): boolean =>
+    text.length > 0 &&
+    (matchFlowAnyArrowLikeAt(text, 0, text.length) > 0 ||
+      text.startsWith('->') ||
+      text.startsWith('-.') ||
+      text.startsWith('--') ||
+      text.startsWith('==') ||
+      text.startsWith('~~~') ||
+      text.startsWith('<-') ||
+      text.startsWith('<=') ||
+      text.startsWith('@{') ||
+      text.startsWith('@｛') ||
+      text.startsWith(':::') ||
+      text.startsWith('：：：') ||
+      SWIMLANE_FLOW_OP_START_RE.test(text) ||
+      SWIMLANE_FLOW_OX_LINK_START_RE.test(text) ||
+      SWIMLANE_FLOW_LINK_ID_START_RE.test(text));
+
+  // Form A: `lane: Customer`, `lane：Customer`, `swimlane: Sales`, `lane:`
+  // (ASCII `:` without trailing space is skipped to preserve valid `lane:id` node IDs;
+  // repeated `：：` is skipped to preserve full-width `：：：` class shorthand)
+  const colonMatch = SWIMLANE_LANE_COLON_RE.exec(code);
+  if (colonMatch) {
+    const rest = (colonMatch[5] ?? colonMatch[7] ?? '').trim();
+    if (startsWithFlowOperator(rest)) {
+      return undefined;
+    }
+    return { kw: colonMatch[2], col: colonMatch[1].length + 1, titleRaw: rest };
+  }
+
+  // Form B: `lane Customer`, `swimlane Sales`, `lane "Customer"`, `lane Customer {`, `lane id [Title]`
+  const spaceMatch = /^([\t ]*)(swimlane|lane)([\t ]+)(.+)$/i.exec(code);
+  if (!spaceMatch) {
+    return undefined;
+  }
+  const rest = spaceMatch[4].trim();
+  if (rest.length === 0 || startsWithFlowOperator(rest)) {
+    return undefined;
+  }
+  return { kw: spaceMatch[2], col: spaceMatch[1].length + 1, titleRaw: rest };
+};
+
+/**
+ * Verifies in O(N) that replacing line `laneIdx` with `subgraph <name>` produces balanced
+ * `subgraph ... end` nesting with no stray `}` braces and no second `lane` line elsewhere,
+ * guaranteeing 0% `TRY_FAIL`.
+ */
+const canSafelyReplaceSwimlaneLaneWithSubgraph = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  laneIdx: number,
+  structure: FlowchartDiagramStructure
+): boolean => {
+  if (structure.firstSubgraphBrace !== undefined) {
+    return false;
+  }
+  let depth = 0;
+  for (let k = bodyStartIdx + 1; k < rawLines.length; k++) {
+    const ctx = structure.lineContexts[k];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+      continue;
+    }
+    const { rest: eff } = splitLeadingInlineDirectives(rawLines[k] ?? '');
+    if (eff.trim().length === 0 || isCommentRawLine(eff)) {
+      continue;
+    }
+    if (k === laneIdx) {
+      depth++;
+      continue;
+    }
+    if (matchSwimlaneLaneLine(eff) !== undefined) {
+      return false;
+    }
+    if (!/\b(?:subgraph|end)\b|[}｝]/i.test(eff)) {
+      continue;
+    }
+    const codeEnd = findFlowCodeEnd(eff);
+    const segments = splitFlowSemicolonSegments(eff, codeEnd);
+    for (const seg of segments) {
+      if (/^[\t ]*[}｝][\t ]*$/.test(seg.text)) {
+        return false;
+      }
+      const sgMatch = /^[\t ]*subgraph(?=$|[\s[\]{])/.exec(seg.text);
+      if (sgMatch) {
+        let afterSg = sgMatch[0].length;
+        while (
+          afterSg < seg.text.length &&
+          (seg.text.charCodeAt(afterSg) === 0x20 || seg.text.charCodeAt(afterSg) === 0x09)
+        ) {
+          afterSg++;
+        }
+        if (matchFlowArrowLenAt(seg.text, afterSg, seg.text.length) === 0) {
+          depth++;
+        }
+        continue;
+      }
+      if (/^[\t ]*end[\t ]*$/.test(seg.text)) {
+        if (depth === 0) {
+          return false;
+        }
+        depth--;
+      }
+    }
+  }
+  return depth === 0;
+};
+
+const UNSAFE_SWIMLANE_SUBGRAPH_TOKEN_RE =
+  /\b(?:default|href|call|interpolate|click|_self|_blank|_parent|_top)\b/;
+
+const isSafeSwimlaneSubgraphTitle = (title: string): boolean => {
+  if (
+    title.length === 0 ||
+    /^(?:end|subgraph|direction)$/i.test(title) ||
+    title.includes('"`') ||
+    /direction[\t ]+(?:TB|BT|RL|LR|TD)\b/.test(title)
+  ) {
+    return false;
+  }
+  // 1. Single double-quoted title: `"Customer Portal"`, `"前端（组）"`
+  if (/^"[^\n\r"\\]+"$/.test(title)) {
+    return true;
+  }
+  // 2. Explicit id + bracketed title: `cust [Customer Portal]`, `sg1 ["前端（组）"]`
+  const bracketMatch = /^(\w[\w-]*)[\t ]*\[(?:[^\n\r"()[\\\]{|}~]+|"[^\n\r"\\]+")]$/.exec(title);
+  if (bracketMatch) {
+    const sgId = bracketMatch[1];
+    return (
+      !/^(?:end|subgraph|direction)$/i.test(sgId) && !UNSAFE_SWIMLANE_SUBGRAPH_TOKEN_RE.test(sgId)
+    );
+  }
+  // 3. Plain unquoted identifier / phrase accepted by `flow.jison`'s `textNoTags`
+  return (
+    /^[\w\u4e00-\u9fff][\w\t \u4e00-\u9fff-]*$/.test(title) &&
+    !title.includes('--') &&
+    !hasAnyFlowArrowInSlice(title) &&
+    !/\bend$/.test(title) &&
+    !UNSAFE_SWIMLANE_SUBGRAPH_TOKEN_RE.test(title)
+  );
+};
+
+const hasAnySwimlaneLaneLine = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  structure: FlowchartDiagramStructure
+): boolean => {
+  for (let k = bodyStartIdx + 1; k < rawLines.length; k++) {
+    const ctx = structure.lineContexts[k];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+      continue;
+    }
+    const { rest: eff } = splitLeadingInlineDirectives(rawLines[k] ?? '');
+    if (eff.trim().length === 0 || isCommentRawLine(eff)) {
+      continue;
+    }
+    if (matchSwimlaneLaneLine(eff) !== undefined) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const findSwimlaneLaneKeywordMistake = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  idx: number,
+  leadingDirPrefix: string,
+  effectiveLine: string,
+  lineNum: number,
+  structure: FlowchartDiagramStructure,
+  allowSuggestion = true
+): DiagnosticMistakeMatch | undefined => {
+  const matched = matchSwimlaneLaneLine(effectiveLine);
+  if (matched === undefined) {
+    return undefined;
+  }
+  let cleanTitle = matched.titleRaw;
+  if (cleanTitle.endsWith('{') || cleanTitle.endsWith('｛')) {
+    cleanTitle = cleanTitle.slice(0, -1).trimEnd();
+  }
+  if (cleanTitle.endsWith(':') || cleanTitle.endsWith('：')) {
+    cleanTitle = cleanTitle.slice(0, -1).trimEnd();
+  }
+  const safeTitle = isSafeSwimlaneSubgraphTitle(cleanTitle);
+  const rawLine = rawLines[idx] ?? '';
+  const codeEnd = findFlowCodeEnd(effectiveLine);
+  const tailComment = effectiveLine.slice(codeEnd);
+  let suggestion: string | undefined;
+  if (
+    allowSuggestion &&
+    safeTitle &&
+    rawLine.length <= MAX_SUGGESTION_LENGTH &&
+    !cleanTitle.includes(';') &&
+    !cleanTitle.includes('{') &&
+    !cleanTitle.includes('}')
+  ) {
+    const candidate = `${leadingDirPrefix}subgraph ${cleanTitle}${tailComment}`.trimStart();
+    if (
+      candidate.length <= MAX_SUGGESTION_LENGTH &&
+      isCleanFlowchartSuggestion(candidate) &&
+      canSafelyReplaceSwimlaneLaneWithSubgraph(rawLines, bodyStartIdx, idx, structure)
+    ) {
+      suggestion = candidate;
+    }
+  }
+  const displayRaw = safeTitle ? cleanTitle : cleanTitle.replaceAll('"', '').trim();
+  const displayName = truncateHintExcerpt(displayRaw || 'LaneName', 24);
+  return {
+    code: 'SWIMLANE_LANE_KEYWORD',
+    line: lineNum,
+    column: leadingDirPrefix.length + matched.col,
+    hint: `Swimlane diagrams define lanes using 'subgraph <name> ... end', not '${matched.kw.toLowerCase()}'. Did you mean 'subgraph ${displayName}' (closed with 'end')?`,
+    suggestion,
+  };
+};
+
 const detectFlowchartSyntaxMistakes = (
   rawLines: readonly string[],
   mappedLine: number,
   bodyStartIdx: number,
   isEofError: boolean,
   flowJisonHash: ReturnType<typeof extractJisonHash>,
-  structure: FlowchartDiagramStructure
+  structure: FlowchartDiagramStructure,
+  isSwimlane = false
 ): DiagnosticMistakeMatch | undefined => {
-  // P0: Header line direction / trailing colon errors (`flowchart UP`, `graph UP`, `flowchart LR:`, `flowchart: TD`)
+  // P0: Header line direction / trailing colon errors (`flowchart UP`, `graph UP`, `flowchart LR:`, `flowchart: TD`, `swimlane-beta UP`)
   if (mappedLine === bodyStartIdx + 1) {
     const hdrRaw = rawLines[bodyStartIdx] ?? '';
     const { prefix: hdrPrefix, rest: hdrRest } = splitLeadingInlineDirectives(hdrRaw);
@@ -10398,9 +10765,9 @@ const detectFlowchartSyntaxMistakes = (
     const hdrCode = hdrRest.slice(0, hdrCodeEnd);
     const hdrComment = hdrRest.slice(hdrCodeEnd);
 
-    // P0a: Colon on header (`flowchart LR:`, `flowchart TD: A --> B`, `flowchart: TD`, `graph: LR`)
+    // P0a: Colon on header (`flowchart LR:`, `flowchart TD: A --> B`, `flowchart: TD`, `graph: LR`, `swimlane-beta: LR`)
     const colonHdr =
-      /^([\t ]*)(flowchart(?:-elk)?|graph)([\t ]+(?:td|tb|bt|rl|lr|br|[<>^v]))?([\t ]*)(:)(.*)$/i.exec(
+      /^([\t ]*)(flowchart(?:-elk)?|graph|swimlane-beta)([\t ]+(?:td|tb|bt|rl|lr|br|[<>^v]))?([\t ]*)(:)(.*)$/i.exec(
         hdrCode
       );
     if (colonHdr) {
@@ -10413,13 +10780,17 @@ const detectFlowchartSyntaxMistakes = (
         1;
       const afterColon = colonHdr[6].trim();
       const hasDirBeforeColon = colonHdr[3] !== undefined;
-      const baseHdr = `${hdrPrefix}${colonHdr[2]}${colonHdr[3] ?? ''}`;
+      const normalizedBeforeDir =
+        colonHdr[3] !== undefined
+          ? ` ${colonHdr[3].trim().length === 1 ? colonHdr[3].trim() : colonHdr[3].trim().toUpperCase()}`
+          : '';
+      const baseHdr = `${hdrPrefix}${colonHdr[2]}${normalizedBeforeDir}`;
       let suggestion: string | undefined;
       if (hdrRaw.length <= MAX_SUGGESTION_LENGTH) {
         if (afterColon.length === 0) {
           suggestion = `${baseHdr}${hdrComment}`.trimStart();
         } else if (!hasDirBeforeColon) {
-          // `flowchart: TD` / `graph: LR` / `flowchart: horizontal` -> strip `:` (NEVER emit `flowchart; TD`!)
+          // `flowchart: TD` / `graph: LR` / `swimlane-beta: LR` / `swimlane-beta: horizontal` -> strip `:`
           const afterDirMatch = /^([^\s;]+)(.*)$/.exec(afterColon);
           if (afterDirMatch) {
             const tok = afterDirMatch[1];
@@ -10447,20 +10818,25 @@ const detectFlowchartSyntaxMistakes = (
         }
       }
       return {
-        code: 'FLOW_HEADER_SYNTAX',
+        code: isSwimlane ? 'SWIMLANE_HEADER_SYNTAX' : 'FLOW_HEADER_SYNTAX',
         line: bodyStartIdx + 1,
         column: colonCol,
-        hint: "Unexpected ':' on the flowchart header line. Write the header without a colon (for example, 'flowchart TD') or separate an inline statement with ';'.",
+        hint: isSwimlane
+          ? "Unexpected ':' on the 'swimlane-beta' header line. Write the header without a colon (for example, 'swimlane-beta LR') or separate an inline statement with ';'."
+          : "Unexpected ':' on the flowchart header line. Write the header without a colon (for example, 'flowchart TD') or separate an inline statement with ';'.",
         suggestion,
       };
     }
 
-    // P0b: Invalid direction on header (`flowchart UP`, `graph DOWN`, `flowchart horizontal`, `flowchart vertical`)
-    const dirHdr = /^([\t ]*)(flowchart(?:-elk)?|graph)([\t ]+)([^\s#%:;]+)(.*)$/i.exec(hdrCode);
-    if (dirHdr && !FLOW_VALID_DIR_RE.test(dirHdr[4])) {
+    // P0b: Invalid direction on header (`flowchart UP`, `graph DOWN`, `swimlane-beta horizontal`, `swimlane-beta lr`)
+    const dirHdr =
+      /^([\t ]*)(flowchart(?:-elk)?|graph|swimlane-beta)([\t ]+)([^\s#%:;]+)(.*)$/i.exec(hdrCode);
+    if (dirHdr && !/^(?:TD|TB|BT|RL|LR|BR|[<>^v])$/.test(dirHdr[4])) {
       const badDir = dirHdr[4];
       const dirCol = hdrPrefix.length + dirHdr[1].length + dirHdr[2].length + dirHdr[3].length + 1;
-      const mappedDir = FLOW_DIR_ALIAS_MAP.get(badDir.toLowerCase()) ?? 'TD';
+      const mappedDir = FLOW_VALID_DIR_RE.test(badDir)
+        ? badDir.toUpperCase()
+        : (FLOW_DIR_ALIAS_MAP.get(badDir.toLowerCase()) ?? 'TD');
       const trailingAfterDir = dirHdr[5].trim();
       const trailingStmt = trailingAfterDir.startsWith(';') ? trailingAfterDir.slice(1).trim() : '';
       const canSuggest =
@@ -10475,7 +10851,9 @@ const detectFlowchartSyntaxMistakes = (
         code: 'FLOW_INVALID_DIRECTION',
         line: bodyStartIdx + 1,
         column: dirCol,
-        hint: `Invalid flowchart direction '${truncateHintExcerpt(badDir, 24)}'. Valid directions are 'TD' (or 'TB'), 'BT', 'LR', and 'RL' (did you mean '${mappedDir}'?).`,
+        hint: isSwimlane
+          ? `Invalid swimlane direction '${truncateHintExcerpt(badDir, 24)}'. Valid directions are 'TD' (or 'TB'), 'BT', 'LR', and 'RL' (did you mean '${mappedDir}'?).`
+          : `Invalid flowchart direction '${truncateHintExcerpt(badDir, 24)}'. Valid directions are 'TD' (or 'TB'), 'BT', 'LR', and 'RL' (did you mean '${mappedDir}'?).`,
         suggestion,
       };
     }
@@ -10533,7 +10911,72 @@ const detectFlowchartSyntaxMistakes = (
 
   // P1b: Unclosed double quote across body (skipping comments, directives, accDescr, config blocks)
   const unclosedQuote = findUnclosedQuoteOnLines(rawLines, bodyStartIdx, structure);
+
+  // P1c: Swimlane-only `lane <name>` / `swimlane <name>` keyword trap (checked BEFORE `FLOW_UNCLOSED_QUOTE`
+  // & `FLOW_EXTRA_END` so `lane "Customer`, `lane Customer\n  end`, and `lane Customer {\n ...` are diagnosed
+  // cleanly as `SWIMLANE_LANE_KEYWORD` with 0% `TRY_FAIL`!)
+  if (isSwimlane) {
+    for (const idx of candidateIndices) {
+      const line = rawLines[idx] ?? '';
+      const ctx = structure.lineContexts[idx];
+      if (
+        ctx?.isHeaderLine ||
+        ctx?.isComment ||
+        ctx?.inDirective ||
+        ctx?.inAccDescr ||
+        ctx?.inConfigBlock ||
+        isCommentRawLine(line)
+      ) {
+        continue;
+      }
+      const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(line);
+      if (effectiveLine.trim().length === 0 || isCommentRawLine(effectiveLine)) {
+        continue;
+      }
+      const laneMistake = findSwimlaneLaneKeywordMistake(
+        rawLines,
+        bodyStartIdx,
+        idx,
+        leadingDirPrefix,
+        effectiveLine,
+        idx + 1,
+        structure,
+        unclosedQuote === undefined
+      );
+      if (laneMistake) {
+        return laneMistake;
+      }
+    }
+  }
+
   if (unclosedQuote) {
+    if (isSwimlane) {
+      const uqIdx = unclosedQuote.line - 1;
+      const uqLine = rawLines[uqIdx] ?? '';
+      const { prefix: uqPrefix, rest: uqEff } = splitLeadingInlineDirectives(uqLine);
+      if (uqEff.trim().length > 0 && !isCommentRawLine(uqEff)) {
+        const laneMistake = findSwimlaneLaneKeywordMistake(
+          rawLines,
+          bodyStartIdx,
+          uqIdx,
+          uqPrefix,
+          uqEff,
+          unclosedQuote.line,
+          structure,
+          false
+        );
+        if (laneMistake) {
+          return laneMistake;
+        }
+      }
+      if (
+        unclosedQuote.suggestion !== undefined &&
+        (!isCleanFlowchartSuggestion(unclosedQuote.suggestion) ||
+          hasAnySwimlaneLaneLine(rawLines, bodyStartIdx, structure))
+      ) {
+        return { ...unclosedQuote, suggestion: undefined };
+      }
+    }
     return unclosedQuote;
   }
 
@@ -10544,6 +10987,45 @@ const detectFlowchartSyntaxMistakes = (
       structure.firstExtraEnd.line === mappedLine ||
       structure.firstExtraEnd.line === mappedLine + 1)
   ) {
+    if (isSwimlane) {
+      // In `flow.jison:140-144`, `.*direction\s+(?:TB|BT|RL|LR|TD)[^\n]*` lexes `lane direction LR`
+      // or `lane "direction LR"` as a valid `direction_*` statement so Jison only fails on `end`.
+      for (
+        let i = Math.min(structure.firstExtraEnd.line - 2, rawLines.length - 1);
+        i >= bodyStartIdx;
+        i--
+      ) {
+        const prevLine = rawLines[i] ?? '';
+        const prevCtx = structure.lineContexts[i];
+        if (
+          prevCtx?.isHeaderLine ||
+          prevCtx?.isComment ||
+          prevCtx?.inDirective ||
+          prevCtx?.inAccDescr ||
+          prevCtx?.inConfigBlock ||
+          isCommentRawLine(prevLine)
+        ) {
+          continue;
+        }
+        const { prefix: prevPrefix, rest: prevEff } = splitLeadingInlineDirectives(prevLine);
+        if (prevEff.trim().length === 0 || isCommentRawLine(prevEff)) {
+          continue;
+        }
+        const laneMistake = findSwimlaneLaneKeywordMistake(
+          rawLines,
+          bodyStartIdx,
+          i,
+          prevPrefix,
+          prevEff,
+          i + 1,
+          structure,
+          unclosedQuote === undefined
+        );
+        if (laneMistake) {
+          return laneMistake;
+        }
+      }
+    }
     return {
       code: 'FLOW_EXTRA_END',
       line: structure.firstExtraEnd.line,
@@ -81263,6 +81745,7 @@ export function buildErrorDiagnostic(
   }
 
   const isFlowchart = isFlowchartDiagram(options?.diagramType, headerLine);
+  const isSwimlane = isSwimlaneDiagram(options?.diagramType, headerLine);
   const flowchartStructure = isFlowchart ? scanFlowchartStructure(rawLines, headerIdx) : undefined;
   const sequenceStructure = isSequence ? scanSequenceStructure(rawLines, headerIdx) : undefined;
   const classStructure = isClass ? scanClassDiagramStructure(rawLines, headerIdx) : undefined;
@@ -81313,6 +81796,7 @@ export function buildErrorDiagnostic(
     : undefined;
   const fullwidthOptions: FullwidthScanOptions = {
     isFlowchart,
+    isSwimlane,
     isSequence,
     isClass,
     isEr,
@@ -81593,7 +82077,8 @@ export function buildErrorDiagnostic(
       headerIdx,
       isEofError,
       flowJisonHash,
-      flowchartStructure
+      flowchartStructure,
+      isSwimlane
     );
   } else if (isSequence && sequenceStructure) {
     syntaxMistake = detectSequenceSyntaxMistakes(
