@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle allowmixing attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime dedented descr designconstraint diam docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -10891,20 +10891,107 @@ const findSequenceAsciiArrow = (
 ): { start: number; end: number; token: string } | undefined => {
   for (let i = startIdx; i < limit; i++) {
     const ch = line.charAt(i);
-    if (ch !== '-' && ch !== '<' && ch !== '/' && ch !== '\\') {
+    if (ch !== '-' && ch !== '<' && ch !== '/' && ch !== '\\' && ch !== '+' && ch !== '.') {
       continue;
     }
-    // Skip `--->` / `--->>` runs (3+ dashes are invalid arrows, not valid `-->`/`-->>`!)
-    if (ch === '-' && line.charAt(i + 1) === '-' && line.charAt(i + 2) === '-') {
-      while (i + 1 < limit && line.charAt(i + 1) === '-') {
-        i++;
+    // Skip prefix activation `+->`, `+-->`, `+->>`, `+-->>`, `+>>` so inner `->`/`->>` is never matched!
+    if (ch === '+') {
+      const next = i + 1 < limit ? line.charAt(i + 1) : '';
+      if (next === '-' || next === '>') {
+        let k = i + 1;
+        while (k < limit && line.charAt(k) === '-') {
+          k++;
+        }
+        while (k < limit && line.charAt(k) === '>') {
+          k++;
+        }
+        i = k - 1;
       }
       continue;
     }
-    // Skip `<-->` (invalid bidirectional open arrow, NOT valid `-->`)
-    if (ch === '<' && line.startsWith('<-->', i)) {
-      i += 3;
+    // Skip PlantUML dotted arrows `..>`, `..>>`
+    if (ch === '.') {
+      if (i + 1 < limit && line.charAt(i + 1) === '.') {
+        let k = i + 2;
+        while (k < limit && line.charAt(k) === '.') {
+          k++;
+        }
+        while (k < limit && line.charAt(k) === '>') {
+          k++;
+        }
+        i = k - 1;
+      }
       continue;
+    }
+    if (ch === '<') {
+      // Valid bidirectional arrows (`<<-->>`, `<<->>`) must match BEFORE malformed `<...` skipping!
+      if (i + 6 <= limit && line.startsWith('<<-->>', i)) {
+        return { start: i, end: i + 6, token: '<<-->>' };
+      }
+      if (i + 5 <= limit && line.startsWith('<<->>', i)) {
+        return { start: i, end: i + 5, token: '<<->>' };
+      }
+      // Skip malformed `<-->`, `<->`, `<->>`, `<-->>`, `<-x`, `<--x`, `<-)`, `<--)`, `<-`, `<--`, `<<-`
+      let k = i + 1;
+      while (k < limit && line.charAt(k) === '<') {
+        k++;
+      }
+      if (k < limit && line.charAt(k) === '-') {
+        while (k < limit && line.charAt(k) === '-') {
+          k++;
+        }
+        if (
+          k < limit &&
+          (line.charAt(k) === 'x' || line.charAt(k) === 'X' || line.charAt(k) === ')')
+        ) {
+          k++;
+        } else {
+          while (k < limit && (line.charAt(k) === '>' || line.charAt(k) === '<')) {
+            k++;
+          }
+        }
+      }
+      i = k - 1;
+      continue;
+    }
+    if (ch === '-') {
+      // Skip `--->` / `--->>` / `---<` runs (3+ dashes are invalid arrows, not valid `-->`/`-->>`!)
+      if (i + 2 < limit && line.charAt(i + 1) === '-' && line.charAt(i + 2) === '-') {
+        let k = i + 3;
+        while (k < limit && line.charAt(k) === '-') {
+          k++;
+        }
+        while (k < limit && (line.charAt(k) === '>' || line.charAt(k) === '<')) {
+          k++;
+        }
+        i = k - 1;
+        continue;
+      }
+      // Skip Flowchart dotted `-.->` / `-.->>`
+      if (i + 1 < limit && line.charAt(i + 1) === '.') {
+        let k = i + 2;
+        while (k < limit && line.charAt(k) === '.') {
+          k++;
+        }
+        if (k < limit && line.charAt(k) === '-' && k + 1 < limit && line.charAt(k + 1) === '>') {
+          k++;
+          while (k < limit && line.charAt(k) === '>') {
+            k++;
+          }
+          i = k - 1;
+          continue;
+        }
+      }
+      // Skip reverse `-<` / `--<` / `-<<` / `--<<`
+      const afterDashes = i + 1 < limit && line.charAt(i + 1) === '-' ? i + 2 : i + 1;
+      if (afterDashes < limit && line.charAt(afterDashes) === '<') {
+        let k = afterDashes + 1;
+        while (k < limit && line.charAt(k) === '<') {
+          k++;
+        }
+        i = k - 1;
+        continue;
+      }
     }
     for (const arrow of SEQ_ASCII_ARROWS) {
       if (i + arrow.length <= limit && line.startsWith(arrow, i)) {
@@ -10945,7 +11032,15 @@ const findSequenceFullwidthArrow = (
 const SEQ_RESERVED_BLOCK_ACTOR_RE =
   /^(?:box|loop|alt|else|opt|par_over|par|and|critical|option|break|rect|end|note)(?=$|\s|-)/i;
 const SEQ_RESERVED_DECL_ACTOR_RE =
-  /^(?:participant|actor|create|destroy|activate|deactivate|title|autonumber|over|left[\t ]+of|right[\t ]+of|acctitle|accdescr)(?=$|\s)/i;
+  /^(?:participant|actor|create|destroy|activate|deactivate|title|autonumber|off|sequencediagram|over|left[\t ]+of|right[\t ]+of|acctitle|accdescr)(?=$|\s)/i;
+// Exact `$`-anchored reserved keywords in `sequenceDiagram.jison:42-83` (INITIAL state) that
+// lex as keyword tokens instead of `ACTOR` in receiver / standalone participant position.
+// Excludes valid `link` (`L391`) and space-gated `links`/`properties`/`details`/`title`.
+const SEQ_RESERVED_RECEIVER_KEYWORD_RE =
+  /^(?:box|participant|actor|create|destroy|loop|rect|opt|alt|else|par_over|par|and|critical|option|break|end|left[\t ]+of|right[\t ]+of|over|note|activate|deactivate|autonumber|off|sequencediagram)$/i;
+
+const SEQ_PURE_NUM_TOKEN_RE = /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/;
+const SEQ_SPACE_GATED_KEYWORD_RE = /^(?:links?|properties|details)[\t ]+/i;
 
 /**
  * Checks whether a single trimmed sequence participant name is lexically valid as `ACTOR`
@@ -10956,10 +11051,15 @@ const isValidSequenceActorToken = (raw: string): boolean => {
   if (trimmed.length === 0) {
     return false;
   }
-  if (SEQ_RESERVED_BLOCK_ACTOR_RE.test(trimmed) || SEQ_RESERVED_DECL_ACTOR_RE.test(trimmed)) {
+  if (
+    SEQ_RESERVED_BLOCK_ACTOR_RE.test(trimmed) ||
+    SEQ_RESERVED_DECL_ACTOR_RE.test(trimmed) ||
+    SEQ_PURE_NUM_TOKEN_RE.test(trimmed) ||
+    SEQ_SPACE_GATED_KEYWORD_RE.test(trimmed)
+  ) {
     return false;
   }
-  if (/[()+,/:;<>\\]/.test(trimmed) || trimmed.includes('--')) {
+  if (/[#()+,/:;<>\\]/.test(trimmed) || trimmed.includes('--') || trimmed.startsWith('-')) {
     return false;
   }
   if (findSequenceAsciiArrow(trimmed, 0, trimmed.length) !== undefined) {
@@ -10990,17 +11090,22 @@ const isValidSequenceNoteActors = (placement: string, actorsRaw: string): boolea
 
 /**
  * Validates that a rebuilt message line's sender and receiver will lex cleanly as `ACTOR`
- * (allowing optional central-connection `()` and activation `+`/`-` markers) in strictly O(L).
+ * (allowing optional central-connection `()` and activation `+`/`-` markers, while forbidding
+ * invalid sender `()` + receiver `+`/`-` combinations per `sequenceDiagram.jison:338-363`) in O(L).
  */
 const isValidSequenceMessageCandidate = (senderRaw: string, receiverRaw: string): boolean => {
   let sender = senderRaw.trim();
-  if (sender.endsWith('()')) {
+  const senderHasCentral = sender.endsWith('()');
+  if (senderHasCentral) {
     sender = sender.slice(0, -2).trim();
   }
   let receiver = receiverRaw.trim();
   if (receiver.startsWith('()')) {
     receiver = receiver.slice(2).trim();
   } else if (receiver.startsWith('+') || receiver.startsWith('-')) {
+    if (senderHasCentral) {
+      return false;
+    }
     receiver = receiver.slice(1).trim();
   }
   return isValidSequenceActorToken(sender) && isValidSequenceActorToken(receiver);
@@ -11788,7 +11893,8 @@ const extractSequenceKeywordActorName = (
 
 const buildSequenceUnclosedOrKeywordDiag = (
   opener: SequenceOpenBlock,
-  rawLines: readonly string[]
+  rawLines: readonly string[],
+  openStack?: readonly SequenceOpenBlock[]
 ): DiagnosticMistakeMatch => {
   if (opener.looksLikeMessage) {
     const rawLine = rawLines[opener.line - 1] ?? '';
@@ -11805,14 +11911,36 @@ const buildSequenceUnclosedOrKeywordDiag = (
       hint: `'${opener.keyword}' is a reserved block keyword in sequenceDiagram, so '${truncateHintExcerpt(rawName, 24)}' was parsed as a '${opener.keyword}' block opener instead of a participant. Rename it (for example, '${truncateHintExcerpt(safeName, 24)}') or declare 'participant ${truncateHintExcerpt(safeName, 24)} as ${truncateHintExcerpt(rawName, 24)}'.`,
     };
   }
+  const realUnclosed = (openStack ?? [opener]).filter((b) => !b.looksLikeMessage);
+  let hint: string;
+  if (realUnclosed.length > 1) {
+    const preview = realUnclosed
+      .slice(0, 3)
+      .map((b) => `'${b.keyword}' on line ${b.line}`)
+      .join(', ');
+    const suffix = realUnclosed.length > 3 ? ', ...' : '';
+    hint = `Unclosed '${opener.keyword}' block opened on line ${opener.line} (${realUnclosed.length} unclosed blocks total: ${preview}${suffix}). Add matching 'end' lines to close them.`;
+  } else {
+    hint = `Unclosed '${opener.keyword}' block opened on line ${opener.line}. Did you mean to close it with 'end'?`;
+  }
   return {
     code: 'SEQ_UNCLOSED_BLOCK',
     line: opener.line,
     column: opener.col,
-    hint: `Unclosed '${opener.keyword}' block opened on line ${opener.line}. Did you mean to close it with 'end'?`,
+    hint,
     suggestion: 'end',
   };
 };
+
+interface SequenceInvalidArrowMatch {
+  start: number;
+  end: number;
+  token: string;
+  replacement?: string;
+  flipArrow?: '->>' | '-->>' | '-x' | '--x' | '-)' | '--)';
+  spaceAroundReplacement?: boolean;
+  hint: string;
+}
 
 /**
  * Finds common invalid arrow operators strictly BEFORE `limit` in O(L) with zero ReDoS.
@@ -11820,15 +11948,7 @@ const buildSequenceUnclosedOrKeywordDiag = (
 const findSequenceInvalidArrow = (
   line: string,
   limit: number
-):
-  | {
-      start: number;
-      end: number;
-      token: string;
-      replacement?: string;
-      hint: string;
-    }
-  | undefined => {
+): SequenceInvalidArrowMatch | undefined => {
   for (let i = 0; i < limit; i++) {
     const ch = line.charAt(i);
     // Flowchart thick arrows (`==>`, `===>`, `=>`)
@@ -11848,19 +11968,103 @@ const findSequenceInvalidArrow = (
           end: gtEnd,
           token: tok,
           replacement: '->>',
-          hint: `Arrow '${tok}' is not valid in sequenceDiagram (use '->>' for solid arrow or '-->>' for dotted arrow).`,
+          hint: `Arrow '${truncateHintExcerpt(tok, 16)}' is not valid in sequenceDiagram (use '->>' for solid arrow or '-->>' for dotted arrow).`,
         };
       }
       i = end - 1;
       continue;
     }
-    // Over-long dash arrows (`--->`, `--->>`) or space inside arrow (`- >>`, `-- >>`)
+    // Prefix activation `+` placed before arrow (`+>>`, `+>`, `+->>`, `+->`, `+-->>`, `+-->`)
+    if (ch === '+') {
+      const next = i + 1 < limit ? line.charAt(i + 1) : '';
+      if (next === '-') {
+        let dEnd = i + 2;
+        while (dEnd < limit && line.charAt(dEnd) === '-') {
+          dEnd++;
+        }
+        const dashCount = dEnd - (i + 1);
+        if (dEnd < limit && line.charAt(dEnd) === '>') {
+          let gtEnd = dEnd + 1;
+          while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+            gtEnd++;
+          }
+          const tok = line.slice(i, gtEnd);
+          const replacement = dashCount >= 2 ? '-->>+' : '->>+';
+          return {
+            start: i,
+            end: gtEnd,
+            token: tok,
+            replacement,
+            spaceAroundReplacement: true,
+            hint: `Activation '+' must be placed after the arrow, not before it (found '${truncateHintExcerpt(tok, 12)}'). Use '${replacement}' instead (for example, 'Alice ${replacement} Bob: message').`,
+          };
+        }
+        i = dEnd - 1;
+        continue;
+      }
+      if (next === '>') {
+        let gtEnd = i + 2;
+        while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+          gtEnd++;
+        }
+        const tok = line.slice(i, gtEnd);
+        return {
+          start: i,
+          end: gtEnd,
+          token: tok,
+          replacement: '->>+',
+          spaceAroundReplacement: true,
+          hint: `Activation '+' must be placed after the arrow, not before it (found '${truncateHintExcerpt(tok, 12)}'). Use '->>+' (solid) or '-->>+' (dotted) instead (for example, 'Alice ->>+ Bob: message').`,
+        };
+      }
+      continue;
+    }
+    // PlantUML dotted arrows (`..>`, `..>>`, `...>`)
+    if (ch === '.') {
+      let dotEnd = i + 1;
+      while (dotEnd < limit && line.charAt(dotEnd) === '.') {
+        dotEnd++;
+      }
+      if (dotEnd - i >= 2 && dotEnd < limit && line.charAt(dotEnd) === '>') {
+        let gtEnd = dotEnd + 1;
+        while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+          gtEnd++;
+        }
+        const tok = line.slice(i, gtEnd);
+        return {
+          start: i,
+          end: gtEnd,
+          token: tok,
+          replacement: '-->>',
+          spaceAroundReplacement: true,
+          hint: `Dotted arrow '${truncateHintExcerpt(tok, 12)}' is not valid in sequenceDiagram (use '-->>' for a dotted arrow or '-->' for a dotted line).`,
+        };
+      }
+      i = dotEnd - 1;
+      continue;
+    }
+    // Reverse `-<`/`--<`, over-long `--->`/`--->>`, Flowchart dotted `-.->`, spaced `- >>`/`-- >>`, or incomplete `--`
     if (ch === '-') {
       let end = i + 1;
       while (end < limit && line.charAt(end) === '-') {
         end++;
       }
       const dashCount = end - i;
+      if (end < limit && line.charAt(end) === '<') {
+        let ltEnd = end + 1;
+        while (ltEnd < limit && line.charAt(ltEnd) === '<') {
+          ltEnd++;
+        }
+        const tok = line.slice(i, ltEnd);
+        const flipArrow: '->>' | '-->>' = dashCount >= 2 ? '-->>' : '->>';
+        return {
+          start: i,
+          end: ltEnd,
+          token: tok,
+          flipArrow,
+          hint: `Reverse arrow '${truncateHintExcerpt(tok, 12)}' is not supported in sequenceDiagram. Write messages left-to-right (for example, 'Bob ${flipArrow} Alice: message') or use bidirectional '<<->>' / '<<-->>'.`,
+        };
+      }
       if (dashCount >= 3 && end < limit && line.charAt(end) === '>') {
         let gtEnd = end + 1;
         while (gtEnd < limit && line.charAt(gtEnd) === '>') {
@@ -11875,6 +12079,46 @@ const findSequenceInvalidArrow = (
           replacement,
           hint: `Sequence arrows use at most two dashes (not '${truncateHintExcerpt(tok, 16)}'). Use '${replacement}' instead.`,
         };
+      }
+      if (dashCount === 1 && end < limit && line.charAt(end) === '.') {
+        let dotEnd = end + 1;
+        while (dotEnd < limit && line.charAt(dotEnd) === '.') {
+          dotEnd++;
+        }
+        if (
+          dotEnd < limit &&
+          line.charAt(dotEnd) === '-' &&
+          dotEnd + 1 < limit &&
+          line.charAt(dotEnd + 1) === '>'
+        ) {
+          let gtEnd = dotEnd + 2;
+          while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+            gtEnd++;
+          }
+          const gtCount = gtEnd - (dotEnd + 1);
+          // `sequenceDiagram.jison:86` accepts `Alice -.-> Bob: hi` and `Alice -.->> Bob: hi`
+          // as actor `"Alice -."` + `->`/`->>` + `Bob: hi`. Skip valid colon-terminated lines so
+          // a valid earlier line never hijacks a downstream error via `candidateIndices`!
+          if (
+            line.charAt(limit) === ':' &&
+            gtCount <= 2 &&
+            isValidSequenceMessageCandidate(line.slice(0, i), line.slice(gtEnd, limit))
+          ) {
+            i = gtEnd - 1;
+            continue;
+          }
+          const tok = line.slice(i, gtEnd);
+          return {
+            start: i,
+            end: gtEnd,
+            token: tok,
+            replacement: '-->>',
+            spaceAroundReplacement: true,
+            hint: `Flowchart dotted arrow '${truncateHintExcerpt(tok, 12)}' is not valid in sequenceDiagram (use '-->>' for a dotted arrow or '-->' for a dotted line).`,
+          };
+        }
+        i = dotEnd - 1;
+        continue;
       }
       if (dashCount <= 2) {
         let spEnd = end;
@@ -11899,21 +12143,34 @@ const findSequenceInvalidArrow = (
             hint: `Do not put spaces inside sequence arrows ('${truncateHintExcerpt(tok, 16)}'). Use '${replacement}' without spaces.`,
           };
         }
+        if (dashCount === 2 && (spEnd > end || end === limit)) {
+          const prevCh = i > 0 ? line.charAt(i - 1) : '';
+          if (prevCh !== '|' && prevCh !== '/' && prevCh !== '\\') {
+            return {
+              start: i,
+              end,
+              token: '--',
+              replacement: '-->>',
+              spaceAroundReplacement: true,
+              hint: "Incomplete arrow '--' is missing an arrowhead. Use '->>' (solid arrow), '-->>' (dotted arrow), '->' (solid line), or '-->' (dotted line).",
+            };
+          }
+        }
       }
       i = end - 1;
       continue;
     }
-    // Reverse or flowchart bidirectional arrows (`<-->`, `<<-`, `<-`)
+    // Reverse or malformed bidirectional arrows (`<-->`, `<->`, `<->>`, `<-->>`, `<-`, `<--`, `<<-`, `<-x`, `<--x`, `<-)`, `<--)`)
     if (ch === '<') {
-      if (line.startsWith('<<-->>', i)) {
+      if (i + 6 <= limit && line.startsWith('<<-->>', i) && line.charAt(i + 6) !== '>') {
         i += 5;
         continue;
       }
-      if (line.startsWith('<<->>', i)) {
+      if (i + 5 <= limit && line.startsWith('<<->>', i) && line.charAt(i + 5) !== '>') {
         i += 4;
         continue;
       }
-      if (line.startsWith('<-->', i)) {
+      if (i + 4 <= limit && line.startsWith('<-->', i) && line.charAt(i + 4) !== '>') {
         return {
           start: i,
           end: i + 4,
@@ -11922,18 +12179,644 @@ const findSequenceInvalidArrow = (
           hint: "Bidirectional arrows in sequenceDiagram use '<<->>' (solid) or '<<-->>' (dotted), not '<-->'.",
         };
       }
-      if (line.startsWith('<<-', i) || line.startsWith('<-', i)) {
-        const tok = line.startsWith('<<-', i) ? '<<-' : '<-';
+      let k = i + 1;
+      while (k < limit && line.charAt(k) === '<') {
+        k++;
+      }
+      const ltCount = k - i;
+      if (k < limit && line.charAt(k) === '-') {
+        const dashStart = k;
+        while (k < limit && line.charAt(k) === '-') {
+          k++;
+        }
+        const dashCount = k - dashStart;
+        if (k < limit && line.charAt(k) === '>') {
+          let gtEnd = k + 1;
+          while (gtEnd < limit && line.charAt(gtEnd) === '>') {
+            gtEnd++;
+          }
+          let extraLtEnd = gtEnd;
+          while (extraLtEnd < limit && line.charAt(extraLtEnd) === '<') {
+            extraLtEnd++;
+          }
+          const hasExtraLt = extraLtEnd > gtEnd;
+          const tok = line.slice(i, extraLtEnd);
+          const biArrow = dashCount >= 2 ? '<<-->>' : '<<->>';
+          const dirArrow = dashCount >= 2 ? '-->>' : '->>';
+          return {
+            start: i,
+            end: extraLtEnd,
+            token: tok,
+            replacement: !hasExtraLt && ltCount <= 2 ? biArrow : undefined,
+            spaceAroundReplacement: true,
+            hint: `Arrow '${truncateHintExcerpt(tok, 12)}' is not valid in sequenceDiagram. Use '${biArrow}' for a bidirectional arrow, or write messages left-to-right (for example, 'Bob ${dirArrow} Alice: message').`,
+          };
+        }
+        const tailCh = k < limit ? line.charAt(k) : '';
+        let endPos = k;
+        let flipArrow: '->>' | '-->>' | '-x' | '--x' | '-)' | '--)' | undefined;
+        if (tailCh === 'x' || tailCh === 'X') {
+          endPos = k + 1;
+          flipArrow = ltCount <= 2 ? (dashCount >= 2 ? '--x' : '-x') : undefined;
+        } else if (tailCh === ')') {
+          endPos = k + 1;
+          flipArrow = ltCount <= 2 ? (dashCount >= 2 ? '--)' : '-)') : undefined;
+        } else if (tailCh === '<') {
+          while (endPos < limit && line.charAt(endPos) === '<') {
+            endPos++;
+          }
+          flipArrow = undefined;
+        } else {
+          flipArrow = ltCount <= 2 ? (dashCount >= 2 ? '-->>' : '->>') : undefined;
+        }
+        const tok = line.slice(i, endPos);
+        const exampleArrow = flipArrow ?? (dashCount >= 2 ? '-->>' : '->>');
         return {
           start: i,
-          end: i + tok.length,
+          end: endPos,
           token: tok,
-          hint: `Reverse arrow '${tok}' is not supported in sequenceDiagram. Write messages left-to-right (for example, 'B->>A: message') or use bidirectional '<<->>' / '<<-->>'.`,
+          flipArrow,
+          hint: `Reverse arrow '${truncateHintExcerpt(tok, 12)}' is not supported in sequenceDiagram. Write messages left-to-right (for example, 'Bob ${exampleArrow} Alice: message') or use bidirectional '<<->>' / '<<-->>'.`,
         };
       }
+      i = k - 1;
+      continue;
     }
   }
   return undefined;
+};
+
+/**
+ * Strictly O(L) detector for Flowchart `|label|` edge syntax in sequence diagrams
+ * (`Alice ->|hi| Bob`, `Alice -->|hi| Bob`, `Alice ->>|hi| Bob`, `Alice -.->|hi| Bob`).
+ */
+const findSequenceFlowchartPipeSyntax = (
+  rawLine: string,
+  leadingDirPrefix: string,
+  effectiveLine: string,
+  codeEnd: number,
+  lineNum: number
+): DiagnosticMistakeMatch | undefined => {
+  if (!effectiveLine.includes('|')) {
+    return undefined;
+  }
+  const asciiArrow = findSequenceAsciiArrow(effectiveLine, 0, codeEnd);
+  const arrow = asciiArrow ?? findSequenceInvalidArrow(effectiveLine, codeEnd);
+  if (arrow === undefined || arrow.token.includes('|')) {
+    return undefined;
+  }
+  let scan = arrow.end;
+  while (
+    scan < codeEnd &&
+    (effectiveLine.charCodeAt(scan) === 0x20 || effectiveLine.charCodeAt(scan) === 0x09)
+  ) {
+    scan++;
+  }
+  if (scan >= codeEnd || effectiveLine.charAt(scan) !== '|') {
+    return undefined;
+  }
+  const closePipe = effectiveLine.indexOf('|', scan + 1);
+  if (closePipe === -1 || closePipe >= codeEnd) {
+    return undefined;
+  }
+  const label = effectiveLine.slice(scan + 1, closePipe).trim();
+  const afterPipe = effectiveLine.slice(closePipe + 1, codeEnd).trim();
+  // Preserve valid `Alice ->> |actor|: msg` AND `Alice ->> |v1| prod: deploy` where `|` is valid in `ACTOR` before `:`!
+  if (
+    afterPipe.length === 0 ||
+    afterPipe.startsWith(':') ||
+    (asciiArrow !== undefined && afterPipe.includes(':'))
+  ) {
+    return undefined;
+  }
+  const sender = effectiveLine.slice(0, arrow.start).trim();
+  const seqArrow =
+    arrow.token.startsWith('--') || arrow.token.startsWith('-.') || arrow.token.startsWith('..')
+      ? '-->>'
+      : '->>';
+  let suggestion: string | undefined;
+  if (
+    rawLine.length <= MAX_SUGGESTION_LENGTH &&
+    label.length > 0 &&
+    !label.includes(';') &&
+    !afterPipe.includes(':') &&
+    !afterPipe.includes(';') &&
+    isValidSequenceMessageCandidate(sender, afterPipe)
+  ) {
+    suggestion =
+      `${leadingDirPrefix}${sender} ${seqArrow} ${afterPipe}: ${label}${effectiveLine.slice(codeEnd)}`.trimStart();
+  }
+  return {
+    code: 'SEQ_INVALID_ARROW',
+    line: lineNum,
+    column: leadingDirPrefix.length + scan + 1,
+    hint: `Flowchart '|label|' edge syntax is not supported in sequenceDiagram. Write the message after ':' following the target participant (for example, 'Alice ${seqArrow} Bob: message').`,
+    suggestion,
+  };
+};
+
+const isSafeSequenceCreateTarget = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  createIdx: number,
+  targetId: string,
+  structure: SequenceDiagramStructure
+): boolean => {
+  // 1. Reject if `targetId` was already declared/used on an earlier line (would throw duplicate actor error)
+  for (let k = bodyStartIdx + 1; k < createIdx; k++) {
+    const ctx = structure.lineContexts[k];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+      continue;
+    }
+    const { rest: eff } = splitLeadingInlineDirectives(rawLines[k] ?? '');
+    const codeEnd = findSequenceCodeEnd(eff);
+    const code = codeEnd === eff.length ? eff : eff.slice(0, codeEnd);
+    for (const rawSeg of code.split(';')) {
+      const seg = rawSeg.trim();
+      if (seg.length === 0) {
+        continue;
+      }
+      const declM = /^(?:create[\t ]+)?(?:participant|actor)[\t ]+([^\s#,:;<>@]+)/i.exec(seg);
+      if (declM?.[1] === targetId) {
+        return false;
+      }
+      const noteM = /^note[\t ]+(?:left[\t ]+of|right[\t ]+of|over)[\t ]+([^:]+):/i.exec(seg);
+      if (noteM?.[1].split(',').some((p) => p.trim() === targetId)) {
+        return false;
+      }
+      const linkM = /^(?:links?|properties|details)[\t ]+([^:]+):/i.exec(seg);
+      if (linkM?.[1].trim() === targetId) {
+        return false;
+      }
+      if (SEQUENCE_NON_MESSAGE_LINE_RE.test(seg)) {
+        continue;
+      }
+      const colonIdx = seg.indexOf(':');
+      const arrowLim = colonIdx !== -1 ? colonIdx : seg.length;
+      const arrow = findSequenceAsciiArrow(seg, 0, arrowLim);
+      if (arrow) {
+        let sender = seg.slice(0, arrow.start).trim();
+        if (sender.endsWith('()')) {
+          sender = sender.slice(0, -2).trim();
+        }
+        let rStart = arrow.end;
+        while (
+          rStart < arrowLim &&
+          (seg.charCodeAt(rStart) === 0x20 || seg.charCodeAt(rStart) === 0x09)
+        ) {
+          rStart++;
+        }
+        if (seg.charAt(rStart) === '+' || seg.charAt(rStart) === '-') {
+          rStart++;
+        } else if (seg.startsWith('()', rStart)) {
+          rStart += 2;
+        }
+        const receiver = seg.slice(rStart, arrowLim).trim();
+        if (sender === targetId || receiver === targetId) {
+          return false;
+        }
+      }
+    }
+  }
+  // 2. If a message follows `create`, it must target `targetId` (otherwise `sequenceDb` throws SEQ_CREATE_DESTROY_MISMATCH)
+  for (let k = createIdx + 1; k < rawLines.length; k++) {
+    const ctx = structure.lineContexts[k];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+      continue;
+    }
+    const { rest: eff } = splitLeadingInlineDirectives(rawLines[k] ?? '');
+    const trimmed = eff.trim();
+    if (trimmed.length === 0 || isSequenceCommentRawLine(eff)) {
+      continue;
+    }
+    const codeEnd = findSequenceCodeEnd(eff);
+    const code = codeEnd === eff.length ? eff : eff.slice(0, codeEnd);
+    for (const rawSeg of code.split(';')) {
+      const seg = rawSeg.trim();
+      if (seg.length === 0) {
+        continue;
+      }
+      if (SEQUENCE_NON_MESSAGE_LINE_RE.test(seg)) {
+        continue;
+      }
+      const colonIdx = seg.indexOf(':');
+      if (colonIdx !== -1) {
+        const arrow = findSequenceAsciiArrow(seg, 0, colonIdx);
+        if (arrow) {
+          let rStart = arrow.end;
+          while (
+            rStart < colonIdx &&
+            (seg.charCodeAt(rStart) === 0x20 || seg.charCodeAt(rStart) === 0x09)
+          ) {
+            rStart++;
+          }
+          if (seg.charAt(rStart) === '+' || seg.charAt(rStart) === '-') {
+            rStart++;
+          } else if (seg.startsWith('()', rStart)) {
+            rStart += 2;
+          }
+          const receiver = seg.slice(rStart, colonIdx).trim();
+          return receiver === targetId;
+        }
+      }
+      return true;
+    }
+  }
+  return true;
+};
+
+/**
+ * Verifies in O(N) that flipping a reversed arrow (`Alice <- Bob: hi` to `Bob ->> Alice: hi`)
+ * will not violate a pending preceding `create participant/actor X` (requires flipped receiver === X)
+ * or `destroy X` (requires flipped sender === X or flipped receiver === X) in `sequenceDb.ts:795-828`.
+ */
+const isSafeSequenceFlippedLifecycleMessage = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  targetIdx: number,
+  flippedSender: string,
+  flippedReceiver: string,
+  structure: SequenceDiagramStructure
+): boolean => {
+  for (let k = targetIdx - 1; k > bodyStartIdx; k--) {
+    const ctx = structure.lineContexts[k];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+      continue;
+    }
+    const { rest: eff } = splitLeadingInlineDirectives(rawLines[k] ?? '');
+    if (eff.trim().length === 0 || isSequenceCommentRawLine(eff)) {
+      continue;
+    }
+    const codeEnd = findSequenceCodeEnd(eff);
+    const code = codeEnd === eff.length ? eff : eff.slice(0, codeEnd);
+    const segments = code.split(';');
+    for (let s = segments.length - 1; s >= 0; s--) {
+      const seg = segments[s].trim();
+      if (seg.length === 0) {
+        continue;
+      }
+      const createM = /^create[\t ]+(?:participant|actor)[\t ]+([^\s#,:;<>@]+)/i.exec(seg);
+      if (createM) {
+        return flippedReceiver === createM[1];
+      }
+      const destroyM = /^destroy[\t ]+([^\s#,:;<>@]+)/i.exec(seg);
+      if (destroyM) {
+        return flippedReceiver === destroyM[1] || flippedSender === destroyM[1];
+      }
+      if (SEQUENCE_NON_MESSAGE_LINE_RE.test(seg)) {
+        continue;
+      }
+      const colonIdx = seg.indexOf(':');
+      if (colonIdx !== -1 && findSequenceAsciiArrow(seg, 0, colonIdx) !== undefined) {
+        return true;
+      }
+    }
+  }
+  return true;
+};
+
+const detectSequenceParticipantMistake = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  idx: number,
+  isPrimaryTarget: boolean,
+  leadingDirPrefix: string,
+  effectiveLine: string,
+  lineNum: number,
+  structure: SequenceDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawLine = rawLines[idx] ?? '';
+  const codeEnd = findSequenceCodeEnd(effectiveLine);
+  const code = codeEnd === effectiveLine.length ? effectiveLine : effectiveLine.slice(0, codeEnd);
+  const tailComment = effectiveLine.slice(codeEnd);
+
+  // 1. `create A` / `create A as Alice` / bare `create` (missing `participant` / `actor`)
+  const bareCreate = /^([\t ]*)(create)[\t ]*$/i.exec(code);
+  if (bareCreate) {
+    return {
+      code: 'SEQ_PARTICIPANT_SYNTAX',
+      line: lineNum,
+      column: leadingDirPrefix.length + bareCreate[1].length + 1,
+      hint: "'create' must be followed by 'participant' or 'actor' and a participant name (for example, 'create participant Bob').",
+    };
+  }
+  const createMatch = /^([\t ]*)(create)([\t ]+)(.+)$/i.exec(code);
+  if (createMatch) {
+    const restTrimmed = createMatch[4].trim();
+    if (!/^(?:participant|actor|destroy)(?=$|[\s;])/i.test(restTrimmed)) {
+      const idAndAlias = /^([^\s#,:;<>@]+)(?:[\t ]+as[\t ]+\S.*)?$/i.exec(restTrimmed);
+      const targetId = idAndAlias?.[1];
+      let suggestion: string | undefined;
+      if (
+        rawLine.length <= MAX_SUGGESTION_LENGTH &&
+        targetId !== undefined &&
+        !restTrimmed.includes(';') &&
+        isValidSequenceActorToken(targetId) &&
+        isSafeSequenceCreateTarget(rawLines, bodyStartIdx, idx, targetId, structure)
+      ) {
+        suggestion =
+          `${leadingDirPrefix}create participant ${restTrimmed}${tailComment}`.trimStart();
+      }
+      return {
+        code: 'SEQ_PARTICIPANT_SYNTAX',
+        line: lineNum,
+        column:
+          leadingDirPrefix.length +
+          createMatch[1].length +
+          createMatch[2].length +
+          createMatch[3].length +
+          1,
+        hint: `'create' must be followed by 'participant' or 'actor' (for example, 'create participant ${truncateHintExcerpt(targetId ?? 'Bob', 24)}').`,
+        suggestion,
+      };
+    }
+  }
+
+  // 2. `participant A: Alice` / `actor A: Alice` (colon instead of `as`; zero FP on `as` or `@{...}`)
+  const colonAlias =
+    /^([\t ]*)(create[\t ]+)?(participant|actor)([\t ]+)([^\s#,:;<>@]+)([\t ]*)(:)([\t ]*)(.*)$/i.exec(
+      code
+    );
+  if (colonAlias) {
+    const createPrefix = colonAlias[2] ?? '';
+    const rawKw = colonAlias[3];
+    const kw = rawKw.toLowerCase();
+    const id = colonAlias[5];
+    const label = colonAlias[9].trim();
+    const colonCol =
+      leadingDirPrefix.length +
+      colonAlias[1].length +
+      createPrefix.length +
+      rawKw.length +
+      colonAlias[4].length +
+      id.length +
+      colonAlias[6].length +
+      1;
+    let suggestion: string | undefined;
+    if (
+      rawLine.length <= MAX_SUGGESTION_LENGTH &&
+      label.length > 0 &&
+      !label.includes(';') &&
+      isValidSequenceActorToken(id) &&
+      (createPrefix.length === 0 ||
+        isSafeSequenceCreateTarget(rawLines, bodyStartIdx, idx, id, structure))
+    ) {
+      suggestion =
+        `${leadingDirPrefix}${createPrefix}${rawKw} ${id} as ${label}${tailComment}`.trimStart();
+    }
+    return {
+      code: 'SEQ_PARTICIPANT_SYNTAX',
+      line: lineNum,
+      column: colonCol,
+      hint: `Use 'as' instead of ':' to define an alias for '${kw}' (for example, '${kw} ${truncateHintExcerpt(id, 20)} as ${truncateHintExcerpt(label || 'Alice', 24)}').`,
+      suggestion,
+    };
+  }
+
+  // 3. `actor A -> Alice` / `participant A -> Alice` (arrow instead of `as`)
+  const arrowAlias =
+    /^([\t ]*)(create[\t ]+)?(participant|actor)([\t ]+)([^\s#,:;<=>@-]+)([\t ]*)(-->>|->>|-->|->|==>|=>)([\t ]*)(.+)$/i.exec(
+      code
+    );
+  if (arrowAlias) {
+    const createPrefix = arrowAlias[2] ?? '';
+    const rawKw = arrowAlias[3];
+    const kw = rawKw.toLowerCase();
+    const id = arrowAlias[5];
+    const arrowTok = arrowAlias[7];
+    const label = arrowAlias[9].trim();
+    const arrowCol =
+      leadingDirPrefix.length +
+      arrowAlias[1].length +
+      createPrefix.length +
+      rawKw.length +
+      arrowAlias[4].length +
+      id.length +
+      arrowAlias[6].length +
+      1;
+    let suggestion: string | undefined;
+    if (
+      rawLine.length <= MAX_SUGGESTION_LENGTH &&
+      label.length > 0 &&
+      !label.includes(':') &&
+      !label.includes(';') &&
+      !label.includes('->') &&
+      !label.includes('=>') &&
+      isValidSequenceActorToken(id) &&
+      (createPrefix.length === 0 ||
+        isSafeSequenceCreateTarget(rawLines, bodyStartIdx, idx, id, structure))
+    ) {
+      suggestion =
+        `${leadingDirPrefix}${createPrefix}${rawKw} ${id} as ${label}${tailComment}`.trimStart();
+    }
+    return {
+      code: 'SEQ_PARTICIPANT_SYNTAX',
+      line: lineNum,
+      column: arrowCol,
+      hint: `Use 'as' instead of '${truncateHintExcerpt(arrowTok, 8)}' to define an alias for '${kw}' (for example, '${kw} ${truncateHintExcerpt(id, 20)} as ${truncateHintExcerpt(label, 24)}').`,
+      suggestion,
+    };
+  }
+
+  // 4. Reserved keyword declared as bare participant/actor ID (`participant end`, `actor note`)
+  // Only fire on the exact failing line (`isPrimaryTarget`) to keep valid declarations zero-FP.
+  if (isPrimaryTarget) {
+    const kwDecl = /^([\t ]*)(create[\t ]+)?(participant|actor)([\t ]+)([_a-z]+)[\t ]*$/i.exec(
+      code
+    );
+    if (kwDecl && SEQ_RESERVED_RECEIVER_KEYWORD_RE.test(kwDecl[5])) {
+      const badId = kwDecl[5];
+      const kwLower = badId.toLowerCase();
+      const safeName = `${kwLower}_1`;
+      const idCol =
+        leadingDirPrefix.length +
+        kwDecl[1].length +
+        (kwDecl[2]?.length ?? 0) +
+        kwDecl[3].length +
+        kwDecl[4].length +
+        1;
+      return {
+        code: 'SEQ_KEYWORD_AS_PARTICIPANT',
+        line: lineNum,
+        column: idCol,
+        hint: `'${kwLower}' is a reserved keyword in sequenceDiagram and cannot be used as a participant ID in messages. Rename it (for example, '${kwDecl[3]} ${safeName} as ${badId}').`,
+      };
+    }
+  }
+
+  return undefined;
+};
+
+const SEQ_ACTIVATION_TYPO_MAP = new Map<string, 'activate' | 'deactivate'>([
+  ['activat', 'activate'],
+  ['activte', 'activate'],
+  ['activtate', 'activate'],
+  ['actvate', 'activate'],
+  ['active', 'activate'],
+  ['deactive', 'deactivate'],
+  ['deactivat', 'deactivate'],
+  ['deactivte', 'deactivate'],
+  ['deactvate', 'deactivate'],
+  ['inactivate', 'deactivate'],
+  ['disactivate', 'deactivate'],
+  ['unactivate', 'deactivate'],
+]);
+
+const isSequenceActorActiveBeforeLine = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  targetIdx: number,
+  actorName: string,
+  structure: SequenceDiagramStructure
+): boolean => {
+  let depth = 0;
+  for (let k = bodyStartIdx + 1; k < targetIdx; k++) {
+    const ctx = structure.lineContexts[k];
+    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.inConfigBlock) {
+      continue;
+    }
+    const { rest: eff } = splitLeadingInlineDirectives(rawLines[k] ?? '');
+    const codeEnd = findSequenceCodeEnd(eff);
+    const code = codeEnd === eff.length ? eff : eff.slice(0, codeEnd);
+    for (const rawSeg of code.split(';')) {
+      const seg = rawSeg.trim();
+      if (seg.length === 0) {
+        continue;
+      }
+      const actMatch = /^(activate|deactivate)[\t ]+(.+)$/i.exec(seg);
+      if (actMatch) {
+        if (actMatch[2].trim() === actorName) {
+          depth = actMatch[1].toLowerCase() === 'activate' ? depth + 1 : Math.max(0, depth - 1);
+        }
+        continue;
+      }
+      if (SEQUENCE_NON_MESSAGE_LINE_RE.test(seg)) {
+        continue;
+      }
+      const colonIdx = seg.indexOf(':');
+      if (colonIdx !== -1) {
+        const arrow = findSequenceAsciiArrow(seg, 0, colonIdx);
+        if (arrow) {
+          let modPos = arrow.end;
+          while (
+            modPos < colonIdx &&
+            (seg.charCodeAt(modPos) === 0x20 || seg.charCodeAt(modPos) === 0x09)
+          ) {
+            modPos++;
+          }
+          const modCh = seg.charAt(modPos);
+          if (modCh === '+') {
+            const receiver = seg.slice(modPos + 1, colonIdx).trim();
+            if (receiver === actorName) {
+              depth++;
+            }
+          } else if (modCh === '-') {
+            const sender = seg.slice(0, arrow.start).trim();
+            if (sender === actorName) {
+              depth = Math.max(0, depth - 1);
+            }
+          }
+        }
+      }
+    }
+  }
+  return depth > 0;
+};
+
+const detectSequenceActivationTypo = (
+  rawLines: readonly string[],
+  bodyStartIdx: number,
+  idx: number,
+  leadingDirPrefix: string,
+  effectiveLine: string,
+  codeEnd: number,
+  hasColon: boolean,
+  lineNum: number,
+  structure: SequenceDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (hasColon) {
+    return undefined;
+  }
+  const code = codeEnd === effectiveLine.length ? effectiveLine : effectiveLine.slice(0, codeEnd);
+  const firstWord = /^([\t ]*)([a-z]+)[\t ]+(.+)$/i.exec(code);
+  if (!firstWord) {
+    return undefined;
+  }
+  const rawWord = firstWord[2];
+  const correctedKw = SEQ_ACTIVATION_TYPO_MAP.get(rawWord.toLowerCase());
+  if (correctedKw === undefined) {
+    return undefined;
+  }
+  if (
+    findSequenceAsciiArrow(code, 0, codeEnd) !== undefined ||
+    findSequenceInvalidArrow(code, codeEnd) !== undefined
+  ) {
+    return undefined;
+  }
+  const actorName = firstWord[3].trim();
+  if (!isValidSequenceActorToken(actorName)) {
+    return undefined;
+  }
+  const rawLine = rawLines[idx] ?? '';
+  let suggestion: string | undefined;
+  if (rawLine.length <= MAX_SUGGESTION_LENGTH) {
+    const canEmit =
+      correctedKw === 'activate' ||
+      isSequenceActorActiveBeforeLine(rawLines, bodyStartIdx, idx, actorName, structure);
+    if (canEmit) {
+      suggestion =
+        `${leadingDirPrefix}${correctedKw} ${actorName}${effectiveLine.slice(codeEnd)}`.trimStart();
+    }
+  }
+  return {
+    code: 'SEQ_ACTIVATION_SYNTAX',
+    line: lineNum,
+    column: leadingDirPrefix.length + firstWord[1].length + 1,
+    hint: `Unknown keyword '${truncateHintExcerpt(rawWord, 20)}'. Did you mean '${correctedKw} ${truncateHintExcerpt(actorName, 24)}'?`,
+    suggestion,
+  };
+};
+
+const extractFirstLastCommaActors = (
+  actorsRaw: string
+): { first: string | undefined; last: string | undefined; count: number } => {
+  let firstStart = -1;
+  let firstEnd = -1;
+  let lastStart = -1;
+  let lastEnd = -1;
+  let count = 0;
+  let segStart = 0;
+  const len = actorsRaw.length;
+  for (let pos = 0; pos <= len; pos++) {
+    if (pos === len || actorsRaw.charCodeAt(pos) === 0x2c) {
+      let s = segStart;
+      let e = pos;
+      while (s < e && (actorsRaw.charCodeAt(s) === 0x20 || actorsRaw.charCodeAt(s) === 0x09)) {
+        s++;
+      }
+      while (
+        e > s &&
+        (actorsRaw.charCodeAt(e - 1) === 0x20 || actorsRaw.charCodeAt(e - 1) === 0x09)
+      ) {
+        e--;
+      }
+      if (e > s) {
+        count++;
+        if (firstStart === -1) {
+          firstStart = s;
+          firstEnd = e;
+        }
+        lastStart = s;
+        lastEnd = e;
+      }
+      segStart = pos + 1;
+    }
+  }
+  return {
+    first: firstStart !== -1 ? actorsRaw.slice(firstStart, firstEnd) : undefined,
+    last: lastStart !== -1 ? actorsRaw.slice(lastStart, lastEnd) : undefined,
+    count,
+  };
 };
 
 const detectSequenceNoteMistake = (
@@ -12038,24 +12921,53 @@ const detectSequenceNoteMistake = (
     const firstComma = actorsRaw.indexOf(',');
     const secondComma = firstComma !== -1 ? actorsRaw.indexOf(',', firstComma + 1) : -1;
     if (secondComma !== -1) {
-      const parts = actorsRaw
-        .split(',')
-        .map((p) => p.trim())
-        .filter((p) => p.length > 0);
+      const { first, last, count } = extractFirstLastCommaActors(actorsRaw);
       let suggestion: string | undefined;
       if (
-        parts.length >= 3 &&
+        count >= 3 &&
+        first !== undefined &&
+        last !== undefined &&
         rawLine.length <= MAX_SUGGESTION_LENGTH &&
-        isValidSequenceNoteActors('over', `${parts[0]}, ${parts.at(-1)}`)
+        isValidSequenceNoteActors('over', `${first}, ${last}`)
       ) {
         suggestion =
-          `${leadingDirPrefix}${effectiveLine.slice(0, afterPlaceOffset)} ${parts[0]}, ${parts.at(-1)}${effectiveLine.slice(asciiColonIdx)}`.trimStart();
+          `${leadingDirPrefix}${effectiveLine.slice(0, afterPlaceOffset)} ${first}, ${last}${effectiveLine.slice(asciiColonIdx)}`.trimStart();
       }
       return {
         code: 'SEQ_NOTE_SYNTAX',
         line: lineNum,
         column: leadingDirPrefix.length + afterPlaceOffset + secondComma + 1,
-        hint: `'Note over' accepts at most two participants (start and end of the span). Use 'Note over ${truncateHintExcerpt(parts[0] ?? 'A', 20)}, ${truncateHintExcerpt(parts.at(-1) ?? 'C', 20)}: ...' to span across all participants between them.`,
+        hint: `'Note over' accepts at most two participants (start and end of the span). Use 'Note over ${truncateHintExcerpt(first ?? 'A', 20)}, ${truncateHintExcerpt(last ?? 'C', 20)}: ...' to span across all participants between them.`,
+        suggestion,
+      };
+    }
+  }
+
+  // 4b2. Multiple actors on `Note left of` / `Note right of` (`Note left of A, B: hi`, `Note right of A, B: hi`)
+  if (!isOver && hasColon) {
+    const actorsRaw = effectiveLine.slice(afterPlaceOffset, asciiColonIdx);
+    const firstComma = actorsRaw.indexOf(',');
+    if (firstComma !== -1) {
+      const { first, last, count } = extractFirstLastCommaActors(actorsRaw);
+      const firstActor = first ?? 'A';
+      const lastActor = last ?? 'B';
+      let suggestion: string | undefined;
+      if (
+        count >= 2 &&
+        first !== undefined &&
+        last !== undefined &&
+        rawLine.length <= MAX_SUGGESTION_LENGTH &&
+        !effectiveLine.slice(asciiColonIdx).includes(';') &&
+        isValidSequenceNoteActors('over', `${firstActor}, ${lastActor}`)
+      ) {
+        suggestion =
+          `${leadingDirPrefix}${noteStart[2]} over ${firstActor}, ${lastActor}${effectiveLine.slice(asciiColonIdx)}`.trimStart();
+      }
+      return {
+        code: 'SEQ_NOTE_SYNTAX',
+        line: lineNum,
+        column: leadingDirPrefix.length + afterPlaceOffset + firstComma + 1,
+        hint: `'Note ${placement}' only accepts a single participant. Use 'Note over ${truncateHintExcerpt(firstActor, 20)}, ${truncateHintExcerpt(lastActor, 20)}: ...' to span multiple participants.`,
         suggestion,
       };
     }
@@ -12109,7 +13021,11 @@ const detectSequenceSyntaxMistakes = (
 ): DiagnosticMistakeMatch | undefined => {
   // P0: EOF -> unclosed block or keyword-as-participant that opened an unintended block
   if (isEofError && structure.openStack.length > 0) {
-    return buildSequenceUnclosedOrKeywordDiag(structure.openStack.at(-1)!, rawLines);
+    return buildSequenceUnclosedOrKeywordDiag(
+      structure.openStack.at(-1)!,
+      rawLines,
+      structure.openStack
+    );
   }
 
   const expected = Array.isArray(sequenceJisonHash?.expected) ? sequenceJisonHash.expected : [];
@@ -12201,7 +13117,13 @@ const detectSequenceSyntaxMistakes = (
     const line = rawLines[idx] ?? '';
     const lineNum = idx + 1;
     const ctx = structure.lineContexts[idx];
-    if (ctx?.isComment || ctx?.inDirective || ctx?.inAccDescr || ctx?.isHeaderLine) {
+    if (
+      ctx?.isComment ||
+      ctx?.inDirective ||
+      ctx?.inAccDescr ||
+      ctx?.inConfigBlock ||
+      ctx?.isHeaderLine
+    ) {
       continue;
     }
     const { prefix: leadingDirPrefix, rest: effectiveLine } = splitLeadingInlineDirectives(line);
@@ -12209,7 +13131,7 @@ const detectSequenceSyntaxMistakes = (
       continue;
     }
 
-    // P3b: Reserved keyword used as message sender (`note->>Bob: hi`, `end->>Bob: hi`, `else->>Bob: hi`)
+    // P3b: Reserved keyword used as message sender (`note->>Bob: hi`, `end->>Bob: hi`, `activate ->> Bob: hi`)
     const kwActorMatch = SEQ_KEYWORD_ACTOR_RE.exec(effectiveLine);
     if (kwActorMatch) {
       const afterKw = effectiveLine.slice(kwActorMatch[0].length);
@@ -12229,20 +13151,62 @@ const detectSequenceSyntaxMistakes = (
         };
       }
     }
+    const declKwSender =
+      /^([\t ]*)(participant|actor|create|destroy|activate|deactivate|over|autonumber|off|sequencediagram)([\t ]*)/i.exec(
+        effectiveLine
+      );
+    if (declKwSender) {
+      const restAfterDecl = effectiveLine.slice(declKwSender[0].length);
+      const restCodeEnd = findSequenceCodeEnd(restAfterDecl);
+      const restColon = restAfterDecl.indexOf(':');
+      const hasRestColon = restColon !== -1 && restColon < restCodeEnd;
+      const restLim = hasRestColon ? restColon : restCodeEnd;
+      const fwArrowAtStart = findSequenceFullwidthArrow(restAfterDecl, 0, restLim);
+      const arrowAtStart =
+        findSequenceAsciiArrow(restAfterDecl, 0, restLim) ??
+        findSequenceInvalidArrow(restAfterDecl, restLim) ??
+        fwArrowAtStart;
+      if (arrowAtStart?.start === 0) {
+        const kw = declKwSender[2].toLowerCase();
+        // `<ID>`-entering keywords accept `-- foo` (no `< > :` in ID state); only fire when
+        // `<ID>` genuinely rejects the line (contains `>`/`<`, full-width arrow, or `:`).
+        const isIdStateKw =
+          kw === 'participant' ||
+          kw === 'actor' ||
+          kw === 'destroy' ||
+          kw === 'activate' ||
+          kw === 'deactivate';
+        const rejectedByIdState =
+          hasRestColon ||
+          arrowAtStart.token.includes('>') ||
+          arrowAtStart.token.includes('<') ||
+          fwArrowAtStart !== undefined;
+        if (!isIdStateKw || rejectedByIdState) {
+          const safeName = `${kw}_1`;
+          return {
+            code: 'SEQ_KEYWORD_AS_PARTICIPANT',
+            line: lineNum,
+            column: leadingDirPrefix.length + declKwSender[1].length + 1,
+            hint: `'${kw}' is a reserved keyword in sequenceDiagram and cannot start a message line. Rename the participant (for example, '${safeName}') or declare 'participant ${safeName} as ${declKwSender[2]}'.`,
+          };
+        }
+      }
+    }
 
     // P3c: Misplaced branch (`else` / `and` / `option`) or extra `end`
     if (structure.firstUnmatchedBranch?.line === lineNum) {
       const b = structure.firstUnmatchedBranch;
       const parentDesc =
         b.expectedParent === 'par' ? "'par' (or 'par_over')" : `'${b.expectedParent}'`;
+      const article = b.expectedParent === 'alt' ? 'an' : 'a';
       return {
         code: 'SEQ_UNMATCHED_BRANCH',
         line: b.line,
         column: b.col,
         hint:
           b.actualParent !== undefined
-            ? `'${b.keyword}' can only be used inside a ${parentDesc} block, not directly inside '${b.actualParent}'.`
-            : `Unexpected '${b.keyword}' outside a ${parentDesc} block. Open a ${parentDesc} block before using '${b.keyword}'.`,
+            ? `'${b.keyword}' can only be used inside ${article} ${parentDesc} block, not directly inside '${b.actualParent}'.`
+            : `Unexpected '${b.keyword}' outside ${article} ${parentDesc} block. Open ${article} ${parentDesc} block before using '${b.keyword}'.`,
       };
     }
     if (structure.firstUnmatchedEnd?.line === lineNum) {
@@ -12254,10 +13218,25 @@ const detectSequenceSyntaxMistakes = (
       };
     }
 
-    // P3d: `Note` syntax mistakes (missing colon, invalid placement, missing `of`, 3+ actors, missing actor)
+    // P3d: `Note` syntax mistakes (missing colon, invalid placement, missing `of`, multi-actor left/right, 3+ actors, missing actor)
     const noteMistake = detectSequenceNoteMistake(line, leadingDirPrefix, effectiveLine, lineNum);
     if (noteMistake) {
       return noteMistake;
+    }
+
+    // P3d2: `participant` / `actor` / `create` declaration mistakes (`create A`, `participant A: Alice`, `actor A -> Alice`, `participant end`)
+    const participantMistake = detectSequenceParticipantMistake(
+      rawLines,
+      bodyStartIdx,
+      idx,
+      idx === targetIdx,
+      leadingDirPrefix,
+      effectiveLine,
+      lineNum,
+      structure
+    );
+    if (participantMistake) {
+      return participantMistake;
     }
 
     if (SEQUENCE_NON_MESSAGE_LINE_RE.test(effectiveLine)) {
@@ -12269,20 +13248,81 @@ const detectSequenceSyntaxMistakes = (
     const hasColon = asciiColonIdx !== -1 && asciiColonIdx < codeEnd;
     const arrowSearchLimit = hasColon ? asciiColonIdx : codeEnd;
 
-    // P3e: Invalid arrow syntax (`==>`, `--->`, `--->>`, `- >>`, `-- >>`, `<-->`, `<-`, `<<-`)
+    // P3e0: Flowchart `|label|` edge syntax (`Alice ->|hi| Bob`, `Alice -->|hi| Bob`, `Alice ->>|hi| Bob`)
+    const pipeMistake = findSequenceFlowchartPipeSyntax(
+      line,
+      leadingDirPrefix,
+      effectiveLine,
+      codeEnd,
+      lineNum
+    );
+    if (pipeMistake) {
+      return pipeMistake;
+    }
+
+    // P3e: Invalid/reversed/incomplete/PlantUML/prefix-`+` arrows
     const badArrow = findSequenceInvalidArrow(effectiveLine, arrowSearchLimit);
     if (badArrow !== undefined) {
       let suggestion: string | undefined;
-      if (badArrow.replacement !== undefined && hasColon && line.length <= MAX_SUGGESTION_LENGTH) {
-        const leftPart = effectiveLine.slice(0, badArrow.start).trimEnd();
-        const receiverBeforeColon = effectiveLine.slice(badArrow.end, asciiColonIdx);
-        const rightPart = effectiveLine.slice(badArrow.end).trimStart();
-        if (
-          isValidSequenceMessageCandidate(leftPart, receiverBeforeColon) &&
-          rightPart.length > 0
-        ) {
-          suggestion =
-            `${leadingDirPrefix}${leftPart}${badArrow.replacement}${rightPart}`.trimStart();
+      if (hasColon && line.length <= MAX_SUGGESTION_LENGTH) {
+        const colonTail = effectiveLine.slice(asciiColonIdx);
+        if (!colonTail.includes(';')) {
+          if (badArrow.flipArrow !== undefined) {
+            const senderRaw = effectiveLine.slice(0, badArrow.start).trim();
+            const receiverRaw = effectiveLine.slice(badArrow.end, asciiColonIdx).trim();
+            if (
+              isValidSequenceActorToken(senderRaw) &&
+              isValidSequenceActorToken(receiverRaw) &&
+              findSequenceInvalidArrow(senderRaw, senderRaw.length) === undefined &&
+              findSequenceInvalidArrow(receiverRaw, receiverRaw.length) === undefined &&
+              isSafeSequenceFlippedLifecycleMessage(
+                rawLines,
+                bodyStartIdx,
+                idx,
+                receiverRaw,
+                senderRaw,
+                structure
+              )
+            ) {
+              const candidate =
+                `${leadingDirPrefix}${receiverRaw} ${badArrow.flipArrow} ${senderRaw}${colonTail}`.trimStart();
+              if (candidate.length <= MAX_SUGGESTION_LENGTH) {
+                suggestion = candidate;
+              }
+            }
+          } else if (badArrow.replacement !== undefined) {
+            const leftPart = effectiveLine.slice(0, badArrow.start).trimEnd();
+            const receiverBeforeColon = effectiveLine.slice(badArrow.end, asciiColonIdx);
+            const rightPart = effectiveLine.slice(badArrow.end).trimStart();
+            const hasDoubleModifier =
+              badArrow.replacement.endsWith('+') &&
+              (leftPart.trim().endsWith('()') ||
+                rightPart.startsWith('+') ||
+                rightPart.startsWith('-') ||
+                rightPart.startsWith('()'));
+            const hasInactiveDeactivate =
+              rightPart.startsWith('-') &&
+              !isSequenceActorActiveBeforeLine(
+                rawLines,
+                bodyStartIdx,
+                idx,
+                leftPart.trim(),
+                structure
+              );
+            if (
+              !hasDoubleModifier &&
+              !hasInactiveDeactivate &&
+              isValidSequenceMessageCandidate(leftPart, receiverBeforeColon) &&
+              rightPart.length > 0
+            ) {
+              const candidate = badArrow.spaceAroundReplacement
+                ? `${leadingDirPrefix}${leftPart.trimStart()} ${badArrow.replacement} ${rightPart}`.trimStart()
+                : `${leadingDirPrefix}${leftPart}${badArrow.replacement}${rightPart}`.trimStart();
+              if (candidate.length <= MAX_SUGGESTION_LENGTH) {
+                suggestion = candidate;
+              }
+            }
+          }
         }
       }
       return {
@@ -12294,75 +13334,162 @@ const detectSequenceSyntaxMistakes = (
       };
     }
 
+    // P3e2: Valid arrow with missing sender (`-> Bob: hi`), missing receiver (`Alice ->> : hi`, `Alice -->>`),
+    // or reserved keyword as receiver (`Alice ->> end: done`, `Alice ->> note: hi`)
+    const validArrowBeforeColon = findSequenceAsciiArrow(effectiveLine, 0, arrowSearchLimit);
+    if (validArrowBeforeColon !== undefined) {
+      const sender = effectiveLine.slice(0, validArrowBeforeColon.start).trim();
+      if (sender.length === 0) {
+        return {
+          code: 'SEQ_INVALID_ARROW',
+          line: lineNum,
+          column: leadingDirPrefix.length + validArrowBeforeColon.start + 1,
+          hint: `Message arrow '${validArrowBeforeColon.token}' is missing a sender participant before it (for example, 'Alice ${validArrowBeforeColon.token} Bob: message').`,
+        };
+      }
+      let rPos = validArrowBeforeColon.end;
+      while (
+        rPos < arrowSearchLimit &&
+        (effectiveLine.charCodeAt(rPos) === 0x20 || effectiveLine.charCodeAt(rPos) === 0x09)
+      ) {
+        rPos++;
+      }
+      if (
+        rPos < arrowSearchLimit &&
+        (effectiveLine.charAt(rPos) === '+' || effectiveLine.charAt(rPos) === '-')
+      ) {
+        rPos++;
+      } else if (rPos + 2 <= arrowSearchLimit && effectiveLine.startsWith('()', rPos)) {
+        rPos += 2;
+      }
+      while (
+        rPos < arrowSearchLimit &&
+        (effectiveLine.charCodeAt(rPos) === 0x20 || effectiveLine.charCodeAt(rPos) === 0x09)
+      ) {
+        rPos++;
+      }
+      const receiverRaw = effectiveLine.slice(rPos, arrowSearchLimit).trim();
+      if (receiverRaw.length === 0) {
+        return {
+          code: 'SEQ_INVALID_ARROW',
+          line: lineNum,
+          column: leadingDirPrefix.length + validArrowBeforeColon.end + 1,
+          hint: `Message arrow '${validArrowBeforeColon.token}' is missing a target participant after it (for example, '${truncateHintExcerpt(sender, 20)} ${validArrowBeforeColon.token} Bob: message').`,
+        };
+      }
+      if (SEQ_RESERVED_RECEIVER_KEYWORD_RE.test(receiverRaw)) {
+        const kw = receiverRaw.toLowerCase();
+        const safeName = `${kw.replaceAll(/[\t ]+/g, '_')}_1`;
+        return {
+          code: 'SEQ_KEYWORD_AS_PARTICIPANT',
+          line: lineNum,
+          column: leadingDirPrefix.length + rPos + 1,
+          hint: `'${kw}' is a reserved keyword in sequenceDiagram and cannot be used directly as a participant name. Rename it (for example, '${safeName}') or declare 'participant ${safeName} as ${receiverRaw}'.`,
+        };
+      }
+    }
+
     // P3f: Missing colon on valid-arrow message (`Alice->>Bob Hello there`) in strictly O(L)
-    if (!hasColon) {
-      const validArrow = findSequenceAsciiArrow(effectiveLine, 0, codeEnd);
-      if (validArrow !== undefined) {
-        const sender = effectiveLine.slice(0, validArrow.start).trim();
-        if (sender.length > 0) {
-          let afterArrowPos = validArrow.end;
+    if (!hasColon && validArrowBeforeColon !== undefined) {
+      const sender = effectiveLine.slice(0, validArrowBeforeColon.start).trim();
+      if (sender.length > 0) {
+        let afterArrowPos = validArrowBeforeColon.end;
+        while (
+          afterArrowPos < codeEnd &&
+          (effectiveLine.charCodeAt(afterArrowPos) === 0x20 ||
+            effectiveLine.charCodeAt(afterArrowPos) === 0x09)
+        ) {
+          afterArrowPos++;
+        }
+        let modifierCh: '+' | '-' | '()' | undefined;
+        if (
+          afterArrowPos < codeEnd &&
+          (effectiveLine.charAt(afterArrowPos) === '+' ||
+            effectiveLine.charAt(afterArrowPos) === '-')
+        ) {
+          modifierCh = effectiveLine.charAt(afterArrowPos) as '+' | '-';
+          afterArrowPos++;
+        } else if (afterArrowPos + 2 <= codeEnd && effectiveLine.startsWith('()', afterArrowPos)) {
+          modifierCh = '()';
+          afterArrowPos += 2;
+        }
+        while (
+          afterArrowPos < codeEnd &&
+          (effectiveLine.charCodeAt(afterArrowPos) === 0x20 ||
+            effectiveLine.charCodeAt(afterArrowPos) === 0x09)
+        ) {
+          afterArrowPos++;
+        }
+        const targetStart = afterArrowPos;
+        while (
+          afterArrowPos < codeEnd &&
+          effectiveLine.charCodeAt(afterArrowPos) !== 0x20 &&
+          effectiveLine.charCodeAt(afterArrowPos) !== 0x09 &&
+          effectiveLine.charAt(afterArrowPos) !== ',' &&
+          effectiveLine.charAt(afterArrowPos) !== ';'
+        ) {
+          afterArrowPos++;
+        }
+        if (afterArrowPos > targetStart) {
+          const rest = effectiveLine.slice(afterArrowPos, codeEnd).trim();
+          const beforeColon =
+            `${leadingDirPrefix}${effectiveLine.slice(0, afterArrowPos)}`.trimStart();
+          const displayBefore =
+            beforeColon.length > 40 ? `${beforeColon.slice(0, 37)}...` : beforeColon;
+          const displayRest = rest.length > 40 ? `${rest.slice(0, 37)}...` : rest;
+          const example = displayRest
+            ? `${displayBefore}: ${displayRest}`
+            : `${displayBefore}: message`;
+          const hasInactiveDeactivate =
+            modifierCh === '-' &&
+            !isSequenceActorActiveBeforeLine(rawLines, bodyStartIdx, idx, sender, structure);
+          let fullSuggestion: string | undefined;
           if (
-            afterArrowPos < codeEnd &&
-            (effectiveLine.charAt(afterArrowPos) === '+' ||
-              effectiveLine.charAt(afterArrowPos) === '-')
+            !hasInactiveDeactivate &&
+            line.length <= MAX_SUGGESTION_LENGTH &&
+            !rest.includes(';') &&
+            isValidSequenceMessageCandidate(
+              sender,
+              effectiveLine.slice(validArrowBeforeColon.end, afterArrowPos)
+            )
           ) {
-            afterArrowPos++;
-          } else if (effectiveLine.startsWith('()', afterArrowPos)) {
-            afterArrowPos += 2;
+            fullSuggestion = rest ? `${beforeColon}: ${rest}` : `${beforeColon}: message`;
           }
-          while (
-            afterArrowPos < codeEnd &&
-            (effectiveLine.charCodeAt(afterArrowPos) === 0x20 ||
-              effectiveLine.charCodeAt(afterArrowPos) === 0x09)
-          ) {
-            afterArrowPos++;
-          }
-          const targetStart = afterArrowPos;
-          while (
-            afterArrowPos < codeEnd &&
-            effectiveLine.charCodeAt(afterArrowPos) !== 0x20 &&
-            effectiveLine.charCodeAt(afterArrowPos) !== 0x09 &&
-            effectiveLine.charAt(afterArrowPos) !== ',' &&
-            effectiveLine.charAt(afterArrowPos) !== ';'
-          ) {
-            afterArrowPos++;
-          }
-          if (afterArrowPos > targetStart) {
-            const rest = effectiveLine.slice(afterArrowPos, codeEnd).trim();
-            const beforeColon =
-              `${leadingDirPrefix}${effectiveLine.slice(0, afterArrowPos)}`.trimStart();
-            const displayBefore =
-              beforeColon.length > 40 ? `${beforeColon.slice(0, 37)}...` : beforeColon;
-            const displayRest = rest.length > 40 ? `${rest.slice(0, 37)}...` : rest;
-            const example = displayRest
-              ? `${displayBefore}: ${displayRest}`
-              : `${displayBefore}: message`;
-            let fullSuggestion: string | undefined;
-            if (
-              line.length <= MAX_SUGGESTION_LENGTH &&
-              isValidSequenceMessageCandidate(
-                sender,
-                effectiveLine.slice(validArrow.end, afterArrowPos)
-              )
-            ) {
-              fullSuggestion = rest ? `${beforeColon}: ${rest}` : `${beforeColon}: message`;
-            }
-            return {
-              code: 'SEQ_MISSING_COLON',
-              line: lineNum,
-              column: leadingDirPrefix.length + afterArrowPos + 1,
-              hint: `Sequence messages require ':' before the message text. Did you mean '${example}'?`,
-              suggestion: fullSuggestion,
-            };
-          }
+          return {
+            code: 'SEQ_MISSING_COLON',
+            line: lineNum,
+            column: leadingDirPrefix.length + afterArrowPos + 1,
+            hint: `Sequence messages require ':' before the message text. Did you mean '${example}'?`,
+            suggestion: fullSuggestion,
+          };
         }
       }
+    }
+
+    // P3g: Activation keyword typos (`deactive Bob`, `activat Bob`, `deactivat Bob`, `inactivate Bob`)
+    const activationTypo = detectSequenceActivationTypo(
+      rawLines,
+      bodyStartIdx,
+      idx,
+      leadingDirPrefix,
+      effectiveLine,
+      codeEnd,
+      hasColon,
+      lineNum,
+      structure
+    );
+    if (activationTypo) {
+      return activationTypo;
     }
   }
 
   // P4: Fallback unclosed block
   if (structure.openStack.length > 0) {
-    return buildSequenceUnclosedOrKeywordDiag(structure.openStack.at(-1)!, rawLines);
+    return buildSequenceUnclosedOrKeywordDiag(
+      structure.openStack.at(-1)!,
+      rawLines,
+      structure.openStack
+    );
   }
   return undefined;
 };
