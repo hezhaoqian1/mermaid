@@ -22,6 +22,121 @@ interface CommitPositionOffset extends CommitPosition {
   posWithOffset: number;
 }
 
+interface MeasuredCommitMetrics {
+  labelWidth: number;
+  labelHeight: number;
+  maxTagWidth: number;
+  maxTagHeight: number;
+  tagCount: number;
+}
+
+const SQRT1_2 = Math.SQRT1_2;
+const LABEL_CLEARANCE_GAP = 10;
+const TAG_HORIZONTAL_GAP = 12;
+const BRANCH_BOX_CLEARANCE_GAP = 12;
+
+const toNonNegativeFinite = (value: number | undefined): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+
+const safeGetBBox = (
+  el: SVGGraphicsElement | null | undefined
+): { width: number; height: number } => {
+  if (!el || typeof el.getBBox !== 'function') {
+    return { width: 0, height: 0 };
+  }
+  const bbox = el.getBBox();
+  return {
+    width: toNonNegativeFinite(bbox?.width),
+    height: toNonNegativeFinite(bbox?.height),
+  };
+};
+
+const shouldShowCommitLabel = (commit: Commit, gitGraphConfig: GitGraphDiagramConfig): boolean =>
+  commit.type !== commitType.CHERRY_PICK &&
+  ((Boolean(commit.customId) && commit.type === commitType.MERGE) ||
+    commit.type !== commitType.MERGE) &&
+  Boolean(gitGraphConfig.showCommitLabel);
+
+/**
+ * Exact downward reach (below spineY) of an LR commit label drawn by `drawCommitLabel`.
+ */
+const getLrCommitLabelDownReach = (
+  labelWidth: number,
+  labelHeight: number,
+  rotateCommitLabel: boolean
+): number => {
+  if (labelWidth <= 0 && labelHeight <= 0) {
+    return 0;
+  }
+  if (!rotateCommitLabel) {
+    return 17.5 + labelHeight;
+  }
+  // Exact bottom-left corner projection under drawCommitLabel's translate(r_x, r_y) rotate(-45, pos, y)
+  return (9.5 + labelHeight) * SQRT1_2 + 10 + (0.5 * SQRT1_2 + 8.5 / 25) * labelWidth;
+};
+
+/**
+ * Exact leftward offset (relative to commit `pos`) of an LR commit label drawn by `drawCommitLabel`.
+ */
+const getLrCommitLabelMinXOffset = (
+  labelWidth: number,
+  labelHeight: number,
+  rotateCommitLabel: boolean
+): number => {
+  if (labelWidth <= 0 && labelHeight <= 0) {
+    return 0;
+  }
+  if (!rotateCommitLabel) {
+    return LAYOUT_OFFSET - labelWidth / 2 - PY;
+  }
+  // Exact top-left corner (dx = 8 - w/2, dy = 13.5) projection under translate(r_x, r_y) rotate(-45, pos, y)
+  return 21.5 * SQRT1_2 - 7.5 - 3.8 - (0.5 * SQRT1_2 + 9.5 / 25) * labelWidth;
+};
+
+const measureCommitMetrics = (
+  diagram: d3.Selection<d3.BaseType, unknown, HTMLElement, unknown>,
+  commits: Map<string, Commit>,
+  gitGraphConfig: GitGraphDiagramConfig
+): Map<string, MeasuredCommitMetrics> => {
+  const metrics = new Map<string, MeasuredCommitMetrics>();
+  const measureGroup = diagram.append('g').attr('class', 'commit-labels');
+  try {
+    for (const commit of commits.values()) {
+      let labelWidth = 0;
+      let labelHeight = 0;
+      if (shouldShowCommitLabel(commit, gitGraphConfig)) {
+        const text = measureGroup.append('text').attr('class', 'commit-label').text(commit.id);
+        const box = safeGetBBox(text.node());
+        labelWidth = box.width;
+        labelHeight = box.height;
+        text.remove();
+      }
+      let maxTagWidth = 0;
+      let maxTagHeight = 0;
+      const tagCount = commit.tags.length;
+      if (tagCount > 0) {
+        for (const tagValue of commit.tags) {
+          const tag = measureGroup.append('text').attr('class', 'tag-label').text(tagValue);
+          const box = safeGetBBox(tag.node());
+          maxTagWidth = Math.max(maxTagWidth, box.width);
+          maxTagHeight = Math.max(maxTagHeight, box.height);
+          tag.remove();
+        }
+      }
+      metrics.set(commit.id, {
+        labelWidth,
+        labelHeight,
+        maxTagWidth,
+        maxTagHeight,
+        tagCount,
+      });
+    }
+  } finally {
+    measureGroup.remove();
+  }
+  return metrics;
+};
+
 const LAYOUT_OFFSET = 10;
 const COMMIT_STEP = 40;
 const PX = 4;
@@ -566,13 +681,17 @@ const drawCommits = (
   svg: d3.Selection<d3.BaseType, unknown, HTMLElement, any>,
   commits: Map<string, Commit>,
   modifyGraph: boolean,
-  gitGraphConfig: GitGraphDiagramConfig
+  gitGraphConfig: GitGraphDiagramConfig,
+  commitMetrics?: Map<string, MeasuredCommitMetrics>
 ) => {
   const gBullets = svg.append('g').attr('class', 'commit-bullets');
   const gLabels = svg.append('g').attr('class', 'commit-labels');
   let pos = dir === 'TB' || dir === 'BT' ? defaultPos : 0;
   const keys = [...commits.keys()];
   const isParallelCommits = gitGraphConfig.parallelCommits ?? false;
+  const rotateCommitLabel = gitGraphConfig.rotateCommitLabel ?? false;
+  const lastTagRightByBranch = new Map<string, number>();
+  const lastHorizontalLabelRightByBranch = new Map<string, number>();
 
   const sortKeys = (a: string, b: string) => {
     const seqA = commits.get(a)?.seq;
@@ -595,6 +714,42 @@ const drawCommits = (
     }
     if (isParallelCommits) {
       pos = calculatePosition(commit, dir, pos, commitPos);
+    }
+
+    // In LR orientation, prevent adjacent wide tags or horizontal commit labels on the same branch
+    // from overlapping horizontally while keeping short ASCII spacing completely unchanged.
+    if (dir === 'LR' && commitMetrics) {
+      const m = commitMetrics.get(commit.id);
+      if (m) {
+        let minCommitPos = pos;
+        if (m.tagCount > 0 && m.maxTagWidth > 0) {
+          const prevTagRight = lastTagRightByBranch.get(commit.branch);
+          if (prevTagRight !== undefined) {
+            const neededPos = prevTagRight + m.maxTagWidth / 2 + PX / 2 + TAG_HORIZONTAL_GAP;
+            if (neededPos > minCommitPos) {
+              minCommitPos = Math.ceil(neededPos);
+            }
+          }
+        }
+        if (!rotateCommitLabel && m.labelWidth > 0) {
+          const prevLabelRight = lastHorizontalLabelRightByBranch.get(commit.branch);
+          if (prevLabelRight !== undefined) {
+            const neededPos =
+              prevLabelRight + m.labelWidth / 2 + PY - LAYOUT_OFFSET + TAG_HORIZONTAL_GAP;
+            if (neededPos > minCommitPos) {
+              minCommitPos = Math.ceil(neededPos);
+            }
+          }
+        }
+        pos = minCommitPos;
+        const commitX = pos + LAYOUT_OFFSET;
+        if (m.tagCount > 0 && m.maxTagWidth > 0) {
+          lastTagRightByBranch.set(commit.branch, commitX + m.maxTagWidth / 2 + PX);
+        }
+        if (!rotateCommitLabel && m.labelWidth > 0) {
+          lastHorizontalLabelRightByBranch.set(commit.branch, commitX + m.labelWidth / 2 + PY);
+        }
+      }
     }
 
     const commitPosition = getCommitPosition(commit, pos, isParallelCommits);
@@ -868,7 +1023,8 @@ const drawBranches = (
   svg: d3.Selection<d3.BaseType, unknown, HTMLElement, any>,
   branches: { name: string }[],
   gitGraphConfig: GitGraphDiagramConfig,
-  id: string
+  id: string,
+  extraLeftShift = 0
 ) => {
   const { look, theme, themeVariables } = getConfig();
   const { dropShadow, THEME_COLOR_LIMIT: themeColorLimit } = themeVariables;
@@ -934,6 +1090,7 @@ const drawBranches = (
       bkg.attr('data-look', `neo`);
     }
 
+    const leftShift = (gitGraphConfig.rotateCommitLabel === true ? 30 : 0) + extraLeftShift;
     bkg
       .attr('class', 'branchLabelBkg label' + adjustIndexForTheme)
       .attr(
@@ -942,17 +1099,14 @@ const drawBranches = (
       )
       .attr('rx', borderRadius)
       .attr('ry', borderRadius)
-      .attr('x', -bbox.width - 4 - (gitGraphConfig.rotateCommitLabel === true ? 30 : 0))
+      .attr('x', -bbox.width - 4 - leftShift)
       .attr('y', -bbox.height / 2 + 10)
       .attr('width', bbox.width + 18 + labelPaddingX)
       .attr('height', bbox.height + 4 + labelPaddingY);
     label.attr(
       'transform',
       'translate(' +
-        (-bbox.width -
-          14 -
-          (gitGraphConfig.rotateCommitLabel === true ? 30 : 0) +
-          labelPaddingX / 2) +
+        (-bbox.width - 14 - leftShift + labelPaddingX / 2) +
         ', ' +
         (spineY - bbox.height / 2 - 2) +
         ')'
@@ -988,11 +1142,307 @@ const setBranchPosition = function (
   pos: number,
   index: number,
   bbox: DOMRect,
-  rotateCommitLabel: boolean
+  rotateCommitLabel: boolean,
+  extraStep = 0
 ): number {
   branchPos.set(name, { pos, index });
-  pos += 50 + (rotateCommitLabel ? 40 : 0) + (dir === 'TB' || dir === 'BT' ? bbox.width / 2 : 0);
+  pos +=
+    50 +
+    (rotateCommitLabel ? 40 : 0) +
+    (dir === 'TB' || dir === 'BT' ? toNonNegativeFinite(bbox.width) / 2 : 0) +
+    extraStep;
   return pos;
+};
+
+const estimateTbBtCommitY = (
+  commits: Map<string, Commit>,
+  isParallelCommits: boolean
+): Map<string, number> => {
+  const yByCommit = new Map<string, number>();
+  const sortedKeys = [...commits.keys()].sort((a, b) => {
+    const seqA = commits.get(a)?.seq;
+    const seqB = commits.get(b)?.seq;
+    return seqA !== undefined && seqB !== undefined ? seqA - seqB : 0;
+  });
+
+  if (dir === 'BT' && isParallelCommits) {
+    let curPos = defaultPos;
+    let maxPosition = defaultPos;
+    const roots: Commit[] = [];
+    for (const key of sortedKeys) {
+      const commit = commits.get(key);
+      if (!commit) {
+        continue;
+      }
+      if (commit.parents.length) {
+        let closestParentY = 0;
+        for (const p of commit.parents) {
+          const py = yByCommit.get(p);
+          if (py !== undefined && py >= closestParentY) {
+            closestParentY = py;
+          }
+        }
+        curPos = closestParentY + COMMIT_STEP;
+        maxPosition = Math.max(curPos, maxPosition);
+      } else {
+        roots.push(commit);
+      }
+      yByCommit.set(commit.id, curPos + LAYOUT_OFFSET);
+    }
+    for (const commit of roots) {
+      yByCommit.set(commit.id, maxPosition + defaultPos);
+    }
+    for (const key of sortedKeys) {
+      const commit = commits.get(key);
+      if (commit?.parents.length) {
+        let closestParentY = Number.POSITIVE_INFINITY;
+        for (const p of commit.parents) {
+          const py = yByCommit.get(p);
+          if (py !== undefined && py <= closestParentY) {
+            closestParentY = py;
+          }
+        }
+        if (Number.isFinite(closestParentY)) {
+          yByCommit.set(commit.id, closestParentY - COMMIT_STEP - LAYOUT_OFFSET);
+        }
+      }
+    }
+    return yByCommit;
+  }
+
+  const orderedKeys = dir === 'BT' ? [...sortedKeys].reverse() : sortedKeys;
+  let pos = defaultPos;
+  for (const key of orderedKeys) {
+    const commit = commits.get(key);
+    if (!commit) {
+      continue;
+    }
+    if (isParallelCommits) {
+      if (commit.parents.length > 0) {
+        let closestParentY = 0;
+        let found = false;
+        for (const p of commit.parents) {
+          const py = yByCommit.get(p);
+          if (py !== undefined && (!found || py >= closestParentY)) {
+            closestParentY = py;
+            found = true;
+          }
+        }
+        pos = found ? closestParentY + COMMIT_STEP : defaultPos;
+      } else {
+        pos = defaultPos;
+      }
+    }
+    yByCommit.set(commit.id, pos + LAYOUT_OFFSET);
+    pos += COMMIT_STEP + LAYOUT_OFFSET;
+  }
+  return yByCommit;
+};
+
+const computeBranchStepExtras = (
+  branches: { name: string }[],
+  branchBBoxes: DOMRect[],
+  commitMetrics: Map<string, MeasuredCommitMetrics>,
+  commits: Map<string, Commit>,
+  rotateCommitLabel: boolean,
+  useReduxGeometry: boolean,
+  showBranches: boolean,
+  isParallelCommits: boolean
+): number[] => {
+  const extras = branches.map(() => 0);
+  if (branches.length <= 1) {
+    return extras;
+  }
+
+  const labelPaddingX = useReduxGeometry ? 16 : 0;
+  const labelPaddingY = useReduxGeometry ? REDUX_BRANCH_LABEL_PADDING_Y : 0;
+
+  // Aggregate per-branch label and tag extents
+  const maxLabelDownByBranch = new Map<string, number>();
+  const maxTagUpByBranch = new Map<string, number>();
+  const maxLabelLeftTbByBranch = new Map<string, number>();
+  const maxTagRightTbByBranch = new Map<string, number>();
+  const tbLabelSpansByBranch = new Map<
+    string,
+    { minY: number; maxY: number; leftReach: number }[]
+  >();
+  const tbTagSpansByBranch = new Map<
+    string,
+    { minY: number; maxY: number; rightReach: number }[]
+  >();
+  const tbCommitY =
+    dir === 'TB' || dir === 'BT' ? estimateTbBtCommitY(commits, isParallelCommits) : undefined;
+
+  for (const commit of commits.values()) {
+    const m = commitMetrics.get(commit.id);
+    if (!m) {
+      continue;
+    }
+    if (dir === 'LR') {
+      const downReach = getLrCommitLabelDownReach(m.labelWidth, m.labelHeight, rotateCommitLabel);
+      maxLabelDownByBranch.set(
+        commit.branch,
+        Math.max(maxLabelDownByBranch.get(commit.branch) ?? 0, downReach)
+      );
+      if (m.tagCount > 0) {
+        const tagUp = 21.2 + (m.tagCount - 1) * 20 + m.maxTagHeight / 2;
+        maxTagUpByBranch.set(
+          commit.branch,
+          Math.max(maxTagUpByBranch.get(commit.branch) ?? 0, tagUp)
+        );
+      }
+    } else {
+      const commitY = tbCommitY?.get(commit.id) ?? defaultPos + LAYOUT_OFFSET;
+      if (m.labelWidth > 0) {
+        // Exact top-left corner (dx = -(w+21), dy = -12) projection under rotate(-45, cx, cy)
+        const leftReach = rotateCommitLabel ? (m.labelWidth + 33) * SQRT1_2 : m.labelWidth + 21;
+        maxLabelLeftTbByBranch.set(
+          commit.branch,
+          Math.max(maxLabelLeftTbByBranch.get(commit.branch) ?? 0, leftReach)
+        );
+        const minY = rotateCommitLabel ? commitY + 5 * SQRT1_2 : commitY - 12;
+        const maxY = rotateCommitLabel
+          ? commitY + (m.labelWidth + m.labelHeight + 13) * SQRT1_2
+          : commitY + m.labelHeight - 8;
+        const list = tbLabelSpansByBranch.get(commit.branch) ?? [];
+        list.push({ minY, maxY, leftReach });
+        tbLabelSpansByBranch.set(commit.branch, list);
+      }
+      if (m.tagCount > 0) {
+        const halfH = m.maxTagHeight / 2;
+        const rightReach = 12 + (LAYOUT_OFFSET + m.maxTagWidth + 4 + halfH + 2) * SQRT1_2;
+        maxTagRightTbByBranch.set(
+          commit.branch,
+          Math.max(maxTagRightTbByBranch.get(commit.branch) ?? 0, rightReach)
+        );
+        const rawPos = commitY - LAYOUT_OFFSET;
+        const minY = rawPos + 12 - (halfH + 2) * SQRT1_2;
+        const maxY =
+          rawPos +
+          12 +
+          (LAYOUT_OFFSET + m.maxTagWidth + 4 + (m.tagCount - 1) * 20 + halfH + 2) * SQRT1_2;
+        const list = tbTagSpansByBranch.get(commit.branch) ?? [];
+        list.push({ minY, maxY, rightReach });
+        tbTagSpansByBranch.set(commit.branch, list);
+      }
+    }
+  }
+
+  for (let i = 0; i < branches.length - 1; i++) {
+    const curBranch = branches[i].name;
+    const nextBranch = branches[i + 1].name;
+    const curBox = branchBBoxes[i];
+    const nextBox = branchBBoxes[i + 1];
+    const baseStep =
+      50 +
+      (rotateCommitLabel ? 40 : 0) +
+      (dir === 'TB' || dir === 'BT' ? toNonNegativeFinite(curBox.width) / 2 : 0);
+
+    if (dir === 'LR') {
+      // Clear at least curBranch's r=10 commit bullet downward even when showCommitLabel is false
+      const labelDown = Math.max(maxLabelDownByBranch.get(curBranch) ?? 0, 12);
+      const tagUp = maxTagUpByBranch.get(nextBranch) ?? 12;
+      const curHalfH = showBranches
+        ? (toNonNegativeFinite(curBox.height) + 4 + labelPaddingY) / 2
+        : 0;
+      const nextHalfH = showBranches
+        ? (toNonNegativeFinite(nextBox.height) + 4 + labelPaddingY) / 2
+        : 0;
+      const branchBoxGap = showBranches ? curHalfH + nextHalfH + 8 : 0;
+      const requiredGap = Math.max(labelDown + tagUp + LABEL_CLEARANCE_GAP, branchBoxGap);
+      extras[i] = Math.max(0, Math.ceil(requiredGap - baseStep));
+    } else {
+      const curW = toNonNegativeFinite(curBox.width);
+      const nextW = toNonNegativeFinite(nextBox.width);
+      const headerNeeded = showBranches ? (curW + nextW) / 2 + 18 + labelPaddingX + 16 : 0;
+      const labelLeftNeeded = (maxLabelLeftTbByBranch.get(nextBranch) ?? 0) + 16;
+      const tagRightNeeded = (maxTagRightTbByBranch.get(curBranch) ?? 0) + 16;
+      // Check actual vertical interval overlap between branch i's tags and branch i+1's commit labels
+      // (accurately covers parallelCommits: true and multi-step rotated labels/stacked tags).
+      let verticalOverlapTagLabelNeeded = 0;
+      const curTags = tbTagSpansByBranch.get(curBranch);
+      const nextLabels = tbLabelSpansByBranch.get(nextBranch);
+      if (curTags && nextLabels) {
+        for (const t of curTags) {
+          for (const l of nextLabels) {
+            if (t.maxY + LABEL_CLEARANCE_GAP >= l.minY && l.maxY + LABEL_CLEARANCE_GAP >= t.minY) {
+              verticalOverlapTagLabelNeeded = Math.max(
+                verticalOverlapTagLabelNeeded,
+                t.rightReach + l.leftReach + LABEL_CLEARANCE_GAP
+              );
+            }
+          }
+        }
+      }
+      const requiredGap = Math.max(
+        headerNeeded,
+        labelLeftNeeded,
+        tagRightNeeded,
+        verticalOverlapTagLabelNeeded
+      );
+      extras[i] = Math.max(0, Math.ceil(requiredGap - baseStep));
+    }
+  }
+
+  return extras;
+};
+
+const computeLrBranchLabelLeftShift = (
+  branches: { name: string }[],
+  branchBBoxes: DOMRect[],
+  commits: Map<string, Commit>,
+  commitMetrics: Map<string, MeasuredCommitMetrics>,
+  rotateCommitLabel: boolean,
+  useReduxGeometry: boolean
+): number => {
+  if (dir !== 'LR') {
+    return 0;
+  }
+  const labelPaddingX = useReduxGeometry ? 16 : 0;
+  const labelPaddingY = useReduxGeometry ? REDUX_BRANCH_LABEL_PADDING_Y : 0;
+  const baseRightEdge = -5 - (rotateCommitLabel ? 30 : 0) + labelPaddingX;
+  const branchHalfHeightByName = new Map<string, number>();
+  branches.forEach((b, idx) => {
+    branchHalfHeightByName.set(
+      b.name,
+      (toNonNegativeFinite(branchBBoxes[idx]?.height) + 4 + labelPaddingY) / 2
+    );
+  });
+
+  let minIntrudingLeftX = Number.POSITIVE_INFINITY;
+
+  for (const commit of commits.values()) {
+    const cPos = commitPos.get(commit.id);
+    const m = commitMetrics.get(commit.id);
+    if (!cPos || !m) {
+      continue;
+    }
+    const rawPos = cPos.x - LAYOUT_OFFSET;
+    if (m.labelWidth > 0) {
+      // Rotated labels drop downward toward lower branch boxes; horizontal labels only collide
+      // vertically with a tall branch box (e.g. redux padding or multi-line branch names).
+      const branchHalfH = branchHalfHeightByName.get(commit.branch) ?? 0;
+      const horizontalOverlapsBranchBox = !rotateCommitLabel && branchHalfH > 13.5;
+      if (rotateCommitLabel || horizontalOverlapsBranchBox) {
+        const labelMinX =
+          rawPos + getLrCommitLabelMinXOffset(m.labelWidth, m.labelHeight, rotateCommitLabel);
+        if (labelMinX < baseRightEdge && labelMinX < minIntrudingLeftX) {
+          minIntrudingLeftX = labelMinX;
+        }
+      }
+    }
+    if (m.tagCount > 0 && m.maxTagWidth > 0) {
+      const tagMinX = rawPos - m.maxTagWidth / 2 - PX / 2;
+      if (tagMinX < baseRightEdge && tagMinX < minIntrudingLeftX) {
+        minIntrudingLeftX = tagMinX;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minIntrudingLeftX)) {
+    return 0;
+  }
+  return Math.max(0, Math.ceil(baseRightEdge - (minIntrudingLeftX - BRANCH_BOX_CLEARANCE_GAP)));
 };
 
 export const draw: DrawDefinition = function (txt, id, ver, diagObj) {
@@ -1054,28 +1504,63 @@ export const draw: DrawDefinition = function (txt, id, ver, diagObj) {
       .attr('flood-color', filterColor);
   }
 
-  let pos = 0;
+  const useReduxGeometry = REDUX_GEOMETRY_THEMES.has(theme ?? '');
+  const commitMetrics = measureCommitMetrics(diagram, allCommitsDict, gitGraphConfig);
+  const branchBBoxes: DOMRect[] = [];
 
-  branches.forEach((branch, index) => {
+  branches.forEach((branch) => {
     const labelElement = drawText(branch.name);
     const g = diagram.append('g');
-    const branchLabel = g.insert('g').attr('class', 'branchLabel');
-    const label = branchLabel.insert('g').attr('class', 'label branch-label');
-    label.node()?.appendChild(labelElement);
-    const bbox = labelElement.getBBox();
-
-    pos = setBranchPosition(branch.name, pos, index, bbox, rotateCommitLabel);
-    label.remove();
-    branchLabel.remove();
-    g.remove();
+    try {
+      const branchLabel = g.insert('g').attr('class', 'branchLabel');
+      const label = branchLabel.insert('g').attr('class', 'label branch-label');
+      label.node()?.appendChild(labelElement);
+      const bbox = labelElement.getBBox();
+      branchBBoxes.push(bbox);
+    } finally {
+      g.remove();
+    }
   });
 
-  drawCommits(diagram, allCommitsDict, false, gitGraphConfig);
+  const branchExtras = computeBranchStepExtras(
+    branches,
+    branchBBoxes,
+    commitMetrics,
+    allCommitsDict,
+    rotateCommitLabel,
+    useReduxGeometry,
+    Boolean(gitGraphConfig.showBranches),
+    Boolean(gitGraphConfig.parallelCommits)
+  );
+
+  let pos = 0;
+  branches.forEach((branch, index) => {
+    pos = setBranchPosition(
+      branch.name,
+      pos,
+      index,
+      branchBBoxes[index],
+      rotateCommitLabel,
+      branchExtras[index]
+    );
+  });
+
+  drawCommits(diagram, allCommitsDict, false, gitGraphConfig, commitMetrics);
+  const extraLeftShift = gitGraphConfig.showBranches
+    ? computeLrBranchLabelLeftShift(
+        branches,
+        branchBBoxes,
+        allCommitsDict,
+        commitMetrics,
+        rotateCommitLabel,
+        useReduxGeometry
+      )
+    : 0;
   if (gitGraphConfig.showBranches) {
-    drawBranches(diagram, branches, gitGraphConfig, id);
+    drawBranches(diagram, branches, gitGraphConfig, id, extraLeftShift);
   }
   drawArrows(diagram, allCommitsDict);
-  drawCommits(diagram, allCommitsDict, true, gitGraphConfig);
+  drawCommits(diagram, allCommitsDict, true, gitGraphConfig, commitMetrics);
 
   utils.insertTitle(
     diagram,
