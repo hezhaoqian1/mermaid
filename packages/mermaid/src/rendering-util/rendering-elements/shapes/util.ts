@@ -116,6 +116,8 @@ export const labelHelper = async <T extends SVGGraphicsElement>(
   // `injected.profiling` ternary folds away to a direct read.)
   const halfPadding = (node?.padding ?? 0) / 2;
   let bbox: DOMRect;
+  let rawSvgWidth = 0;
+  let rawSvgX = 0;
 
   if (useHtmlLabels) {
     const div = text.children[0] as HTMLDivElement;
@@ -133,12 +135,14 @@ export const labelHelper = async <T extends SVGGraphicsElement>(
     dv.attr('width', bbox.width);
     dv.attr('height', bbox.height);
   } else {
-    bbox = await fastdom.measure(() =>
+    const measured = await fastdom.measure(() =>
       injected.profiling && profiler.tickSync
         ? profiler.tickSync('getBBox', () => text.getBBox())
         : text.getBBox()
     );
-    bbox = withMinWidth(bbox, minLabelWidth);
+    rawSvgWidth = Number.isFinite(measured.width) ? measured.width : 0;
+    rawSvgX = Number.isFinite(measured.x) ? measured.x : 0;
+    bbox = withMinWidth(measured, minLabelWidth);
   }
 
   // Center the label
@@ -148,7 +152,11 @@ export const labelHelper = async <T extends SVGGraphicsElement>(
     labelEl.attr('transform', 'translate(' + 0 + ', ' + -bbox.height / 2 + ')');
   }
   if (node.centerLabel) {
-    labelEl.attr('transform', 'translate(' + -bbox.width / 2 + ', ' + -bbox.height / 2 + ')');
+    // When minNodeWidth widens an SVG-label box beyond its actual text width, translate
+    // using the measured SVG text width (not the inflated minWidth) so left-anchored
+    // <text> stays centered inside the box instead of hugging its left edge.
+    const centerShiftX = useHtmlLabels ? -bbox.width / 2 : -(rawSvgX + rawSvgWidth / 2);
+    labelEl.attr('transform', 'translate(' + centerShiftX + ', ' + -bbox.height / 2 + ')');
   }
   labelEl.insert('rect', ':first-child');
   return { shapeSvg, bbox, halfPadding, label: labelEl };

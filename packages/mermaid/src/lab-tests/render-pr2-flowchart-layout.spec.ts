@@ -781,7 +781,7 @@ describe('PR-R2 flowchart text wrapping, Dagre subgraph titles, and Neo hexagon 
     }
   });
 
-  it('Dagre leaves stateDiagram-v2 roundedWithTitle composite states untouched by flowchart cluster title spacers', async () => {
+  it('Dagre leaves non-top-overlay clusters (e.g. kanbanSection) untouched by top-title spacers', async () => {
     const restore = setupRealisticDom();
     try {
       await mermaid.registerExternalDiagrams([]);
@@ -793,57 +793,57 @@ describe('PR-R2 flowchart text wrapping, Dagre subgraph titles, and Neo hexagon 
         logLevel: 5,
       });
 
-      const stateLayout: LayoutData = {
-        type: 'stateDiagram',
-        diagramId: 'pr2-state-composite',
+      const nonOverlayLayout: LayoutData = {
+        type: 'kanban',
+        diagramId: 'pr2-non-overlay',
         direction: 'TB',
         config: {
           flowchart: { htmlLabels: true, nodeSpacing: 50, rankSpacing: 50 },
         },
         nodes: [
           {
-            id: 'CompositeA',
-            domId: 'pr2-CompositeA',
-            label: '复合状态一<br/>多行状态标题',
-            shape: 'roundedWithTitle',
+            id: 'SectionA',
+            domId: 'pr2-SectionA',
+            label: '看板分组一<br/>多行分组标题',
+            shape: 'kanbanSection',
             isGroup: true,
             padding: 8,
           },
           {
-            id: 'SubState1',
-            domId: 'pr2-SubState1',
-            parentId: 'CompositeA',
-            label: '子状态',
+            id: 'Item1',
+            domId: 'pr2-Item1',
+            parentId: 'SectionA',
+            label: '子项',
             shape: 'rounded',
             isGroup: false,
             padding: 15,
           },
           {
-            id: 'ExternalState',
-            domId: 'pr2-ExternalState',
-            label: '外部状态',
+            id: 'ExternalItem',
+            domId: 'pr2-ExternalItem',
+            label: '外部项',
             shape: 'rounded',
             isGroup: false,
             padding: 15,
           },
         ],
-        edges: [{ id: 'S_Ext_Sub', start: 'ExternalState', end: 'SubState1', label: '' }],
+        edges: [{ id: 'S_Ext_Item', start: 'ExternalItem', end: 'Item1', label: '' }],
       };
 
-      const preparedState = prepareLayoutForDagre(stateLayout);
+      const preparedLayout = prepareLayoutForDagre(nonOverlayLayout);
       const element = select(document.querySelector('#container')!).append('svg').append('g');
-      const measured = await measureDagreLayout(stateLayout, {
+      const measured = await measureDagreLayout(nonOverlayLayout, {
         element,
-        preparedLayout: preparedState,
+        preparedLayout,
       });
-      // Non-top-overlay `roundedWithTitle` cluster must not be measured by the flowchart overlay path.
-      expect(measured.graph.node('CompositeA').labelBBox).toBeUndefined();
+      // Non-top-overlay `kanbanSection` cluster must not be measured by the top-title spacer path.
+      expect(measured.graph.node('SectionA').labelBBox).toBeUndefined();
 
-      runDagreLayoutCore(stateLayout, { element, preparedLayout: preparedState });
-      const composite = stateLayout.nodes.find((n) => n.id === 'CompositeA')!;
-      const subState = stateLayout.nodes.find((n) => n.id === 'SubState1')!;
-      // Standard Dagre borderTop gap (ranksep / 2 = 25px), untouched by flowchart spacers.
-      const topGap = subState.y! - subState.height! / 2 - (composite.y! - composite.height! / 2);
+      runDagreLayoutCore(nonOverlayLayout, { element, preparedLayout });
+      const section = nonOverlayLayout.nodes.find((n) => n.id === 'SectionA')!;
+      const item = nonOverlayLayout.nodes.find((n) => n.id === 'Item1')!;
+      // Standard Dagre borderTop gap (ranksep / 2 = 25px), untouched by top-title spacers.
+      const topGap = item.y! - item.height! / 2 - (section.y! - section.height! / 2);
       expect(topGap).toBeCloseTo(25, 0);
     } finally {
       restore();
