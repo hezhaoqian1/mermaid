@@ -81,16 +81,10 @@ export class Orchestrator {
     });
     plotY = spaceUsed.height;
     availableHeight -= spaceUsed.height;
-    this.componentStore.xAxis.setAxisPosition('bottom');
-    spaceUsed = this.componentStore.xAxis.calculateSpace({
-      width: availableWidth,
-      height: availableHeight,
-    });
-    availableHeight -= spaceUsed.height;
     this.componentStore.yAxis.setAxisPosition('left');
     spaceUsed = this.componentStore.yAxis.calculateSpace({
       width: availableWidth,
-      height: availableHeight,
+      height: chartHeight + availableHeight,
     });
     plotX = spaceUsed.width;
     availableWidth -= spaceUsed.width;
@@ -99,6 +93,14 @@ export class Orchestrator {
       height: chartHeight,
     });
     availableWidth -= legendSpace.width;
+    const xAxisWidth = chartWidth + Math.max(0, availableWidth);
+    this.componentStore.xAxis.setAxisPosition('bottom');
+    this.componentStore.xAxis.setPlotLeftX?.(plotX);
+    spaceUsed = this.componentStore.xAxis.calculateSpace({
+      width: xAxisWidth,
+      height: availableHeight,
+    });
+    availableHeight -= spaceUsed.height;
     if (availableWidth > 0) {
       chartWidth += availableWidth;
       availableWidth = 0;
@@ -154,22 +156,23 @@ export class Orchestrator {
     this.componentStore.xAxis.setAxisPosition('left');
     spaceUsed = this.componentStore.xAxis.calculateSpace({
       width: availableWidth,
-      height: availableHeight,
+      height: chartHeight + availableHeight,
     });
     availableWidth -= spaceUsed.width;
     plotX = spaceUsed.width;
-    this.componentStore.yAxis.setAxisPosition('top');
-    spaceUsed = this.componentStore.yAxis.calculateSpace({
-      width: availableWidth,
-      height: availableHeight,
-    });
-    availableHeight -= spaceUsed.height;
-    plotY = titleYEnd + spaceUsed.height;
     legendSpace = this.componentStore.legend.calculateSpace({
       width: availableWidth,
       height: chartHeight,
     });
     availableWidth -= legendSpace.width;
+    const yAxisWidth = chartWidth + Math.max(0, availableWidth);
+    this.componentStore.yAxis.setAxisPosition('top');
+    spaceUsed = this.componentStore.yAxis.calculateSpace({
+      width: yAxisWidth,
+      height: availableHeight,
+    });
+    availableHeight -= spaceUsed.height;
+    plotY = titleYEnd + spaceUsed.height;
     if (availableWidth > 0) {
       chartWidth += availableWidth;
       availableWidth = 0;
