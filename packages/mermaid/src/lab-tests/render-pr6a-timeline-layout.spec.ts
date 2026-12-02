@@ -430,6 +430,40 @@ describe('PR #R6A Timeline (LR & TD) CJK wrapping, period height, section spacin
       const virtualH = svgDraw.getVirtualNodeHeight(parent, emptyNode, { fontSize: undefined });
       expect(Number.isFinite(virtualH)).toBe(true);
       expect(virtualH).toBeGreaterThan(0);
+
+      // ReDoS regression: 50K adversarial inputs must finish in strict O(L) (< 20ms) and return 16
+      const redosStart = performance.now();
+      expect(svgDraw.parseTimelineFontSize('1'.repeat(50_000) + '!')).toBe(16);
+      expect(svgDraw.parseTimelineFontSize('1' + ' '.repeat(50_000) + '!')).toBe(16);
+      expect(performance.now() - redosStart).toBeLessThan(20);
+
+      // try/finally DOM cleanup: temporary measurement <g> must be removed even when getBBox() throws
+      const throwSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      document.body.appendChild(throwSvg);
+      const throwParent = select(throwSvg);
+      const proto = SVGElement.prototype as unknown as Record<string, unknown>;
+      const prevBBox = Object.getOwnPropertyDescriptor(proto, 'getBBox');
+      Object.defineProperty(proto, 'getBBox', {
+        configurable: true,
+        writable: true,
+        value: () => {
+          throw new Error('NS_ERROR_FAILURE');
+        },
+      });
+      try {
+        expect(() =>
+          svgDraw.getVirtualNodeHeight(
+            throwParent,
+            { descr: 'test', width: 150, padding: 20, maxHeight: 50, section: 0 },
+            undefined
+          )
+        ).toThrow('NS_ERROR_FAILURE');
+        expect(throwSvg.querySelectorAll('g.timeline-node')).toHaveLength(0);
+      } finally {
+        if (prevBBox) {
+          Object.defineProperty(proto, 'getBBox', prevBBox);
+        }
+      }
     } finally {
       restore();
     }

@@ -16,7 +16,8 @@ export function parseTimelineFontSize(fontSize) {
     return Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
   }
   if (typeof fontSize === 'string') {
-    const match = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|rem|em|pt|%)?\s*$/i.exec(fontSize);
+    const trimmed = fontSize.trim();
+    const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*(px|rem|em|pt|%))?$/i.exec(trimmed);
     if (!match) {
       return 16;
     }
@@ -827,24 +828,27 @@ export const getVirtualNodeHeight = function (elem, node, conf) {
   const textElem = elem
     .append('g')
     .attr('class', `${node.class ? `${node.class} ` : ''}timeline-node${sectionClass}`);
-  const txt = textElem
-    .append('text')
-    .text(String(node.descr ?? ''))
-    .attr('dy', '1em')
-    .attr('alignment-baseline', 'middle')
-    .attr('dominant-baseline', 'middle')
-    .attr('text-anchor', 'middle')
-    .call(wrap, node.width);
-  const txtNode = txt.node();
-  const bbox =
-    txtNode && typeof txtNode.getBBox === 'function'
-      ? txtNode.getBBox()
-      : { x: 0, y: 0, width: 0, height: 0 };
-  const bboxHeight = Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0;
-  const fontSize = parseTimelineFontSize(conf.fontSize);
-  const pad = Number.isFinite(node.padding) && node.padding >= 0 ? node.padding : 0;
-  textElem.remove();
-  return bboxHeight + fontSize * 1.1 * 0.5 + pad;
+  try {
+    const txt = textElem
+      .append('text')
+      .text(String(node.descr ?? ''))
+      .attr('dy', '1em')
+      .attr('alignment-baseline', 'middle')
+      .attr('dominant-baseline', 'middle')
+      .attr('text-anchor', 'middle')
+      .call(wrap, node.width);
+    const txtNode = txt.node();
+    const bbox =
+      txtNode && typeof txtNode.getBBox === 'function'
+        ? txtNode.getBBox()
+        : { x: 0, y: 0, width: 0, height: 0 };
+    const bboxHeight = Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0;
+    const fontSize = parseTimelineFontSize(conf?.fontSize);
+    const pad = Number.isFinite(node.padding) && node.padding >= 0 ? node.padding : 0;
+    return bboxHeight + fontSize * 1.1 * 0.5 + pad;
+  } finally {
+    textElem.remove();
+  }
 };
 
 const defaultBkg = function (elem, node, section, diagramId, config) {
