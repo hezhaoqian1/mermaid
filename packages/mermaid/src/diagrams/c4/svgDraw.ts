@@ -5,6 +5,7 @@ import type { SVG, SVGGroup } from '../../diagram-api/types.js';
 import type { D3Selection } from '../../types.js';
 import type { RectData } from '../common/commonTypes.js';
 import type { C4Boundary, C4DrawConfig, C4Font, C4Rel } from './c4Types.js';
+import type { C4RelLabelPlacement } from './c4Layout.js';
 
 type TextAttrs = Record<string, string | number>;
 
@@ -23,10 +24,16 @@ export const drawRect = function (elem: SVG | SVGGroup, rectData: RectData) {
   return svgDrawCommon.drawRect(elem, rectData);
 };
 
-export const drawRels = (elem: SVG, rels: C4Rel[], conf: C4DrawConfig, diagramId: string) => {
+export const drawRels = (
+  elem: SVG,
+  rels: C4Rel[],
+  conf: C4DrawConfig,
+  diagramId: string,
+  placements?: readonly C4RelLabelPlacement[]
+) => {
   const relsElem = elem.append('g');
   let i = 0;
-  for (const rel of rels) {
+  for (const [relIdx, rel] of rels.entries()) {
     const textColor = rel.textColor ? rel.textColor : '#444444';
     const strokeColor = rel.lineColor ? rel.lineColor : '#444444';
     // The parseInt is load-bearing: the JISON grammar passes $key="value" attributes
@@ -87,16 +94,27 @@ export const drawRels = (elem: SVG, rels: C4Rel[], conf: C4DrawConfig, diagramId
 
     // The label was measured by the renderer before drawing.
     const labelWidth = rel.label.width!;
+    const placement = placements?.[relIdx];
+    const defaultMidX =
+      Math.min(rel.startPoint.x, rel.endPoint.x) +
+      Math.abs(rel.endPoint.x - rel.startPoint.x) / 2 +
+      offsetX;
+    const defaultMidY =
+      Math.min(rel.startPoint.y, rel.endPoint.y) +
+      Math.abs(rel.endPoint.y - rel.startPoint.y) / 2 +
+      offsetY;
+    const anchorX = placement ? placement.cx : defaultMidX;
+    const labelY = placement ? placement.labelCenterY : defaultMidY;
+    const technY = placement
+      ? placement.technCenterY
+      : defaultMidY + (conf.messageFontSize as number) + 5;
+
     let messageConf = conf.messageFont();
     _drawTextCandidateFunc(conf)(
       rel.label.text,
       relsElem,
-      Math.min(rel.startPoint.x, rel.endPoint.x) +
-        Math.abs(rel.endPoint.x - rel.startPoint.x) / 2 +
-        offsetX,
-      Math.min(rel.startPoint.y, rel.endPoint.y) +
-        Math.abs(rel.endPoint.y - rel.startPoint.y) / 2 +
-        offsetY,
+      anchorX - labelWidth / 2,
+      labelY,
       labelWidth,
       rel.label.height!,
       { fill: textColor },
@@ -104,19 +122,14 @@ export const drawRels = (elem: SVG, rels: C4Rel[], conf: C4DrawConfig, diagramId
     );
 
     if (rel.techn && rel.techn.text !== '') {
+      const technWidth = rel.techn.width ?? labelWidth;
       messageConf = conf.messageFont();
       _drawTextCandidateFunc(conf)(
         '[' + rel.techn.text + ']',
         relsElem,
-        Math.min(rel.startPoint.x, rel.endPoint.x) +
-          Math.abs(rel.endPoint.x - rel.startPoint.x) / 2 +
-          offsetX,
-        Math.min(rel.startPoint.y, rel.endPoint.y) +
-          Math.abs(rel.endPoint.y - rel.startPoint.y) / 2 +
-          (conf.messageFontSize as number) +
-          5 +
-          offsetY,
-        Math.max(labelWidth, rel.techn.width!),
+        anchorX - technWidth / 2,
+        technY,
+        technWidth,
         rel.techn.height!,
         { fill: textColor, 'font-style': 'italic' },
         messageConf
@@ -371,8 +384,9 @@ const _drawTextCandidateFunc = (function () {
     const { fontSize, fontFamily, fontWeight } = conf;
 
     const lines = content.split(common.lineBreakRegex);
+    const lineStep = lines.length > 1 ? Math.round(fontSize * 1.25) : fontSize;
     for (let i = 0; i < lines.length; i++) {
-      const dy = i * fontSize - (fontSize * (lines.length - 1)) / 2;
+      const dy = i * lineStep - (lineStep * (lines.length - 1)) / 2;
       const text = g
         .append('text')
         .attr('x', x + width / 2)
