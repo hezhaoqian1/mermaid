@@ -78,13 +78,14 @@ export const draw = function (text: string, id: string, version: string, diagObj
   let sectionNumber = 0;
   let hasSections = true;
 
-  //Calculate the max height of the sections
+  //Calculate the max height of the sections using each section's actual rendered width
   sections.forEach(function (section: string) {
+    const tasksForSection = tasks.filter((task) => task.section === section);
     const sectionNode: Block<string, number> = {
       number: sectionNumber,
       descr: section,
       section: sectionNumber,
-      width: 150,
+      width: 200 * Math.max(tasksForSection.length, 1) - 50,
       padding: 20,
       maxHeight: maxSectionHeight,
     };
@@ -101,9 +102,9 @@ export const draw = function (text: string, id: string, version: string, diagObj
   // for loop till tasks.length
 
   for (const [i, task] of tasks.entries()) {
-    const taskNode: Block<TimelineTask, string> = {
+    const taskNode: Block<string, string> = {
       number: i,
-      descr: task,
+      descr: task.task,
       section: task.section,
       width: 150,
       padding: 20,
@@ -126,7 +127,7 @@ export const draw = function (text: string, id: string, version: string, diagObj
         padding: 20,
         maxHeight: 50,
       };
-      maxEventLineLengthTemp += svgDraw.getVirtualNodeHeight(svg, eventNode, conf);
+      maxEventLineLengthTemp += Math.max(svgDraw.getVirtualNodeHeight(svg, eventNode, conf), 50);
     }
     // Add spacing between events (10px per event except the last one)
     if (task.events.length > 0) {
@@ -207,13 +208,16 @@ export const draw = function (text: string, id: string, version: string, diagObj
   log.debug('bounds', box);
 
   if (title) {
-    svg
+    const titleEl = svg
       .append('text')
       .text(title)
-      .attr('x', look === 'neo' ? box.x * 2 + LEFT_MARGIN : box.width / 2 - LEFT_MARGIN)
+      .attr('x', look === 'neo' ? box.x * 2 + LEFT_MARGIN : box.x + box.width / 2)
       .attr('font-size', '4ex')
       .attr('font-weight', 'bold')
       .attr('y', 20);
+    if (look !== 'neo') {
+      titleEl.attr('text-anchor', 'middle');
+    }
   }
   //5. Draw the diagram
   depthY = hasSections ? maxSectionHeight + maxTaskHeight + 150 : maxTaskHeight + 100;
@@ -228,7 +232,7 @@ export const draw = function (text: string, id: string, version: string, diagObj
     .attr('y2', depthY)
     .attr('stroke-width', 4)
     .attr('stroke', 'black')
-    .attr('marker-end', `url(#${id}-arrowhead)`);
+    .attr('marker-end', `url(#${svgDraw.getArrowheadMarkerId(id)})`);
 
   // Don't apply gradient for neutral theme - it should maintain its grayscale color scheme
   if (look === 'neo' && useGradient && theme !== 'neutral') {
@@ -279,7 +283,7 @@ export const drawTasks = function (
   maxEventLineLength: number,
   maxSectionHeight: number,
   isWithoutSections: boolean,
-  diagramId: string
+  diagramId?: string
 ) {
   // Draw the tasks
   for (const task of tasks) {
@@ -311,22 +315,29 @@ export const drawTasks = function (
       // draw a line between the task and the events
       const lineWrapper = diagram.append('g').attr('class', 'lineWrapper');
       let lineLength = maxTaskHeight;
-      //add margin to task
-      masterY += 100;
+      // Preserve existing +200px total offset for short period cards (maxTaskHeight <= 100),
+      // while pushing events cleanly below the timeline axis when multi-line period cards are tall.
+      const preEventShift = Math.max(100, maxTaskHeight);
+      masterY += preEventShift;
       lineLength =
         lineLength +
         drawEvents(diagram, task.events, sectionColor, masterX, masterY, conf, diagramId);
-      masterY -= 100;
+      masterY -= preEventShift;
+
+      const dashedEndY = Math.max(
+        masterY + maxTaskHeight + 100 + maxEventLineLength + 100,
+        masterY + preEventShift + 100 + maxEventLineLength + 50
+      );
 
       lineWrapper
         .append('line')
         .attr('x1', masterX + 190 / 2)
         .attr('y1', masterY + maxTaskHeight) // Start from bottom of task box
         .attr('x2', masterX + 190 / 2) // Same x coordinate for vertical line
-        .attr('y2', masterY + maxTaskHeight + 100 + maxEventLineLength + 100) // End at consistent depth with ample padding for visible dashed lines and arrowheads
+        .attr('y2', dashedEndY) // End at consistent depth with ample padding for visible dashed lines and arrowheads
         .attr('stroke-width', 2)
         .attr('stroke', 'black')
-        .attr('marker-end', `url(#${diagramId}-arrowhead)`)
+        .attr('marker-end', `url(#${svgDraw.getArrowheadMarkerId(diagramId)})`)
         .attr('stroke-dasharray', '5,5');
     }
 
@@ -347,7 +358,7 @@ export const drawEvents = function (
   masterX: number,
   masterY: number,
   conf: MermaidConfig,
-  diagramId: string
+  diagramId?: string
 ) {
   let maxEventHeight = 0;
   const eventBeginY = masterY;
