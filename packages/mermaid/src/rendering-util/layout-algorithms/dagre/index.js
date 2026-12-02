@@ -433,7 +433,9 @@ const measureDagreGraph = async ({
     await Promise.all(
       nonRecursiveClusters.map((clusterNode) => {
         const measureWidth =
-          clusterNode.labelType === 'markdown' ? undefined : Number.POSITIVE_INFINITY;
+          clusterNode.shape === 'roundedWithTitle' || clusterNode.labelType !== 'markdown'
+            ? Number.POSITIVE_INFINITY
+            : undefined;
         return measureGroupLabel(nodes, clusterNode, measureWidth);
       })
     );
@@ -460,11 +462,10 @@ const DEFAULT_LR_TITLE_CLEARANCE_GAP = 12;
 const ARROWHEAD_TITLE_CLEARANCE = 7;
 
 /**
- * Shared eligibility predicate for clusters that paint a top-overlay title via `rect`,
- * `squareRect`, or `flowGroup`. Other cluster shapes (`roundedWithTitle` in
- * stateDiagram-v2, `usecaseSystemBoundary`, `kanbanSection`, `swimlane`, `divider`,
- * `noteGroup`) manage their own header/frame geometry and must not receive flowchart
- * title spacers.
+ * Shared eligibility predicate for clusters that paint a top header/overlay title via
+ * `rect`, `squareRect`, `flowGroup`, or `roundedWithTitle` (stateDiagram-v2 composite states).
+ * Other cluster shapes (`usecaseSystemBoundary`, `kanbanSection`, `swimlane`, `divider`,
+ * `noteGroup`) manage their own frame geometry and must not receive top-title spacers.
  */
 const isTopOverlayTitleCluster = (node) => {
   if (!node) {
@@ -474,7 +475,8 @@ const isTopOverlayTitleCluster = (node) => {
     node.shape &&
     node.shape !== 'rect' &&
     node.shape !== 'squareRect' &&
-    node.shape !== 'flowGroup'
+    node.shape !== 'flowGroup' &&
+    node.shape !== 'roundedWithTitle'
   ) {
     return false;
   }
@@ -641,17 +643,23 @@ const prepareVerticalClusterTitleSpacers = (graph, subGraphTitleMargins, isRever
       ? chosenDirectChildren.some((childId) => boundaryEntryChildren.has(childId))
       : false;
 
-    const padding = node.padding ?? 8;
-    const defaultTopClearance = ranksep / 2 + subGraphTitleTotalMargin;
-    const titleGap = Math.max(DEFAULT_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
-    const requiredTopClearance = labelBBox.height + subGraphTitleTopMargin + titleGap;
+    const isRoundedHeader = node.shape === 'roundedWithTitle';
+    const padding = Number.isFinite(node.padding) ? node.padding : 8;
+    const effectiveTitlePadX = isRoundedHeader ? Math.max(padding, 16) : padding;
+    const headerTopMargin = isRoundedHeader ? 8 : subGraphTitleTopMargin;
+    const defaultTopClearance = ranksep / 2 + (isRoundedHeader ? 0 : subGraphTitleTotalMargin);
+    const titleGap = isRoundedHeader
+      ? 12
+      : Math.max(DEFAULT_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
+    const requiredTopClearance = labelBBox.height + headerTopMargin + titleGap;
     const maxChildWidth = maxDescendantWidthByCluster.get(clusterId) ?? 0;
 
-    const needsHeight = labelBBox.height + subGraphTitleTopMargin > defaultTopClearance;
+    const needsHeight = labelBBox.height + headerTopMargin > defaultTopClearance;
     const needsArrowClearance =
       hasTopEntryBoundaryEdge &&
-      labelBBox.height + subGraphTitleTopMargin + ARROWHEAD_TITLE_CLEARANCE > defaultTopClearance;
-    const needsWidth = labelBBox.width + padding + 16 > maxChildWidth + borderSidePadding;
+      labelBBox.height + headerTopMargin + ARROWHEAD_TITLE_CLEARANCE > defaultTopClearance;
+    const needsWidth =
+      labelBBox.width + effectiveTitlePadX + 16 > maxChildWidth + borderSidePadding;
 
     if (!needsHeight && !needsArrowClearance && !needsWidth) {
       continue;
@@ -677,8 +685,11 @@ const prepareVerticalClusterTitleSpacers = (graph, subGraphTitleMargins, isRever
     }
 
     const dummyId = makeUniqueTitleSpacerId(graph, clusterId);
-    const dummyWidth = Math.max(0, labelBBox.width + padding + 16 - borderSidePadding);
-    const dummyHeight = Math.max(0, requiredTopClearance - (ranksep + subGraphTitleTotalMargin));
+    const dummyWidth = Math.max(0, labelBBox.width + effectiveTitlePadX + 16 - borderSidePadding);
+    const dummyHeight = Math.max(
+      0,
+      requiredTopClearance - (ranksep + (isRoundedHeader ? 0 : subGraphTitleTotalMargin))
+    );
 
     graph.setNode(dummyId, {
       id: dummyId,
@@ -940,15 +951,21 @@ const adjustHorizontalClusterTitleBounds = (graph, subGraphTitleMargins) => {
         Number.isFinite(labelBBox.height) &&
         (labelBBox.height > 0 || labelBBox.width > 0)
       ) {
-        const titleGap = Math.max(DEFAULT_LR_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
-        const requiredTopGap = labelBBox.height + subGraphTitleTopMargin + titleGap;
-        const currentTopGap = minChildTop - clusterTop + subGraphTitleTotalMargin;
+        const isRoundedHeader = node.shape === 'roundedWithTitle';
+        const headerTopMargin = isRoundedHeader ? 8 : subGraphTitleTopMargin;
+        const titleGap = isRoundedHeader
+          ? 12
+          : Math.max(DEFAULT_LR_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
+        const requiredTopGap = labelBBox.height + headerTopMargin + titleGap;
+        const currentTopGap =
+          minChildTop - clusterTop + (isRoundedHeader ? 0 : subGraphTitleTotalMargin);
         if (requiredTopGap > currentTopGap) {
           clusterTop -= requiredTopGap - currentTopGap;
         }
 
-        const padding = node.padding ?? 8;
-        const minTitleWidth = labelBBox.width + padding + 8;
+        const padding = Number.isFinite(node.padding) ? node.padding : 8;
+        const effectiveTitlePadX = isRoundedHeader ? Math.max(padding, 16) : padding;
+        const minTitleWidth = labelBBox.width + effectiveTitlePadX + 8;
         const currentWidth = clusterRight - clusterLeft;
         if (currentWidth < minTitleWidth) {
           const extraHalfWidth = (minTitleWidth - currentWidth) / 2;

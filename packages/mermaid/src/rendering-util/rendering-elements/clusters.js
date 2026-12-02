@@ -239,38 +239,54 @@ const roundedWithTitle = async (parent, node) => {
   const label = shapeSvg.insert('g').attr('class', 'cluster-label');
   let innerRect = shapeSvg.append('rect');
 
+  const useHtmlLabels = getEffectiveHtmlLabels(siteConfig);
   const text = await createLabel(label, node.label, node.labelStyle, undefined, true);
 
   // Get the size of the label
-  let bbox = text.getBBox();
-
-  if (getEffectiveHtmlLabels(siteConfig)) {
+  let bbox;
+  if (useHtmlLabels) {
     const div = text.children[0];
+    if (div) {
+      div.style.textAlign = 'center';
+    }
     const dv = select(text);
-    bbox = div.getBoundingClientRect();
+    bbox = div ? div.getBoundingClientRect() : text.getBBox();
     dv.attr('width', bbox.width);
     dv.attr('height', bbox.height);
+  } else {
+    const textSel = select(text);
+    textSel.attr('text-anchor', 'middle');
+    textSel.selectAll('tspan.text-outer-tspan').attr('text-anchor', 'middle');
+    bbox = text.getBBox();
   }
 
   // Rounded With Title
-  const padding = 0 * node.padding;
-  const halfPadding = padding / 2;
+  const bboxW = Number.isFinite(bbox.width) && bbox.width > 0 ? bbox.width : 0;
+  const bboxH = Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0;
+  const nodeW = Number.isFinite(node.width) && node.width > 0 ? node.width : 0;
+  const nodeH = Number.isFinite(node.height) && node.height > 0 ? node.height : 0;
+  const nodeX = Number.isFinite(node.x) ? node.x : 0;
+  const nodeY = Number.isFinite(node.y) ? node.y : 0;
+  const basePadding = Number.isFinite(node.padding) && node.padding > 0 ? node.padding : 0;
+  const padding = 0 * basePadding;
+  const titlePadX = Math.max(basePadding, 16);
 
-  const width =
-    (node.width <= bbox.width + node.padding ? bbox.width + node.padding : node.width) + padding;
-  if (node.width <= bbox.width + node.padding) {
-    node.diff = (width - node.width) / 2 - node.padding;
+  const width = (nodeW <= bboxW + titlePadX ? bboxW + titlePadX : nodeW) + padding;
+  if (nodeW <= bboxW + titlePadX) {
+    node.diff = (width - nodeW) / 2 - basePadding;
   } else {
-    node.diff = -node.padding;
+    node.diff = -basePadding;
   }
 
-  const height = node.height + padding;
-  // const height = node.height + padding;
-  const innerHeight = node.height + padding - bbox.height - 6;
-  const x = node.x - width / 2;
-  const y = node.y - height / 2;
+  const headerPadTop = 4;
+  const headerPadBottom = 4;
+  const headerBandHeight = bboxH + headerPadTop + headerPadBottom;
+  const height = Math.max(nodeH + padding, headerBandHeight + 4);
+  const innerHeight = Math.max(0, height - headerBandHeight - 4);
+  const x = nodeX - width / 2;
+  const y = nodeY - height / 2;
   node.width = width;
-  const innerY = node.y - node.height / 2 - halfPadding + bbox.height + 2;
+  const innerY = y + headerBandHeight;
 
   // add the rect
   let rect;
@@ -323,16 +339,22 @@ const roundedWithTitle = async (parent, node) => {
       .attr('height', innerHeight);
   }
 
-  label.attr(
-    'transform',
-    `translate(${node.x - bbox.width / 2}, ${y + 1 - (getEffectiveHtmlLabels(siteConfig) ? 0 : 3)})`
-  );
+  if (useHtmlLabels) {
+    label.attr('transform', `translate(${nodeX - bboxW / 2}, ${y + headerPadTop})`);
+  } else {
+    const bboxX = Number.isFinite(bbox.x) ? bbox.x : 0;
+    const bboxY = Number.isFinite(bbox.y) ? bbox.y : 0;
+    label.attr(
+      'transform',
+      `translate(${nodeX - (bboxX + bboxW / 2)}, ${y + headerPadTop - bboxY})`
+    );
+  }
 
   const rectBox = rect.node().getBBox();
   node.height = rectBox.height;
   node.offsetX = 0;
   // Used by layout engine to position subgraph in parent
-  node.offsetY = bbox.height - node.padding / 2;
+  node.offsetY = headerBandHeight - basePadding / 2;
   node.labelBBox = bbox;
 
   node.intersect = function (point) {

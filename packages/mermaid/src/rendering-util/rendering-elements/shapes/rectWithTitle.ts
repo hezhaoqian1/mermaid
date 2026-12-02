@@ -10,6 +10,10 @@ import { createRoundedRectPathD } from './roundedRectPath.js';
 import { log } from '../../../logger.js';
 import type { D3Selection } from '../../../types.js';
 import { getEffectiveHtmlLabels } from '../../../config.js';
+import fastdom from '../../fastdom.js';
+
+const toNonNegativeFinite = (value: number): number =>
+  Number.isFinite(value) && value > 0 ? value : 0;
 
 export async function rectWithTitle<T extends SVGGraphicsElement>(
   parent: D3Selection<T>,
@@ -40,18 +44,10 @@ export async function rectWithTitle<T extends SVGGraphicsElement>(
 
   const title = node.label;
 
+  const useHtmlLabels = getEffectiveHtmlLabels(getConfig());
   const text = await createLabel(label, title, node.labelStyle, true, true);
-  let bbox = { width: 0, height: 0 };
-  if (getEffectiveHtmlLabels(getConfig())) {
-    const div = text.children[0];
-    const dv = select(text);
-    bbox = div.getBoundingClientRect();
-    dv.attr('width', bbox.width);
-    dv.attr('height', bbox.height);
-  }
   log.info('Text 2', description);
   const textRows = description || [];
-  const titleBox = text.getBBox();
   const descr = await createLabel(
     label,
     Array.isArray(textRows) ? textRows.join('<br/>') : textRows,
@@ -60,46 +56,82 @@ export async function rectWithTitle<T extends SVGGraphicsElement>(
     true
   );
 
-  //if (evaluate(getConfig()?.flowchart?.htmlLabels)) {
-  const div = descr.children[0];
-  const dv = select(descr);
-  bbox = div.getBoundingClientRect();
-  dv.attr('width', bbox.width);
-  dv.attr('height', bbox.height);
-  // }
+  if (useHtmlLabels) {
+    const titleDiv = text.children[0] as HTMLElement | undefined;
+    if (titleDiv) {
+      titleDiv.style.textAlign = 'center';
+    }
+  } else {
+    const titleTextSel = select(text);
+    titleTextSel.attr('text-anchor', 'middle');
+    titleTextSel.selectAll('tspan.text-outer-tspan').attr('text-anchor', 'middle');
+  }
 
-  const halfPadding = (node.padding || 0) / 2;
-  select(descr).attr(
-    'transform',
-    'translate( ' +
-      (bbox.width > titleBox.width ? 0 : (titleBox.width - bbox.width) / 2) +
-      ', ' +
-      (titleBox.height + halfPadding + 5) +
-      ')'
-  );
+  const { titleBox, descrBox } = await fastdom.measure(() => {
+    if (useHtmlLabels) {
+      const titleDiv = text.children[0] as HTMLElement | undefined;
+      const descrDiv = descr.children[0] as HTMLElement | undefined;
+      const titleMeasured = titleDiv ? titleDiv.getBoundingClientRect() : text.getBBox();
+      const descrMeasured = descrDiv ? descrDiv.getBoundingClientRect() : descr.getBBox();
+      return {
+        titleBox: {
+          x: 0,
+          y: 0,
+          width: toNonNegativeFinite(titleMeasured.width),
+          height: toNonNegativeFinite(titleMeasured.height),
+        },
+        descrBox: {
+          x: 0,
+          y: 0,
+          width: toNonNegativeFinite(descrMeasured.width),
+          height: toNonNegativeFinite(descrMeasured.height),
+        },
+      };
+    }
+    const titleMeasured = text.getBBox();
+    const descrMeasured = descr.getBBox();
+    return {
+      titleBox: {
+        x: Number.isFinite(titleMeasured.x) ? titleMeasured.x : 0,
+        y: Number.isFinite(titleMeasured.y) ? titleMeasured.y : 0,
+        width: toNonNegativeFinite(titleMeasured.width),
+        height: toNonNegativeFinite(titleMeasured.height),
+      },
+      descrBox: {
+        x: Number.isFinite(descrMeasured.x) ? descrMeasured.x : 0,
+        y: Number.isFinite(descrMeasured.y) ? descrMeasured.y : 0,
+        width: toNonNegativeFinite(descrMeasured.width),
+        height: toNonNegativeFinite(descrMeasured.height),
+      },
+    };
+  });
+
+  if (useHtmlLabels) {
+    select(text).attr('width', titleBox.width).attr('height', titleBox.height);
+    select(descr).attr('width', descrBox.width).attr('height', descrBox.height);
+  }
+
+  const basePadding = Number.isFinite(node.padding) ? (node.padding ?? 0) : 0;
+  const padX = Math.max(basePadding, 16);
+  const padY = Math.max(basePadding, 12);
+  const dividerGap = 6;
+  const contentWidth = Math.max(titleBox.width, descrBox.width);
+  const totalWidth = contentWidth + padX;
+  const totalHeight = titleBox.height + dividerGap * 2 + descrBox.height + padY;
+  const x = -totalWidth / 2;
+  const y = -totalHeight / 2;
+  const dividerY = y + padY / 2 + titleBox.height + dividerGap;
+
   select(text).attr(
     'transform',
-    'translate( ' +
-      (bbox.width < titleBox.width ? 0 : -(titleBox.width - bbox.width) / 2) +
-      ', ' +
-      0 +
-      ')'
+    `translate(${-titleBox.width / 2 - titleBox.x}, ${y + padY / 2 - titleBox.y})`
   );
-  // Get the size of the label
-
-  // Bounding box for title and text
-  bbox = label.node()!.getBBox();
-
-  // Center the label
-  label.attr(
+  select(descr).attr(
     'transform',
-    'translate(' + -bbox.width / 2 + ', ' + (-bbox.height / 2 - halfPadding + 3) + ')'
+    `translate(${-descrBox.width / 2 - descrBox.x}, ${dividerY + dividerGap - descrBox.y})`
   );
+  label.attr('transform', 'translate(0, 0)');
 
-  const totalWidth = bbox.width + (node.padding || 0);
-  const totalHeight = bbox.height + (node.padding || 0);
-  const x = -bbox.width / 2 - halfPadding;
-  const y = -bbox.height / 2 - halfPadding;
   let rect;
   let innerLine;
   if (node.look === 'handDrawn') {
@@ -111,13 +143,7 @@ export async function rectWithTitle<T extends SVGGraphicsElement>(
       options
     );
 
-    const roughLine = rc.line(
-      -bbox.width / 2 - halfPadding,
-      -bbox.height / 2 - halfPadding + titleBox.height + halfPadding,
-      bbox.width / 2 + halfPadding,
-      -bbox.height / 2 - halfPadding + titleBox.height + halfPadding,
-      options
-    );
+    const roughLine = rc.line(x, dividerY, x + totalWidth, dividerY, options);
 
     innerLine = shapeSvg.insert(() => {
       log.debug('Rough node insert CXC', roughNode);
@@ -133,19 +159,23 @@ export async function rectWithTitle<T extends SVGGraphicsElement>(
     rect
       .attr('class', 'outer title-state')
       .attr('style', nodeStyles)
-      .attr('x', -bbox.width / 2 - halfPadding)
-      .attr('y', -bbox.height / 2 - halfPadding)
-      .attr('width', bbox.width + (node.padding || 0))
-      .attr('height', bbox.height + (node.padding || 0));
+      .attr('x', x)
+      .attr('y', y)
+      .attr('width', totalWidth)
+      .attr('height', totalHeight);
 
     innerLine
       .attr('class', 'divider')
-      .attr('x1', -bbox.width / 2 - halfPadding)
-      .attr('x2', bbox.width / 2 + halfPadding)
-      .attr('y1', -bbox.height / 2 - halfPadding + titleBox.height + halfPadding)
-      .attr('y2', -bbox.height / 2 - halfPadding + titleBox.height + halfPadding);
+      .attr('x1', x)
+      .attr('x2', x + totalWidth)
+      .attr('y1', dividerY)
+      .attr('y2', dividerY);
   }
-  updateNodeBounds(node, rect);
+  updateNodeBounds(
+    node,
+    rect,
+    node.look === 'handDrawn' ? undefined : { width: totalWidth, height: totalHeight }
+  );
 
   node.intersect = function (point) {
     return intersect.rect(node, point);

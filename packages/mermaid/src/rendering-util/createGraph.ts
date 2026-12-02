@@ -48,12 +48,21 @@ export async function measureGroupLabel(
   measureWidth?: number
 ): Promise<void> {
   if (node.label) {
-    // `measureWidth` overrides the width used purely for measuring. The result is
-    // still written back to the real `node`, so callers must not pass a copy.
-    const { shapeSvg, bbox } = await labelHelper(
-      nodesGroup,
-      measureWidth === undefined ? node : { ...node, width: measureWidth }
-    );
+    // `roundedWithTitle` composite states always paint via `createLabel` (`markdown: false`,
+    // `width: Infinity`) even though `state/dataFetcher.ts` tags nodes with `labelType: 'markdown'`.
+    // Match the paint configuration 1:1 on a temporary clone so `node.labelBBox` is exact
+    // without mutating `node.width` or `node.labelType`.
+    const isRoundedHeader = node.shape === 'roundedWithTitle';
+    const effectiveWidth = isRoundedHeader ? Number.POSITIVE_INFINITY : measureWidth;
+    const measureNode =
+      effectiveWidth === undefined && !isRoundedHeader
+        ? node
+        : {
+            ...node,
+            ...(effectiveWidth === undefined ? {} : { width: effectiveWidth }),
+            ...(isRoundedHeader ? { labelType: 'text' as const } : {}),
+          };
+    const { shapeSvg, bbox } = await labelHelper(nodesGroup, measureNode);
     node.labelBBox = { width: bbox.width, height: bbox.height };
     shapeSvg.remove();
   } else {
@@ -195,14 +204,15 @@ export async function createGraphWithElements(
     data4Layout.nodes.map(async (node) => {
       if (node.isGroup) {
         if (hasDom) {
-          // `insertCluster` paints plain cluster labels through `createLabel`,
-          // which uses an infinite width, while `labelHelper` falls back to
-          // `flowchart.wrappingWidth` (default 120px) when `node.width` is undefined —
-          // so measure and paint disagree. Layouts that size compound nodes
-          // from this measurement opt into measuring the way it is painted.
-          // Markdown labels are painted wrapped (`width: node.width`), so they
-          // keep wrapped measurement either way.
-          const unwrap = options.unwrapGroupLabels && node.labelType !== 'markdown';
+          // `insertCluster` paints plain cluster labels (and `roundedWithTitle`
+          // composite state headers) through `createLabel`, which uses an infinite
+          // width, while `labelHelper` falls back to `flowchart.wrappingWidth` when
+          // `node.width` is undefined — so measure and paint disagree unless unwrapped.
+          // Markdown labels are painted wrapped (`width: node.width`), so they keep
+          // wrapped measurement either way.
+          const unwrap =
+            node.shape === 'roundedWithTitle' ||
+            (Boolean(options.unwrapGroupLabels) && node.labelType !== 'markdown');
           await measureGroupLabel(nodesGroup, node, unwrap ? Number.POSITIVE_INFINITY : undefined);
         }
         graph.setNode(node.id, { ...node });
