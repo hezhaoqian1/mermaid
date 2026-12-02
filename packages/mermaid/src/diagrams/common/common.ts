@@ -199,6 +199,8 @@ export const getMin = function (...values: number[]): number {
   return Math.min(...newValues);
 };
 
+const TYPE_IDENT_CHAR_RE = /[\p{L}\p{N}_$]/u;
+
 /**
  * Makes generics in typescript syntax
  *
@@ -209,83 +211,78 @@ export const getMin = function (...values: number[]): number {
  * // returns "Array<Array<string>>"
  * parseGenericTypes('Array~Array~string~~');
  * ```
- * @param text - The text to convert
+ * @param input - The text to convert
  * @returns The converted string
  */
 export const parseGenericTypes = function (input: string): string {
-  const inputSets = input.split(/(,)/);
-  const output = [];
-
-  for (let i = 0; i < inputSets.length; i++) {
-    let thisSet = inputSets[i];
-
-    // if the original input included a value such as "~K, V~"", these will be split into
-    // an array of ["~K",","," V~"].
-    // This means that on each call of processSet, there will only be 1 ~ present
-    // To account for this, if we encounter a ",", we are checking the previous and next sets in the array
-    // to see if they contain matching ~'s
-    // in which case we are assuming that they should be rejoined and sent to be processed
-    if (thisSet === ',' && i > 0 && i + 1 < inputSets.length) {
-      const previousSet = inputSets[i - 1];
-      const nextSet = inputSets[i + 1];
-
-      if (shouldCombineSets(previousSet, nextSet)) {
-        thisSet = previousSet + ',' + nextSet;
-        i++; // Move the index forward to skip the next iteration since we're combining sets
-        output.pop();
-      }
-    }
-
-    output.push(processSet(thisSet));
+  if (!input.includes('~')) {
+    return input;
   }
 
-  return output.join('');
+  // Spread into code points so multi-unit Unicode characters (CJK / surrogate pairs) stay intact.
+  const chars = [...input];
+  let totalTildes = 0;
+  for (const ch of chars) {
+    if (ch === '~') {
+      totalTildes++;
+    }
+  }
+
+  if (totalTildes <= 1) {
+    return input;
+  }
+
+  const len = chars.length;
+  let remainingTildes = totalTildes;
+  let startIndex = 0;
+
+  // Preserve leading internal-visibility modifier '~' when total tilde count is odd
+  // (e.g. '~test~T~' -> '~test<T>', '~Map~K, List~V~~' -> '~Map<K, List<V>>').
+  if (totalTildes % 2 !== 0 && chars[0] === '~') {
+    startIndex = 1;
+    remainingTildes--;
+  }
+
+  const openStack: number[] = [];
+
+  for (let i = startIndex; i < len; i++) {
+    if (chars[i] !== '~') {
+      continue;
+    }
+    remainingTildes--;
+    const prev = i > startIndex ? chars[i - 1] : '';
+    const next = i + 1 < len ? chars[i + 1] : '';
+
+    if (openStack.length === 0) {
+      if (remainingTildes > 0 && next !== '' && !/\s/.test(next)) {
+        openStack.push(i);
+      }
+      continue;
+    }
+
+    // Inside an open generic (depth >= 1), a tilde sandwiched between type identifier
+    // characters (or a wildcard '?') opens a nested generic only when enough closing tildes
+    // remain ahead to close both this nested generic and all outer open generics.
+    const isNestedTypeOpen =
+      remainingTildes >= openStack.length + 1 &&
+      TYPE_IDENT_CHAR_RE.test(prev) &&
+      (TYPE_IDENT_CHAR_RE.test(next) || next === '?');
+
+    if (isNestedTypeOpen) {
+      openStack.push(i);
+    } else {
+      const openIdx = openStack.pop()!;
+      chars[openIdx] = '<';
+      chars[i] = '>';
+    }
+  }
+
+  // Any unmatched opening indices still on openStack remain literal '~'.
+  return chars.join('');
 };
 
 export const countOccurrence = (string: string, substring: string): number => {
   return Math.max(0, string.split(substring).length - 1);
-};
-
-const shouldCombineSets = (previousSet: string, nextSet: string): boolean => {
-  const prevCount = countOccurrence(previousSet, '~');
-  const nextCount = countOccurrence(nextSet, '~');
-
-  return prevCount === 1 && nextCount === 1;
-};
-
-const processSet = (input: string): string => {
-  const tildeCount = countOccurrence(input, '~');
-  let hasStartingTilde = false;
-
-  if (tildeCount <= 1) {
-    return input;
-  }
-
-  // If there is an odd number of tildes, and the input starts with a tilde, we need to remove it and add it back in later
-  if (tildeCount % 2 !== 0 && input.startsWith('~')) {
-    input = input.substring(1);
-    hasStartingTilde = true;
-  }
-
-  const chars = [...input];
-
-  let first = chars.indexOf('~');
-  let last = chars.lastIndexOf('~');
-
-  while (first !== -1 && last !== -1 && first !== last) {
-    chars[first] = '<';
-    chars[last] = '>';
-
-    first = chars.indexOf('~');
-    last = chars.lastIndexOf('~');
-  }
-
-  // Add the starting tilde back in if we removed it
-  if (hasStartingTilde) {
-    chars.unshift('~');
-  }
-
-  return chars.join('');
 };
 
 // TODO: find a better method for detecting support. This interface was added in the MathML 4 spec.

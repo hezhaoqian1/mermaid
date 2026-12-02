@@ -24,7 +24,10 @@ export const createHexagonPathD = (
   ].join(' ');
 };
 
-export async function hexagon<T extends SVGGraphicsElement>(parent: D3Selection<T>, node: Node) {
+export async function hexagon<T extends SVGGraphicsElement>(
+  parent: D3Selection<T>,
+  node: Node
+): Promise<D3Selection<SVGGElement>> {
   const { labelStyles, nodeStyles } = styles2String(node);
   const f = node.look === 'neo' ? 3.5 : 4;
   node.labelStyle = labelStyles;
@@ -43,16 +46,16 @@ export async function hexagon<T extends SVGGraphicsElement>(parent: D3Selection<
       ? node.height
       : undefined;
 
-  if (explicitHeight !== undefined) {
-    node.height = Math.max(0, explicitHeight - labelPaddingY);
-  }
-  if (explicitWidth !== undefined) {
-    const refHeight = explicitHeight ?? 0;
-    const refM = refHeight / f;
-    node.width = Math.max(0, explicitWidth - 2 * refM - labelPaddingX);
-  }
+  const labelNode: Node = {
+    ...node,
+    width:
+      explicitWidth !== undefined
+        ? Math.max(0, explicitWidth - 2 * ((explicitHeight ?? 0) / f) - labelPaddingX)
+        : undefined,
+    height: explicitHeight !== undefined ? Math.max(0, explicitHeight - labelPaddingY) : undefined,
+  };
 
-  const { shapeSvg, bbox } = await labelHelper(parent, node, getNodeClasses(node));
+  const { shapeSvg, bbox } = await labelHelper(parent, labelNode, getNodeClasses(node));
 
   const h = Math.max(explicitHeight ?? 0, bbox.height + labelPaddingY);
   const m = h / f;
