@@ -156,6 +156,10 @@ export const draw = function (text, id, version, diagObj) {
   }
 
   categories = checkUnique(categories);
+  const categoryIndexMap = new Map();
+  for (const [i, category] of categories.entries()) {
+    categoryIndexMap.set(category, i);
+  }
   const categoryHeights = Object.create(null);
 
   let h = 2 * conf.topPadding;
@@ -179,7 +183,10 @@ export const draw = function (text, id, version, diagObj) {
   } else {
     h += tasksWithoutVert.length * (conf.barHeight + conf.barGap);
     for (const category of categories) {
-      categoryHeights[category] = tasksWithoutVert.filter((task) => task.type === category).length;
+      categoryHeights[category] = 0;
+    }
+    for (const task of tasksWithoutVert) {
+      categoryHeights[task.type] = (categoryHeights[task.type] ?? 0) + 1;
     }
   }
 
@@ -253,7 +260,9 @@ export const draw = function (text, id, version, diagObj) {
     const maxMs = Number(maxTaskEndTime);
     const spanMs = maxMs - minMs;
     const tentativePlotW = Math.max(1, w - baseLeftPadding - baseRightPadding);
-    const milestoneHalfExtent = Math.ceil(toNonNegativeFinite(conf.barHeight, 20) * 0.6 + 2);
+    const milestoneHalfExtent = Math.ceil(
+      Math.SQRT1_2 * toNonNegativeFinite(conf.barHeight, 20) + 2
+    );
     for (const task of tasksWithoutVert) {
       if (!task.milestone) {
         continue;
@@ -317,20 +326,30 @@ export const draw = function (text, id, version, diagObj) {
 
   makeGantt(taskArray, w, h);
 
-  const finalW = w > 0 && maxContentRight > w ? maxContentRight : w;
+  let finalW = w > 0 && maxContentRight > w ? maxContentRight : w;
+
+  const diagramTitle = diagObj.db.getDiagramTitle();
+  const titleText = svg
+    .append('text')
+    .text(diagramTitle)
+    .attr('x', finalW / 2)
+    .attr('y', conf.titleTopMargin)
+    .attr('class', 'titleText');
+
+  if (w > 0 && diagramTitle) {
+    const measuredTitleW = safeGetBBoxWidth(titleText.node());
+    if (measuredTitleW > 0 && measuredTitleW + 20 > finalW) {
+      finalW = Math.ceil(measuredTitleW + 20);
+      titleText.attr('x', finalW / 2);
+    }
+  }
+
   if (finalW > w) {
     elem.setAttribute('viewBox', '0 0 ' + finalW + ' ' + h);
     sectionBackgroundRects?.attr('width', Math.max(finalW - baseRightPadding / 2, finalW - 4));
   }
 
   configureSvgSize(svg, h, finalW, conf.useMaxWidth);
-
-  svg
-    .append('text')
-    .text(diagObj.db.getDiagramTitle())
-    .attr('x', finalW / 2)
-    .attr('y', conf.titleTopMargin)
-    .attr('class', 'titleText');
 
   /**
    * @param tasks
@@ -378,11 +397,15 @@ export const draw = function (text, id, version, diagObj) {
     theArray.sort((a, b) => (a.vert === b.vert ? 0 : a.vert ? 1 : -1));
     // Filter out vertical markers from background rects so that they don't take up rows
     const tasksWithoutVert = theArray.filter((task) => !task.vert);
-    // Get unique task orders. Required to draw the background rects when display mode is compact.
-    const uniqueTaskOrderIds = [...new Set(tasksWithoutVert.map((item) => item.order))];
-    const uniqueTasks = uniqueTaskOrderIds.map((id) =>
-      tasksWithoutVert.find((item) => item.order === id)
-    );
+    // Get unique task orders in O(N). Required to draw the background rects when display mode is compact.
+    const seenTaskOrders = new Set();
+    const uniqueTasks = [];
+    for (const item of tasksWithoutVert) {
+      if (!seenTaskOrders.has(item.order)) {
+        seenTaskOrders.add(item.order);
+        uniqueTasks.push(item);
+      }
+    }
     // Draw background rects covering the entire width of the graph, these form the section rows.
     sectionBackgroundRects = svg
       .append('g')
@@ -401,10 +424,9 @@ export const draw = function (text, id, version, diagObj) {
       })
       .attr('height', theGap)
       .attr('class', function (d) {
-        for (const [i, category] of categories.entries()) {
-          if (d.type === category) {
-            return 'section section' + (i % conf.numberSectionStyles);
-          }
+        const categoryIdx = categoryIndexMap.get(d.type);
+        if (categoryIdx !== undefined) {
+          return 'section section' + (categoryIdx % conf.numberSectionStyles);
         }
         return 'section section0';
       });
@@ -481,12 +503,8 @@ export const draw = function (text, id, version, diagObj) {
           classStr = d.classes.join(' ');
         }
 
-        let secNum = 0;
-        for (const [i, category] of categories.entries()) {
-          if (d.type === category) {
-            secNum = i % conf.numberSectionStyles;
-          }
-        }
+        const categoryIdx = categoryIndexMap.get(d.type);
+        const secNum = categoryIdx !== undefined ? categoryIdx % conf.numberSectionStyles : 0;
 
         let taskClass = '';
         if (d.active) {
@@ -526,6 +544,11 @@ export const draw = function (text, id, version, diagObj) {
       });
 
     const placementCache = new WeakMap();
+    const safeBarHeight = toNonNegativeFinite(theBarHeight, 20);
+    const milestoneHalfWidth =
+      Math.SQRT1_2 * safeBarHeight > 0.5 * safeBarHeight + 5
+        ? Math.ceil(Math.SQRT1_2 * safeBarHeight)
+        : 0.5 * theBarHeight;
     const resolveTaskLabelPlacement = (textEl, d) => {
       const cached = placementCache.get(textEl);
       if (cached) {
@@ -535,20 +558,19 @@ export const draw = function (text, id, version, diagObj) {
       let startX = timeScale(d.startTime);
       let endX = timeScale(d.renderEndTime ?? d.endTime);
       if (d.milestone) {
-        startX += 0.5 * (timeScale(d.endTime) - timeScale(d.startTime)) - 0.5 * theBarHeight;
-        endX = startX + theBarHeight;
-      }
-
-      if (d.vert) {
-        // Apply .vertText before measuring so CSS font-size (15px) is reflected in getBBox()
-        textEl.setAttribute('class', 'vertText');
+        const centerX = startX + 0.5 * (timeScale(d.endTime) - startX);
+        startX = centerX - milestoneHalfWidth;
+        endX = centerX + milestoneHalfWidth;
       }
 
       const textWidth = safeGetBBoxWidth(textEl);
       const rightOverflowThreshold = theSidePad + 0.5 * baseLeftPadding;
 
       if (d.vert) {
-        const x = timeScale(d.startTime) + theSidePad;
+        let x = timeScale(d.startTime) + theSidePad;
+        if (w > 0 && textWidth > 0 && x - textWidth / 2 < 4) {
+          x = Math.ceil(textWidth / 2 + 4);
+        }
         const mode =
           textWidth > endX - startX
             ? endX + textWidth + rightOverflowThreshold > w
@@ -592,8 +614,9 @@ export const draw = function (text, id, version, diagObj) {
       return placement;
     };
 
-    // Append task labels
-    rectangles
+    // Append task labels in 3 strict DOM phases (create -> read getBBox -> write layout attrs)
+    // so N tasks trigger at most 1 layout reflow while preserving exact attribute serialization order.
+    const taskTextSelection = rectangles
       .append('text')
       .attr('id', function (d) {
         return id + '-' + d.id + '-text';
@@ -602,6 +625,20 @@ export const draw = function (text, id, version, diagObj) {
         return d.task;
       })
       .attr('font-size', conf.fontSize)
+      .each(function (d) {
+        if (d.vert) {
+          // Apply .vertText before batched measurement so CSS font-size (15px) is reflected in getBBox()
+          this.setAttribute('class', 'vertText');
+        }
+      });
+
+    // Phase 2 (pure read): measure all task labels before mutating any layout attributes
+    taskTextSelection.each(function (d) {
+      resolveTaskLabelPlacement(this, d);
+    });
+
+    // Phase 3 (pure write): apply cached coordinates and classes
+    taskTextSelection
       .attr('x', function (d) {
         return resolveTaskLabelPlacement(this, d).x;
       })
@@ -626,12 +663,8 @@ export const draw = function (text, id, version, diagObj) {
           classStr = d.classes.join(' ');
         }
 
-        let secNum = 0;
-        for (const [i, category] of categories.entries()) {
-          if (d.type === category) {
-            secNum = i % conf.numberSectionStyles;
-          }
-        }
+        const categoryIdx = categoryIndexMap.get(d.type);
+        const secNum = categoryIdx !== undefined ? categoryIdx % conf.numberSectionStyles : 0;
 
         let taskType = '';
         if (d.active) {
@@ -1012,10 +1045,9 @@ export const draw = function (text, id, version, diagObj) {
       })
       .attr('font-size', conf.sectionFontSize)
       .attr('class', function (d) {
-        for (const [i, category] of categories.entries()) {
-          if (d[0] === category) {
-            return 'sectionTitle sectionTitle' + (i % conf.numberSectionStyles);
-          }
+        const categoryIdx = categoryIndexMap.get(d[0]);
+        if (categoryIdx !== undefined) {
+          return 'sectionTitle sectionTitle' + (categoryIdx % conf.numberSectionStyles);
         }
         return 'sectionTitle';
       });
