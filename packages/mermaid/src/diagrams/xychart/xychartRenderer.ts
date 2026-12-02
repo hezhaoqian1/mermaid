@@ -1,3 +1,4 @@
+import { select } from 'd3';
 import type { Diagram } from '../../Diagram.js';
 import { log } from '../../logger.js';
 import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
@@ -14,7 +15,7 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
   const db = diagObj.db as typeof XYChartDB;
   const themeConfig = db.getChartThemeConfig();
   const chartConfig = db.getChartConfig();
-  const labelData = db.getXYChartData().plots[0].data.map((data) => data[1]);
+  const labelData = db.getXYChartData().plots[0]?.data.map((data) => data[1]) ?? [];
   function getDominantBaseLine(horizontalPos: TextVerticalPos) {
     return horizontalPos === 'top' ? 'text-before-edge' : 'middle';
   }
@@ -44,9 +45,15 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
 
   background.attr('fill', themeConfig.backgroundColor);
 
-  db.setTmpSVGG(svg.append('g').attr('class', 'mermaid-tmp-group'));
+  const tmpSVGG = svg.append('g').attr('class', 'mermaid-tmp-group');
+  db.setTmpSVGG(tmpSVGG);
 
-  const shapes: DrawableElem[] = db.getDrawableElem();
+  let shapes: DrawableElem[];
+  try {
+    shapes = db.getDrawableElem();
+  } finally {
+    tmpSVGG.remove();
+  }
 
   const groups: Record<string, any> = {};
 
@@ -110,8 +117,12 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
 
             // Filter out bars that have zero width or height.
             const validItems = shape.data
-              .map((d, i) => ({ data: d, label: labelData[i].toString() }))
-              .filter((item) => item.data.width > 0 && item.data.height > 0);
+              .map((d, i) => ({ data: d, label: (labelData[i] ?? '').toString() }))
+              .filter((item) => item.data.width > 0 && item.data.height > 0 && item.label !== '');
+
+            if (validItems.length === 0) {
+              break;
+            }
 
             // Helper function to check if the text fits horizontally with a 10px right margin.
             function fitsHorizontally(item: BarItem, fontSize: number): boolean {
@@ -162,8 +173,12 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
 
             // filter out bars that have zero width or height.
             const validItems = shape.data
-              .map((d, i) => ({ data: d, label: labelData[i].toString() }))
-              .filter((item) => item.data.width > 0 && item.data.height > 0);
+              .map((d, i) => ({ data: d, label: (labelData[i] ?? '').toString() }))
+              .filter((item) => item.data.width > 0 && item.data.height > 0 && item.label !== '');
+
+            if (validItems.length === 0) {
+              break;
+            }
 
             // Helper function that checks if the text with a given fontSize fits within the bar boundaries.
             function fitsInBar(item: BarItem, fontSize: number, yOffset: number): boolean {
@@ -239,7 +254,23 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
           .attr('dominant-baseline', (data) => getDominantBaseLine(data.verticalPos))
           .attr('text-anchor', (data) => getTextAnchor(data.horizontalPos))
           .attr('transform', (data) => getTextTransformation(data))
-          .text((data) => data.text);
+          .each(function (this: SVGTextElement, data: TextElem) {
+            const textEl = select(this);
+            if (data.lines && data.lines.length > 1) {
+              const step = data.lineHeight ?? Math.round(data.fontSize * 1.25);
+              const startY =
+                data.verticalPos === 'middle' ? -((data.lines.length - 1) * step) / 2 : 0;
+              for (const [lineIdx, line] of data.lines.entries()) {
+                textEl
+                  .append('tspan')
+                  .attr('x', 0)
+                  .attr('y', startY + lineIdx * step)
+                  .text(line);
+              }
+            } else {
+              textEl.text(data.text);
+            }
+          });
 
         break;
       case 'path':

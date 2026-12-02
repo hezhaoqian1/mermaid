@@ -153,6 +153,8 @@ export interface TextElem extends Point {
   horizontalPos: TextHorizontalPos;
   fontSize: number;
   rotation: number;
+  lines?: string[];
+  lineHeight?: number;
 }
 
 export interface PathElem {
