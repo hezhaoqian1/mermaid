@@ -433,26 +433,135 @@ export const calculatePoint = (points: Point[], distanceToTraverse: number): Poi
   throw new Error('Could not find a suitable point for the given distance');
 };
 
+function dedupeConsecutivePoints(points: Point[]): Point[] {
+  const result: Point[] = [];
+  for (const curr of points) {
+    if (!curr || !Number.isFinite(curr.x) || !Number.isFinite(curr.y)) {
+      continue;
+    }
+    const prev = result[result.length - 1];
+    if (!prev || curr.x !== prev.x || curr.y !== prev.y) {
+      result.push(curr);
+    }
+  }
+  return result;
+}
+
+function getPolylineLength(points: Point[]): number {
+  let totalLength = 0;
+  for (let i = 1; i < points.length; i++) {
+    totalLength += distance(points[i], points[i - 1]);
+  }
+  return totalLength;
+}
+
+function clipSegmentToBounds(
+  a: Point,
+  b: Point,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): { t0: number; t1: number } | null {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+
+  const clip = (p: number, q: number): boolean => {
+    if (p === 0) {
+      return q >= 0;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) {
+        return false;
+      }
+      if (r > t0) {
+        t0 = r;
+      }
+    } else {
+      if (r < t0) {
+        return false;
+      }
+      if (r < t1) {
+        t1 = r;
+      }
+    }
+    return true;
+  };
+
+  if (
+    clip(-dx, a.x - minX) &&
+    clip(dx, maxX - a.x) &&
+    clip(-dy, a.y - minY) &&
+    clip(dy, maxY - a.y)
+  ) {
+    return { t0, t1 };
+  }
+  return null;
+}
+
+function buildCurveBasisSamples(points: Point[]): Point[] {
+  const n = points.length;
+  if (n < 3) {
+    return points;
+  }
+  const samples: Point[] = [
+    points[0],
+    {
+      x: (5 * points[0].x + points[1].x) / 6,
+      y: (5 * points[0].y + points[1].y) / 6,
+    },
+  ];
+  for (let i = 1; i < n - 1; i++) {
+    const p0 = points[i - 1];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    samples.push({
+      x: (p0.x + 4 * p1.x + p2.x) / 6,
+      y: (p0.y + 4 * p1.y + p2.y) / 6,
+    });
+  }
+  samples.push(
+    {
+      x: (points[n - 2].x + 5 * points[n - 1].x) / 6,
+      y: (points[n - 2].y + 5 * points[n - 1].y) / 6,
+    },
+    points[n - 1]
+  );
+  return samples;
+}
+
 const calcCardinalityPosition = (
   isRelationTypePresent: boolean,
   points: Point[],
   initialPosition: Point
-) => {
+): Point => {
   log.info(`our points ${JSON.stringify(points)}`);
-  if (points[0] !== initialPosition) {
-    points = points.reverse();
+  if (!points || points.length === 0) {
+    return { x: 0, y: 0 };
   }
-  // Traverse only 25 total distance along points to find cardinality point
-  const distanceToCardinalityPoint = 25;
-  const center = calculatePoint(points, distanceToCardinalityPoint);
+  const orientedPoints = points[0] !== initialPosition ? [...points].reverse() : [...points];
+  const cleanedPoints = dedupeConsecutivePoints(orientedPoints);
+  if (cleanedPoints.length === 0) {
+    return { x: 0, y: 0 };
+  }
+  const totalLength = getPolylineLength(cleanedPoints);
+  if (cleanedPoints.length < 2 || !Number.isFinite(totalLength) || totalLength <= 0) {
+    return { x: cleanedPoints[0].x, y: cleanedPoints[0].y };
+  }
+  // Traverse up to 25px along points, clamped to 45% of total length on short edges.
+  const distanceToCardinalityPoint = Math.min(25, totalLength * 0.45);
+  const center = calculatePoint(cleanedPoints, distanceToCardinalityPoint);
   // if relation is present (Arrows will be added), change cardinality point off-set distance (d)
   const d = isRelationTypePresent ? 10 : 5;
   //Calculate Angle for x and y axis
-  const angle = Math.atan2(points[0].y - center.y, points[0].x - center.x);
+  const angle = Math.atan2(cleanedPoints[0].y - center.y, cleanedPoints[0].x - center.x);
   const cardinalityPosition = { x: 0, y: 0 };
   //Calculation cardinality position using angle, center point on the line/curve but perpendicular and with offset-distance
-  cardinalityPosition.x = Math.sin(angle) * d + (points[0].x + center.x) / 2;
-  cardinalityPosition.y = -Math.cos(angle) * d + (points[0].y + center.y) / 2;
+  cardinalityPosition.x = Math.sin(angle) * d + (cleanedPoints[0].x + center.x) / 2;
+  cardinalityPosition.y = -Math.cos(angle) * d + (cleanedPoints[0].y + center.y) / 2;
   return cardinalityPosition;
 };
 
@@ -462,45 +571,193 @@ const calcCardinalityPosition = (
  * @param terminalMarkerSize - Terminal marker size.
  * @param position - Position of label relative to points.
  * @param _points - Array of points.
+ * @param labelSize - Optional measured terminal label dimensions for edge-stroke clearance.
+ * @param centerLabel - Optional center edge label box to keep clear of.
  * @returns - The `cardinalityPosition`.
  */
 function calcTerminalLabelPosition(
   terminalMarkerSize: number,
   position: 'start_left' | 'start_right' | 'end_left' | 'end_right',
-  _points: Point[]
+  _points: Point[],
+  labelSize?: { width: number; height: number },
+  centerLabel?: { x: number; y: number; width: number; height: number }
 ): Point {
-  const points = structuredClone(_points);
-  log.info('our points', points);
-  if (position !== 'start_left' && position !== 'start_right') {
-    points.reverse();
+  if (!_points || _points.length === 0) {
+    return { x: 0, y: 0 };
+  }
+  const orientedPoints =
+    position !== 'start_left' && position !== 'start_right' ? [..._points].reverse() : [..._points];
+  log.info('our points', orientedPoints);
+
+  const points = dedupeConsecutivePoints(orientedPoints);
+  if (points.length === 0) {
+    return { x: 0, y: 0 };
+  }
+  const totalLength = getPolylineLength(points);
+  if (points.length < 2 || !Number.isFinite(totalLength) || totalLength <= 0) {
+    return { x: points[0].x, y: points[0].y };
   }
 
-  // Traverse only 25 total distance along points to find cardinality point
-  const distanceToCardinalityPoint = 25 + terminalMarkerSize;
+  // Traverse up to 25 + markerSize along points, clamped to 45% of total length so short edges
+  // (e.g. tight rankSpacing) never throw in calculatePoint.
+  const safeMarkerSize =
+    Number.isFinite(terminalMarkerSize) && terminalMarkerSize > 0 ? terminalMarkerSize : 0;
+  const requestedDistance = 25 + safeMarkerSize;
+  const distanceToCardinalityPoint = Math.min(requestedDistance, totalLength * 0.45);
   const center = calculatePoint(points, distanceToCardinalityPoint);
 
   // if relation is present (Arrows will be added), change cardinality point off-set distance (d)
-  const d = 10 + terminalMarkerSize * 0.5;
-  //Calculate Angle for x and y axis
+  const baseD = 10 + safeMarkerSize * 0.5;
+  // Calculate angle for x and y axis
   const angle = Math.atan2(points[0].y - center.y, points[0].x - center.x);
 
-  const cardinalityPosition: Point = { x: 0, y: 0 };
-  //Calculation cardinality position using angle, center point on the line/curve but perpendicular and with offset-distance
+  const normalAngle =
+    position === 'start_left'
+      ? angle + Math.PI
+      : position === 'end_right'
+        ? angle - Math.PI
+        : angle;
+  const nx = Math.sin(normalAngle);
+  const ny = -Math.cos(normalAngle);
 
-  if (position === 'start_left') {
-    cardinalityPosition.x = Math.sin(angle + Math.PI) * d + (points[0].x + center.x) / 2;
-    cardinalityPosition.y = -Math.cos(angle + Math.PI) * d + (points[0].y + center.y) / 2;
-  } else if (position === 'end_right') {
-    cardinalityPosition.x = Math.sin(angle - Math.PI) * d + (points[0].x + center.x) / 2;
-    cardinalityPosition.y = -Math.cos(angle - Math.PI) * d + (points[0].y + center.y) / 2;
-  } else if (position === 'end_left') {
-    cardinalityPosition.x = Math.sin(angle) * d + (points[0].x + center.x) / 2;
-    cardinalityPosition.y = -Math.cos(angle) * d + (points[0].y + center.y) / 2;
-  } else {
-    cardinalityPosition.x = Math.sin(angle) * d + (points[0].x + center.x) / 2;
-    cardinalityPosition.y = -Math.cos(angle) * d + (points[0].y + center.y) / 2;
+  const labelW =
+    labelSize && Number.isFinite(labelSize.width) && labelSize.width > 0 ? labelSize.width : 0;
+  const labelH =
+    labelSize && Number.isFinite(labelSize.height) && labelSize.height > 0 ? labelSize.height : 0;
+
+  let effectiveD = baseD;
+  let halfProj = 0;
+  if (labelW > 0 || labelH > 0) {
+    halfProj = Math.abs(nx) * (labelW / 2) + Math.abs(ny) * (labelH / 2);
+    effectiveD = Math.max(baseD, halfProj + 6);
   }
-  return cardinalityPosition;
+
+  let anchorPoint: Point = {
+    x: (points[0].x + center.x) / 2,
+    y: (points[0].y + center.y) / 2,
+  };
+  if (distanceToCardinalityPoint < requestedDistance && (labelW > 0 || labelH > 0)) {
+    // On short edges where the traversal was clamped, shift the anchor along the edge
+    // toward the midpoint so the label clears the start/end node border without colliding
+    // with the opposite side's label.
+    const halfTangProj = Math.abs(ny) * (labelW / 2) + Math.abs(nx) * (labelH / 2);
+    const defaultAnchorDist = distanceToCardinalityPoint * 0.5;
+    const desiredAnchorDist = Math.min(
+      totalLength * 0.48,
+      Math.max(defaultAnchorDist, halfTangProj + 2)
+    );
+    if (desiredAnchorDist > defaultAnchorDist) {
+      anchorPoint = calculatePoint(points, desiredAnchorDist);
+    }
+  }
+
+  let posX = nx * effectiveD + anchorPoint.x;
+  let posY = ny * effectiveD + anchorPoint.y;
+
+  if (labelW > 0 && labelH > 0) {
+    const hw = labelW / 2;
+    const hh = labelH / 2;
+    const edgeCheckMargin = 4;
+    const edgeClearance = 6;
+    const chains = points.length >= 3 ? [points, buildCurveBasisSamples(points)] : [points];
+
+    const nudgeClearOfEdge = () => {
+      const maxExtraNudge = Math.max(halfProj + edgeClearance + 24, 64);
+      let totalShift = 0;
+
+      for (let iter = 0; iter < 3; iter++) {
+        const remainingBudget = maxExtraNudge - totalShift;
+        if (remainingBudget <= 0) {
+          break;
+        }
+        let maxShift = 0;
+        const minX = posX - hw - edgeCheckMargin;
+        const maxX = posX + hw + edgeCheckMargin;
+        const minY = posY - hh - edgeCheckMargin;
+        const maxY = posY + hh + edgeCheckMargin;
+
+        for (const chain of chains) {
+          for (let i = 0; i < chain.length - 1; i++) {
+            const a = chain[i];
+            const b = chain[i + 1];
+            const clipped = clipSegmentToBounds(a, b, minX, minY, maxX, maxY);
+            if (!clipped) {
+              continue;
+            }
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const segLen = Math.hypot(dx, dy);
+            // Skip chasing long segments running nearly parallel to the normal vector
+            // whose far endpoint extends past our nudge budget (e.g. long orthogonal doglegs).
+            if (segLen > 0 && Math.abs((dx * nx + dy * ny) / segLen) > 0.95) {
+              const farDot = Math.max(
+                (a.x - posX) * nx + (a.y - posY) * ny,
+                (b.x - posX) * nx + (b.y - posY) * ny
+              );
+              if (farDot + halfProj + edgeClearance > remainingBudget) {
+                continue;
+              }
+            }
+            const q0x = a.x + clipped.t0 * dx;
+            const q0y = a.y + clipped.t0 * dy;
+            const q1x = a.x + clipped.t1 * dx;
+            const q1y = a.y + clipped.t1 * dy;
+            const dot0 = (q0x - posX) * nx + (q0y - posY) * ny;
+            const dot1 = (q1x - posX) * nx + (q1y - posY) * ny;
+            const shift = Math.max(dot0, dot1) + halfProj + edgeClearance;
+            if (shift > maxShift) {
+              maxShift = shift;
+            }
+          }
+        }
+        const appliedShift = Math.min(maxShift, remainingBudget);
+        if (appliedShift <= 0) {
+          break;
+        }
+        posX += nx * appliedShift;
+        posY += ny * appliedShift;
+        totalShift += appliedShift;
+      }
+    };
+
+    nudgeClearOfEdge();
+
+    if (
+      centerLabel &&
+      Number.isFinite(centerLabel.x) &&
+      Number.isFinite(centerLabel.y) &&
+      Number.isFinite(centerLabel.width) &&
+      Number.isFinite(centerLabel.height) &&
+      centerLabel.width > 0 &&
+      centerLabel.height > 0
+    ) {
+      const labelGap = 6;
+      const reqX = (labelW + centerLabel.width) / 2 + labelGap;
+      const reqY = (labelH + centerLabel.height) / 2 + labelGap;
+      if (Math.abs(posX - centerLabel.x) < reqX && Math.abs(posY - centerLabel.y) < reqY) {
+        let bestShift = Number.POSITIVE_INFINITY;
+        if (Math.abs(nx) > 1e-6) {
+          const tX = (reqX - (posX - centerLabel.x) * Math.sign(nx)) / Math.abs(nx);
+          if (tX > 0 && tX < bestShift) {
+            bestShift = tX;
+          }
+        }
+        if (Math.abs(ny) > 1e-6) {
+          const tY = (reqY - (posY - centerLabel.y) * Math.sign(ny)) / Math.abs(ny);
+          if (tY > 0 && tY < bestShift) {
+            bestShift = tY;
+          }
+        }
+        if (Number.isFinite(bestShift) && bestShift > 0) {
+          posX += nx * bestShift;
+          posY += ny * bestShift;
+          nudgeClearOfEdge();
+        }
+      }
+    }
+  }
+
+  return { x: posX, y: posY };
 }
 
 /**

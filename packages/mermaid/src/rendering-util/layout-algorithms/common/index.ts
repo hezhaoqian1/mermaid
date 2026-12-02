@@ -353,10 +353,25 @@ function positionRenderedEdgeLabel(edge: RenderedEdge, paths?: EdgeRenderPaths):
   const { subGraphTitleTotalMargin } = getSubGraphTitleMargins({
     flowchart: siteConfig.flowchart ?? {},
   });
+  let centerLabelBox: { x: number; y: number; width: number; height: number } | undefined;
   if (edge.label) {
     const el = edgeLabels.get(edge.id);
     const { x, y } = resolveEdgeLabelPosition(edge, paths);
-    el.attr('transform', `translate(${x}, ${y! + subGraphTitleTotalMargin / 2})`);
+    const labelY = y! + subGraphTitleTotalMargin / 2;
+    el.attr('transform', `translate(${x}, ${labelY})`);
+    if (
+      typeof x === 'number' &&
+      Number.isFinite(x) &&
+      Number.isFinite(labelY) &&
+      typeof edge.width === 'number' &&
+      Number.isFinite(edge.width) &&
+      edge.width > 0 &&
+      typeof edge.height === 'number' &&
+      Number.isFinite(edge.height) &&
+      edge.height > 0
+    ) {
+      centerLabelBox = { x, y: labelY, width: edge.width, height: edge.height };
+    }
   }
 
   for (const [key, text] of [
@@ -366,7 +381,7 @@ function positionRenderedEdgeLabel(edge: RenderedEdge, paths?: EdgeRenderPaths):
     ['endRight', edge.endLabelRight],
   ] as const) {
     if (text) {
-      const { x, y } = terminalLabelTranslate(edge, key, path);
+      const { x, y } = terminalLabelTranslate(edge, key, path, centerLabelBox);
       terminalLabels.get(edge.id)[key].attr('transform', `translate(${x}, ${y})`);
     }
   }
@@ -386,7 +401,8 @@ const TERMINAL_LABEL_SIDES: Record<
 export function terminalLabelTranslate(
   edge: RenderedEdge,
   key: TerminalLabelKey,
-  path?: EdgeRenderPath
+  path?: EdgeRenderPath,
+  centerLabel?: { x: number; y: number; width: number; height: number }
 ): { x?: number; y?: number } {
   const center = edge.terminalLabelCenters?.[key];
   if (center) {
@@ -396,5 +412,11 @@ export function terminalLabelTranslate(
     return { x: edge.x, y: edge.y };
   }
   const arrowType = key.startsWith('start') ? edge.arrowTypeStart : edge.arrowTypeEnd;
-  return utils.calcTerminalLabelPosition(arrowType ? 10 : 0, TERMINAL_LABEL_SIDES[key], path);
+  return utils.calcTerminalLabelPosition(
+    arrowType ? 10 : 0,
+    TERMINAL_LABEL_SIDES[key],
+    path,
+    edge.terminalLabelSizes?.[key],
+    centerLabel
+  );
 }

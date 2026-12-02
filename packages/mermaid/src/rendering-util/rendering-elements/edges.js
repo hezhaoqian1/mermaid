@@ -269,9 +269,11 @@ export const positionEdgeLabel = (edge, paths) => {
   log.debug('Moving label abc88 ', edge.id, edge.label, edgeLabels.get(edge.id), paths);
   const siteConfig = getConfig();
   const { subGraphTitleTotalMargin } = getSubGraphTitleMargins(siteConfig);
+  let centerLabelBox;
   if (edge.label) {
     const el = edgeLabels.get(edge.id);
     const { x, y } = resolveEdgeLabelPosition(edge, paths);
+    const labelY = y + subGraphTitleTotalMargin / 2;
     log.debug(
       'Moving label ' + edge.label + ' from (',
       edge.x,
@@ -283,19 +285,36 @@ export const positionEdgeLabel = (edge, paths) => {
       y,
       ') abc88'
     );
-    el.attr('transform', `translate(${x}, ${y + subGraphTitleTotalMargin / 2})`);
+    el.attr('transform', `translate(${x}, ${labelY})`);
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(labelY) &&
+      Number.isFinite(edge.width) &&
+      Number.isFinite(edge.height) &&
+      edge.width > 0 &&
+      edge.height > 0
+    ) {
+      centerLabelBox = { x, y: labelY, width: edge.width, height: edge.height };
+    }
   }
 
   // `path` is still needed below for the terminal-label branches, which only read from it
   // (they do not themselves reposition the main label).
-  const path = paths.updatedPath ? paths.updatedPath : paths.originalPath;
+  const path = paths?.updatedPath ?? paths?.originalPath;
+  const terminalSizes = edge.terminalLabelSizes;
 
   if (edge.startLabelLeft) {
     const el = terminalLabels.get(edge.id).startLeft;
     let x = edge.x;
     let y = edge.y;
     if (path) {
-      const pos = utils.calcTerminalLabelPosition(edge.arrowTypeStart ? 10 : 0, 'start_left', path);
+      const pos = utils.calcTerminalLabelPosition(
+        edge.arrowTypeStart ? 10 : 0,
+        'start_left',
+        path,
+        terminalSizes?.startLeft,
+        centerLabelBox
+      );
       x = pos.x;
       y = pos.y;
     }
@@ -309,7 +328,9 @@ export const positionEdgeLabel = (edge, paths) => {
       const pos = utils.calcTerminalLabelPosition(
         edge.arrowTypeStart ? 10 : 0,
         'start_right',
-        path
+        path,
+        terminalSizes?.startRight,
+        centerLabelBox
       );
       x = pos.x;
       y = pos.y;
@@ -321,7 +342,13 @@ export const positionEdgeLabel = (edge, paths) => {
     let x = edge.x;
     let y = edge.y;
     if (path) {
-      const pos = utils.calcTerminalLabelPosition(edge.arrowTypeEnd ? 10 : 0, 'end_left', path);
+      const pos = utils.calcTerminalLabelPosition(
+        edge.arrowTypeEnd ? 10 : 0,
+        'end_left',
+        path,
+        terminalSizes?.endLeft,
+        centerLabelBox
+      );
       x = pos.x;
       y = pos.y;
     }
@@ -332,7 +359,13 @@ export const positionEdgeLabel = (edge, paths) => {
     let x = edge.x;
     let y = edge.y;
     if (path) {
-      const pos = utils.calcTerminalLabelPosition(edge.arrowTypeEnd ? 10 : 0, 'end_right', path);
+      const pos = utils.calcTerminalLabelPosition(
+        edge.arrowTypeEnd ? 10 : 0,
+        'end_right',
+        path,
+        terminalSizes?.endRight,
+        centerLabelBox
+      );
       x = pos.x;
       y = pos.y;
     }
