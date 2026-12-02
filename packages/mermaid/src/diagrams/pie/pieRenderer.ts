@@ -8,6 +8,45 @@ import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
 import { cleanAndMerge, parseFontSize } from '../../utils.js';
 import type { D3Section, PieDB, Sections } from './pieTypes.js';
+import { resolvePieSliceLabels, type PieSliceLabelInput } from './pieLabelLayout.js';
+
+const TITLE_EDGE_PAD = 16;
+const TOP_EDGE_PAD = 10;
+const TITLE_CALLOUT_GAP = 14;
+const CALLOUT_LEGEND_GAP = 10;
+
+function safeGetBBox(el: SVGTextElement | null | undefined): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
+  if (!el || typeof el.getBBox !== 'function') {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  try {
+    const bbox = el.getBBox();
+    const x = bbox && Number.isFinite(bbox.x) ? bbox.x : 0;
+    const y = bbox && Number.isFinite(bbox.y) ? bbox.y : 0;
+    const width = bbox && Number.isFinite(bbox.width) && bbox.width > 0 ? bbox.width : 0;
+    const height = bbox && Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0;
+    return { x, y, width, height };
+  } catch {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+}
+
+function safeBoundingWidth(el: Element | null | undefined): number {
+  if (!el || typeof el.getBoundingClientRect !== 'function') {
+    return 0;
+  }
+  try {
+    const w = el.getBoundingClientRect().width;
+    return Number.isFinite(w) && w > 0 ? w : 0;
+  } catch {
+    return 0;
+  }
+}
 
 const createPieArcs = (sections: Sections): d3.PieArcDatum<D3Section>[] => {
   const sum = [...sections.values()].reduce((acc, val) => acc + val, 0);
@@ -125,7 +164,8 @@ export const draw: DrawDefinition = (text, id, _version, diagObj) => {
 
   // Now add the section text.
   // Use the centroid method to get the best coordinates.
-  pie
+  const sliceCentroids = filteredArcs.map((datum) => labelArcGenerator.centroid(datum));
+  const sliceTextSel = pie
     .selectAll('mySlices')
     .data(filteredArcs)
     .enter()
@@ -133,18 +173,20 @@ export const draw: DrawDefinition = (text, id, _version, diagObj) => {
     .text((datum: d3.PieArcDatum<D3Section>): string => {
       return ((datum.data.value / sum) * 100).toFixed(0) + '%';
     })
-    .attr('transform', (datum: d3.PieArcDatum<D3Section>): string => {
+    .attr('transform', (_datum: d3.PieArcDatum<D3Section>, index: number): string => {
       // eslint-disable-next-line @typescript-eslint/restrict-plus-operands
-      return 'translate(' + labelArcGenerator.centroid(datum) + ')';
+      return 'translate(' + sliceCentroids[index] + ')';
     })
     .style('text-anchor', 'middle')
     .attr('class', 'slice');
 
+  const diagramTitle = db.getDiagramTitle();
+  const defaultTitleY = -(height - 50) / 2;
   const titleText = group
     .append('text')
-    .text(db.getDiagramTitle())
+    .text(diagramTitle)
     .attr('x', 0)
-    .attr('y', -(height - 50) / 2)
+    .attr('y', defaultTitleY)
     .attr('class', 'pieTitleText');
 
   // Add the legends/annotations for each section
@@ -179,15 +221,75 @@ export const draw: DrawDefinition = (text, id, _version, diagObj) => {
       return d.label;
     });
 
+  // Single batched DOM read phase (one reflow) for legend widths, slice bounding boxes, and title.
+  const legendTextNodes = legend.selectAll('text').nodes() as Element[];
   const longestTextWidth = Math.max(
-    ...legend
-      .selectAll('text')
-      .nodes()
-      .map((node) => (node as Element)?.getBoundingClientRect().width ?? 0)
+    0,
+    ...legendTextNodes.map((node) => {
+      const rectW = safeBoundingWidth(node);
+      return rectW > 0 ? rectW : safeGetBBox(node as SVGTextElement).width;
+    })
   );
+  const sliceTextNodes = sliceTextSel.nodes();
+  const sliceBBoxes = sliceTextNodes.map((node) => safeGetBBox(node));
+  const titleNode = titleText.node();
+  const titleBBox = safeGetBBox(titleNode);
+  const titleRectWidth = safeBoundingWidth(titleNode);
+  const titleWidth = titleBBox.width > 0 ? titleBBox.width : titleRectWidth;
+
+  // Relocate ONLY colliding thin-slice percentage labels to outer-rim callouts with crisp leaders.
+  const sliceInputs: PieSliceLabelInput[] = filteredArcs.map((datum, index) => ({
+    startAngle: datum.startAngle,
+    endAngle: datum.endAngle,
+    defaultX: sliceCentroids[index][0],
+    defaultY: sliceCentroids[index][1],
+    bboxX: sliceBBoxes[index]?.x ?? 0,
+    bboxY: sliceBBoxes[index]?.y ?? 0,
+    labelW: sliceBBoxes[index]?.width ?? 0,
+    labelH: sliceBBoxes[index]?.height ?? 0,
+  }));
+  const sliceLayout = resolvePieSliceLabels(sliceInputs, radius);
+  const calloutBounds = sliceLayout.calloutBounds;
+
+  if (sliceLayout.anyMoved) {
+    const leaderGroup = pie.append('g').attr('class', 'pieCalloutLines');
+    const leaderStroke =
+      themeVariables.pieSectionTextColor && themeVariables.pieSectionTextColor.trim().length > 0
+        ? themeVariables.pieSectionTextColor
+        : '#333333';
+    for (const [index, placement] of sliceLayout.placements.entries()) {
+      if (!placement.moved) {
+        continue;
+      }
+      const textNode = sliceTextNodes[index];
+      if (textNode) {
+        textNode.setAttribute('transform', `translate(${placement.x},${placement.y})`);
+        if (placement.textAnchor) {
+          textNode.style.textAnchor = placement.textAnchor;
+        }
+        textNode.setAttribute('dominant-baseline', 'central');
+      }
+      if (placement.leaderPoints) {
+        const ptsAttr = placement.leaderPoints.map((pt) => `${pt.x},${pt.y}`).join(' ');
+        leaderGroup
+          .append('polyline')
+          .attr('class', 'sliceLeader')
+          .attr('points', ptsAttr)
+          .attr('fill', 'none')
+          .attr('stroke', leaderStroke)
+          .attr('stroke-width', 1)
+          .attr('stroke-opacity', 0.7);
+      }
+    }
+  }
+
+  const extraLeft = calloutBounds ? Math.max(0, Math.ceil(-radius - calloutBounds.minX)) : 0;
+  const extraTop = calloutBounds ? Math.max(0, Math.ceil(-radius - calloutBounds.minY)) : 0;
+  const extraBottom = calloutBounds ? Math.max(0, Math.ceil(calloutBounds.maxY - radius)) : 0;
 
   let chartAndLegendHeight: number = height;
   let chartAndLegendWidth: number = pieWidth + MARGIN;
+  let pieShiftX = 0;
 
   const legendHeight: number = LEGEND_RECT_SIZE + LEGEND_SPACING;
   const totalLegendHeight: number = allSectionData.length * legendHeight;
@@ -202,7 +304,7 @@ export const draw: DrawDefinition = (text, id, _version, diagObj) => {
       });
       break;
     case 'top':
-      chartAndLegendHeight += totalLegendHeight;
+      chartAndLegendHeight += totalLegendHeight + extraTop;
 
       legend.attr('transform', (_datum, index: number): string => {
         const offset: number = radius;
@@ -211,21 +313,22 @@ export const draw: DrawDefinition = (text, id, _version, diagObj) => {
         return `translate(${horizontal}, ${vertical})`;
       });
       pie.attr('transform', (): string => {
-        return `translate(0, ${totalLegendHeight + legendHeight})`;
+        return `translate(0, ${totalLegendHeight + legendHeight + extraTop})`;
       });
       break;
     case 'bottom':
-      chartAndLegendHeight += totalLegendHeight;
+      chartAndLegendHeight += totalLegendHeight + extraBottom;
 
       legend.attr('transform', (_datum, index: number): string => {
-        const offset: number = -radius - legendHeight;
+        const offset: number = -radius - legendHeight - extraBottom;
         const horizontal: number = -longestTextWidth / 2 - (LEGEND_RECT_SIZE + LEGEND_SPACING);
         const vertical: number = index * legendHeight - offset;
         return 'translate(' + horizontal + ',' + vertical + ')';
       });
       break;
     case 'left':
-      chartAndLegendWidth += LEGEND_RECT_SIZE + LEGEND_SPACING + longestTextWidth;
+      pieShiftX = longestTextWidth + LEGEND_RECT_SIZE + LEGEND_SPACING + extraLeft;
+      chartAndLegendWidth += pieShiftX;
 
       legend.attr('transform', (_datum, index: number): string => {
         const offset: number = (legendHeight * allSectionData.length) / 2;
@@ -234,35 +337,140 @@ export const draw: DrawDefinition = (text, id, _version, diagObj) => {
         return 'translate(' + horizontal + ',' + vertical + ')';
       });
       pie.attr('transform', (): string => {
-        return `translate(${longestTextWidth + LEGEND_RECT_SIZE + LEGEND_SPACING}, 0)`;
+        return `translate(${pieShiftX}, 0)`;
       });
       break;
     case 'right':
-    default:
-      chartAndLegendWidth += LEGEND_RECT_SIZE + LEGEND_SPACING + longestTextWidth;
+    default: {
+      const baseLegendX = 12 * LEGEND_RECT_SIZE;
+      const legendShiftX = calloutBounds
+        ? Math.max(0, Math.ceil(calloutBounds.maxX + CALLOUT_LEGEND_GAP - baseLegendX))
+        : 0;
+      chartAndLegendWidth += LEGEND_RECT_SIZE + LEGEND_SPACING + longestTextWidth + legendShiftX;
 
       legend.attr('transform', (_datum, index: number): string => {
         const offset: number = (legendHeight * allSectionData.length) / 2;
-        const horizontal: number = 12 * LEGEND_RECT_SIZE;
+        const horizontal: number = baseLegendX + legendShiftX;
         const vertical: number = index * legendHeight - offset;
         return 'translate(' + horizontal + ',' + vertical + ')';
       });
       break;
+    }
   }
 
-  // Measure title width to ensure it's not clipped
-  const titleWidth = (titleText.node() as Element)?.getBoundingClientRect().width ?? 0;
+  // Extract title ascent/descent relative to defaultTitleY (SVG getBBox().y includes the element's y attribute).
+  const rawTitleAscent = defaultTitleY - titleBBox.y;
+  const titleAscent =
+    titleBBox.height > 0
+      ? rawTitleAscent >= 0 && rawTitleAscent <= titleBBox.height * 1.5
+        ? rawTitleAscent
+        : titleBBox.height * 0.85
+      : 0;
+  const rawTitleDescent = titleBBox.y + titleBBox.height - defaultTitleY;
+  const titleDescent =
+    titleBBox.height > 0
+      ? rawTitleDescent >= 0 && rawTitleDescent <= titleBBox.height * 1.5
+        ? rawTitleDescent
+        : titleBBox.height * 0.15
+      : 4;
 
-  // Title is centered at pieWidth/2 in SVG coords — expand viewBox to contain it
-  const titleLeft = pieWidth / 2 - titleWidth / 2;
-  const titleRight = pieWidth / 2 + titleWidth / 2;
+  const sideLegendTall =
+    legendPosition === 'right' || legendPosition === 'left' || legendPosition === 'center';
 
-  const viewBoxX = Math.min(0, titleLeft);
-  const viewBoxRight = Math.max(chartAndLegendWidth, titleRight);
+  // Push chart title above any top outer callouts or tall side legends (> 19 items) so they never collide.
+  let titleY = defaultTitleY;
+  if (diagramTitle) {
+    let maxAllowedTitleY = defaultTitleY;
+    if (calloutBounds && legendPosition !== 'top' && extraTop > 0) {
+      maxAllowedTitleY = Math.min(
+        maxAllowedTitleY,
+        Math.floor(calloutBounds.minY - TITLE_CALLOUT_GAP - titleDescent)
+      );
+    }
+    if (sideLegendTall && -totalLegendHeight / 2 < defaultTitleY + titleDescent + 4) {
+      maxAllowedTitleY = Math.min(
+        maxAllowedTitleY,
+        Math.floor(-totalLegendHeight / 2 - TITLE_CALLOUT_GAP - titleDescent)
+      );
+    }
+    if (maxAllowedTitleY < titleY) {
+      titleY = maxAllowedTitleY;
+      titleText.attr('y', titleY);
+    }
+  }
+
+  // Horizontal content bounds in SVG user coordinates (group is translated by pieWidth/2, height/2).
+  const pieCalloutMinSvgX = calloutBounds
+    ? pieWidth / 2 + pieShiftX + calloutBounds.minX - TITLE_EDGE_PAD / 2
+    : 0;
+  const pieCalloutMaxSvgX = calloutBounds
+    ? pieWidth / 2 + pieShiftX + calloutBounds.maxX + TITLE_EDGE_PAD / 2
+    : chartAndLegendWidth;
+  let contentMinX = Math.min(0, pieCalloutMinSvgX);
+  let contentMaxX = Math.max(chartAndLegendWidth, pieCalloutMaxSvgX);
+
+  // Centered legends ('top' | 'bottom' | 'center') span [-longestTextWidth/2 - 22, +longestTextWidth/2];
+  // expand horizontal bounds ONLY if a wide legend actually overflows [0, chartAndLegendWidth].
+  const isCenteredLegend =
+    legendPosition === 'top' || legendPosition === 'bottom' || legendPosition === 'center';
+  if (isCenteredLegend && longestTextWidth > 0) {
+    const legMinSvgX = pieWidth / 2 - longestTextWidth / 2 - (LEGEND_RECT_SIZE + LEGEND_SPACING);
+    const legMaxSvgX = pieWidth / 2 + longestTextWidth / 2;
+    if (legMinSvgX < 0 || legMaxSvgX > chartAndLegendWidth) {
+      contentMinX = Math.min(contentMinX, Math.floor(legMinSvgX - TITLE_EDGE_PAD / 2));
+      contentMaxX = Math.max(contentMaxX, Math.ceil(legMaxSvgX + TITLE_EDGE_PAD / 2));
+    }
+  }
+
+  // Title is centered at pieWidth/2 by default. If a long title overflows the left or right edge
+  // (leaving < TITLE_EDGE_PAD margin), center it cleanly over the full chart+legend width and
+  // preserve symmetric horizontal padding in viewBox; fitting titles stay 100% untouched.
+  let titleLeft = pieWidth / 2 - titleWidth / 2;
+  let titleRight = pieWidth / 2 + titleWidth / 2;
+  if (
+    diagramTitle &&
+    titleWidth > 0 &&
+    (titleLeft < TITLE_EDGE_PAD || titleRight > contentMaxX - TITLE_EDGE_PAD)
+  ) {
+    const centeredSvgX = (contentMinX + contentMaxX) / 2;
+    const shiftedTitleX = Math.round((centeredSvgX - pieWidth / 2) * 100) / 100;
+    titleText.attr('x', shiftedTitleX);
+    titleLeft = centeredSvgX - titleWidth / 2 - TITLE_EDGE_PAD;
+    titleRight = centeredSvgX + titleWidth / 2 + TITLE_EDGE_PAD;
+  }
+
+  const viewBoxX = Math.min(contentMinX, titleLeft);
+  const viewBoxRight = Math.max(contentMaxX, titleRight);
   const totalWidth = viewBoxRight - viewBoxX;
 
-  svg.attr('viewBox', `${viewBoxX} 0 ${totalWidth} ${chartAndLegendHeight}`);
-  configureSvgSize(svg, chartAndLegendHeight, totalWidth, pieConfig.useMaxWidth);
+  // Expand viewBox vertically ONLY when title ascenders, top/bottom outer callouts, or very tall
+  // legends actually clip/touch the default [0, chartAndLegendHeight] bounds (zero drift otherwise).
+  const titleTopSvg = titleBBox.height > 0 ? height / 2 + titleY - titleAscent : 999;
+  const calloutTopSvg =
+    calloutBounds && legendPosition !== 'top' ? height / 2 + calloutBounds.minY : 999;
+  const legendTopSvg =
+    sideLegendTall && totalLegendHeight > height - 16 ? height / 2 - totalLegendHeight / 2 : 999;
+  const minTopSvg = Math.min(titleTopSvg, calloutTopSvg, legendTopSvg);
+  const viewBoxY =
+    minTopSvg < 2 || (sliceLayout.anyMoved && extraTop > 0 && legendPosition !== 'top')
+      ? Math.min(0, Math.floor(minTopSvg - TOP_EDGE_PAD))
+      : 0;
+
+  let viewBoxBottom = chartAndLegendHeight;
+  if (calloutBounds && legendPosition !== 'bottom' && extraBottom > 0) {
+    const pieOffsetY = legendPosition === 'top' ? totalLegendHeight + legendHeight + extraTop : 0;
+    const calloutBottomSvg = height / 2 + pieOffsetY + calloutBounds.maxY + TOP_EDGE_PAD;
+    if (calloutBottomSvg > viewBoxBottom) {
+      viewBoxBottom = Math.ceil(calloutBottomSvg);
+    }
+  }
+  if (sideLegendTall && height / 2 + totalLegendHeight / 2 + TOP_EDGE_PAD > viewBoxBottom) {
+    viewBoxBottom = Math.ceil(height / 2 + totalLegendHeight / 2 + TOP_EDGE_PAD);
+  }
+  const totalHeight = viewBoxBottom - viewBoxY;
+
+  svg.attr('viewBox', `${viewBoxX} ${viewBoxY} ${totalWidth} ${totalHeight}`);
+  configureSvgSize(svg, totalHeight, totalWidth, pieConfig.useMaxWidth);
 };
 
 export const renderer = { draw };
