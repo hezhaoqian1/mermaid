@@ -1,5 +1,121 @@
 import { arc as d3arc, select } from 'd3';
+import { splitLineToWords, splitTextToChars } from '../../rendering-util/splitText.js';
 let nodeCount = 0;
+
+// Closing CJK/ASCII punctuation, unit signs, and inline hyphens that should stay attached
+// to the preceding token rather than starting a new wrapped line.
+const CLOSING_PUNCTUATION_RE = /^[!%),.:;?\]}°·—’”…‰℃、。〉》」』】〕〗〙〛！），：；？-]+$/;
+// Opening CJK/ASCII brackets, opening quotes, and leading currency signs that should stay
+// attached to the following token rather than stranding at the end of a wrapped line.
+const OPENING_PUNCTUATION_RE = /^[$([{£¥‘“€〈《「『【〔〖〘〚（]+$/;
+const NEUTRAL_QUOTE_RE = /^["']+$/;
+const MAX_BOUND_PUNCTUATION = 2;
+
+export function parseTimelineFontSize(fontSize) {
+  if (typeof fontSize === 'number') {
+    return Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
+  }
+  if (typeof fontSize === 'string') {
+    const match = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|rem|em|pt|%)?\s*$/i.exec(fontSize);
+    if (!match) {
+      return 16;
+    }
+    const value = Number.parseFloat(match[1]);
+    if (!Number.isFinite(value) || value <= 0) {
+      return 16;
+    }
+    const unit = (match[2] ?? 'px').toLowerCase();
+    switch (unit) {
+      case 'rem':
+      case 'em':
+        return value * 16;
+      case 'pt':
+        return (value * 4) / 3;
+      case '%':
+        return value * 0.16;
+      default:
+        return value;
+    }
+  }
+  return 16;
+}
+
+export function getArrowheadMarkerId(id) {
+  return id ? `${id}-arrowhead` : 'arrowhead';
+}
+
+function tokenizeLineForWrap(line) {
+  const rawTokens = splitLineToWords(line);
+  const tokens = [];
+  let pendingPrefix = '';
+  let pendingPrefixCount = 0;
+  let trailingPunctuationCount = 0;
+
+  const flushPendingPrefix = () => {
+    if (pendingPrefix) {
+      tokens.push(pendingPrefix);
+      pendingPrefix = '';
+      pendingPrefixCount = 0;
+    }
+  };
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    const raw = rawTokens[i];
+    if (!raw) {
+      continue;
+    }
+    if (/^\s+$/.test(raw)) {
+      flushPendingPrefix();
+      trailingPunctuationCount = 0;
+      if (tokens.length > 0 && tokens[tokens.length - 1] !== ' ') {
+        tokens.push(' ');
+      }
+      continue;
+    }
+
+    const nextRaw = rawTokens[i + 1];
+    const hasAdjacentNextWord = nextRaw !== undefined && !/^\s+$/.test(nextRaw);
+    const hasAdjacentPrevWord =
+      !pendingPrefix && tokens.length > 0 && tokens[tokens.length - 1] !== ' ';
+
+    // Opening brackets/quotes/currency bind forward onto the following token (up to MAX_BOUND_PUNCTUATION).
+    const isOpeningQuote =
+      NEUTRAL_QUOTE_RE.test(raw) && !hasAdjacentPrevWord && hasAdjacentNextWord;
+    if (
+      (OPENING_PUNCTUATION_RE.test(raw) || isOpeningQuote) &&
+      hasAdjacentNextWord &&
+      pendingPrefixCount < MAX_BOUND_PUNCTUATION
+    ) {
+      pendingPrefix += raw;
+      pendingPrefixCount += raw.length;
+      continue;
+    }
+
+    // Closing punctuation, unit signs, closing quotes, and inline hyphens bind backward onto the
+    // preceding token (up to MAX_BOUND_PUNCTUATION) so lines never start with orphan punctuation/hyphens.
+    const isClosingQuote = NEUTRAL_QUOTE_RE.test(raw) && hasAdjacentPrevWord;
+    if (
+      (CLOSING_PUNCTUATION_RE.test(raw) || isClosingQuote) &&
+      hasAdjacentPrevWord &&
+      trailingPunctuationCount < MAX_BOUND_PUNCTUATION
+    ) {
+      tokens[tokens.length - 1] += raw;
+      trailingPunctuationCount += raw.length;
+      continue;
+    }
+
+    tokens.push(pendingPrefix + raw);
+    pendingPrefix = '';
+    pendingPrefixCount = 0;
+    trailingPunctuationCount = 0;
+  }
+
+  flushPendingPrefix();
+  if (tokens.length > 0 && tokens[tokens.length - 1] === ' ') {
+    tokens.pop();
+  }
+  return tokens;
+}
 
 export const drawRect = function (elem, rectData) {
   const rectElem = elem.append('rect');
@@ -439,7 +555,7 @@ const initGraphics = function (graphics, id) {
   graphics
     .append('defs')
     .append('marker')
-    .attr('id', id + '-arrowhead')
+    .attr('id', getArrowheadMarkerId(id))
     .attr('refX', 5)
     .attr('refY', 2)
     .attr('markerWidth', 6)
@@ -449,48 +565,173 @@ const initGraphics = function (graphics, id) {
     .attr('d', 'M 0,0 V 4 L6,2 Z'); // this is actual shape for arrowhead
 };
 
+function appendWrappedTspan(textSel, y, dy, content, includeY) {
+  const tspan = textSel.append('tspan').attr('x', 0);
+  if (includeY && y !== null && y !== undefined) {
+    tspan.attr('y', y);
+  }
+  return tspan.attr('dy', dy).text(content);
+}
+
 /**
- * @param {string} text The text to be wrapped
- * @param {number} width The max width of the text
+ * Wrap SVG text inside `width` with CJK / mixed-script word segmentation,
+ * grapheme-level breaking for oversized tokens/URLs, and `<br>` / `<br/>` / `\n` support.
+ *
+ * @param {any} text D3 selection of `<text>` elements
+ * @param {number} width Maximum line width in SVG px
  */
 function wrap(text, width) {
+  const maxWidth = Number.isFinite(width) && width > 0 ? width : Number.POSITIVE_INFINITY;
   text.each(function () {
-    var text = select(this),
-      words = text
-        .text()
-        .split(/(\s+|<br>)/)
-        .reverse(),
-      word,
-      line = [],
-      lineHeight = 1.1, // ems
-      y = text.attr('y'),
-      dy = parseFloat(text.attr('dy')),
-      tspan = text
-        .text(null)
-        .append('tspan')
-        .attr('x', 0)
-        .attr('y', y)
-        .attr('dy', dy + 'em');
-    for (let j = 0; j < words.length; j++) {
-      word = words[words.length - 1 - j];
-      line.push(word);
-      tspan.text(line.join(' ').trim());
-      if (tspan.node().getComputedTextLength() > width || word === '<br>') {
-        line.pop();
-        tspan.text(line.join(' ').trim());
-        if (word === '<br>') {
-          line = [''];
+    const textSel = select(this);
+    const rawText = textSel.text() ?? '';
+    const lineHeight = 1.1; // ems
+    const y = textSel.attr('y');
+    const parsedDy = Number.parseFloat(textSel.attr('dy'));
+    const firstDy = Number.isFinite(parsedDy) ? parsedDy : 1;
+
+    textSel.text(null);
+
+    const paragraphs = rawText.split(/<br\s*\/?>|\r?\n/i);
+    let isFirstLine = true;
+    // Empty <tspan> elements have no glyphs, so SVG renderers ignore their `dy`.
+    // Fold blank paragraphs into the next non-empty line's `dy` instead.
+    let pendingBlankLines = 0;
+
+    const createLineTspan = (initialText = '') => {
+      const wasFirst = isFirstLine;
+      const dyVal = wasFirst
+        ? firstDy + pendingBlankLines * lineHeight
+        : (1 + pendingBlankLines) * lineHeight;
+      pendingBlankLines = 0;
+      isFirstLine = false;
+      return appendWrappedTspan(textSel, y, `${Number(dyVal.toFixed(4))}em`, initialText, wasFirst);
+    };
+
+    const measureTspan = (tspan) => {
+      const node = tspan.node();
+      if (!node || typeof node.getComputedTextLength !== 'function') {
+        return 0;
+      }
+      const len = node.getComputedTextLength();
+      return Number.isFinite(len) ? len : 0;
+    };
+
+    // Exponential + binary search over graphemes so very long unbroken strings stay O(N log k).
+    const appendOversizedToken = (token, existingTspan) => {
+      const graphemes = splitTextToChars(token);
+      let offset = 0;
+      let tspan = existingTspan;
+      while (offset < graphemes.length) {
+        tspan ??= createLineTspan('');
+        const remaining = graphemes.length - offset;
+        if (remaining <= 1) {
+          const lastChar = graphemes[offset];
+          tspan.text(lastChar);
+          return { tspan, currentText: lastChar };
+        }
+        let low = 1;
+        let high = 2;
+        while (high < remaining) {
+          const probe = graphemes.slice(offset, offset + high).join('');
+          tspan.text(probe);
+          if (measureTspan(tspan) <= maxWidth) {
+            low = high;
+            high *= 2;
+          } else {
+            break;
+          }
+        }
+        const upper = Math.min(high, remaining);
+        if (upper === remaining) {
+          const restStr = graphemes.slice(offset).join('');
+          tspan.text(restStr);
+          if (measureTspan(tspan) <= maxWidth) {
+            return { tspan, currentText: restStr };
+          }
+        }
+        let left = low + 1;
+        let right = upper - 1;
+        let best = low;
+        while (left <= right) {
+          const mid = (left + right) >>> 1;
+          const candidate = graphemes.slice(offset, offset + mid).join('');
+          tspan.text(candidate);
+          if (measureTspan(tspan) <= maxWidth) {
+            best = mid;
+            left = mid + 1;
+          } else {
+            right = mid - 1;
+          }
+        }
+        const chunk = graphemes.slice(offset, offset + best).join('');
+        tspan.text(chunk);
+        offset += best;
+        if (offset < graphemes.length) {
+          tspan = null;
         } else {
-          line = [word];
+          return { tspan, currentText: chunk };
+        }
+      }
+      return { tspan: tspan ?? createLineTspan(''), currentText: '' };
+    };
+
+    for (const [pIdx, rawParagraph] of paragraphs.entries()) {
+      const trimmedParagraph = rawParagraph.trim();
+      if (!trimmedParagraph) {
+        // Ignore a trailing empty segment produced by a trailing `<br/>` (e.g. `"foo<br/>"`),
+        // while preserving blank-line vertical spacing for leading/middle `<br/><br/>`.
+        if (paragraphs.length === 1) {
+          createLineTspan('');
+        } else if (pIdx < paragraphs.length - 1) {
+          pendingBlankLines++;
+        }
+        continue;
+      }
+
+      const tokens = tokenizeLineForWrap(trimmedParagraph);
+      let tspan = createLineTspan('');
+      let currentText = '';
+
+      for (const token of tokens) {
+        if (token === ' ') {
+          if (currentText && !currentText.endsWith(' ')) {
+            currentText += ' ';
+          }
+          continue;
         }
 
-        tspan = text
-          .append('tspan')
-          .attr('x', 0)
-          .attr('y', y)
-          .attr('dy', lineHeight + 'em')
-          .text(word);
+        const candidate = currentText + token;
+        tspan.text(candidate);
+        if (measureTspan(tspan) <= maxWidth) {
+          currentText = candidate;
+          continue;
+        }
+
+        const committedLine = currentText.trimEnd();
+        if (committedLine.length > 0) {
+          tspan.text(committedLine);
+          tspan = createLineTspan(token);
+          if (measureTspan(tspan) <= maxWidth) {
+            currentText = token;
+          } else {
+            const res = appendOversizedToken(token, tspan);
+            tspan = res.tspan;
+            currentText = res.currentText;
+          }
+        } else {
+          const res = appendOversizedToken(token, tspan);
+          tspan = res.tspan;
+          currentText = res.currentText;
+        }
       }
+
+      tspan.text(currentText.trimEnd());
+    }
+
+    // Ensure at least one <tspan> exists if input was purely `<br/>` breaks
+    if (isFirstLine) {
+      createLineTspan('');
     }
   });
 }
@@ -513,25 +754,35 @@ export const drawNode = function (elem, node, fullSection, conf, diagramId, isEv
 
   const txt = textElem
     .append('text')
-    .text(node.descr)
+    .text(String(node.descr ?? ''))
     .attr('dy', '1em')
     .attr('alignment-baseline', 'middle')
     .attr('dominant-baseline', 'middle')
     .attr('text-anchor', 'middle')
     .call(wrap, node.width);
-  const bbox = txt.node().getBBox();
-  const fontSize = conf.fontSize?.replace ? conf.fontSize.replace('px', '') : conf.fontSize;
-  node.height = bbox.height + fontSize * 1.1 * 0.5 + node.padding;
-  node.height = Math.max(node.height, node.maxHeight);
-  node.width = node.width + 2 * node.padding;
+  const txtNode = txt.node();
+  const bbox =
+    txtNode && typeof txtNode.getBBox === 'function'
+      ? txtNode.getBBox()
+      : { x: 0, y: 0, width: 0, height: 0 };
+  const bboxHeight = Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0;
+  const bboxY = Number.isFinite(bbox.y) ? bbox.y : 0;
+  const fontSize = parseTimelineFontSize(conf.fontSize);
+  const pad = Number.isFinite(node.padding) && node.padding >= 0 ? node.padding : 0;
+  const minHeight = Number.isFinite(node.maxHeight) && node.maxHeight > 0 ? node.maxHeight : 0;
+  const innerWidth = Number.isFinite(node.width) && node.width > 0 ? node.width : 0;
+  node.height = Math.max(bboxHeight + fontSize * 1.1 * 0.5 + pad, minHeight);
+  node.width = innerWidth + 2 * pad;
 
-  textElem.attr('transform', 'translate(' + node.width / 2 + ', ' + node.padding / 2 + ')');
-  if (isReduxTheme) {
-    textElem.attr(
-      'transform',
-      `translate(${node.width / 2}, ${isEvent ? node.padding / 2 + 3 : node.padding})`
-    );
-  }
+  const textOffsetY =
+    bboxHeight > 0
+      ? (node.height - bboxHeight) / 2 - bboxY
+      : isReduxTheme
+        ? isEvent
+          ? pad / 2 + 3
+          : pad
+        : pad / 2;
+  textElem.attr('transform', `translate(${node.width / 2}, ${textOffsetY})`);
 
   // Create the background element
   defaultBkg(bkgElem, node, section, diagramId, conf);
@@ -568,31 +819,46 @@ export const drawNode = function (elem, node, fullSection, conf, diagramId, isEv
 };
 
 export const getVirtualNodeHeight = function (elem, node, conf) {
-  const textElem = elem.append('g');
+  const maxSections = conf?.themeVariables?.THEME_COLOR_LIMIT ?? 12;
+  const sectionClass =
+    typeof node.section === 'number' && Number.isFinite(node.section)
+      ? ` section-${(node.section % maxSections) - 1}`
+      : '';
+  const textElem = elem
+    .append('g')
+    .attr('class', `${node.class ? `${node.class} ` : ''}timeline-node${sectionClass}`);
   const txt = textElem
     .append('text')
-    .text(node.descr)
+    .text(String(node.descr ?? ''))
     .attr('dy', '1em')
     .attr('alignment-baseline', 'middle')
     .attr('dominant-baseline', 'middle')
     .attr('text-anchor', 'middle')
     .call(wrap, node.width);
-  const bbox = txt.node().getBBox();
-  const fontSize = conf.fontSize?.replace ? conf.fontSize.replace('px', '') : conf.fontSize;
+  const txtNode = txt.node();
+  const bbox =
+    txtNode && typeof txtNode.getBBox === 'function'
+      ? txtNode.getBBox()
+      : { x: 0, y: 0, width: 0, height: 0 };
+  const bboxHeight = Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0;
+  const fontSize = parseTimelineFontSize(conf.fontSize);
+  const pad = Number.isFinite(node.padding) && node.padding >= 0 ? node.padding : 0;
   textElem.remove();
-  return bbox.height + fontSize * 1.1 * 0.5 + node.padding;
+  return bboxHeight + fontSize * 1.1 * 0.5 + pad;
 };
 
 const defaultBkg = function (elem, node, section, diagramId, config) {
   const { theme } = config;
-  const r = theme?.includes('redux') ? 0 : 5;
-  const rd = 5;
+  const safeW = Number.isFinite(node.width) && node.width > 0 ? node.width : 0;
+  const safeH = Number.isFinite(node.height) && node.height > 0 ? node.height : 0;
+  const rd = Math.min(5, safeW / 2, safeH / 2);
+  const r = theme?.includes('redux') ? 0 : rd;
   // When r=0 (redux themes), use straight line segments for sharp corners instead of
   // degenerate quadratic bezier curves (q0,-0,0,-0) which are functionally a no-op.
   const d =
     r > 0
-      ? `M0 ${node.height - rd} v${-node.height + 2 * rd} q0,-${r},${r},-${r} h${node.width - 2 * rd} q${r},0,${r},${r} v${node.height - rd} H0 Z`
-      : `M0 ${node.height - rd} v${-(node.height - rd)} h${node.width} v${node.height} H0 Z`;
+      ? `M0 ${safeH - rd} v${-safeH + 2 * rd} q0,-${r},${r},-${r} h${safeW - 2 * rd} q${r},0,${r},${r} v${safeH - rd} H0 Z`
+      : `M0 ${safeH - rd} v${-(safeH - rd)} h${safeW} v${safeH} H0 Z`;
   elem
     .append('path')
     .attr('id', diagramId + '-node-' + nodeCount++)
@@ -603,9 +869,9 @@ const defaultBkg = function (elem, node, section, diagramId, config) {
       .append('line')
       .attr('class', 'node-line-' + section)
       .attr('x1', 0)
-      .attr('y1', node.height)
-      .attr('x2', node.width)
-      .attr('y2', node.height);
+      .attr('y1', safeH)
+      .attr('x2', safeW)
+      .attr('y2', safeH);
   }
 };
 
@@ -622,4 +888,6 @@ export default {
   initGraphics,
   drawNode,
   getVirtualNodeHeight,
+  parseTimelineFontSize,
+  getArrowheadMarkerId,
 };

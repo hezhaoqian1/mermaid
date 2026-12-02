@@ -6,7 +6,6 @@ import type { Diagram } from '../../Diagram.js';
 import type { MermaidConfig } from '../../config.type.js';
 import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import type { SVG } from '../../diagram-api/types.js';
-import { parseFontSize } from '../../utils.js';
 
 interface Block<TDesc, TSection> {
   number: number;
@@ -57,7 +56,7 @@ export const draw = function (text: string, id: string, version: string, diagObj
   log.debug('task', tasks);
 
   //5. Initialize the diagram
-  svgDraw.initGraphics(svg);
+  svgDraw.initGraphics(svg, id);
 
   // fetch Sections
   // @ts-expect-error - db not typed yet
@@ -98,9 +97,9 @@ export const draw = function (text: string, id: string, version: string, diagObj
   log.debug('tasks.length', tasks.length);
 
   for (const [i, task] of tasks.entries()) {
-    const taskNode: Block<TimelineTask, string> = {
+    const taskNode: Block<string, string> = {
       number: i,
-      descr: task,
+      descr: task.task,
       section: task.section,
       width: NODE_WIDTH,
       padding: NODE_PADDING,
@@ -151,7 +150,7 @@ export const draw = function (text: string, id: string, version: string, diagObj
       };
       log.debug('sectionNode', sectionNode);
       const sectionNodeWrapper = svg.append('g');
-      const node = svgDraw.drawNode(sectionNodeWrapper, sectionNode, sectionNumber, conf);
+      const node = svgDraw.drawNode(sectionNodeWrapper, sectionNode, sectionNumber, conf, id);
       log.debug('sectionNode output', node);
 
       const sectionX = timelineX - leftWidth;
@@ -169,16 +168,16 @@ export const draw = function (text: string, id: string, version: string, diagObj
           maxTaskHeight,
           conf,
           taskSpacing,
-          false
+          false,
+          id
         );
       }
 
       const taskCount = tasksForSection.length;
       const sectionHeight =
-        node.height +
-        SECTION_TASK_GAP +
-        taskSpacing * Math.max(taskCount, 1) -
-        (taskCount > 0 ? TASK_VERTICAL_GAP * 2 : 0);
+        taskCount > 0
+          ? node.height + SECTION_TASK_GAP + taskSpacing * taskCount
+          : node.height + TASK_VERTICAL_GAP;
       masterY += sectionHeight;
       sectionNumber++;
     });
@@ -193,7 +192,8 @@ export const draw = function (text: string, id: string, version: string, diagObj
       maxTaskHeight,
       conf,
       taskSpacing,
-      true
+      true,
+      id
     );
   }
 
@@ -208,7 +208,8 @@ export const draw = function (text: string, id: string, version: string, diagObj
     svg
       .append('text')
       .text(title)
-      .attr('x', box.width / 2 - LEFT_MARGIN)
+      .attr('x', box.x + box.width / 2)
+      .attr('text-anchor', 'middle')
       .attr('font-size', '4ex')
       .attr('font-weight', 'bold')
       .attr('y', 20);
@@ -219,21 +220,21 @@ export const draw = function (text: string, id: string, version: string, diagObj
     log.debug('bounds after title', box);
   }
 
-  const [fontSize] = parseFontSize(conf.fontSize);
-  const arrowTopOffset = (fontSize ?? 16) * 2;
-  const arrowBottomPadding = (fontSize ?? 16) * 0.5 + 20;
+  const fontSize = svgDraw.parseTimelineFontSize(conf.fontSize);
+  const arrowTopOffset = fontSize * 2;
+  const arrowBottomPadding = fontSize * 0.5 + 20;
 
   const lineWrapper = svg.append('g').attr('class', 'lineWrapper');
   // Draw activity line
   lineWrapper
     .append('line')
     .attr('x1', timelineX)
-    .attr('y1', contentTopY - arrowTopOffset)
+    .attr('y1', title ? contentTopY : contentTopY - arrowTopOffset)
     .attr('x2', timelineX)
     .attr('y2', box.y + box.height + arrowBottomPadding)
     .attr('stroke-width', 4)
     .attr('stroke', 'black')
-    .attr('marker-end', 'url(#arrowhead)');
+    .attr('marker-end', `url(#${svgDraw.getArrowheadMarkerId(id)})`);
   lineWrapper.lower();
 
   // Setup the view box and size of the svg element
@@ -254,7 +255,8 @@ export const drawTasks = function (
   maxTaskHeight: number,
   conf: MermaidConfig,
   taskSpacing: number,
-  isWithoutSections: boolean
+  isWithoutSections: boolean,
+  diagramId?: string
 ) {
   // Draw the tasks
   for (const task of tasks) {
@@ -271,7 +273,7 @@ export const drawTasks = function (
     log.debug('taskNode', taskNode);
     // create task wrapper
     const taskWrapper = diagram.append('g').attr('class', 'taskWrapper');
-    const node = svgDraw.drawNode(taskWrapper, taskNode, sectionColor, conf);
+    const node = svgDraw.drawNode(taskWrapper, taskNode, sectionColor, conf, diagramId);
     const taskHeight = node.height;
     //log task height
     log.debug('taskHeight after draw', taskHeight);
@@ -285,7 +287,16 @@ export const drawTasks = function (
     if (task.events && task.events.length > 0) {
       const eventsStartY = masterY;
       const eventsX = timelineX + EVENT_AXIS_GAP;
-      drawEvents(diagram, task.events, sectionColor, timelineX, eventsX, eventsStartY, conf);
+      drawEvents(
+        diagram,
+        task.events,
+        sectionColor,
+        timelineX,
+        eventsX,
+        eventsStartY,
+        conf,
+        diagramId
+      );
     }
 
     masterY = masterY + taskSpacing;
@@ -302,8 +313,10 @@ export const drawEvents = function (
   axisX: number,
   eventsX: number,
   startY: number,
-  conf: MermaidConfig
+  conf: MermaidConfig,
+  diagramId?: string
 ) {
+  const markerRef = `url(#${svgDraw.getArrowheadMarkerId(diagramId)})`;
   let currentY = startY;
   // Draw the events
   for (const event of events) {
@@ -321,7 +334,7 @@ export const drawEvents = function (
     log.debug('eventNode', eventNode);
     // create event wrapper
     const eventWrapper = diagram.append('g').attr('class', 'eventWrapper');
-    const node = svgDraw.drawNode(eventWrapper, eventNode, sectionColor, conf);
+    const node = svgDraw.drawNode(eventWrapper, eventNode, sectionColor, conf, diagramId, true);
     const eventHeight = node.height;
     eventWrapper.attr('transform', `translate(${eventsX}, ${currentY})`);
 
@@ -335,7 +348,7 @@ export const drawEvents = function (
       .attr('y2', lineY)
       .attr('stroke-width', 2)
       .attr('stroke', 'black')
-      .attr('marker-end', 'url(#arrowhead)')
+      .attr('marker-end', markerRef)
       .attr('stroke-dasharray', '5,5');
 
     currentY = currentY + eventHeight + EVENT_SPACING;
