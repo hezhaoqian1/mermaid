@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart refdoc refdocs requirementdiagram rgbacolor rgbcolor rightleft roundedrect sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing aporia aporetic attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart refdoc refdocs requirementdiagram rgbacolor rgbcolor rightleft roundedrect sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1261,6 +1261,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'ishikawa',
   'wardley-beta',
   'agentflow-beta',
+  'cynefin-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2312,6 +2313,43 @@ const normalizeAgentflowHeaderRest = (headerRest: string | undefined): string | 
   return undefined;
 };
 
+const CYNEFIN_EXCLUDED_HEADER_WORD_RE =
+  /^(?:cynic(?:s|al(?:ly)?|ism)?|define[ds]?|refine[ds]?|finite(?:ly)?|infinite(?:ly)?|confine[ds]?)(?:$|[\s!,.:;?：；])/i;
+const CYNEFIN_HEADER_ALIAS_TOKEN_RE =
+  /^cynefin(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?|frameworks?)|s)?$/i;
+const CYNEFIN_INLINE_VALID_START_RE =
+  /^(?:(?:complex|complicated|clear|chaotic|confusion)(?=$|[\t\n\r "%']|-->)|title(?=$|[\t ])|accTitle[\t ]*:|accDescr[\t ]*[:{]|%%(?!{))/;
+
+const normalizeCynefinHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[;：；]+$/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed === ':') {
+    return ':';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (trimmed.startsWith(':')) {
+    const afterColon = trimmed.slice(1).trim();
+    if (afterColon.length === 0) {
+      return ':';
+    }
+    if (CYNEFIN_INLINE_VALID_START_RE.test(afterColon)) {
+      return ` ${afterColon}`;
+    }
+    return '';
+  }
+  if (CYNEFIN_INLINE_VALID_START_RE.test(trimmed)) {
+    return ` ${trimmed}`;
+  }
+  return '';
+};
+
 const isJsWhitespaceCode = (code: number): boolean =>
   code === 0x20 ||
   code === 0x09 ||
@@ -3259,6 +3297,23 @@ const detectUnknownDiagramHeader = (
             .suggestion,
         };
       }
+      if (
+        !CYNEFIN_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        CYNEFIN_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeCynefinHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `cynefin-beta${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Cynefin diagram header '${displayToken}'. Use ASCII 'cynefin-beta'.`,
+          suggestion: evaluateCynefinPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
     }
   }
 
@@ -3537,6 +3592,27 @@ const detectUnknownDiagramHeader = (
         column,
         hint: `Invalid Agentflow diagram header '${displayToken}${truncateHintExcerpt(spacedAgentflowSuffix[0], 24)}'. Start the diagram with 'agentflow-beta'.`,
         suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+
+  // Spaced Cynefin headers (`cynefin beta`, `cynefin diagram`, `cynefin chart`, `cynefin framework`)
+  if ((lowerToken === 'cynefin' || lowerToken === 'cynefins') && headerRest !== undefined) {
+    const spacedCynefin =
+      /^[\t ]+(?:beta|alpha|v\d+|diagrams?|charts?|frameworks?)(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedCynefin) {
+      const afterSpaced = headerRest.slice(spacedCynefin[0].length);
+      const normalizedRest = normalizeCynefinHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `cynefin-beta${normalizedRest}` : undefined;
+      return {
+        code: 'CYNEFIN_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Cynefin diagram header '${displayToken}${truncateHintExcerpt(spacedCynefin[0], 24)}'. Start the diagram with 'cynefin-beta'.`,
+        suggestion: evaluateCynefinPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
           .suggestion,
       };
     }
@@ -3832,7 +3908,9 @@ const detectUnknownDiagramHeader = (
                                                       ? normalizeWardleyHeaderRest(headerRest)
                                                       : canonical === 'agentflow-beta'
                                                         ? normalizeAgentflowHeaderRest(headerRest)
-                                                        : headerRest;
+                                                        : canonical === 'cynefin-beta'
+                                                          ? normalizeCynefinHeaderRest(headerRest)
+                                                          : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -3882,6 +3960,18 @@ const detectUnknownDiagramHeader = (
           column,
           hint: "Diagram headers are case-sensitive. Did you mean 'agentflow-beta'?",
           suggestion: evaluateAgentflowPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
+      if (canonical === 'cynefin-beta') {
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint: "Diagram headers are case-sensitive. Did you mean 'cynefin-beta'?",
+          suggestion: evaluateCynefinPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
             .suggestion,
         };
       }
@@ -4217,6 +4307,39 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Exact `cynefin-beta` followed by rejected delimiter (`cynefin-beta;`, `cynefin-beta{`)
+  if (lowerToken === 'cynefin-beta' && token === 'cynefin-beta') {
+    const normalizedRest = normalizeCynefinHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `cynefin-beta${normalizedRest}` : undefined;
+    return {
+      code: 'CYNEFIN_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: column + token.length,
+      hint: `Unexpected trailing character '${truncateHintExcerpt((headerRest ?? '').trim(), 24)}' after 'cynefin-beta'. Start the diagram with 'cynefin-beta' or 'cynefin-beta:'.`,
+      suggestion: evaluateCynefinPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
+  // Explicit Cynefin aliases checked BEFORE fuzzy Levenshtein (`cynefin`, `Cynefin`, `CYNEFIN`,
+  // `cynefin_beta`, `cynefinBeta`, `cynefinDiagram`, `cynefin-diagram`, `cynefinChart`, `cynefinFramework`, etc.)
+  if (
+    !CYNEFIN_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'cynefin-beta' &&
+    CYNEFIN_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeCynefinHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `cynefin-beta${normalizedRest}` : undefined;
+    return {
+      code: 'CYNEFIN_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Cynefin diagram header '${displayToken}'. Cynefin diagrams require the '-beta' suffix — start the diagram with 'cynefin-beta'.`,
+      suggestion: evaluateCynefinPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -4268,6 +4391,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'agentflow-beta' && AGENTFLOW_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'cynefin-beta' && CYNEFIN_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -4343,7 +4469,9 @@ const detectUnknownDiagramHeader = (
                                                         ? normalizeWardleyHeaderRest(headerRest)
                                                         : bestKeyword === 'agentflow-beta'
                                                           ? normalizeAgentflowHeaderRest(headerRest)
-                                                          : headerRest;
+                                                          : bestKeyword === 'cynefin-beta'
+                                                            ? normalizeCynefinHeaderRest(headerRest)
+                                                            : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -4380,9 +4508,16 @@ const detectUnknownDiagramHeader = (
                       headerLineNumber,
                       normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
                     ).suggestion
-                  : normalizedRest !== undefined
-                    ? `${bestKeyword}${normalizedRest}`
-                    : undefined;
+                  : bestKeyword === 'cynefin-beta'
+                    ? evaluateCynefinPatchedLine(
+                        rawLines,
+                        headerIdx,
+                        headerLineNumber,
+                        normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
+                      ).suggestion
+                    : normalizedRest !== undefined
+                      ? `${bestKeyword}${normalizedRest}`
+                      : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -5114,6 +5249,34 @@ export function isAgentflowDiagram(diagramType?: string, headerLine?: string): b
   return dt === 'agentflow' || dt === 'agentflow-beta';
 }
 
+const CYNEFIN_HEADER_FALLBACK_RE =
+  /^cynefin(?:-beta(?:[\s:;：；]|%%|$)|(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|diagrams?|charts?|frameworks?)|s)?(?=$|[\s:;：；]|%%))/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Cynefin diagram (`cynefin-beta`). Guards strictly against `diagramType === 'error'`,
+ * other known diagram types, and colliding English words (`cynic*`, `define*`, `refine*`,
+ * `finite*`, `infinite*`, `confine*`).
+ */
+export function isCynefinDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'cynefin' && dt !== 'cynefin-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (CYNEFIN_EXCLUDED_HEADER_WORD_RE.test(afterLeadingDir)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return CYNEFIN_HEADER_FALLBACK_RE.test(afterLeadingDir);
+    }
+  }
+  return dt === 'cynefin' || dt === 'cynefin-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -5228,6 +5391,9 @@ interface FullwidthScanOptions {
   isAgentflow?: boolean;
   agentflowStructure?: AgentflowDiagramStructure;
   agentflowRawLines?: readonly string[];
+  isCynefin?: boolean;
+  cynefinStructure?: CynefinDiagramStructure;
+  cynefinRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -6207,6 +6373,18 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isAgentflow) {
+    return undefined;
+  }
+  if (options.isCynefin && options.cynefinStructure) {
+    return scanCynefinLineForFullwidth(
+      options.cynefinRawLines ?? [],
+      line,
+      lineNumber,
+      options.cynefinStructure.headerIdx,
+      options.cynefinStructure
+    );
+  }
+  if (options.isCynefin) {
     return undefined;
   }
   if (
@@ -93708,6 +93886,2147 @@ const detectAgentflowSyntaxMistakes = (
   }
 };
 
+export interface CynefinLineContext {
+  isHeaderLine: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  isBlank: boolean;
+  inAccDescr: boolean;
+  inDomainBlock: boolean;
+}
+
+type CynefinStructureErrorKind =
+  | 'HEADER_SYNTAX'
+  | 'HEADER_FULLWIDTH'
+  | 'BODY_FULLWIDTH'
+  | 'INVALID_DOMAIN'
+  | 'DOMAIN_COLON'
+  | 'UNQUOTED_ITEM'
+  | 'TRANSITION_SYNTAX'
+  | 'UNCLOSED_STRING'
+  | 'ORPHAN_ITEM'
+  | 'BLOCK_SYNTAX';
+
+interface CynefinFullwidthIssue {
+  column: number;
+  token: string;
+  ascii: string;
+}
+
+interface CynefinStructureError {
+  kind: CynefinStructureErrorKind;
+  line: number;
+  col: number;
+  detail?: string;
+  rawToken?: string;
+  extraToken?: string;
+  candidateLine?: string;
+  fwIssues?: CynefinFullwidthIssue[];
+  fwTotal?: number;
+}
+
+export interface CynefinDiagramStructure {
+  headerIdx: number;
+  scanStartIdx: number;
+  valid: boolean;
+  lineContexts: CynefinLineContext[];
+  validStatementLines: Set<number>;
+  firstError?: CynefinStructureError;
+}
+
+interface CynefinPostDirLine {
+  text: string;
+  rawLine: number;
+  colOffset: number;
+  rawPrefix: string;
+  hadMidLineDirective: boolean;
+  directiveOnly: boolean;
+}
+
+const CYNEFIN_VALID_DOMAINS: readonly string[] = [
+  'complex',
+  'complicated',
+  'clear',
+  'chaotic',
+  'confusion',
+];
+
+const CYNEFIN_VALID_DOMAIN_SET = new Set<string>(CYNEFIN_VALID_DOMAINS);
+
+const CYNEFIN_LEGACY_DOMAIN_MAP = new Map<string, string>([
+  ['simple', 'clear'],
+  ['obvious', 'clear'],
+  ['disorder', 'confusion'],
+  ['confused', 'confusion'],
+  ['aporia', 'confusion'],
+  ['aporetic', 'confusion'],
+]);
+
+const CYNEFIN_CLEAR_ENGLISH_EXCLUSIONS = new Set<string>([
+  'clean',
+  'clerk',
+  'cleft',
+  'cheap',
+  'cheat',
+  'cream',
+  'dream',
+  'learn',
+  'shear',
+  'spear',
+  'swear',
+  'blear',
+  'close',
+  'class',
+  'cloud',
+  'click',
+  'clone',
+  'claim',
+]);
+
+interface CynefinDomainResolution {
+  ok: boolean;
+  kind?: 'case' | 'legacy' | 'typo' | 'unknown';
+  canonical?: string;
+}
+
+const resolveCynefinDomainWord = (
+  word: string,
+  allowFuzzyClear: boolean
+): CynefinDomainResolution => {
+  if (CYNEFIN_VALID_DOMAIN_SET.has(word)) {
+    return { ok: true, canonical: word };
+  }
+  const lower = word.toLowerCase();
+  if (CYNEFIN_VALID_DOMAIN_SET.has(lower)) {
+    return { ok: false, kind: 'case', canonical: lower };
+  }
+  const legacy = CYNEFIN_LEGACY_DOMAIN_MAP.get(lower);
+  if (legacy !== undefined) {
+    return { ok: false, kind: 'legacy', canonical: legacy };
+  }
+  if (lower.length < 3 || lower.length > 64) {
+    return { ok: false, kind: 'unknown' };
+  }
+  let bestDomain: string | undefined;
+  let bestDist = Infinity;
+  let ambiguous = false;
+  let fuzzyChecks = 0;
+  for (const domain of CYNEFIN_VALID_DOMAINS) {
+    if (fuzzyChecks >= 128) {
+      break;
+    }
+    if (domain === 'clear' && !allowFuzzyClear && CYNEFIN_CLEAR_ENGLISH_EXCLUSIONS.has(lower)) {
+      continue;
+    }
+    const maxDist = domain === 'clear' ? 1 : 2;
+    if (Math.abs(domain.length - lower.length) > maxDist) {
+      continue;
+    }
+    fuzzyChecks++;
+    const dist = levenshteinDistance(lower, domain);
+    if (dist <= maxDist) {
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestDomain = domain;
+        ambiguous = false;
+      } else if (dist === bestDist) {
+        ambiguous = true;
+      }
+    }
+  }
+  if (!ambiguous && bestDomain !== undefined) {
+    return { ok: false, kind: 'typo', canonical: bestDomain };
+  }
+  return { ok: false, kind: 'unknown' };
+};
+
+const escapeCynefinDoubleQuoted = (raw: string): string => {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charAt(i);
+    if (ch === '\\' || ch === '"') {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+};
+
+const readCynefinStringAt = (
+  text: string,
+  pos: number
+): { ok: boolean; end: number; quoteChar?: '"' | "'" } => {
+  const quoteChar = text.charAt(pos);
+  if (quoteChar !== '"' && quoteChar !== "'") {
+    return { ok: false, end: pos };
+  }
+  let i = pos + 1;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quoteChar) {
+      return { ok: true, end: i + 1, quoteChar };
+    }
+    i++;
+  }
+  return { ok: false, end: text.length, quoteChar };
+};
+
+const hasOddTrailingBackslashes = (text: string): boolean => {
+  let count = 0;
+  for (let i = text.length - 1; i >= 0 && text.charAt(i) === '\\'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+};
+
+const stripCynefinInlineComment = (text: string): { code: string; commentSuffix: string } => {
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    // `common.langium:14` matches `accDescr\s*{[^}]*}` verbatim — neither `'`, `"`, nor `%%`
+    // inside `{ ... }` closes the block or starts a comment until `}`.
+    if (
+      text.startsWith('accDescr', i) &&
+      (i === 0 || isWardleyHorizontalWs(text.charCodeAt(i - 1)))
+    ) {
+      const afterAcc = skipWardleyHorizontalWs(text, i + 8);
+      if (text.charAt(afterAcc) === '{') {
+        const closeBrace = text.indexOf('}', afterAcc + 1);
+        if (closeBrace === -1) {
+          return { code: text, commentSuffix: '' };
+        }
+        i = closeBrace;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '%' && text.charAt(i + 1) === '%' && text.charAt(i + 2) !== '{') {
+      return { code: text.slice(0, i), commentSuffix: text.slice(i) };
+    }
+  }
+  return { code: text, commentSuffix: '' };
+};
+
+const CYNEFIN_FULLWIDTH_MULTI_RULES: readonly { token: string; ascii: string }[] = [
+  { token: '——>', ascii: '-->' },
+  { token: '－－>', ascii: '-->' },
+  { token: '—>', ascii: '-->' },
+  { token: '–>', ascii: '-->' },
+  { token: '－>', ascii: '-->' },
+  { token: '→', ascii: '-->' },
+];
+
+const CYNEFIN_FULLWIDTH_SINGLE_MAP = new Map<string, string>([
+  ['：', ':'],
+  ['；', ';'],
+  ['“', '"'],
+  ['”', '"'],
+  ['‘', "'"],
+  ['’', "'"],
+  ['｛', '{'],
+  ['｝', '}'],
+  ['\u3000', ' '],
+]);
+
+const collectCynefinFullwidthIssues = (
+  code: string,
+  colOffset: number,
+  options?: { removeTrailingSemicolon?: boolean }
+): {
+  issues: CynefinFullwidthIssue[];
+  total: number;
+  corrected: string;
+} => {
+  let lastDoubleQuote = -1;
+  let lastSingleQuote = -1;
+  for (let i = code.length - 1; i >= 0; i--) {
+    const ch = code.charAt(i);
+    if (lastDoubleQuote === -1 && ch === '"') {
+      lastDoubleQuote = i;
+    }
+    if (lastSingleQuote === -1 && ch === "'") {
+      lastSingleQuote = i;
+    }
+    if (lastDoubleQuote !== -1 && lastSingleQuote !== -1) {
+      break;
+    }
+  }
+
+  const issues: CynefinFullwidthIssue[] = [];
+  let total = 0;
+  let corrected = '';
+  let copiedFrom = 0;
+  const buildCorrected = code.length <= MAX_SUGGESTION_LENGTH;
+  let inQuote: '"' | "'" | 'curlyDouble' | 'curlySingle' | null = null;
+
+  const record = (idx: number, token: string, ascii: string): void => {
+    total++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: colOffset + idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += code.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + token.length;
+    }
+  };
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (inQuote === 'curlyDouble') {
+        if (ch === '”') {
+          record(i, '”', '"');
+          inQuote = null;
+        } else if (ch === '"') {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (inQuote === 'curlySingle') {
+        if (ch === '’') {
+          record(i, '’', "'");
+          inQuote = null;
+        } else if (ch === "'") {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+        continue;
+      }
+      if (inQuote === '"' && ch === '”' && lastDoubleQuote <= i) {
+        record(i, '”', '"');
+        inQuote = null;
+      } else if (inQuote === "'" && ch === '’' && lastSingleQuote <= i) {
+        record(i, '’', "'");
+        inQuote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '“') {
+      record(i, '“', '"');
+      inQuote = 'curlyDouble';
+      continue;
+    }
+    if (ch === '‘') {
+      record(i, '‘', "'");
+      inQuote = 'curlySingle';
+      continue;
+    }
+
+    let matchedMulti = false;
+    for (const rule of CYNEFIN_FULLWIDTH_MULTI_RULES) {
+      if (code.startsWith(rule.token, i)) {
+        record(i, rule.token, rule.ascii);
+        i += rule.token.length - 1;
+        matchedMulti = true;
+        break;
+      }
+    }
+    if (matchedMulti) {
+      continue;
+    }
+
+    const mapped = CYNEFIN_FULLWIDTH_SINGLE_MAP.get(ch);
+    if (mapped !== undefined) {
+      if (ch === '；' && options?.removeTrailingSemicolon) {
+        record(i, ch, '');
+      } else {
+        record(i, ch, mapped);
+      }
+    }
+  }
+
+  return {
+    issues,
+    total,
+    corrected: buildCorrected ? corrected + code.slice(copiedFrom) : code,
+  };
+};
+
+interface CynefinArrowMatch {
+  index: number;
+  length: number;
+  token: string;
+  kind: 'valid' | 'wrong' | 'split' | 'fullwidth';
+  splitLabel?: string;
+}
+
+const readCynefinWordEnd = (code: string, pos: number): number => {
+  if (pos >= code.length) {
+    return pos;
+  }
+  const first = code.charCodeAt(pos);
+  if (!((first >= 65 && first <= 90) || (first >= 97 && first <= 122))) {
+    return pos;
+  }
+  let end = pos + 1;
+  while (end < code.length) {
+    const c = code.charCodeAt(end);
+    if (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95 ||
+      c === 45
+    ) {
+      end++;
+    } else {
+      break;
+    }
+  }
+  return end;
+};
+
+const matchCynefinArrowAt = (code: string, pos: number): CynefinArrowMatch | undefined => {
+  for (const rule of CYNEFIN_FULLWIDTH_MULTI_RULES) {
+    if (code.startsWith(rule.token, pos)) {
+      return { index: pos, length: rule.token.length, token: rule.token, kind: 'fullwidth' };
+    }
+  }
+  if (code.startsWith('-->', pos)) {
+    return { index: pos, length: 3, token: '-->', kind: 'valid' };
+  }
+  if (code.startsWith('<-->', pos)) {
+    return { index: pos, length: 4, token: '<-->', kind: 'wrong' };
+  }
+  if (code.startsWith('<->', pos)) {
+    return { index: pos, length: 3, token: '<->', kind: 'wrong' };
+  }
+  if (code.startsWith('-.->', pos)) {
+    return { index: pos, length: 4, token: '-.->', kind: 'wrong' };
+  }
+  if (code.startsWith('-.-', pos)) {
+    return { index: pos, length: 3, token: '-.-', kind: 'wrong' };
+  }
+  if (code.startsWith('==', pos)) {
+    let end = pos + 2;
+    while (end < code.length && code.charAt(end) === '=') {
+      end++;
+    }
+    while (end < code.length && code.charAt(end) === '>') {
+      end++;
+    }
+    return { index: pos, length: end - pos, token: code.slice(pos, end), kind: 'wrong' };
+  }
+  if (code.startsWith('=>', pos)) {
+    return { index: pos, length: 2, token: '=>', kind: 'wrong' };
+  }
+  if (code.startsWith('---', pos)) {
+    let end = pos + 3;
+    while (end < code.length && code.charAt(end) === '-') {
+      end++;
+    }
+    if (code.charAt(end) === '>') {
+      end++;
+    }
+    return { index: pos, length: end - pos, token: code.slice(pos, end), kind: 'wrong' };
+  }
+  if (code.startsWith('--', pos)) {
+    // Split arrow `--label-->` or `-- label -->`
+    const closeIdx = code.indexOf('-->', pos + 2);
+    if (closeIdx > pos + 2) {
+      const splitLabel = code.slice(pos + 2, closeIdx).trim();
+      if (splitLabel.length > 0) {
+        return {
+          index: pos,
+          length: closeIdx + 3 - pos,
+          token: code.slice(pos, closeIdx + 3),
+          kind: 'split',
+          splitLabel,
+        };
+      }
+    }
+    return { index: pos, length: 2, token: '--', kind: 'wrong' };
+  }
+  if (code.startsWith('->', pos)) {
+    return { index: pos, length: 2, token: '->', kind: 'wrong' };
+  }
+  return undefined;
+};
+
+/**
+ * Live-parity O(N) structural scanner for `cynefin-beta`, mirroring `removeDirectives`,
+ * `cleanupComments`, `common.langium`, `cynefin.langium`, and `tokenBuilder.ts`.
+ */
+const scanCynefinStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  scanStartIdx = 0
+): CynefinDiagramStructure => {
+  const safeStart = Math.max(0, Math.min(scanStartIdx, rawLines.length));
+  const lineContexts: CynefinLineContext[] = rawLines.map((_, idx) => ({
+    isHeaderLine: idx === headerIdx,
+    inDirective: false,
+    isComment: false,
+    isBlank: false,
+    inAccDescr: false,
+    inDomainBlock: false,
+  }));
+  const validStatementLines = new Set<number>();
+  let firstError: CynefinStructureError | undefined;
+
+  const recordError = (err: CynefinStructureError): void => {
+    firstError ??= err;
+  };
+
+  let cachedLastCloseBraceIdx: number | undefined;
+  const getLastCloseBraceLineIdx = (): number => {
+    if (cachedLastCloseBraceIdx !== undefined) {
+      return cachedLastCloseBraceIdx;
+    }
+    let found = -1;
+    for (let k = rawLines.length - 1; k >= safeStart; k--) {
+      const line = rawLines[k] ?? '';
+      const firstWs = skipWardleyHorizontalWs(line, 0);
+      if (line.startsWith('%%', firstWs) && !line.startsWith('%%{', firstWs)) {
+        continue;
+      }
+      if (line.includes('}')) {
+        found = k;
+        break;
+      }
+    }
+    cachedLastCloseBraceIdx = found;
+    return found;
+  };
+
+  // 1. O(N) `removeDirectives` mirror with O(1) `lineHadNonDirectiveNonWs` & exact raw-column tracking
+  let anyDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    if ((rawLines[i] ?? '').includes('%%{')) {
+      anyDirective = true;
+      break;
+    }
+  }
+
+  const postDirLines: CynefinPostDirLine[] = [];
+  if (!anyDirective) {
+    for (let i = safeStart; i < rawLines.length; i++) {
+      postDirLines.push({
+        text: rawLines[i] ?? '',
+        rawLine: i + 1,
+        colOffset: 0,
+        rawPrefix: '',
+        hadMidLineDirective: false,
+        directiveOnly: false,
+      });
+    }
+  } else {
+    const sliceText = rawLines.slice(safeStart).join('\n');
+    const sliceLen = sliceText.length;
+    let pos = 0;
+    let curRawLine = safeStart + 1;
+    let curLineStartInSlice = 0;
+    let lineText = '';
+    let lineStartRawLine = curRawLine;
+    let lineColOffset = 0;
+    let lineHadDirective = false;
+    let lineHadMidLineDirective = false;
+    let lineHadNonDirectiveNonWs = false;
+
+    const pushLine = (): void => {
+      const isDirectiveOnly = lineHadDirective && !lineHadNonDirectiveNonWs;
+      if (isDirectiveOnly) {
+        const ctx = lineContexts[lineStartRawLine - 1];
+        if (ctx) {
+          ctx.inDirective = true;
+        }
+      }
+      const rawPrefix =
+        lineColOffset > 0 ? (rawLines[lineStartRawLine - 1] ?? '').slice(0, lineColOffset) : '';
+      postDirLines.push({
+        text: lineText,
+        rawLine: lineStartRawLine,
+        colOffset: lineColOffset,
+        rawPrefix,
+        hadMidLineDirective: lineHadMidLineDirective,
+        directiveOnly: isDirectiveOnly,
+      });
+    };
+
+    while (pos < sliceLen) {
+      const code = sliceText.charCodeAt(pos);
+      if (code === 0x0a) {
+        pushLine();
+        pos++;
+        curRawLine++;
+        curLineStartInSlice = pos;
+        lineText = '';
+        lineStartRawLine = curRawLine;
+        lineColOffset = 0;
+        lineHadDirective = false;
+        lineHadMidLineDirective = false;
+        lineHadNonDirectiveNonWs = false;
+        continue;
+      }
+
+      if (
+        code === 0x25 &&
+        sliceText.charCodeAt(pos + 1) === 0x25 &&
+        sliceText.charCodeAt(pos + 2) === 0x7b
+      ) {
+        let k = pos + 3;
+        while (k < sliceLen && isJsWhitespaceCode(sliceText.charCodeAt(k))) {
+          k++;
+        }
+        if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
+          lineHadDirective = true;
+          if (lineHadNonDirectiveNonWs) {
+            lineHadMidLineDirective = true;
+          }
+          const closeIdx = sliceText.indexOf('}%%', k);
+          const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
+          let crossedNewline = false;
+          for (let j = pos; j < dirEnd; j++) {
+            if (sliceText.charCodeAt(j) === 0x0a) {
+              crossedNewline = true;
+              const startCtx = lineContexts[curRawLine - 1];
+              if (startCtx && !lineHadNonDirectiveNonWs) {
+                startCtx.inDirective = true;
+              }
+              curRawLine++;
+              curLineStartInSlice = j + 1;
+              const ctx = lineContexts[curRawLine - 1];
+              if (ctx) {
+                ctx.inDirective = true;
+              }
+            }
+          }
+          if (!lineHadNonDirectiveNonWs) {
+            lineText = '';
+            if (crossedNewline) {
+              lineStartRawLine = curRawLine;
+            }
+            lineColOffset = dirEnd - curLineStartInSlice;
+          }
+          pos = dirEnd;
+          continue;
+        }
+        lineText += '%%{';
+        lineHadNonDirectiveNonWs = true;
+        pos += 3;
+        continue;
+      }
+
+      const chunkStart = pos;
+      while (pos < sliceLen) {
+        const c = sliceText.charCodeAt(pos);
+        if (
+          c === 0x0a ||
+          (c === 0x25 &&
+            sliceText.charCodeAt(pos + 1) === 0x25 &&
+            sliceText.charCodeAt(pos + 2) === 0x7b)
+        ) {
+          break;
+        }
+        if (!lineHadNonDirectiveNonWs && !isJsWhitespaceCode(c)) {
+          lineHadNonDirectiveNonWs = true;
+        }
+        pos++;
+      }
+      lineText += sliceText.slice(chunkStart, pos);
+    }
+    pushLine();
+  }
+
+  let seenHeader = false;
+  let inAccDescr: { openLine: number; openCol: number } | undefined;
+  let awaitingAccDescrBrace: { openLine: number; openCol: number } | undefined;
+  let inDomainBlock = false;
+  let currentDomainIndent = 0;
+
+  const tryRecordFullwidth = (
+    code: string,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean,
+    removeTrailingSemicolon = false
+  ): boolean => {
+    if (firstError !== undefined) {
+      return false;
+    }
+    const fw = collectCynefinFullwidthIssues(code, colOffset, { removeTrailingSemicolon });
+    if (fw.issues.length === 0) {
+      return false;
+    }
+    recordError({
+      kind: 'BODY_FULLWIDTH',
+      line: rawLine,
+      col: fw.issues[0].column,
+      fwIssues: fw.issues,
+      fwTotal: fw.total,
+      candidateLine: hadMidLineDirective
+        ? undefined
+        : `${rawPrefix}${fw.corrected}${commentSuffix}`,
+    });
+    return true;
+  };
+
+  const parseCynefinLineContent = (
+    code: string,
+    startPos: number,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean
+  ): boolean => {
+    let cur = skipWardleyHorizontalWs(code, startPos);
+    if (cur >= code.length) {
+      return true;
+    }
+
+    while (cur < code.length) {
+      cur = skipWardleyHorizontalWs(code, cur);
+      if (cur >= code.length) {
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      const ch = code.charAt(cur);
+
+      // 1. Leading ideographic space U+3000 or curly quotes outside strings
+      if (
+        (ch === '\u3000' || ch === '“' || ch === '‘') &&
+        tryRecordFullwidth(
+          code,
+          rawLine,
+          colOffset,
+          rawPrefix,
+          commentSuffix,
+          hadMidLineDirective,
+          true
+        )
+      ) {
+        return false;
+      }
+
+      // 2. `title`, `accTitle`, `accDescr` (`common.langium:8-16`)
+      if (code.startsWith('title', cur)) {
+        const afterWord = cur + 5;
+        const nextCh = code.charAt(afterWord);
+        if (afterWord >= code.length || isWardleyHorizontalWs(nextCh.charCodeAt(0))) {
+          inDomainBlock = false;
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (nextCh === ':') {
+          const restAfterColon = code.slice(afterWord + 1).trim();
+          recordError({
+            kind: 'BLOCK_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterWord + 1,
+            detail: 'TITLE_COLON',
+            rawToken: ':',
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterWord)}${restAfterColon.length > 0 ? ` ${restAfterColon}` : ''}${commentSuffix}`,
+          });
+          return false;
+        }
+        if (nextCh === '：' || nextCh === '\u3000') {
+          const restAfterFw = code.slice(afterWord + 1).trim();
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterWord + 1,
+            fwIssues: [{ column: colOffset + afterWord + 1, token: nextCh, ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterWord)}${restAfterFw.length > 0 ? ` ${restAfterFw}` : ''}${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+      if (code.startsWith('accTitle', cur)) {
+        const afterAcc = skipWardleyHorizontalWs(code, cur + 8);
+        if (code.charAt(afterAcc) === ':') {
+          inDomainBlock = false;
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(afterAcc) === '：') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            fwIssues: [{ column: colOffset + afterAcc + 1, token: '：', ascii: ':' }],
+            fwTotal: 1,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterAcc)}:${code.slice(afterAcc + 1)}${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+      if (code.startsWith('accDescr', cur)) {
+        const afterAcc = skipWardleyHorizontalWs(code, cur + 8);
+        if (code.charAt(afterAcc) === ':') {
+          inDomainBlock = false;
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(afterAcc) === '{') {
+          inDomainBlock = false;
+          const closeBrace = code.indexOf('}', afterAcc + 1);
+          if (closeBrace !== -1) {
+            const afterClose = skipWardleyHorizontalWs(code, closeBrace + 1);
+            if (afterClose < code.length) {
+              recordError({
+                kind: 'BLOCK_SYNTAX',
+                line: rawLine,
+                col: colOffset + afterClose + 1,
+                detail: 'TRAILING_AFTER_ACCDESCR',
+                rawToken: code.slice(afterClose).trim(),
+              });
+              return false;
+            }
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          if (getLastCloseBraceLineIdx() >= rawLine) {
+            inAccDescr = { openLine: rawLine, openCol: colOffset + afterAcc + 1 };
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          recordError({
+            kind: 'BLOCK_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            detail: 'UNCLOSED_ACCDESCR',
+            rawToken: '{',
+          });
+          return false;
+        }
+        if (code.charAt(afterAcc) === '：' || code.charAt(afterAcc) === '｛') {
+          const tok = code.charAt(afterAcc);
+          const ascii = tok === '：' ? ':' : '{';
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            fwIssues: [{ column: colOffset + afterAcc + 1, token: tok, ascii }],
+            fwTotal: 1,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterAcc)}${ascii}${code.slice(afterAcc + 1)}${commentSuffix}`,
+          });
+          return false;
+        }
+        // `common.langium:14` uses `\s*{`, so `accDescr` at EOL followed by `{` on a subsequent line is valid
+        if (afterAcc >= code.length) {
+          inDomainBlock = false;
+          awaitingAccDescrBrace = { openLine: rawLine, openCol: colOffset + cur + 1 };
+          validStatementLines.add(rawLine);
+          return true;
+        }
+      }
+
+      // 3. Block-syntax traps (`}`, `end`, `subgraph`)
+      if (ch === '}') {
+        recordError({
+          kind: 'BLOCK_SYNTAX',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'STRAY_CLOSE_BRACE',
+          rawToken: '}',
+        });
+        return false;
+      }
+      if (
+        matchWardleyKeywordAt(code, cur, 'end') &&
+        skipWardleyHorizontalWs(code, cur + 3) >= code.length
+      ) {
+        recordError({
+          kind: 'BLOCK_SYNTAX',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'STRAY_END',
+          rawToken: 'end',
+        });
+        return false;
+      }
+      if (matchWardleyKeywordAt(code, cur, 'subgraph')) {
+        recordError({
+          kind: 'BLOCK_SYNTAX',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'SUBGRAPH_UNSUPPORTED',
+          rawToken: 'subgraph',
+        });
+        return false;
+      }
+
+      // 4. Quoted string (`DomainItem`)
+      if (ch === '"' || ch === "'") {
+        const strRes = readCynefinStringAt(code, cur);
+        if (!strRes.ok) {
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+              true
+            )
+          ) {
+            return false;
+          }
+          const trimmedCode = code.trimEnd();
+          const canClose =
+            inDomainBlock && !hadMidLineDirective && !hasOddTrailingBackslashes(trimmedCode);
+          recordError({
+            kind: 'UNCLOSED_STRING',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: ch,
+            candidateLine: canClose ? `${rawPrefix}${trimmedCode}${ch}${commentSuffix}` : undefined,
+          });
+          return false;
+        }
+        if (!inDomainBlock) {
+          recordError({
+            kind: 'ORPHAN_ITEM',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: code.slice(cur, strRes.end),
+          });
+          return false;
+        }
+        cur = skipWardleyHorizontalWs(code, strRes.end);
+        if (cur >= code.length) {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(cur) === ';') {
+          const restAfterSemi = code.slice(cur + 1).trim();
+          recordError({
+            kind: 'BLOCK_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'TRAILING_SEMI',
+            rawToken: ';',
+            candidateLine:
+              !hadMidLineDirective && restAfterSemi.length === 0
+                ? `${rawPrefix}${code.slice(0, cur).trimEnd()}${commentSuffix}`
+                : undefined,
+          });
+          return false;
+        }
+        if (code.charAt(cur) === '；') {
+          const restAfterSemi = code.slice(cur + 1).trim();
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            fwIssues: [{ column: colOffset + cur + 1, token: '；', ascii: '' }],
+            fwTotal: 1,
+            candidateLine:
+              !hadMidLineDirective && restAfterSemi.length === 0
+                ? `${rawPrefix}${code.slice(0, cur).trimEnd()}${commentSuffix}`
+                : undefined,
+          });
+          return false;
+        }
+        continue;
+      }
+
+      // 5. Identifier-led statements: Transition OR DomainBlock OR Invalid Domain OR Unquoted Item
+      const rawWordEnd = readCynefinWordEnd(code, cur);
+      if (rawWordEnd > cur) {
+        let word = code.slice(cur, rawWordEnd);
+        // Handle glued arrows without spaces (`complex-->clear`, `complex->clear`, `complex-.->clear`, `complex--label-->clear`)
+        const doubleDashIdx = word.indexOf('--');
+        if (doubleDashIdx > 0) {
+          word = word.slice(0, doubleDashIdx);
+        } else if (
+          word.length > 1 &&
+          word.endsWith('-') &&
+          (code.charAt(cur + word.length) === '>' || code.charAt(cur + word.length) === '.')
+        ) {
+          word = word.slice(0, -1);
+        }
+        const wordEnd = cur + word.length;
+        const afterWordWs = skipWardleyHorizontalWs(code, wordEnd);
+        let arrowHit =
+          afterWordWs < code.length ? matchCynefinArrowAt(code, afterWordWs) : undefined;
+        // Inside an open domain block, prose like `Deploy -- dry run` on a non-domain word is an unquoted item, not a transition
+        if (
+          arrowHit !== undefined &&
+          inDomainBlock &&
+          arrowHit.kind === 'wrong' &&
+          arrowHit.token === '--' &&
+          resolveCynefinDomainWord(word, false).canonical === undefined
+        ) {
+          arrowHit = undefined;
+        }
+
+        // 5a. Transition line (`from <arrow> to ...`)
+        if (arrowHit !== undefined) {
+          if (
+            arrowHit.kind === 'fullwidth' &&
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+              true
+            )
+          ) {
+            return false;
+          }
+
+          const fromRes = resolveCynefinDomainWord(word, true);
+          const afterArrowWs = skipWardleyHorizontalWs(code, arrowHit.index + arrowHit.length);
+
+          // Split arrow `--label-->` (`complex --label--> complicated`)
+          if (arrowHit.kind === 'split') {
+            const targetEndPos = readCynefinWordEnd(code, afterArrowWs);
+            const targetWord =
+              targetEndPos > afterArrowWs ? code.slice(afterArrowWs, targetEndPos) : '';
+            const toRes =
+              targetWord.length > 0 ? resolveCynefinDomainWord(targetWord, true) : undefined;
+            const trailingOk =
+              targetWord.length > 0 && skipWardleyHorizontalWs(code, targetEndPos) >= code.length;
+            const canFix =
+              !hadMidLineDirective &&
+              trailingOk &&
+              fromRes.canonical !== undefined &&
+              toRes?.canonical !== undefined &&
+              arrowHit.splitLabel !== undefined;
+            const escapedLabel =
+              arrowHit.splitLabel !== undefined
+                ? escapeCynefinDoubleQuoted(arrowHit.splitLabel)
+                : '';
+            recordError({
+              kind: 'TRANSITION_SYNTAX',
+              line: rawLine,
+              col: colOffset + arrowHit.index + 1,
+              detail: 'SPLIT_ARROW',
+              rawToken: arrowHit.token,
+              candidateLine: canFix
+                ? `${rawPrefix}${code.slice(0, cur)}${fromRes.canonical} --> ${toRes.canonical} : "${escapedLabel}"${commentSuffix}`
+                : undefined,
+            });
+            return false;
+          }
+
+          // Wrong ASCII arrow (`->`, `==>`, `===>`, `===`, `-.->`, `---`, `<-->`, `<->`, `=>`)
+          if (arrowHit.kind === 'wrong') {
+            let candidateLine: string | undefined;
+            if (!hadMidLineDirective) {
+              const targetEndPos = readCynefinWordEnd(code, afterArrowWs);
+              if (targetEndPos > afterArrowWs) {
+                const targetWord = code.slice(afterArrowWs, targetEndPos);
+                const toRes = resolveCynefinDomainWord(targetWord, true);
+                const fixedFrom = fromRes.canonical ?? word;
+                const fixedTo = toRes.canonical ?? targetWord;
+                const restAfterTarget = code.slice(targetEndPos);
+                candidateLine = `${rawPrefix}${code.slice(0, cur)}${fixedFrom} --> ${fixedTo}${restAfterTarget}${commentSuffix}`;
+              } else {
+                candidateLine = `${rawPrefix}${code.slice(0, arrowHit.index)}-->${code.slice(arrowHit.index + arrowHit.length)}${commentSuffix}`;
+              }
+            }
+            recordError({
+              kind: 'TRANSITION_SYNTAX',
+              line: rawLine,
+              col: colOffset + arrowHit.index + 1,
+              detail: 'WRONG_ARROW',
+              rawToken: arrowHit.token,
+              candidateLine,
+            });
+            return false;
+          }
+
+          // Valid `-->` arrow! Check pipe label `complex -->|Pattern| complicated`
+          if (code.charAt(afterArrowWs) === '|') {
+            const closePipe = code.indexOf('|', afterArrowWs + 1);
+            if (closePipe !== -1) {
+              const pipeLabel = code.slice(afterArrowWs + 1, closePipe).trim();
+              const afterPipeWs = skipWardleyHorizontalWs(code, closePipe + 1);
+              const targetEndPos = readCynefinWordEnd(code, afterPipeWs);
+              const targetWord =
+                targetEndPos > afterPipeWs ? code.slice(afterPipeWs, targetEndPos) : '';
+              const toRes =
+                targetWord.length > 0 ? resolveCynefinDomainWord(targetWord, true) : undefined;
+              const trailingOk =
+                targetWord.length > 0 && skipWardleyHorizontalWs(code, targetEndPos) >= code.length;
+              const canFix =
+                !hadMidLineDirective &&
+                trailingOk &&
+                fromRes.canonical !== undefined &&
+                toRes?.canonical !== undefined &&
+                pipeLabel.length > 0;
+              recordError({
+                kind: 'TRANSITION_SYNTAX',
+                line: rawLine,
+                col: colOffset + afterArrowWs + 1,
+                detail: 'PIPE_LABEL',
+                rawToken: code.slice(afterArrowWs, closePipe + 1),
+                candidateLine: canFix
+                  ? `${rawPrefix}${code.slice(0, cur)}${fromRes.canonical} --> ${toRes.canonical} : "${escapeCynefinDoubleQuoted(pipeLabel)}"${commentSuffix}`
+                  : undefined,
+              });
+              return false;
+            }
+          }
+
+          // Missing target (`complex -->`)
+          if (afterArrowWs >= code.length) {
+            recordError({
+              kind: 'TRANSITION_SYNTAX',
+              line: rawLine,
+              col: colOffset + arrowHit.index + 1,
+              detail: 'MISSING_TARGET',
+              rawToken: '-->',
+            });
+            return false;
+          }
+
+          // Read target domain
+          const targetEndPos = readCynefinWordEnd(code, afterArrowWs);
+          if (targetEndPos <= afterArrowWs) {
+            if (
+              tryRecordFullwidth(
+                code,
+                rawLine,
+                colOffset,
+                rawPrefix,
+                commentSuffix,
+                hadMidLineDirective,
+                true
+              )
+            ) {
+              return false;
+            }
+            recordError({
+              kind: 'TRANSITION_SYNTAX',
+              line: rawLine,
+              col: colOffset + afterArrowWs + 1,
+              detail: 'INVALID_TARGET',
+              rawToken: code.slice(afterArrowWs).trim(),
+            });
+            return false;
+          }
+
+          const targetWord = code.slice(afterArrowWs, targetEndPos);
+          const targetEnd = targetEndPos;
+          const toRes = resolveCynefinDomainWord(targetWord, true);
+
+          if (!fromRes.ok || !toRes.ok) {
+            const badIsFrom = !fromRes.ok;
+            const badWord = badIsFrom ? word : targetWord;
+            const badRes = badIsFrom ? fromRes : toRes;
+            const badCol = colOffset + (badIsFrom ? cur : afterArrowWs) + 1;
+            const canFixBoth =
+              !hadMidLineDirective &&
+              fromRes.canonical !== undefined &&
+              toRes.canonical !== undefined;
+            recordError({
+              kind: 'INVALID_DOMAIN',
+              line: rawLine,
+              col: badCol,
+              detail: badRes.kind ?? 'unknown',
+              rawToken: badWord,
+              extraToken: badRes.canonical,
+              candidateLine: canFixBoth
+                ? `${rawPrefix}${code.slice(0, cur)}${fromRes.canonical}${code.slice(wordEnd, afterArrowWs)}${toRes.canonical}${code.slice(targetEnd)}${commentSuffix}`
+                : undefined,
+            });
+            return false;
+          }
+
+          // Both `from` and `to` are valid domains! Check optional `: STRING` & EOL
+          const afterTargetWs = skipWardleyHorizontalWs(code, targetEnd);
+          if (afterTargetWs >= code.length) {
+            inDomainBlock = false;
+            validStatementLines.add(rawLine);
+            return true;
+          }
+
+          const tailCh = code.charAt(afterTargetWs);
+          if (
+            tailCh === '：' &&
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+              true
+            )
+          ) {
+            return false;
+          }
+          if (tailCh === ';') {
+            const afterSemi = code.slice(afterTargetWs + 1).trim();
+            recordError({
+              kind: 'TRANSITION_SYNTAX',
+              line: rawLine,
+              col: colOffset + afterTargetWs + 1,
+              detail: 'TRAILING_SEMI',
+              rawToken: ';',
+              candidateLine:
+                !hadMidLineDirective && afterSemi.length === 0
+                  ? `${rawPrefix}${code.slice(0, afterTargetWs).trimEnd()}${commentSuffix}`
+                  : undefined,
+            });
+            return false;
+          }
+          if (tailCh === '；') {
+            const afterSemi = code.slice(afterTargetWs + 1).trim();
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + afterTargetWs + 1,
+              fwIssues: [{ column: colOffset + afterTargetWs + 1, token: '；', ascii: '' }],
+              fwTotal: 1,
+              candidateLine:
+                !hadMidLineDirective && afterSemi.length === 0
+                  ? `${rawPrefix}${code.slice(0, afterTargetWs).trimEnd()}${commentSuffix}`
+                  : undefined,
+            });
+            return false;
+          }
+          if (tailCh === '"' || tailCh === "'") {
+            const labelStrRes = readCynefinStringAt(code, afterTargetWs);
+            if (labelStrRes.ok && skipWardleyHorizontalWs(code, labelStrRes.end) >= code.length) {
+              recordError({
+                kind: 'TRANSITION_SYNTAX',
+                line: rawLine,
+                col: colOffset + afterTargetWs + 1,
+                detail: 'MISSING_COLON',
+                rawToken: code.slice(afterTargetWs, labelStrRes.end),
+                candidateLine: hadMidLineDirective
+                  ? undefined
+                  : `${rawPrefix}${code.slice(0, targetEnd)} : ${code.slice(afterTargetWs).trimEnd()}${commentSuffix}`,
+              });
+              return false;
+            }
+          }
+          if (tailCh === ':') {
+            const labelStart = skipWardleyHorizontalWs(code, afterTargetWs + 1);
+            if (labelStart >= code.length) {
+              recordError({
+                kind: 'TRANSITION_SYNTAX',
+                line: rawLine,
+                col: colOffset + afterTargetWs + 1,
+                detail: 'MISSING_LABEL',
+                rawToken: ':',
+                candidateLine: hadMidLineDirective
+                  ? undefined
+                  : `${rawPrefix}${code.slice(0, afterTargetWs).trimEnd()}${commentSuffix}`,
+              });
+              return false;
+            }
+            const labelFirstCh = code.charAt(labelStart);
+            if (
+              (labelFirstCh === '“' || labelFirstCh === '‘' || labelFirstCh === '\u3000') &&
+              tryRecordFullwidth(
+                code,
+                rawLine,
+                colOffset,
+                rawPrefix,
+                commentSuffix,
+                hadMidLineDirective,
+                true
+              )
+            ) {
+              return false;
+            }
+            if (labelFirstCh === '"' || labelFirstCh === "'") {
+              const labelStr = readCynefinStringAt(code, labelStart);
+              if (!labelStr.ok) {
+                if (
+                  tryRecordFullwidth(
+                    code,
+                    rawLine,
+                    colOffset,
+                    rawPrefix,
+                    commentSuffix,
+                    hadMidLineDirective,
+                    true
+                  )
+                ) {
+                  return false;
+                }
+                const trimmedCode = code.trimEnd();
+                const canClose = !hadMidLineDirective && !hasOddTrailingBackslashes(trimmedCode);
+                recordError({
+                  kind: 'UNCLOSED_STRING',
+                  line: rawLine,
+                  col: colOffset + labelStart + 1,
+                  rawToken: labelFirstCh,
+                  candidateLine: canClose
+                    ? `${rawPrefix}${trimmedCode}${labelFirstCh}${commentSuffix}`
+                    : undefined,
+                });
+                return false;
+              }
+              const afterLabelWs = skipWardleyHorizontalWs(code, labelStr.end);
+              if (afterLabelWs >= code.length) {
+                inDomainBlock = false;
+                validStatementLines.add(rawLine);
+                return true;
+              }
+              if (code.charAt(afterLabelWs) === ';') {
+                const afterSemi = code.slice(afterLabelWs + 1).trim();
+                recordError({
+                  kind: 'TRANSITION_SYNTAX',
+                  line: rawLine,
+                  col: colOffset + afterLabelWs + 1,
+                  detail: 'TRAILING_SEMI',
+                  rawToken: ';',
+                  candidateLine:
+                    !hadMidLineDirective && afterSemi.length === 0
+                      ? `${rawPrefix}${code.slice(0, afterLabelWs).trimEnd()}${commentSuffix}`
+                      : undefined,
+                });
+                return false;
+              }
+              if (code.charAt(afterLabelWs) === '；') {
+                const afterSemi = code.slice(afterLabelWs + 1).trim();
+                recordError({
+                  kind: 'BODY_FULLWIDTH',
+                  line: rawLine,
+                  col: colOffset + afterLabelWs + 1,
+                  fwIssues: [{ column: colOffset + afterLabelWs + 1, token: '；', ascii: '' }],
+                  fwTotal: 1,
+                  candidateLine:
+                    !hadMidLineDirective && afterSemi.length === 0
+                      ? `${rawPrefix}${code.slice(0, afterLabelWs).trimEnd()}${commentSuffix}`
+                      : undefined,
+                });
+                return false;
+              }
+              recordError({
+                kind: 'TRANSITION_SYNTAX',
+                line: rawLine,
+                col: colOffset + afterLabelWs + 1,
+                detail: 'TRAILING_TOKENS',
+                rawToken: code.slice(afterLabelWs).trim(),
+              });
+              return false;
+            }
+
+            // Unquoted transition label (`complex --> complicated : Pattern`)
+            const rawLabel = code.slice(labelStart).trimEnd();
+            const hasSemi = rawLabel.endsWith(';');
+            const cleanLabel = (hasSemi ? rawLabel.slice(0, -1) : rawLabel).trimEnd();
+            recordError({
+              kind: 'TRANSITION_SYNTAX',
+              line: rawLine,
+              col: colOffset + labelStart + 1,
+              detail: 'UNQUOTED_LABEL',
+              rawToken: cleanLabel,
+              candidateLine:
+                !hadMidLineDirective && cleanLabel.length > 0
+                  ? `${rawPrefix}${code.slice(0, labelStart)}"${escapeCynefinDoubleQuoted(cleanLabel)}"${commentSuffix}`
+                  : undefined,
+            });
+            return false;
+          }
+
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+              true
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'TRANSITION_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterTargetWs + 1,
+            detail: 'TRAILING_TOKENS',
+            rawToken: code.slice(afterTargetWs).trim(),
+          });
+          return false;
+        }
+
+        // 5b. Valid lowercase domain block opener (`complex`, `complicated`, `clear`, `chaotic`, `confusion`)
+        if (CYNEFIN_VALID_DOMAIN_SET.has(word)) {
+          const nextNonWs = code.charAt(afterWordWs);
+          if (nextNonWs === ':') {
+            const afterColonWs = skipWardleyHorizontalWs(code, afterWordWs + 1);
+            const restAfterColon = code.slice(afterColonWs).trimEnd();
+            recordError({
+              kind: 'DOMAIN_COLON',
+              line: rawLine,
+              col: colOffset + afterWordWs + 1,
+              rawToken: word,
+              candidateLine: hadMidLineDirective
+                ? undefined
+                : `${rawPrefix}${code.slice(0, wordEnd)}${restAfterColon.length > 0 ? ` ${restAfterColon}` : ''}${commentSuffix}`,
+            });
+            return false;
+          }
+          if (nextNonWs === '：') {
+            const afterColonWs = skipWardleyHorizontalWs(code, afterWordWs + 1);
+            const restAfterColon = code.slice(afterColonWs).trimEnd();
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + afterWordWs + 1,
+              fwIssues: [{ column: colOffset + afterWordWs + 1, token: '：', ascii: '' }],
+              fwTotal: 1,
+              candidateLine: hadMidLineDirective
+                ? undefined
+                : `${rawPrefix}${code.slice(0, wordEnd)}${restAfterColon.length > 0 ? ` ${restAfterColon}` : ''}${commentSuffix}`,
+            });
+            return false;
+          }
+          if (nextNonWs === '{') {
+            const afterBraceWs = skipWardleyHorizontalWs(code, afterWordWs + 1);
+            const restAfterBrace = code.slice(afterBraceWs).trimEnd();
+            recordError({
+              kind: 'BLOCK_SYNTAX',
+              line: rawLine,
+              col: colOffset + afterWordWs + 1,
+              detail: 'DOMAIN_OPEN_BRACE',
+              rawToken: '{',
+              candidateLine: hadMidLineDirective
+                ? undefined
+                : `${rawPrefix}${code.slice(0, wordEnd)}${restAfterBrace.length > 0 ? ` ${restAfterBrace}` : ''}${commentSuffix}`,
+            });
+            return false;
+          }
+          if (nextNonWs === ';') {
+            const afterSemi = code.slice(afterWordWs + 1).trim();
+            recordError({
+              kind: 'BLOCK_SYNTAX',
+              line: rawLine,
+              col: colOffset + afterWordWs + 1,
+              detail: 'TRAILING_SEMI',
+              rawToken: ';',
+              candidateLine:
+                !hadMidLineDirective && afterSemi.length === 0
+                  ? `${rawPrefix}${code.slice(0, wordEnd)}${commentSuffix}`
+                  : undefined,
+            });
+            return false;
+          }
+          if (nextNonWs === '；') {
+            const afterSemi = code.slice(afterWordWs + 1).trim();
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + afterWordWs + 1,
+              fwIssues: [{ column: colOffset + afterWordWs + 1, token: '；', ascii: '' }],
+              fwTotal: 1,
+              candidateLine:
+                !hadMidLineDirective && afterSemi.length === 0
+                  ? `${rawPrefix}${code.slice(0, wordEnd)}${commentSuffix}`
+                  : undefined,
+            });
+            return false;
+          }
+          if (
+            nextNonWs === '\u3000' &&
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+              true
+            )
+          ) {
+            return false;
+          }
+
+          inDomainBlock = true;
+          currentDomainIndent = cur;
+          cur = afterWordWs;
+          continue;
+        }
+
+        // 5c. Disambiguate `CYNEFIN_INVALID_DOMAIN` vs `CYNEFIN_UNQUOTED_ITEM`
+        const restAfterWord = code.slice(afterWordWs).trimEnd();
+        const restStartsWithQuote = restAfterWord.startsWith('"') || restAfterWord.startsWith("'");
+        const firstRestCh = restAfterWord.charAt(0);
+        const hasDomainDelimPrefix =
+          firstRestCh === ':' || firstRestCh === '：' || firstRestCh === '{';
+        const tailAfterDelim = hasDomainDelimPrefix ? restAfterWord.slice(1).trimStart() : '';
+        const delimTailIsValid =
+          hasDomainDelimPrefix &&
+          (tailAfterDelim.length === 0 ||
+            tailAfterDelim.startsWith('"') ||
+            tailAfterDelim.startsWith("'"));
+        const isStandaloneOrDomainTail =
+          restAfterWord.length === 0 || restStartsWithQuote || delimTailIsValid;
+        if (isStandaloneOrDomainTail) {
+          const domainRes = resolveCynefinDomainWord(
+            word,
+            !inDomainBlock || cur <= currentDomainIndent || restStartsWithQuote || delimTailIsValid
+          );
+          if (domainRes.canonical !== undefined) {
+            const strippedTail = delimTailIsValid
+              ? tailAfterDelim.length > 0
+                ? ` ${tailAfterDelim}`
+                : ''
+              : restAfterWord.length > 0
+                ? ` ${restAfterWord}`
+                : '';
+            recordError({
+              kind: 'INVALID_DOMAIN',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: domainRes.kind ?? 'unknown',
+              rawToken: word,
+              extraToken: domainRes.canonical,
+              candidateLine: hadMidLineDirective
+                ? undefined
+                : `${rawPrefix}${code.slice(0, cur)}${domainRes.canonical}${strippedTail}${commentSuffix}`,
+            });
+            return false;
+          }
+        }
+
+        if (!inDomainBlock) {
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+              true
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'INVALID_DOMAIN',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'unknown',
+            rawToken: word,
+          });
+          return false;
+        }
+      }
+
+      // 6. Unquoted item inside an open domain block (`  Microservices`, `  - Run chaos test`, `  * Probe`, `  探索（2026）`)
+      if (inDomainBlock) {
+        const rawItemFull = code.slice(cur).trimEnd();
+        const bulletMatch = /^[*-][\t ]+([^\t ].*)$/.exec(rawItemFull);
+        const itemText = bulletMatch ? bulletMatch[1].trim() : rawItemFull;
+        recordError({
+          kind: 'UNQUOTED_ITEM',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: bulletMatch ? 'BULLET_ITEM' : 'PLAIN_ITEM',
+          rawToken: itemText,
+          candidateLine:
+            !hadMidLineDirective && itemText.length > 0
+              ? `${rawPrefix}${code.slice(0, cur)}"${escapeCynefinDoubleQuoted(itemText)}"${commentSuffix}`
+              : undefined,
+        });
+        return false;
+      }
+
+      if (
+        tryRecordFullwidth(
+          code,
+          rawLine,
+          colOffset,
+          rawPrefix,
+          commentSuffix,
+          hadMidLineDirective,
+          true
+        )
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'INVALID_DOMAIN',
+        line: rawLine,
+        col: colOffset + cur + 1,
+        detail: 'unknown',
+        rawToken: code.slice(cur).trim(),
+      });
+      return false;
+    }
+
+    validStatementLines.add(rawLine);
+    return true;
+  };
+
+  // 2. Walk post-directive lines mirroring `cleanupComments` + `cynefin.langium`
+  for (const entry of postDirLines) {
+    if (firstError !== undefined) {
+      break;
+    }
+    const rawLine = entry.rawLine;
+    const ctx = lineContexts[rawLine - 1];
+    if (ctx) {
+      ctx.inDomainBlock = inDomainBlock;
+    }
+
+    const firstNonWs = skipWardleyHorizontalWs(entry.text, 0);
+    // `cleanupComments` strips full-line `^\s*%%(?!{)` comments BEFORE Langium sees `accDescr { ... }`
+    if (entry.text.startsWith('%%', firstNonWs) && !entry.text.startsWith('%%{', firstNonWs)) {
+      if (ctx) {
+        ctx.isComment = true;
+      }
+      continue;
+    }
+
+    if (inAccDescr !== undefined) {
+      if (ctx) {
+        ctx.inAccDescr = true;
+      }
+      const closeBrace = entry.text.indexOf('}');
+      if (closeBrace !== -1) {
+        const afterClose = skipWardleyHorizontalWs(entry.text, closeBrace + 1);
+        if (
+          afterClose < entry.text.length &&
+          !entry.text.startsWith('%%', afterClose) &&
+          !isIshikawaAllWhitespace(entry.text.slice(afterClose))
+        ) {
+          recordError({
+            kind: 'BLOCK_SYNTAX',
+            line: rawLine,
+            col: entry.colOffset + afterClose + 1,
+            detail: 'TRAILING_AFTER_ACCDESCR',
+            rawToken: entry.text.slice(afterClose).trim(),
+          });
+        }
+        inAccDescr = undefined;
+      }
+      continue;
+    }
+
+    if (firstNonWs >= entry.text.length || isIshikawaAllWhitespace(entry.text)) {
+      if (ctx && !entry.directiveOnly) {
+        ctx.isBlank = true;
+      }
+      continue;
+    }
+
+    if (awaitingAccDescrBrace !== undefined) {
+      const pendingAcc = awaitingAccDescrBrace;
+      awaitingAccDescrBrace = undefined;
+      if (entry.text.charAt(firstNonWs) === '{') {
+        if (ctx) {
+          ctx.inAccDescr = true;
+        }
+        const closeBrace = entry.text.indexOf('}', firstNonWs + 1);
+        if (closeBrace !== -1) {
+          const afterClose = skipWardleyHorizontalWs(entry.text, closeBrace + 1);
+          if (
+            afterClose < entry.text.length &&
+            !entry.text.startsWith('%%', afterClose) &&
+            !isIshikawaAllWhitespace(entry.text.slice(afterClose))
+          ) {
+            recordError({
+              kind: 'BLOCK_SYNTAX',
+              line: rawLine,
+              col: entry.colOffset + afterClose + 1,
+              detail: 'TRAILING_AFTER_ACCDESCR',
+              rawToken: entry.text.slice(afterClose).trim(),
+            });
+          } else {
+            validStatementLines.add(rawLine);
+          }
+          continue;
+        }
+        if (getLastCloseBraceLineIdx() >= rawLine) {
+          inAccDescr = { openLine: rawLine, openCol: entry.colOffset + firstNonWs + 1 };
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        recordError({
+          kind: 'BLOCK_SYNTAX',
+          line: rawLine,
+          col: entry.colOffset + firstNonWs + 1,
+          detail: 'UNCLOSED_ACCDESCR',
+          rawToken: '{',
+        });
+        continue;
+      }
+      recordError({
+        kind: 'BLOCK_SYNTAX',
+        line: pendingAcc.openLine,
+        col: pendingAcc.openCol,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: 'accDescr',
+      });
+      continue;
+    }
+
+    const { code, commentSuffix } = stripCynefinInlineComment(entry.text);
+    const p = skipWardleyHorizontalWs(code, 0);
+    if (p >= code.length) {
+      if (ctx) {
+        ctx.isComment = true;
+      }
+      continue;
+    }
+
+    // Header line (`cynefin-beta` | `cynefin-beta:`)
+    if (!seenHeader) {
+      seenHeader = true;
+      const afterLead = code.slice(p);
+      if (afterLead.startsWith('cynefin-beta')) {
+        const hasColon = afterLead.startsWith('cynefin-beta:');
+        const kwLen = hasColon ? 13 : 12;
+        const afterKw = afterLead.slice(kwLen);
+        if (afterKw.length === 0 || isIshikawaAllWhitespace(afterKw)) {
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        const firstAfter = afterKw.charAt(0);
+        if (!hasColon && !isWardleyHorizontalWs(firstAfter.charCodeAt(0))) {
+          const errCol = entry.colOffset + p + kwLen + 1;
+          const fwAscii =
+            firstAfter === '：'
+              ? ':'
+              : firstAfter === '；'
+                ? ''
+                : firstAfter === '\u3000'
+                  ? ' '
+                  : undefined;
+          if (fwAscii !== undefined) {
+            const afterRest = normalizeCynefinHeaderRest(`${fwAscii}${afterKw.slice(1)}`);
+            recordError({
+              kind: 'HEADER_FULLWIDTH',
+              line: rawLine,
+              col: errCol,
+              rawToken: firstAfter,
+              fwIssues: [{ column: errCol, token: firstAfter, ascii: fwAscii }],
+              fwTotal: 1,
+              candidateLine:
+                !entry.hadMidLineDirective && afterRest !== undefined
+                  ? `${entry.rawPrefix}${code.slice(0, p)}cynefin-beta${afterRest}${commentSuffix}`
+                  : undefined,
+            });
+          } else {
+            const afterRest = normalizeCynefinHeaderRest(afterKw);
+            recordError({
+              kind: 'HEADER_SYNTAX',
+              line: rawLine,
+              col: errCol,
+              detail: 'INVALID_HEADER_SUFFIX',
+              rawToken: afterKw.trim(),
+              candidateLine:
+                !entry.hadMidLineDirective && afterRest !== undefined
+                  ? `${entry.rawPrefix}${code.slice(0, p)}cynefin-beta${afterRest}${commentSuffix}`
+                  : undefined,
+            });
+          }
+          continue;
+        }
+
+        const remainderStart = skipWardleyHorizontalWs(code, p + kwLen);
+        if (remainderStart >= code.length) {
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        const remainderText = code.slice(remainderStart);
+        if (CYNEFIN_INLINE_VALID_START_RE.test(remainderText)) {
+          parseCynefinLineContent(
+            code,
+            remainderStart,
+            rawLine,
+            entry.colOffset,
+            entry.rawPrefix,
+            commentSuffix,
+            entry.hadMidLineDirective
+          );
+          continue;
+        }
+        if (
+          remainderText.startsWith('\u3000') &&
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            entry.colOffset,
+            entry.rawPrefix,
+            commentSuffix,
+            entry.hadMidLineDirective,
+            true
+          )
+        ) {
+          continue;
+        }
+        recordError({
+          kind: 'HEADER_SYNTAX',
+          line: rawLine,
+          col: entry.colOffset + remainderStart + 1,
+          detail: 'INVALID_HEADER_TAIL',
+          rawToken: remainderText.trim(),
+          candidateLine: entry.hadMidLineDirective
+            ? undefined
+            : `${entry.rawPrefix}${code.slice(0, p)}cynefin-beta${commentSuffix}`,
+        });
+        continue;
+      }
+
+      recordError({
+        kind: 'HEADER_SYNTAX',
+        line: rawLine,
+        col: entry.colOffset + p + 1,
+        detail: 'INVALID_HEADER',
+        rawToken: afterLead.trim(),
+      });
+      continue;
+    }
+
+    parseCynefinLineContent(
+      code,
+      p,
+      rawLine,
+      entry.colOffset,
+      entry.rawPrefix,
+      commentSuffix,
+      entry.hadMidLineDirective
+    );
+  }
+
+  // 3. EOF checks
+  if (firstError === undefined) {
+    if (inAccDescr !== undefined) {
+      recordError({
+        kind: 'BLOCK_SYNTAX',
+        line: inAccDescr.openLine,
+        col: inAccDescr.openCol,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: '{',
+      });
+    } else if (awaitingAccDescrBrace !== undefined) {
+      recordError({
+        kind: 'BLOCK_SYNTAX',
+        line: awaitingAccDescrBrace.openLine,
+        col: awaitingAccDescrBrace.openCol,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: 'accDescr',
+      });
+    }
+  }
+
+  return {
+    headerIdx,
+    scanStartIdx: safeStart,
+    valid: seenHeader && firstError === undefined,
+    lineContexts,
+    validStatementLines,
+    firstError,
+  };
+};
+
+const MAX_CYNEFIN_PATCH_LINES = 2_000;
+
+const evaluateCynefinPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  scanStartIdx = headerIdx
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined || rawLines.length > MAX_CYNEFIN_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const lineIdx = targetLine - 1;
+  if (lineIdx < 0 || lineIdx >= rawLines.length) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (lineIdx === headerIdx) {
+    const afterDir = clean.includes('%%{') ? splitLeadingInlineDirectives(clean).rest : clean;
+    if (!/^\s*cynefin-beta(?:[\s:]|$)/.test(afterDir)) {
+      return { resolved: false, suggestion: undefined };
+    }
+  }
+  const patched = [...rawLines];
+  patched[lineIdx] = clean;
+  const check = scanCynefinStructure(patched, headerIdx, scanStartIdx);
+  return {
+    resolved: check.valid,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+/**
+ * Zero-FP O(L) CJK full-width scanner for `cynefin-beta`, strictly gated by P0-1 O(1)
+ * `structure.firstError`. Preserves all valid CJK/full-width punctuation in frontmatter,
+ * `%%` comments, `%%{...}%%` directives, `title`/`accTitle`/`accDescr`, and `STRING` literals.
+ */
+const scanCynefinLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: CynefinDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (
+    err === undefined ||
+    err.line !== lineNumber ||
+    line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH
+  ) {
+    return undefined;
+  }
+  if (err.kind !== 'HEADER_FULLWIDTH' && err.kind !== 'BODY_FULLWIDTH') {
+    return undefined;
+  }
+  const issues = err.fwIssues;
+  if (!issues || issues.length === 0) {
+    return undefined;
+  }
+  const totalIssues = err.fwTotal ?? issues.length;
+  const issueLines = issues.map((issue) =>
+    issue.ascii.length === 0
+      ? `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> remove '${issue.token}'`
+      : `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+  const suggestion = evaluateCynefinPatchedLine(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  const leadHint =
+    err.kind === 'HEADER_FULLWIDTH'
+      ? 'Full-width punctuation detected in Cynefin header:'
+      : 'Full-width punctuation detected outside quotes:';
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `${leadHint}\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const detectCynefinSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: CynefinDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    return undefined;
+  }
+
+  if (err.kind === 'HEADER_FULLWIDTH' || err.kind === 'BODY_FULLWIDTH') {
+    return scanCynefinLineForFullwidth(
+      rawLines,
+      rawLines[err.line - 1] ?? '',
+      err.line,
+      headerIdx,
+      structure
+    );
+  }
+
+  const suggestion = evaluateCynefinPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+
+  switch (err.kind) {
+    case 'HEADER_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      return {
+        code: 'CYNEFIN_HEADER_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Unexpected text '${displayTok}' on the Cynefin diagram header. Start with 'cynefin-beta' (or 'cynefin-beta:') with no direction or trailing punctuation.`,
+        suggestion,
+      };
+    }
+    case 'INVALID_DOMAIN': {
+      const displayDomain = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const validList = CYNEFIN_VALID_DOMAINS.map((d) => `'${d}'`).join(', ');
+      let hint: string;
+      if (err.detail === 'legacy' && err.extraToken !== undefined) {
+        hint = `Legacy Cynefin domain '${displayDomain}' is not accepted. Use '${err.extraToken}' instead (valid domains: ${validList}).`;
+      } else if (err.detail === 'case' && err.extraToken !== undefined) {
+        hint = `Cynefin domain '${displayDomain}' must be lowercase. Use '${err.extraToken}' (valid domains: ${validList}).`;
+      } else if (err.detail === 'typo' && err.extraToken !== undefined) {
+        hint = `Unknown Cynefin domain '${displayDomain}'. Did you mean '${err.extraToken}'? Valid domains are ${validList}.`;
+      } else {
+        hint = `Unknown Cynefin domain '${displayDomain}'. Valid domains are ${validList}.`;
+      }
+      return {
+        code: 'CYNEFIN_INVALID_DOMAIN',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'DOMAIN_COLON': {
+      const displayDomain = truncateHintExcerpt(err.rawToken ?? 'complex', 24);
+      return {
+        code: 'CYNEFIN_DOMAIN_COLON',
+        line: err.line,
+        column: err.col,
+        hint: `Domain header '${displayDomain}' does not take a trailing ':'. Remove ':' and place quoted items on subsequent lines (or separated by spaces).`,
+        suggestion,
+      };
+    }
+    case 'UNQUOTED_ITEM': {
+      const displayItem = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'BULLET_ITEM'
+          ? `Cynefin domain items must be quoted strings without bullet markers. Wrap '${displayItem}' in quotes (for example, '"${displayItem}"').`
+          : `Cynefin domain items must be wrapped in quotes. Write '"${displayItem}"' instead of unquoted '${displayItem}'.`;
+      return {
+        code: 'CYNEFIN_UNQUOTED_ITEM',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'TRANSITION_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'WRONG_ARROW') {
+        hint = `Cynefin transitions require '-->' instead of '${displayTok}' (for example, 'complex --> complicated').`;
+      } else if (err.detail === 'SPLIT_ARROW') {
+        hint = `Split arrow '${displayTok}' is not supported in Cynefin. Write '<from> --> <to> : "label"' instead.`;
+      } else if (err.detail === 'PIPE_LABEL') {
+        hint = `Pipe transition label '${displayTok}' is not supported in Cynefin. Use ': "label"' after the target domain (for example, 'complex --> complicated : "Pattern"').`;
+      } else if (err.detail === 'UNQUOTED_LABEL') {
+        hint = `Transition label '${displayTok}' must be wrapped in quotes (for example, ': "${displayTok}"').`;
+      } else if (err.detail === 'MISSING_LABEL') {
+        hint =
+          "Missing quoted label after ':' in transition. Add a quoted label (for example, ': \"Pattern\"') or remove ':'.";
+      } else if (err.detail === 'MISSING_COLON') {
+        hint = `Missing ':' before transition label '${displayTok}'. Write '<from> --> <to> : ${displayTok}'.`;
+      } else if (err.detail === 'MISSING_TARGET') {
+        hint =
+          "Transition arrow '-->' is missing a target domain (valid domains: 'complex', 'complicated', 'clear', 'chaotic', 'confusion').";
+      } else if (err.detail === 'TRAILING_SEMI') {
+        hint = "Cynefin transitions do not take a trailing ';'. Remove ';' at the end of the line.";
+      } else {
+        hint = `Invalid Cynefin transition syntax near '${displayTok}'. Use '<from> --> <to>' or '<from> --> <to> : "label"' ending with a newline.`;
+      }
+      return {
+        code: 'CYNEFIN_TRANSITION_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'UNCLOSED_STRING': {
+      const q = err.rawToken === "'" ? "'" : '"';
+      return {
+        code: 'CYNEFIN_UNCLOSED_STRING',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed ${q === "'" ? 'single' : 'double'} quote '${q}' starting at line ${err.line}, column ${err.col}. Close the string with '${q}'.`,
+        suggestion,
+      };
+    }
+    case 'ORPHAN_ITEM': {
+      const displayItem = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const validList = CYNEFIN_VALID_DOMAINS.map((d) => `'${d}'`).join(', ');
+      return {
+        code: 'CYNEFIN_ORPHAN_ITEM',
+        line: err.line,
+        column: err.col,
+        hint: `Item ${displayItem} must appear inside a domain block. Add one of the 5 Cynefin domain headers (${validList}) before it.`,
+      };
+    }
+    case 'BLOCK_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'DOMAIN_OPEN_BRACE') {
+        hint =
+          "Cynefin domain blocks do not use '{ ... }' braces. Remove '{' and list quoted items under the domain keyword.";
+      } else if (err.detail === 'STRAY_CLOSE_BRACE') {
+        hint = "Unexpected '}' — Cynefin domain blocks do not use curly braces.";
+      } else if (err.detail === 'STRAY_END') {
+        hint =
+          "Unexpected 'end' — Cynefin domain blocks do not use 'end' terminators. Start the next domain keyword directly.";
+      } else if (err.detail === 'SUBGRAPH_UNSUPPORTED') {
+        hint =
+          "Cynefin diagrams do not support 'subgraph'. Group items under one of the 5 domain keywords ('complex', 'complicated', 'clear', 'chaotic', 'confusion').";
+      } else if (err.detail === 'TITLE_COLON') {
+        hint = "Remove ':' after 'title'. Write 'title My Title' with a space instead of ':'.";
+      } else if (err.detail === 'UNCLOSED_ACCDESCR') {
+        hint = `Unclosed 'accDescr {' block starting at line ${err.line}, column ${err.col}. Close it with '}'.`;
+      } else if (err.detail === 'TRAILING_AFTER_ACCDESCR') {
+        hint = `Unexpected text '${displayTok}' after closing '}' of 'accDescr { ... }'. Place subsequent statements on a new line.`;
+      } else if (err.detail === 'TRAILING_SEMI') {
+        hint = "Cynefin statements do not use trailing ';' semicolons. Remove ';'.";
+      } else {
+        hint = `Unexpected block syntax '${displayTok}' in Cynefin diagram.`;
+      }
+      return {
+        code: 'CYNEFIN_BLOCK_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -93851,6 +96170,7 @@ export function buildErrorDiagnostic(
   const isIshikawa = isIshikawaDiagram(options?.diagramType, headerLine);
   const isWardley = isWardleyDiagram(options?.diagramType, headerLine);
   const isAgentflow = isAgentflowDiagram(options?.diagramType, headerLine);
+  const isCynefin = isCynefinDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -94192,6 +96512,9 @@ export function buildErrorDiagnostic(
   const agentflowStructure = isAgentflow
     ? scanAgentflowStructure(rawLines, headerIdx, frontmatterLineOffset)
     : undefined;
+  const cynefinStructure = isCynefin
+    ? scanCynefinStructure(rawLines, headerIdx, frontmatterLineOffset)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -94291,6 +96614,9 @@ export function buildErrorDiagnostic(
     isAgentflow,
     agentflowStructure,
     agentflowRawLines: rawLines,
+    isCynefin,
+    cynefinStructure,
+    cynefinRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -94494,7 +96820,8 @@ export function buildErrorDiagnostic(
         isTreeView ||
         isIshikawa ||
         isWardley ||
-        isAgentflow,
+        isAgentflow ||
+        isCynefin,
       diagramType: options?.diagramType,
     });
   }
@@ -94524,7 +96851,8 @@ export function buildErrorDiagnostic(
         isTreeView ||
         isIshikawa ||
         isWardley ||
-        isAgentflow,
+        isAgentflow ||
+        isCynefin,
       diagramType: options?.diagramType,
     });
   }
@@ -94677,6 +97005,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectWardleySyntaxMistakes(rawLines, headerIdx, wardleyStructure);
   } else if (isAgentflow && agentflowStructure) {
     syntaxMistake = detectAgentflowSyntaxMistakes(rawLines, headerIdx, agentflowStructure);
+  } else if (isCynefin && cynefinStructure) {
+    syntaxMistake = detectCynefinSyntaxMistakes(rawLines, headerIdx, cynefinStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -94698,7 +97028,8 @@ export function buildErrorDiagnostic(
         isTreeView ||
         isIshikawa ||
         isWardley ||
-        isAgentflow,
+        isAgentflow ||
+        isCynefin,
       diagramType: options?.diagramType,
     });
   }
@@ -94728,7 +97059,8 @@ export function buildErrorDiagnostic(
         isTreeView ||
         isIshikawa ||
         isWardley ||
-        isAgentflow,
+        isAgentflow ||
+        isCynefin,
       diagramType: options?.diagramType,
     });
   }
