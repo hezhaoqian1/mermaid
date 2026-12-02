@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1256,6 +1256,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'venn-beta',
   'usecase-beta',
   'swimlane-beta',
+  'treeView-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -1843,6 +1844,16 @@ const extractParserPosition = (
     };
   }
 
+  // 4b. Preprocessor line-prefixed errors (e.g. treeView `Line N: ...`, 1-based)
+  const leadingLineMatch = /^Line (\d+):\s/.exec(message);
+  if (leadingLineMatch) {
+    return {
+      cleanedLine: Math.max(1, Number.parseInt(leadingLineMatch[1], 10)),
+      column: 1,
+      hasExplicitPosition: true,
+    };
+  }
+
   // 5. Fallback to `hash.line` when finite and >= 1
   if (hash && (typeof hash.line === 'number' || typeof hash.line === 'string')) {
     const parsedLine = toPositiveIntOrUndefined(Number(hash.line));
@@ -2212,6 +2223,21 @@ const SWIMLANE_EXCLUDED_HEADER_WORD_RE =
   /^(?:swim(?:s|m(?:er|ing)s?|suits?|wear)?|lanes?|(?:air|bi|sea|hydro|mono)planes?)(?:$|[\s!,.:;?：；])/i;
 const SWIMLANE_HEADER_ALIAS_TOKEN_RE =
   /^swim[_-]?lanes?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?$/i;
+const TREEVIEW_EXCLUDED_HEADER_WORD_RE =
+  /^(?:tree(?!(?:[\t ]+|[_-])?views?\b)(?:s|d|less|tops?|houses?|lines?|frogs?)?|view(?:s|ed|ing|ers?|points?)?|review(?:s|ed|ing|ers?)?|preview(?:s|ed|ing)?|overviews?|interview(?:s|ed|ing|ers?)?)(?:$|[\s!,.:;?：；])/i;
+const TREEVIEW_HEADER_ALIAS_TOKEN_RE =
+  /^tree[_-]?views?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?$/i;
+
+const normalizeTreeViewHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[:;：；]$/.test(trimmed)) {
+    return '';
+  }
+  return undefined;
+};
 
 const extractUsecaseInlineDirection = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -3016,6 +3042,23 @@ const detectUnknownDiagramHeader = (
           suggestion: normalizedRest !== undefined ? `swimlane-beta${normalizedRest}` : undefined,
         };
       }
+      if (
+        !TREEVIEW_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        TREEVIEW_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeTreeViewHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `treeView-beta${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in TreeView diagram header '${displayToken}'. Use ASCII 'treeView-beta'.`,
+          suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
     }
   }
 
@@ -3124,6 +3167,45 @@ const detectUnknownDiagramHeader = (
         column,
         hint: `Invalid Swimlane diagram header '${displayToken}${truncateHintExcerpt(spacedSwim[0], 24)}'. Use 'swimlane-beta' (optionally followed by a direction such as 'LR' or 'TB').`,
         suggestion: normalizedRest !== undefined ? `swimlane-beta${normalizedRest}` : undefined,
+      };
+    }
+  }
+
+  // Spaced TreeView headers (`treeView beta`, `treeview beta`, `treeView diagram`, `treeView chart`, `tree view`, `tree view beta`)
+  if ((lowerToken === 'treeview' || lowerToken === 'treeviews') && headerRest !== undefined) {
+    const spacedTreeView = /^[\t ]+(?:beta|alpha|v\d+|diagram|chart)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedTreeView) {
+      const afterSpaced = headerRest.slice(spacedTreeView[0].length);
+      const normalizedRest = normalizeTreeViewHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `treeView-beta${normalizedRest}` : undefined;
+      return {
+        code: 'TREEVIEW_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid TreeView diagram header '${displayToken}${truncateHintExcerpt(spacedTreeView[0], 24)}'. Use 'treeView-beta' on its own line.`,
+        suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+  if (lowerToken === 'tree' && headerRest !== undefined) {
+    const spacedTree =
+      /^[\t ]+views?(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedTree) {
+      const afterSpaced = headerRest.slice(spacedTree[0].length);
+      const normalizedRest = normalizeTreeViewHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `treeView-beta${normalizedRest}` : undefined;
+      return {
+        code: 'TREEVIEW_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid TreeView diagram header '${displayToken}${truncateHintExcerpt(spacedTree[0], 24)}'. Use 'treeView-beta' on its own line.`,
+        suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
       };
     }
   }
@@ -3409,7 +3491,9 @@ const detectUnknownDiagramHeader = (
                                                 ? normalizeVennHeaderRest(headerRest)
                                                 : canonical === 'usecase-beta'
                                                   ? normalizeUsecaseHeaderRest(headerRest)
-                                                  : headerRest;
+                                                  : canonical === 'treeView-beta'
+                                                    ? normalizeTreeViewHeaderRest(headerRest)
+                                                    : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -3423,6 +3507,18 @@ const detectUnknownDiagramHeader = (
               ? `Diagram headers are case-sensitive. Use 'usecase-beta' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
               : `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
           suggestion: evaluateUsecasePatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
+      if (canonical === 'treeView-beta') {
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint: "Diagram headers are case-sensitive. Did you mean 'treeView-beta'?",
+          suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
             .suggestion,
         };
       }
@@ -3680,6 +3776,25 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit TreeView aliases checked BEFORE fuzzy Levenshtein (`treeView`, `treeview`, `tree-view`,
+  // `tree_view`, `tree-view-beta`, `tree_view_beta`, `treeViewBeta`, `treeViewDiagram`, `treeViewChart`)
+  if (
+    !TREEVIEW_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'treeview-beta' &&
+    TREEVIEW_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeTreeViewHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `treeView-beta${normalizedRest}` : undefined;
+    return {
+      code: 'TREEVIEW_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid TreeView diagram header '${displayToken}'. TreeView diagrams require the camelCase 'treeView-beta' header on its own line.`,
+      suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -3716,6 +3831,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'swimlane-beta' && SWIMLANE_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'treeView-beta' && TREEVIEW_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -3779,7 +3897,9 @@ const detectUnknownDiagramHeader = (
                                                 ? normalizeVennHeaderRest(headerRest)
                                                 : bestKeyword === 'usecase-beta'
                                                   ? normalizeUsecaseHeaderRest(headerRest)
-                                                  : headerRest;
+                                                  : bestKeyword === 'treeView-beta'
+                                                    ? normalizeTreeViewHeaderRest(headerRest)
+                                                    : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -3788,9 +3908,16 @@ const detectUnknownDiagramHeader = (
               headerLineNumber,
               normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
             ).suggestion
-          : normalizedRest !== undefined
-            ? `${bestKeyword}${normalizedRest}`
-            : undefined;
+          : bestKeyword === 'treeView-beta'
+            ? evaluateTreeViewPatchedLine(
+                rawLines,
+                headerIdx,
+                headerLineNumber,
+                normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
+              ).suggestion
+            : normalizedRest !== undefined
+              ? `${bestKeyword}${normalizedRest}`
+              : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -4410,6 +4537,34 @@ export function isUsecaseDiagram(diagramType?: string, headerLine?: string): boo
   return dt === 'usecase' || dt === 'usecase-beta';
 }
 
+const TREEVIEW_HEADER_FALLBACK_RE =
+  /^(?:tree[_-]?view(?:-beta(?:$|[\s:;_：；]|(?=%%)|\w)|(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)?(?:$|[\s:;：；]|(?=%%)))|tree[\t ]+views?(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?(?:$|[\s:;：；]|(?=%%)))/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid TreeView diagram (`treeView-beta`). Guards strictly against `diagramType === 'error'`,
+ * other known diagram types, and colliding English prose words (`tree`, `trees`, `view`, `views`,
+ * `review`, `preview`, `overview`, `interview`, etc.).
+ */
+export function isTreeViewDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'treeview' && dt !== 'treeview-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (TREEVIEW_EXCLUDED_HEADER_WORD_RE.test(afterLeadingDir)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return TREEVIEW_HEADER_FALLBACK_RE.test(afterLeadingDir);
+    }
+  }
+  return dt === 'treeview' || dt === 'treeview-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -4513,6 +4668,9 @@ interface FullwidthScanOptions {
   isUsecase?: boolean;
   usecaseStructure?: UsecaseDiagramStructure;
   usecaseRawLines?: readonly string[];
+  isTreeView?: boolean;
+  treeViewStructure?: TreeViewDiagramStructure;
+  treeViewRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -5446,6 +5604,18 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isUsecase) {
+    return undefined;
+  }
+  if (options.isTreeView && options.treeViewStructure) {
+    return scanTreeViewLineForFullwidth(
+      options.treeViewRawLines ?? [],
+      line,
+      lineNumber,
+      options.treeViewStructure.headerIdx,
+      options.treeViewStructure
+    );
+  }
+  if (options.isTreeView) {
     return undefined;
   }
   if (
@@ -81357,6 +81527,1790 @@ const detectUsecaseSyntaxMistakes = (
   return undefined;
 };
 
+type TreeViewErrorKind =
+  | 'HEADER_SYNTAX'
+  | 'HEADER_FULLWIDTH'
+  | 'BOX_EMPTY_NODE'
+  | 'BOX_MIXED_INDENT'
+  | 'BOX_MULTILINE_ACCDESCR'
+  | 'ICON_SYNTAX'
+  | 'ICON_FULLWIDTH'
+  | 'TITLE_PREFIX_STEAL'
+  | 'METADATA_AFTER_NODES'
+  | 'BARE_HEADER_KEYWORD_NODE'
+  | 'UNCLOSED_QUOTE'
+  | 'MISMATCHED_FULLWIDTH_QUOTE'
+  | 'CLASS_MISSING_SPACE'
+  | 'CLASS_INVALID_NAME'
+  | 'CLASS_FULLWIDTH'
+  | 'STANDALONE_ANNOTATION'
+  | 'DESC_MISSING_SPACE'
+  | 'TRAILING_WHITESPACE'
+  | 'BLANK_WHITESPACE_LINE'
+  | 'INDENTED_COMMENT'
+  | 'INLINE_COMMENT_WS';
+
+interface TreeViewLineContext {
+  isHeaderLine: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  isBlank: boolean;
+  isBoxDecorationOnly: boolean;
+  inAccDescr: boolean;
+  boxPrefixLen: number;
+  preprocessedIndentLen: number;
+}
+
+interface TreeViewFullwidthIssue {
+  column: number;
+  token: string;
+  ascii: string;
+}
+
+interface TreeViewStructureError {
+  kind: TreeViewErrorKind;
+  line: number;
+  col: number;
+  rawToken?: string;
+  detail?: string;
+  candidateLine?: string;
+  fwIssues?: readonly TreeViewFullwidthIssue[];
+  fwTotal?: number;
+}
+
+interface TreeViewDiagramStructure {
+  headerIdx: number;
+  scanStartIdx: number;
+  isBoxDrawingMode: boolean;
+  valid: boolean;
+  lineContexts: TreeViewLineContext[];
+  firstError?: TreeViewStructureError;
+}
+
+const TREEVIEW_BOX_CHAR_RE = /[─━│┃└┗├┣]/;
+const TREEVIEW_BRANCH_CHAR_RE = /[└┗├┣]/;
+const TREEVIEW_DASH_CHAR_RE = /[─━]/;
+const TREEVIEW_DECORATION_ONLY_RE = /^[\s│┃]+$/;
+const TREEVIEW_ALL_DECORATION_RE = /^[\s─━│┃└┗├┣]+$/;
+const TREEVIEW_BOX_METADATA_RE = /^\s*(?:title[\t ]|accTitle[\t ]*:|accDescr[\t ]*[:{])/;
+const TREEVIEW_COMMENT_RE = /^\s*%%/;
+const TREEVIEW_VALID_ICON_INNER_RE = /^[\w-]*(?::[\w-]+)?$/;
+
+const isTreeViewAsciiIdentStart = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+
+const isTreeViewAsciiIdentChar = (code: number): boolean =>
+  isTreeViewAsciiIdentStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x2d;
+
+/**
+ * O(L) zero-ReDoS equivalent of `treeView.langium`'s `BARE_NAME` terminal.
+ * Stops before `[ \t]+icon(`, `[ \t]+##`, or `[ \t]+:::[ \t]*[A-Za-z_]`.
+ */
+const scanTreeViewBareNameEnd = (text: string, start: number): number => {
+  const len = text.length;
+  let i = start;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code === 0x20 || code === 0x09) {
+      const wsStart = i;
+      while (i < len && (text.charCodeAt(i) === 0x20 || text.charCodeAt(i) === 0x09)) {
+        i++;
+      }
+      if (text.startsWith('icon(', i) || text.startsWith('##', i)) {
+        return wsStart;
+      }
+      if (text.startsWith(':::', i)) {
+        let j = i + 3;
+        while (j < len && (text.charCodeAt(j) === 0x20 || text.charCodeAt(j) === 0x09)) {
+          j++;
+        }
+        if (j < len && isTreeViewAsciiIdentStart(text.charCodeAt(j))) {
+          return wsStart;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return len;
+};
+
+const normalizeTreeViewIconFullwidthChar = (ch: string): string | undefined => {
+  const code = ch.charCodeAt(0);
+  if (code === 0xff1a) {
+    return ':';
+  }
+  if (code === 0xff0d || code === 0x2014 || code === 0x2013) {
+    return '-';
+  }
+  if (code === 0xff08) {
+    return '(';
+  }
+  if (code === 0xff09) {
+    return ')';
+  }
+  if (code === 0xff3f) {
+    return '_';
+  }
+  if (code === 0x3000) {
+    return ' ';
+  }
+  if (code === 0x201c || code === 0x201d) {
+    return '"';
+  }
+  if (code === 0x2018 || code === 0x2019) {
+    return "'";
+  }
+  if (
+    (code >= 0xff10 && code <= 0xff19) ||
+    (code >= 0xff21 && code <= 0xff3a) ||
+    (code >= 0xff41 && code <= 0xff5a)
+  ) {
+    return String.fromCharCode(code - 0xfee0);
+  }
+  return undefined;
+};
+
+interface TreeViewIconInspection {
+  valid: boolean;
+  end: number;
+  kind?: 'ICON_SYNTAX' | 'ICON_FULLWIDTH';
+  detail?: string;
+  rawToken?: string;
+  fixedSegment?: string;
+  fwIssues?: TreeViewFullwidthIssue[];
+  fwTotal?: number;
+}
+
+const inspectTreeViewIconAt = (
+  text: string,
+  iconStart: number,
+  rawOffset: number
+): TreeViewIconInspection => {
+  const len = text.length;
+  const innerStart = iconStart + 5;
+  let closeIdx = -1;
+  let closeIsFullwidth = false;
+  let scanEnd = len;
+  for (let p = innerStart; p < len; p++) {
+    const ch = text.charAt(p);
+    if (ch === ')') {
+      closeIdx = p;
+      break;
+    }
+    if (ch === '）') {
+      closeIdx = p;
+      closeIsFullwidth = true;
+      break;
+    }
+    if (ch === ' ' || ch === '\t') {
+      let q = p;
+      while (q < len && (text.charCodeAt(q) === 0x20 || text.charCodeAt(q) === 0x09)) {
+        q++;
+      }
+      if (text.startsWith('##', q) || text.startsWith('icon(', q)) {
+        scanEnd = p;
+        break;
+      }
+      if (text.startsWith(':::', q)) {
+        let r = q + 3;
+        while (r < len && (text.charCodeAt(r) === 0x20 || text.charCodeAt(r) === 0x09)) {
+          r++;
+        }
+        if (r < len && isTreeViewAsciiIdentStart(text.charCodeAt(r))) {
+          scanEnd = p;
+          break;
+        }
+      }
+      p = q - 1;
+    }
+  }
+  const innerEnd = closeIdx !== -1 ? closeIdx : scanEnd;
+  const rawInner = text.slice(innerStart, innerEnd);
+  const segEnd = closeIdx !== -1 ? closeIdx + 1 : scanEnd;
+  if (closeIdx !== -1 && !closeIsFullwidth && TREEVIEW_VALID_ICON_INNER_RE.test(rawInner)) {
+    return { valid: true, end: segEnd };
+  }
+
+  // Check for full-width characters inside `icon(...)` or full-width closing `）`
+  const fwIssues: TreeViewFullwidthIssue[] = [];
+  let fwTotal = 0;
+  let normalizedInner = '';
+  let copiedFrom = 0;
+  for (let p = 0; p < rawInner.length; p++) {
+    const ch = rawInner.charAt(p);
+    const ascii = normalizeTreeViewIconFullwidthChar(ch);
+    if (ascii !== undefined) {
+      fwTotal++;
+      if (fwIssues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        fwIssues.push({
+          column: rawOffset + innerStart + p + 1,
+          token: ch,
+          ascii,
+        });
+      }
+      normalizedInner += rawInner.slice(copiedFrom, p) + ascii;
+      copiedFrom = p + 1;
+    }
+  }
+  normalizedInner += rawInner.slice(copiedFrom);
+  if (closeIsFullwidth) {
+    fwTotal++;
+    if (fwIssues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      fwIssues.push({
+        column: rawOffset + closeIdx + 1,
+        token: '）',
+        ascii: ')',
+      });
+    }
+  }
+  if (fwIssues.length > 0) {
+    const fixedSegment =
+      closeIdx !== -1 && TREEVIEW_VALID_ICON_INNER_RE.test(normalizedInner)
+        ? `icon(${normalizedInner})`
+        : undefined;
+    return {
+      valid: false,
+      end: segEnd,
+      kind: 'ICON_FULLWIDTH',
+      rawToken: text.slice(iconStart, segEnd),
+      fixedSegment,
+      fwIssues,
+      fwTotal,
+    };
+  }
+
+  // Unclosed `icon(...)`
+  if (closeIdx === -1) {
+    const trimmedInner = rawInner.trim();
+    const fixedSegment = TREEVIEW_VALID_ICON_INNER_RE.test(trimmedInner)
+      ? `icon(${trimmedInner})`
+      : undefined;
+    return {
+      valid: false,
+      end: segEnd,
+      kind: 'ICON_SYNTAX',
+      detail: 'UNCLOSED',
+      rawToken: text.slice(iconStart, segEnd),
+      fixedSegment,
+    };
+  }
+
+  // Quoted icon name: `icon("logos:react")` or `icon('logos:react')`
+  const quoteWrapMatch = /^[\t ]*(?:"([^"]*)"|'([^']*)')[\t ]*$/.exec(rawInner);
+  if (quoteWrapMatch) {
+    const unquoted = (quoteWrapMatch[1] ?? quoteWrapMatch[2] ?? '').trim();
+    const fixedSegment = TREEVIEW_VALID_ICON_INNER_RE.test(unquoted)
+      ? `icon(${unquoted})`
+      : undefined;
+    return {
+      valid: false,
+      end: segEnd,
+      kind: 'ICON_SYNTAX',
+      detail: 'QUOTED',
+      rawToken: text.slice(iconStart, segEnd),
+      fixedSegment,
+    };
+  }
+
+  // Spaces inside `icon(...)`: `icon( logos:react )` or `icon(logos : react)`
+  if (/[\t ]/.test(rawInner)) {
+    const compact = rawInner.replaceAll(/[\t ]+/g, '');
+    const fixedSegment = TREEVIEW_VALID_ICON_INNER_RE.test(compact)
+      ? `icon(${compact})`
+      : undefined;
+    return {
+      valid: false,
+      end: segEnd,
+      kind: 'ICON_SYNTAX',
+      detail: 'SPACES',
+      rawToken: text.slice(iconStart, segEnd),
+      fixedSegment,
+    };
+  }
+
+  // Trailing colon (`icon(logos:)`) or multiple colons (`icon(a:b:c)`)
+  if (rawInner.endsWith(':') || rawInner.indexOf(':') !== rawInner.lastIndexOf(':')) {
+    return {
+      valid: false,
+      end: segEnd,
+      kind: 'ICON_SYNTAX',
+      detail: 'COLON',
+      rawToken: text.slice(iconStart, segEnd),
+    };
+  }
+
+  // Slash separator (`icon(logos/react)`) -> `icon(logos:react)`
+  const slashMatch = /^([\w-]+)\/([\w-]+)$/.exec(rawInner);
+  return {
+    valid: false,
+    end: segEnd,
+    kind: 'ICON_SYNTAX',
+    detail: 'INVALID_CHARS',
+    rawToken: text.slice(iconStart, segEnd),
+    fixedSegment: slashMatch ? `icon(${slashMatch[1]}:${slashMatch[2]})` : undefined,
+  };
+};
+
+const computeTreeViewVisualBranchCol = (line: string): { rawIdx: number; visualCol: number } => {
+  let visualCol = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charAt(i);
+    if (TREEVIEW_BRANCH_CHAR_RE.test(ch)) {
+      return { rawIdx: i, visualCol };
+    }
+    visualCol += ch === '\t' ? 4 : 1;
+  }
+  return { rawIdx: -1, visualCol: -1 };
+};
+
+/**
+ * Live-parity O(N) structural scanner for `treeView-beta` (`boxDrawingPreprocessor.ts` +
+ * `treeView.langium`). Avoids upstream `BARE_NAME` O(L^2) ReDoS and 16x box-drawing
+ * indentation amplification while tracking exact raw coordinates and `firstError`.
+ */
+const scanTreeViewStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  scanStartIdx = headerIdx
+): TreeViewDiagramStructure => {
+  const lineContexts: TreeViewLineContext[] = rawLines.map((_, idx) => ({
+    isHeaderLine: idx === headerIdx,
+    inDirective: false,
+    isComment: false,
+    isBlank: false,
+    isBoxDecorationOnly: false,
+    inAccDescr: false,
+    boxPrefixLen: 0,
+    preprocessedIndentLen: 0,
+  }));
+
+  let firstBoxError: TreeViewStructureError | undefined;
+  let firstLangiumError: TreeViewStructureError | undefined;
+  const recordBoxError = (err: TreeViewStructureError): void => {
+    firstBoxError ??= err;
+  };
+  const recordLangiumError = (err: TreeViewStructureError): void => {
+    firstLangiumError ??= err;
+  };
+
+  let cachedLastCloseBraceIdx: number | undefined;
+  const getLastCloseBraceLineIdx = (): number => {
+    if (cachedLastCloseBraceIdx !== undefined) {
+      return cachedLastCloseBraceIdx;
+    }
+    let found = -1;
+    for (let k = rawLines.length - 1; k > headerIdx; k--) {
+      if ((rawLines[k] ?? '').includes('}')) {
+        found = k;
+        break;
+      }
+    }
+    cachedLastCloseBraceIdx = found;
+    return found;
+  };
+
+  // Pre-header lines (between frontmatter and `headerIdx`): classify directives, blank lines,
+  // and `%%` comments (`cleanupComments` strips pre-header blank lines/comments & leading spaces).
+  let inDirective = false;
+  const safeStart = Math.max(0, Math.min(scanStartIdx, headerIdx));
+  for (let i = safeStart; i < headerIdx; i++) {
+    const raw = rawLines[i] ?? '';
+    const ctx = lineContexts[i];
+    if (inDirective) {
+      ctx.inDirective = true;
+      if (raw.includes('}%%')) {
+        inDirective = false;
+      }
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('%%{')) {
+      if (!raw.includes('}%%')) {
+        inDirective = true;
+        ctx.inDirective = true;
+        continue;
+      }
+      if (splitLeadingInlineDirectives(raw).rest.trim().length === 0) {
+        ctx.inDirective = true;
+        continue;
+      }
+    }
+    // `cleanupComments` strips pre-header blank lines, `%% ...` comments, and leading whitespace
+    // via `.trimStart()` before `treeView/parser.ts` runs, so pre-header whitespace is valid.
+    if (trimmed.length === 0) {
+      ctx.isBlank = true;
+      continue;
+    }
+    if (TREEVIEW_COMMENT_RE.test(raw)) {
+      ctx.isComment = true;
+    }
+  }
+
+  // Header line inspection (`headerIdx`)
+  const rawHeader = rawLines[headerIdx] ?? '';
+  const { prefix: hdrDirPrefix, rest: effectiveHeader } = rawHeader.includes('%%{')
+    ? splitLeadingInlineDirectives(rawHeader)
+    : { prefix: '', rest: rawHeader };
+
+  let seenNode = false;
+  let blankWsCount = 0;
+  let danglingIndent:
+    | {
+        line: number;
+        col: number;
+        kind:
+          | 'TRAILING_WHITESPACE'
+          | 'BLANK_WHITESPACE_LINE'
+          | 'INDENTED_COMMENT'
+          | 'INLINE_COMMENT_WS';
+        candidateLine?: string;
+      }
+    | undefined;
+
+  const hdrLeadMatch = /^([\t ]*)treeView-beta(.*)$/.exec(effectiveHeader);
+  if (!hdrLeadMatch) {
+    recordLangiumError({
+      kind: 'HEADER_SYNTAX',
+      line: headerIdx + 1,
+      col: hdrDirPrefix.length + 1,
+      rawToken: effectiveHeader.trim(),
+    });
+  } else {
+    const leadWs = hdrLeadMatch[1];
+    const afterKw = hdrLeadMatch[2];
+    if (afterKw.length > 0) {
+      const firstAfter = afterKw.charAt(0);
+      if (firstAfter !== ' ' && firstAfter !== '\t' && !afterKw.startsWith('%%')) {
+        const fwAscii =
+          firstAfter === '：'
+            ? ':'
+            : firstAfter === '；'
+              ? ';'
+              : firstAfter === '，'
+                ? ','
+                : firstAfter === '－' || firstAfter === '—' || firstAfter === '–'
+                  ? '-'
+                  : undefined;
+        const afterTrim = afterKw.trim();
+        if (fwAscii !== undefined) {
+          recordLangiumError({
+            kind: 'HEADER_FULLWIDTH',
+            line: headerIdx + 1,
+            col: hdrDirPrefix.length + leadWs.length + 'treeView-beta'.length + 1,
+            rawToken: firstAfter,
+            candidateLine: /^[，：；]$/.test(afterTrim)
+              ? `${hdrDirPrefix}treeView-beta`
+              : undefined,
+            fwIssues: [
+              {
+                column: hdrDirPrefix.length + leadWs.length + 'treeView-beta'.length + 1,
+                token: firstAfter,
+                ascii: fwAscii,
+              },
+            ],
+            fwTotal: 1,
+          });
+        } else {
+          recordLangiumError({
+            kind: 'HEADER_SYNTAX',
+            line: headerIdx + 1,
+            col: hdrDirPrefix.length + leadWs.length + 'treeView-beta'.length + 1,
+            rawToken: afterTrim,
+            candidateLine: /^[:;]$/.test(afterTrim) ? `${hdrDirPrefix}treeView-beta` : undefined,
+          });
+        }
+      } else if (/^[\t ]+$/.test(afterKw)) {
+        danglingIndent = {
+          line: headerIdx + 1,
+          col: hdrDirPrefix.length + leadWs.length + 'treeView-beta'.length + 1,
+          kind: 'TRAILING_WHITESPACE',
+          candidateLine: `${hdrDirPrefix}treeView-beta`,
+        };
+      } else if (/^[\t ]+%%/.test(afterKw)) {
+        danglingIndent = {
+          line: headerIdx + 1,
+          col: hdrDirPrefix.length + leadWs.length + 'treeView-beta'.length + 1,
+          kind: 'INLINE_COMMENT_WS',
+        };
+      } else if (!afterKw.startsWith('%%')) {
+        // Because `TreeViewTokenBuilder` sets `LONGER_ALT: BARE_NAME` and `BARE_NAME` spans
+        // spaces, any non-comment text on the `treeView-beta ...` line is lexed as `BARE_NAME`
+        // instead of the `treeView-beta` header keyword.
+        recordLangiumError({
+          kind: 'HEADER_SYNTAX',
+          line: headerIdx + 1,
+          col: hdrDirPrefix.length + leadWs.length + 'treeView-beta'.length + 1,
+          rawToken: afterKw.trim(),
+        });
+      }
+    }
+  }
+
+  // Exact `boxDrawingPreprocessor.ts:74-106` detection: requires `effectiveHeader.trim() === 'treeView-beta'`
+  let isBoxDrawingMode = false;
+  let segmentWidth = 4;
+  if (effectiveHeader.trim() === 'treeView-beta') {
+    let foundSegmentWidth = false;
+    for (let k = headerIdx + 1; k < rawLines.length; k++) {
+      const line = rawLines[k] ?? '';
+      const trimmed = line.trim();
+      if (
+        trimmed.length === 0 ||
+        TREEVIEW_COMMENT_RE.test(line) ||
+        TREEVIEW_BOX_METADATA_RE.test(line) ||
+        TREEVIEW_DECORATION_ONLY_RE.test(line)
+      ) {
+        continue;
+      }
+      if (!isBoxDrawingMode && TREEVIEW_BOX_CHAR_RE.test(line)) {
+        isBoxDrawingMode = true;
+      }
+      if (!foundSegmentWidth) {
+        const branchPos = computeTreeViewVisualBranchCol(line);
+        if (branchPos.visualCol > 0) {
+          segmentWidth = branchPos.visualCol;
+          foundSegmentWidth = true;
+        }
+      }
+    }
+  }
+
+  const flushDanglingCollision = (): void => {
+    if (danglingIndent !== undefined) {
+      recordLangiumError({
+        kind: danglingIndent.kind,
+        line: danglingIndent.line,
+        col: danglingIndent.col,
+        candidateLine: danglingIndent.candidateLine,
+      });
+      danglingIndent = undefined;
+      blankWsCount = 0;
+    }
+  };
+
+  // A col-0 node absorbs one preceding `INDENTATION` token in Langium, whereas 2+ consecutive
+  // whitespace-only blank lines emit 2+ `INDENTATION` tokens and trigger a parse collision.
+  const consumeDanglingAtCol0 = (): void => {
+    if (danglingIndent?.kind === 'BLANK_WHITESPACE_LINE' && blankWsCount >= 2) {
+      flushDanglingCollision();
+      return;
+    }
+    danglingIndent = undefined;
+    blankWsCount = 0;
+  };
+
+  let inMultilineAccDescr = false;
+  let inMultilineQuote:
+    | {
+        quoteChar: '"' | "'";
+        line: number;
+        col: number;
+        fwCloseChar?: string;
+        fwCloseCol?: number;
+        fwCandidateLine?: string;
+        unclosedCandidateLine?: string;
+      }
+    | undefined;
+
+  const scanAfterAccDescrCloseBrace = (
+    rawLine: string,
+    afterBrace: string,
+    afterOffset: number,
+    lineNum: number,
+    isBoxBranchLine: boolean
+  ): void => {
+    const afterLen = afterBrace.length;
+    let curPos = 0;
+    while (curPos < afterLen) {
+      if (afterBrace.startsWith('%%', curPos)) {
+        return;
+      }
+      let wsEnd = curPos;
+      while (
+        wsEnd < afterLen &&
+        (afterBrace.charCodeAt(wsEnd) === 0x20 || afterBrace.charCodeAt(wsEnd) === 0x09)
+      ) {
+        wsEnd++;
+      }
+      if (wsEnd === afterLen) {
+        if (!isBoxBranchLine) {
+          danglingIndent = {
+            line: lineNum,
+            col: afterOffset + curPos + 1,
+            kind: 'TRAILING_WHITESPACE',
+            candidateLine: rawLine.trimEnd(),
+          };
+          blankWsCount = 0;
+        }
+        return;
+      }
+      if (afterBrace.startsWith('%%', wsEnd)) {
+        danglingIndent = {
+          line: lineNum,
+          col: afterOffset + curPos + 1,
+          kind: 'INLINE_COMMENT_WS',
+        };
+        blankWsCount = 0;
+        return;
+      }
+      if (!seenNode) {
+        if (afterBrace.startsWith('accTitle', wsEnd)) {
+          let p = wsEnd + 8;
+          while (
+            p < afterLen &&
+            (afterBrace.charCodeAt(p) === 0x20 || afterBrace.charCodeAt(p) === 0x09)
+          ) {
+            p++;
+          }
+          if (p < afterLen && afterBrace.charCodeAt(p) === 0x3a) {
+            return;
+          }
+        }
+        if (afterBrace.startsWith('accDescr', wsEnd)) {
+          let p = wsEnd + 8;
+          while (
+            p < afterLen &&
+            (afterBrace.charCodeAt(p) === 0x20 || afterBrace.charCodeAt(p) === 0x09)
+          ) {
+            p++;
+          }
+          if (p < afterLen && afterBrace.charCodeAt(p) === 0x3a) {
+            return;
+          }
+          if (p < afterLen && afterBrace.charCodeAt(p) === 0x7b) {
+            const closeBraceIdx = afterBrace.indexOf('}', p + 1);
+            const hasClose = closeBraceIdx !== -1 || getLastCloseBraceLineIdx() >= lineNum;
+            if (hasClose) {
+              if (closeBraceIdx === -1) {
+                inMultilineAccDescr = true;
+                return;
+              }
+              curPos = closeBraceIdx + 1;
+              continue;
+            }
+          }
+        }
+        if (afterBrace.startsWith('title', wsEnd)) {
+          const afterTitleIdx = wsEnd + 5;
+          if (
+            afterTitleIdx < afterLen &&
+            afterBrace.charCodeAt(afterTitleIdx) !== 0x20 &&
+            afterBrace.charCodeAt(afterTitleIdx) !== 0x09
+          ) {
+            seenNode = true;
+            scanNodeContent(
+              rawLine,
+              afterBrace.slice(afterTitleIdx),
+              afterOffset + afterTitleIdx,
+              lineNum,
+              isBoxBranchLine
+            );
+          }
+          return;
+        }
+      }
+      scanNodeContent(
+        rawLine,
+        afterBrace.slice(wsEnd),
+        afterOffset + wsEnd,
+        lineNum,
+        isBoxBranchLine
+      );
+      return;
+    }
+  };
+
+  const scanNodeContent = (
+    rawLine: string,
+    virtualContent: string,
+    rawOffset: number,
+    lineNum: number,
+    isBoxBranchLine: boolean,
+    startAfterName = false
+  ): void => {
+    const len = virtualContent.length;
+    let pos = 0;
+
+    // In box-drawing mode, branch lines become `    <virtualContent>` and root lines stay at col 0,
+    // where Langium's `TITLE` (`[\t ]*title...`), `ACC_TITLE`, and `ACC_DESCR` fire BEFORE `INDENTATION`!
+    if (!startAfterName && isBoxDrawingMode) {
+      if (virtualContent.startsWith('title')) {
+        const afterTitle = virtualContent.slice(5);
+        if (seenNode) {
+          const isAttachedName =
+            afterTitle.length > 0 &&
+            afterTitle.charCodeAt(0) !== 0x20 &&
+            afterTitle.charCodeAt(0) !== 0x09;
+          if (isBoxBranchLine || isAttachedName) {
+            const nameEnd = scanTreeViewBareNameEnd(virtualContent, 0);
+            const rawName = virtualContent.slice(0, nameEnd).trimEnd();
+            const tail = virtualContent.slice(nameEnd);
+            const quoteWrap = !rawName.includes('"')
+              ? `"${rawName}"`
+              : !rawName.includes("'")
+                ? `'${rawName}'`
+                : undefined;
+            recordLangiumError({
+              kind: 'TITLE_PREFIX_STEAL',
+              line: lineNum,
+              col: rawOffset + 1,
+              rawToken: rawName,
+              candidateLine:
+                quoteWrap !== undefined
+                  ? `${rawLine.slice(0, rawOffset)}${quoteWrap}${tail}`
+                  : undefined,
+            });
+          } else {
+            recordLangiumError({
+              kind: 'METADATA_AFTER_NODES',
+              line: lineNum,
+              col: rawOffset + 1,
+              rawToken: 'title',
+            });
+          }
+        } else if (
+          afterTitle.length > 0 &&
+          afterTitle.charCodeAt(0) !== 0x20 &&
+          afterTitle.charCodeAt(0) !== 0x09
+        ) {
+          seenNode = true;
+          scanNodeContent(rawLine, afterTitle, rawOffset + 5, lineNum, isBoxBranchLine);
+        }
+        return;
+      }
+      if (/^accTitle[\t ]*:/.test(virtualContent)) {
+        if (seenNode) {
+          recordLangiumError({
+            kind: 'METADATA_AFTER_NODES',
+            line: lineNum,
+            col: rawOffset + 1,
+            rawToken: 'accTitle',
+          });
+        }
+        return;
+      }
+      const boxAccDescrMatch = /^accDescr(?:[\t ]*:|[\t ]*{)/.exec(virtualContent);
+      if (boxAccDescrMatch) {
+        const isColon = boxAccDescrMatch[0].endsWith(':');
+        const braceIdx = isColon ? -1 : boxAccDescrMatch[0].length - 1;
+        const closeBraceIdx = braceIdx !== -1 ? virtualContent.indexOf('}', braceIdx + 1) : -1;
+        const hasClose = isColon || closeBraceIdx !== -1 || getLastCloseBraceLineIdx() >= lineNum;
+        if (hasClose) {
+          if (seenNode) {
+            recordLangiumError({
+              kind: 'METADATA_AFTER_NODES',
+              line: lineNum,
+              col: rawOffset + 1,
+              rawToken: 'accDescr',
+            });
+          } else if (braceIdx !== -1) {
+            if (closeBraceIdx === -1) {
+              inMultilineAccDescr = true;
+            } else {
+              scanAfterAccDescrCloseBrace(
+                rawLine,
+                virtualContent.slice(closeBraceIdx + 1),
+                rawOffset + closeBraceIdx + 1,
+                lineNum,
+                isBoxBranchLine
+              );
+            }
+          }
+          return;
+        }
+        // Unclosed `accDescr {` with no `}` in file parses as a regular `BARE_NAME` node
+      }
+    }
+
+    let pendingSkipName = startAfterName;
+    while (pos < len) {
+      if (!pendingSkipName) {
+        // Bare `treeView-beta` keyword used as a node name
+        if (
+          virtualContent.startsWith('treeView-beta', pos) &&
+          (pos + 13 === len ||
+            virtualContent.charCodeAt(pos + 13) === 0x20 ||
+            virtualContent.charCodeAt(pos + 13) === 0x09 ||
+            virtualContent.startsWith('%%', pos + 13))
+        ) {
+          const kwEnd = pos + 13;
+          recordLangiumError({
+            kind: 'BARE_HEADER_KEYWORD_NODE',
+            line: lineNum,
+            col: rawOffset + pos + 1,
+            rawToken: 'treeView-beta',
+            candidateLine: `${rawLine.slice(0, rawOffset + pos)}"treeView-beta"${rawLine.slice(rawOffset + kwEnd)}`,
+          });
+          return;
+        }
+
+        // Standalone annotation at node position (`:::`, `icon(`, `##`)
+        if (virtualContent.startsWith('icon(', pos)) {
+          recordLangiumError({
+            kind: 'ICON_SYNTAX',
+            line: lineNum,
+            col: rawOffset + pos + 1,
+            detail: 'STANDALONE',
+            rawToken: virtualContent.slice(pos),
+          });
+          return;
+        }
+        if (virtualContent.startsWith(':::', pos) || virtualContent.startsWith('##', pos)) {
+          recordLangiumError({
+            kind: 'STANDALONE_ANNOTATION',
+            line: lineNum,
+            col: rawOffset + pos + 1,
+            rawToken: virtualContent.startsWith(':::', pos) ? ':::' : '##',
+          });
+          return;
+        }
+
+        // Parse node name (`QUOTED_NAME` or `BARE_NAME`)
+        const leadCh = virtualContent.charAt(pos);
+        if (leadCh === '"' || leadCh === "'") {
+          const closeIdx = virtualContent.indexOf(leadCh, pos + 1);
+          if (closeIdx !== -1) {
+            pos = closeIdx + 1;
+            seenNode = true;
+          } else {
+            const fwCloseChar = leadCh === '"' ? '”' : '’';
+            const fwCloseIdx = virtualContent.indexOf(fwCloseChar, pos + 1);
+            let fwCandidateLine: string | undefined;
+            if (fwCloseIdx !== -1) {
+              fwCandidateLine = `${rawLine.slice(0, rawOffset + fwCloseIdx)}${leadCh}${rawLine.slice(rawOffset + fwCloseIdx + 1)}`;
+            }
+            // Build clean unclosed-quote candidate inserting closing quote before any annotation
+            const afterOpen = virtualContent.slice(pos + 1);
+            const bareEndRel = scanTreeViewBareNameEnd(afterOpen, 0);
+            const beforeAnnotation = afterOpen.slice(0, bareEndRel).trimEnd();
+            const afterAnnotation = afterOpen.slice(bareEndRel);
+            const unclosedCandidateLine = `${rawLine.slice(0, rawOffset + pos + 1)}${beforeAnnotation}${leadCh}${afterAnnotation}`;
+            inMultilineQuote = {
+              quoteChar: leadCh,
+              line: lineNum,
+              col: rawOffset + pos + 1,
+              fwCloseChar: fwCloseIdx !== -1 ? fwCloseChar : undefined,
+              fwCloseCol: fwCloseIdx !== -1 ? rawOffset + fwCloseIdx + 1 : undefined,
+              fwCandidateLine,
+              unclosedCandidateLine,
+            };
+            return;
+          }
+        } else {
+          const bareEnd = scanTreeViewBareNameEnd(virtualContent, pos);
+          pos = bareEnd > pos ? bareEnd : pos + 1;
+          seenNode = true;
+        }
+      }
+      pendingSkipName = false;
+
+      // Scan annotations and trailing whitespace after node name
+      while (pos < len) {
+        // Attached `%%` inline comment (no preceding space) is hidden `ML_COMMENT` to EOL
+        if (virtualContent.startsWith('%%', pos)) {
+          return;
+        }
+        if (virtualContent.startsWith(':::', pos)) {
+          recordLangiumError({
+            kind: 'CLASS_MISSING_SPACE',
+            line: lineNum,
+            col: rawOffset + pos + 1,
+            rawToken: ':::',
+            candidateLine: `${rawLine.slice(0, rawOffset + pos)} ${rawLine.slice(rawOffset + pos)}`,
+          });
+          return;
+        }
+        if (virtualContent.startsWith('icon(', pos)) {
+          recordLangiumError({
+            kind: 'ICON_SYNTAX',
+            line: lineNum,
+            col: rawOffset + pos + 1,
+            detail: 'MISSING_SPACE',
+            rawToken: 'icon(',
+            candidateLine: `${rawLine.slice(0, rawOffset + pos)} ${rawLine.slice(rawOffset + pos)}`,
+          });
+          return;
+        }
+        if (virtualContent.startsWith('##', pos)) {
+          recordLangiumError({
+            kind: 'DESC_MISSING_SPACE',
+            line: lineNum,
+            col: rawOffset + pos + 1,
+            rawToken: '##',
+            candidateLine: `${rawLine.slice(0, rawOffset + pos)} ${rawLine.slice(rawOffset + pos)}`,
+          });
+          return;
+        }
+
+        const c = virtualContent.charCodeAt(pos);
+        if (c === 0x20 || c === 0x09) {
+          const wsStart = pos;
+          while (
+            pos < len &&
+            (virtualContent.charCodeAt(pos) === 0x20 || virtualContent.charCodeAt(pos) === 0x09)
+          ) {
+            pos++;
+          }
+          if (pos === len) {
+            if (!isBoxBranchLine) {
+              danglingIndent = {
+                line: lineNum,
+                col: rawOffset + wsStart + 1,
+                kind: 'TRAILING_WHITESPACE',
+                candidateLine: rawLine.trimEnd(),
+              };
+              blankWsCount = 0;
+            }
+            return;
+          }
+          if (virtualContent.startsWith('%%', pos)) {
+            danglingIndent = {
+              line: lineNum,
+              col: rawOffset + wsStart + 1,
+              kind: 'INLINE_COMMENT_WS',
+            };
+            blankWsCount = 0;
+            return;
+          }
+          if (virtualContent.startsWith('##', pos)) {
+            return;
+          }
+          if (virtualContent.startsWith(':::', pos)) {
+            let idStart = pos + 3;
+            while (
+              idStart < len &&
+              (virtualContent.charCodeAt(idStart) === 0x20 ||
+                virtualContent.charCodeAt(idStart) === 0x09)
+            ) {
+              idStart++;
+            }
+            if (idStart < len && isTreeViewAsciiIdentStart(virtualContent.charCodeAt(idStart))) {
+              let idEnd = idStart + 1;
+              while (idEnd < len && isTreeViewAsciiIdentChar(virtualContent.charCodeAt(idEnd))) {
+                idEnd++;
+              }
+              pos = idEnd;
+              continue;
+            }
+            if (idStart < len) {
+              const badCh = virtualContent.charAt(idStart);
+              const badCode = badCh.charCodeAt(0);
+              if (badCode === 0xff1a || badCode === 0xff1b) {
+                recordLangiumError({
+                  kind: 'CLASS_FULLWIDTH',
+                  line: lineNum,
+                  col: rawOffset + idStart + 1,
+                  rawToken: badCh,
+                  candidateLine: `${rawLine.slice(0, rawOffset + idStart)}${rawLine.slice(rawOffset + idStart + 1)}`,
+                  fwIssues: [
+                    {
+                      column: rawOffset + idStart + 1,
+                      token: badCh,
+                      ascii: badCode === 0xff1a ? ':' : ';',
+                    },
+                  ],
+                  fwTotal: 1,
+                });
+                return;
+              }
+            }
+            recordLangiumError({
+              kind: 'CLASS_INVALID_NAME',
+              line: lineNum,
+              col: rawOffset + pos + 1,
+              rawToken: virtualContent.slice(pos),
+            });
+            return;
+          }
+          if (virtualContent.startsWith('icon(', pos)) {
+            const inspected = inspectTreeViewIconAt(virtualContent, pos, rawOffset);
+            if (inspected.valid) {
+              pos = inspected.end;
+              continue;
+            }
+            const candidateLine =
+              inspected.fixedSegment !== undefined
+                ? `${rawLine.slice(0, rawOffset + pos)}${inspected.fixedSegment}${rawLine.slice(rawOffset + inspected.end)}`
+                : undefined;
+            recordLangiumError({
+              kind: inspected.kind ?? 'ICON_SYNTAX',
+              line: lineNum,
+              col:
+                inspected.kind === 'ICON_FULLWIDTH' && inspected.fwIssues?.[0]
+                  ? inspected.fwIssues[0].column
+                  : rawOffset + pos + 1,
+              detail: inspected.detail,
+              rawToken: inspected.rawToken,
+              candidateLine,
+              fwIssues: inspected.fwIssues,
+              fwTotal: inspected.fwTotal,
+            });
+            return;
+          }
+          // Another node begins after horizontal space on the same line
+          break;
+        }
+        // Immediately adjacent second node (e.g. `"a"b`)
+        break;
+      }
+    }
+  };
+
+  for (let i = headerIdx + 1; i < rawLines.length; i++) {
+    const raw = rawLines[i] ?? '';
+    const ctx = lineContexts[i];
+    const lineNum = i + 1;
+
+    // Inline / multiline Mermaid `%%{...}%%` directives
+    if (inDirective) {
+      ctx.inDirective = true;
+      if (raw.includes('}%%')) {
+        inDirective = false;
+      }
+      continue;
+    }
+    const rawTrim = raw.trim();
+    if (rawTrim.startsWith('%%{')) {
+      if (!raw.includes('}%%')) {
+        inDirective = true;
+        ctx.inDirective = true;
+        continue;
+      }
+      if (splitLeadingInlineDirectives(raw).rest.trim().length === 0) {
+        ctx.inDirective = true;
+        continue;
+      }
+    }
+
+    // Active multiline `accDescr { ... }` block
+    if (inMultilineAccDescr) {
+      ctx.inAccDescr = true;
+      if (
+        isBoxDrawingMode &&
+        rawTrim.length > 0 &&
+        !TREEVIEW_COMMENT_RE.test(raw) &&
+        !TREEVIEW_BOX_METADATA_RE.test(raw) &&
+        !TREEVIEW_DECORATION_ONLY_RE.test(raw) &&
+        !TREEVIEW_ALL_DECORATION_RE.test(raw) &&
+        !TREEVIEW_BOX_CHAR_RE.test(raw) &&
+        /^\s+/.test(raw)
+      ) {
+        recordBoxError({
+          kind: 'BOX_MULTILINE_ACCDESCR',
+          line: lineNum,
+          col: 1,
+        });
+      }
+      const closeBraceIdx = raw.indexOf('}');
+      if (closeBraceIdx !== -1) {
+        inMultilineAccDescr = false;
+        scanAfterAccDescrCloseBrace(
+          raw,
+          raw.slice(closeBraceIdx + 1),
+          closeBraceIdx + 1,
+          lineNum,
+          false
+        );
+      }
+      continue;
+    }
+
+    // Active multiline `QUOTED_NAME`
+    if (inMultilineQuote !== undefined) {
+      const closeIdx = raw.indexOf(inMultilineQuote.quoteChar);
+      if (closeIdx !== -1) {
+        inMultilineQuote = undefined;
+        seenNode = true;
+        const afterQuote = raw.slice(closeIdx + 1);
+        if (afterQuote.length > 0) {
+          scanNodeContent(raw, afterQuote, closeIdx + 1, lineNum, false, true);
+        }
+      }
+      continue;
+    }
+
+    // Blank lines: consecutive whitespace-only lines accumulate `blankWsCount` because
+    // `cleanupComments` deletes ALL preceding whitespace-only lines before a stripped `%% ...`!
+    if (rawTrim.length === 0) {
+      ctx.isBlank = true;
+      if (raw.length > 0) {
+        if (danglingIndent === undefined) {
+          danglingIndent = {
+            line: lineNum,
+            col: 1,
+            kind: 'BLANK_WHITESPACE_LINE',
+          };
+          blankWsCount = 1;
+        } else if (danglingIndent.kind === 'BLANK_WHITESPACE_LINE') {
+          blankWsCount++;
+        } else {
+          flushDanglingCollision();
+        }
+      }
+      continue;
+    }
+
+    // Comments (`%% ...`): `cleanupComments` strips any full-line `^\s*%%(?!{)[^\n]+\n?`
+    // (1+ chars after `%%`, including `    %% `!) together with any immediately preceding
+    // whitespace-only blank lines. Only bare indented `%%` (`rawTrimStart === '%%'`) survives.
+    if (TREEVIEW_COMMENT_RE.test(raw)) {
+      ctx.isComment = true;
+      const rawTrimStart = raw.trimStart();
+      if (rawTrimStart === '%%') {
+        if (raw.charCodeAt(0) === 0x20 || raw.charCodeAt(0) === 0x09) {
+          if (danglingIndent !== undefined) {
+            flushDanglingCollision();
+          } else {
+            danglingIndent = {
+              line: lineNum,
+              col: 1,
+              kind: 'INDENTED_COMMENT',
+              candidateLine: rawTrimStart,
+            };
+            blankWsCount = 0;
+          }
+        }
+      } else if (
+        !rawTrimStart.startsWith('%%{') &&
+        danglingIndent?.kind === 'BLANK_WHITESPACE_LINE'
+      ) {
+        danglingIndent = undefined;
+        blankWsCount = 0;
+      }
+      continue;
+    }
+
+    // Box-drawing mode preprocessing parity (`boxDrawingPreprocessor.ts:141-205`)
+    if (isBoxDrawingMode) {
+      if (TREEVIEW_BOX_METADATA_RE.test(raw)) {
+        const leadMetaLen = raw.length - raw.trimStart().length;
+        const metaTrim = raw.slice(leadMetaLen);
+        if (metaTrim.startsWith('accDescr')) {
+          const braceMatch = /^accDescr[\t ]*{/.exec(metaTrim);
+          if (braceMatch) {
+            const braceIdx = leadMetaLen + braceMatch[0].length - 1;
+            const closeBraceIdx = raw.indexOf('}', braceIdx + 1);
+            const hasClose = closeBraceIdx !== -1 || getLastCloseBraceLineIdx() >= i + 1;
+            if (!hasClose) {
+              // Unclosed `accDescr {` passes through boxDrawingPreprocessor verbatim, then
+              // falls through to `BARE_NAME` in Langium (never `ACC_DESCR`).
+              if (leadMetaLen > 0) {
+                flushDanglingCollision();
+              } else {
+                consumeDanglingAtCol0();
+              }
+              scanNodeContent(raw, metaTrim, leadMetaLen, lineNum, false);
+              continue;
+            }
+            flushDanglingCollision();
+            ctx.inAccDescr = true;
+            if (seenNode) {
+              recordLangiumError({
+                kind: 'METADATA_AFTER_NODES',
+                line: lineNum,
+                col: leadMetaLen + 1,
+                rawToken: 'accDescr',
+              });
+            } else if (closeBraceIdx === -1) {
+              inMultilineAccDescr = true;
+            } else {
+              scanAfterAccDescrCloseBrace(
+                raw,
+                raw.slice(closeBraceIdx + 1),
+                closeBraceIdx + 1,
+                lineNum,
+                false
+              );
+            }
+            continue;
+          }
+          flushDanglingCollision();
+          ctx.inAccDescr = true;
+          if (seenNode) {
+            recordLangiumError({
+              kind: 'METADATA_AFTER_NODES',
+              line: lineNum,
+              col: leadMetaLen + 1,
+              rawToken: 'accDescr',
+            });
+          }
+          continue;
+        }
+        flushDanglingCollision();
+        if (metaTrim.startsWith('accTitle')) {
+          if (seenNode) {
+            recordLangiumError({
+              kind: 'METADATA_AFTER_NODES',
+              line: lineNum,
+              col: leadMetaLen + 1,
+              rawToken: 'accTitle',
+            });
+          }
+        } else if (seenNode) {
+          recordLangiumError({
+            kind: 'METADATA_AFTER_NODES',
+            line: lineNum,
+            col: leadMetaLen + 1,
+            rawToken: 'title',
+          });
+        }
+        continue;
+      }
+
+      if (TREEVIEW_DECORATION_ONLY_RE.test(raw)) {
+        ctx.isBoxDecorationOnly = true;
+        continue;
+      }
+
+      const branchInfo = computeTreeViewVisualBranchCol(raw);
+      if (branchInfo.rawIdx !== -1) {
+        let contentPos = branchInfo.rawIdx + 1;
+        while (contentPos < raw.length && TREEVIEW_DASH_CHAR_RE.test(raw.charAt(contentPos))) {
+          contentPos++;
+        }
+        while (
+          contentPos < raw.length &&
+          (raw.charCodeAt(contentPos) === 0x20 || raw.charCodeAt(contentPos) === 0x09)
+        ) {
+          contentPos++;
+        }
+        const content = raw.slice(contentPos).trimEnd();
+        if (content.length === 0) {
+          recordBoxError({
+            kind: 'BOX_EMPTY_NODE',
+            line: lineNum,
+            col: branchInfo.rawIdx + 1,
+            rawToken: raw.trim(),
+          });
+          continue;
+        }
+        const depth = Math.round(branchInfo.visualCol / segmentWidth) + 1;
+        ctx.boxPrefixLen = contentPos;
+        ctx.preprocessedIndentLen = depth * 4;
+        flushDanglingCollision();
+        scanNodeContent(raw, content, contentPos, lineNum, true);
+        continue;
+      }
+
+      if (TREEVIEW_ALL_DECORATION_RE.test(raw)) {
+        ctx.isBoxDecorationOnly = true;
+        continue;
+      }
+
+      if (TREEVIEW_BOX_CHAR_RE.test(raw)) {
+        consumeDanglingAtCol0();
+        scanNodeContent(raw, raw, 0, lineNum, false);
+        continue;
+      }
+
+      if (/^\s+/.test(raw)) {
+        const leadLen = raw.length - raw.trimStart().length;
+        const leadSpaces = raw.slice(0, leadLen);
+        const bodyText = raw.slice(leadLen).trimEnd();
+        recordBoxError({
+          kind: 'BOX_MIXED_INDENT',
+          line: lineNum,
+          col: 1,
+          rawToken: bodyText,
+          candidateLine: `${leadSpaces}├── ${bodyText}`,
+        });
+        continue;
+      }
+
+      // Root-level box-mode item at col 0
+      consumeDanglingAtCol0();
+      scanNodeContent(raw, raw, 0, lineNum, false);
+      continue;
+    }
+
+    // Indent mode: Chevrotain tries `ACC_DESCR`, `ACC_TITLE`, `TITLE` BEFORE `INDENTATION`!
+    const accDescrMatch = /^([\t ]*)accDescr(?:[\t ]*:|[\t ]*{)/.exec(raw);
+    if (accDescrMatch) {
+      const leadLen = accDescrMatch[1].length;
+      const isColon = accDescrMatch[0].endsWith(':');
+      if (!isColon) {
+        const braceIdx = accDescrMatch[0].length - 1;
+        const closeBraceIdx = raw.indexOf('}', braceIdx + 1);
+        const hasClose = closeBraceIdx !== -1 || getLastCloseBraceLineIdx() >= i + 1;
+        if (!hasClose) {
+          // Unclosed `accDescr {` with no `}` in file does not match `ACC_DESCR`; falls through to node
+          if (leadLen > 0) {
+            flushDanglingCollision();
+          } else {
+            consumeDanglingAtCol0();
+          }
+          scanNodeContent(raw, raw.slice(leadLen), leadLen, lineNum, false);
+          continue;
+        }
+        flushDanglingCollision();
+        ctx.inAccDescr = true;
+        if (seenNode) {
+          recordLangiumError({
+            kind: 'METADATA_AFTER_NODES',
+            line: lineNum,
+            col: leadLen + 1,
+            rawToken: 'accDescr',
+          });
+        } else if (closeBraceIdx === -1) {
+          inMultilineAccDescr = true;
+        } else {
+          scanAfterAccDescrCloseBrace(
+            raw,
+            raw.slice(closeBraceIdx + 1),
+            closeBraceIdx + 1,
+            lineNum,
+            false
+          );
+        }
+        continue;
+      }
+      flushDanglingCollision();
+      ctx.inAccDescr = true;
+      if (seenNode) {
+        recordLangiumError({
+          kind: 'METADATA_AFTER_NODES',
+          line: lineNum,
+          col: leadLen + 1,
+          rawToken: 'accDescr',
+        });
+      }
+      continue;
+    }
+
+    const accTitleMatch = /^([\t ]*)accTitle[\t ]*:/.exec(raw);
+    if (accTitleMatch) {
+      flushDanglingCollision();
+      if (seenNode) {
+        recordLangiumError({
+          kind: 'METADATA_AFTER_NODES',
+          line: lineNum,
+          col: accTitleMatch[1].length + 1,
+          rawToken: 'accTitle',
+        });
+      }
+      continue;
+    }
+
+    const titleMatch = /^([\t ]*)title(.*)$/.exec(raw);
+    if (titleMatch) {
+      flushDanglingCollision();
+      const leadWs = titleMatch[1];
+      const afterTitle = titleMatch[2];
+      if (seenNode) {
+        const isAttachedName =
+          afterTitle.length > 0 &&
+          afterTitle.charCodeAt(0) !== 0x20 &&
+          afterTitle.charCodeAt(0) !== 0x09;
+        const isBareTitleNode =
+          leadWs.length > 0 &&
+          (afterTitle.trim().length === 0 || /^[\t ]+(?:icon\(|:::|##)/.test(afterTitle));
+        if (isAttachedName || isBareTitleNode) {
+          const content = raw.slice(leadWs.length);
+          const nameEnd = scanTreeViewBareNameEnd(content, 0);
+          const rawName = content.slice(0, nameEnd).trimEnd();
+          const tail = content.slice(nameEnd);
+          const quoteWrap = !rawName.includes('"')
+            ? `"${rawName}"`
+            : !rawName.includes("'")
+              ? `'${rawName}'`
+              : undefined;
+          recordLangiumError({
+            kind: 'TITLE_PREFIX_STEAL',
+            line: lineNum,
+            col: leadWs.length + 1,
+            rawToken: rawName,
+            candidateLine: quoteWrap !== undefined ? `${leadWs}${quoteWrap}${tail}` : undefined,
+          });
+        } else {
+          recordLangiumError({
+            kind: 'METADATA_AFTER_NODES',
+            line: lineNum,
+            col: leadWs.length + 1,
+            rawToken: 'title',
+          });
+        }
+      } else if (
+        afterTitle.length > 0 &&
+        afterTitle.charCodeAt(0) !== 0x20 &&
+        afterTitle.charCodeAt(0) !== 0x09
+      ) {
+        seenNode = true;
+        scanNodeContent(raw, afterTitle, leadWs.length + 5, lineNum, false);
+      }
+      continue;
+    }
+
+    // Regular indent-mode node line
+    let leadWsLen = 0;
+    while (
+      leadWsLen < raw.length &&
+      (raw.charCodeAt(leadWsLen) === 0x20 || raw.charCodeAt(leadWsLen) === 0x09)
+    ) {
+      leadWsLen++;
+    }
+    if (leadWsLen > 0) {
+      flushDanglingCollision();
+    } else {
+      consumeDanglingAtCol0();
+    }
+    scanNodeContent(raw, raw.slice(leadWsLen), leadWsLen, lineNum, false);
+  }
+
+  // EOF checks: unclosed quote or dangling trailing `INDENTATION`
+  if (inMultilineQuote !== undefined) {
+    if (inMultilineQuote.fwCloseCol !== undefined && inMultilineQuote.fwCloseChar !== undefined) {
+      recordLangiumError({
+        kind: 'MISMATCHED_FULLWIDTH_QUOTE',
+        line: inMultilineQuote.line,
+        col: inMultilineQuote.fwCloseCol,
+        rawToken: inMultilineQuote.fwCloseChar,
+        candidateLine: inMultilineQuote.fwCandidateLine,
+        fwIssues: [
+          {
+            column: inMultilineQuote.fwCloseCol,
+            token: inMultilineQuote.fwCloseChar,
+            ascii: inMultilineQuote.quoteChar,
+          },
+        ],
+        fwTotal: 1,
+      });
+    } else {
+      recordLangiumError({
+        kind: 'UNCLOSED_QUOTE',
+        line: inMultilineQuote.line,
+        col: inMultilineQuote.col,
+        rawToken: inMultilineQuote.quoteChar,
+        candidateLine: inMultilineQuote.unclosedCandidateLine,
+      });
+    }
+  } else if (danglingIndent !== undefined) {
+    flushDanglingCollision();
+  }
+
+  const firstError = firstBoxError ?? firstLangiumError;
+  return {
+    headerIdx,
+    scanStartIdx: safeStart,
+    isBoxDrawingMode,
+    valid: firstError === undefined,
+    lineContexts,
+    firstError,
+  };
+};
+
+const MAX_TREEVIEW_PATCH_LINES = 2_000;
+
+const evaluateTreeViewPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  scanStartIdx = headerIdx
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined || rawLines.length > MAX_TREEVIEW_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  const check = scanTreeViewStructure(patched, headerIdx, scanStartIdx);
+  const resolved =
+    check.valid || (check.firstError !== undefined && check.firstError.line > targetLine);
+  return {
+    resolved,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+/**
+ * Zero-FP O(L) CJK full-width scanner for `treeView-beta`, strictly gated by P0-1 O(1)
+ * `structure.firstError`. Preserves all valid CJK/full-width punctuation in `BARE_NAME`,
+ * `QUOTED_NAME`, `##` descriptions, `title`/`accTitle`/`accDescr`, and `%%` comments.
+ */
+const scanTreeViewLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: TreeViewDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (
+    err === undefined ||
+    err.line !== lineNumber ||
+    line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH
+  ) {
+    return undefined;
+  }
+  if (
+    err.kind !== 'HEADER_FULLWIDTH' &&
+    err.kind !== 'ICON_FULLWIDTH' &&
+    err.kind !== 'MISMATCHED_FULLWIDTH_QUOTE' &&
+    err.kind !== 'CLASS_FULLWIDTH'
+  ) {
+    return undefined;
+  }
+  const issues = err.fwIssues;
+  if (!issues || issues.length === 0) {
+    return undefined;
+  }
+  const totalIssues = err.fwTotal ?? issues.length;
+  const issueLines =
+    err.kind === 'HEADER_FULLWIDTH' || err.kind === 'CLASS_FULLWIDTH'
+      ? issues.map(
+          (issue) =>
+            `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> remove '${issue.token}'`
+        )
+      : issues.map(
+          (issue) =>
+            `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+        );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+  const suggestion = evaluateTreeViewPatchedLine(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  const leadHint =
+    err.kind === 'ICON_FULLWIDTH'
+      ? "Full-width punctuation detected inside 'icon(...)' annotation:"
+      : err.kind === 'MISMATCHED_FULLWIDTH_QUOTE'
+        ? 'Full-width closing quote mismatches ASCII opening quote:'
+        : err.kind === 'CLASS_FULLWIDTH'
+          ? "Full-width punctuation detected after ':::' class annotation:"
+          : 'Full-width punctuation detected in TreeView header:';
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `${leadHint}\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const detectTreeViewSyntaxMistakes = (
+  message: string,
+  rawLines: readonly string[],
+  mappedLine: number,
+  headerIdx: number,
+  structure: TreeViewDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    if (/^line \d+:\s*empty node/i.test(message)) {
+      return {
+        code: 'TREEVIEW_BOXDRAWING_SYNTAX',
+        line: mappedLine,
+        column: 1,
+        hint: "Empty box-drawing node. Add a filename or directory name after '├──' or '└──'.",
+      };
+    }
+    if (/^line \d+:\s*unexpected indentation without box-drawing/i.test(message)) {
+      return {
+        code: 'TREEVIEW_BOXDRAWING_SYNTAX',
+        line: mappedLine,
+        column: 1,
+        hint: "Mixed indentation in box-drawing mode. Use '├──' or '└──' prefixes for indented nodes instead of plain leading spaces.",
+      };
+    }
+    return undefined;
+  }
+
+  // Fallback for full-width errors whose line shifted past skipped `│` lines in EOF diagnostics
+  if (
+    err.kind === 'HEADER_FULLWIDTH' ||
+    err.kind === 'ICON_FULLWIDTH' ||
+    err.kind === 'MISMATCHED_FULLWIDTH_QUOTE' ||
+    err.kind === 'CLASS_FULLWIDTH'
+  ) {
+    return scanTreeViewLineForFullwidth(
+      rawLines,
+      rawLines[err.line - 1] ?? '',
+      err.line,
+      headerIdx,
+      structure
+    );
+  }
+
+  const suggestion = evaluateTreeViewPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+
+  switch (err.kind) {
+    case 'HEADER_SYNTAX':
+      return {
+        code: 'TREEVIEW_HEADER_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Unexpected text '${truncateHintExcerpt(err.rawToken ?? '', 24)}' attached to 'treeView-beta'. Write 'treeView-beta' cleanly on its own line without trailing punctuation.`,
+        suggestion,
+      };
+    case 'BOX_EMPTY_NODE':
+      return {
+        code: 'TREEVIEW_BOXDRAWING_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Empty box-drawing node. Add a filename or directory name after '├──' or '└──'.",
+      };
+    case 'BOX_MIXED_INDENT':
+      return {
+        code: 'TREEVIEW_BOXDRAWING_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Unexpected plain indentation in box-drawing mode. Prefix indented nodes with '├── ' or '└── ' instead of mixing spaces with box-drawing characters.",
+        suggestion,
+      };
+    case 'BOX_MULTILINE_ACCDESCR':
+      return {
+        code: 'TREEVIEW_BOXDRAWING_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Multiline 'accDescr { ... }' with indented lines conflicts with box-drawing mode. Use single-line 'accDescr: ...' instead, or remove leading indentation inside 'accDescr { ... }'.",
+      };
+    case 'ICON_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? 'icon(...)', 28);
+      let hint: string;
+      if (err.detail === 'QUOTED') {
+        hint = `Invalid icon annotation '${displayTok}'. Do not wrap icon names in quotes inside 'icon(...)' (for example, 'icon(logos:react)').`;
+      } else if (err.detail === 'SPACES') {
+        hint = `Invalid icon annotation '${displayTok}'. Spaces are not allowed inside 'icon(...)' (for example, 'icon(logos:react)').`;
+      } else if (err.detail === 'UNCLOSED') {
+        hint = `Unclosed icon annotation '${displayTok}'. Close it with ')' (for example, 'icon(logos:react)').`;
+      } else if (err.detail === 'COLON') {
+        hint = `Invalid icon annotation '${displayTok}'. Use 'icon(name)' or 'icon(pack:name)' with at most one ':' and non-empty icon name.`;
+      } else if (err.detail === 'MISSING_SPACE') {
+        hint =
+          "Missing space before 'icon(...)'. Separate the node name and 'icon(...)' with at least one space.";
+      } else if (err.detail === 'STANDALONE') {
+        hint = `Standalone icon annotation '${displayTok}' has no node name. Place a filename or directory name before 'icon(...)'.`;
+      } else {
+        hint = `Invalid icon annotation '${displayTok}'. Use letters, digits, '_', '-', and an optional single ':' pack prefix (for example, 'icon(logos:react)' or 'icon()').`;
+      }
+      return {
+        code: 'TREEVIEW_ICON_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'TITLE_PREFIX_STEAL': {
+      const displayName = truncateHintExcerpt(err.rawToken ?? 'title', 28);
+      return {
+        code: 'TREEVIEW_TITLE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Unquoted node name '${displayName}' starts with the reserved 'title' keyword and is stolen by the title parser. Wrap it in quotes (for example, '"${displayName}"').`,
+        suggestion,
+      };
+    }
+    case 'METADATA_AFTER_NODES':
+      return {
+        code: 'TREEVIEW_TITLE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Metadata directive '${truncateHintExcerpt(err.rawToken ?? 'title', 16)}' cannot appear after tree nodes. Move 'title', 'accTitle', and 'accDescr' immediately below 'treeView-beta' before the first node.`,
+      };
+    case 'BARE_HEADER_KEYWORD_NODE':
+      return {
+        code: 'TREEVIEW_TITLE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Unquoted node name 'treeView-beta' conflicts with the diagram header keyword. Wrap it in quotes as '\"treeView-beta\"'.",
+        suggestion,
+      };
+    case 'UNCLOSED_QUOTE': {
+      const q = err.rawToken === "'" ? "'" : '"';
+      return {
+        code: 'TREEVIEW_UNCLOSED_QUOTE',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed ${q === "'" ? 'single' : 'double'} quote '${q}' starting at line ${err.line}, column ${err.col}. Close the quoted node name with '${q}'.`,
+        suggestion,
+      };
+    }
+    case 'CLASS_MISSING_SPACE':
+      return {
+        code: 'TREEVIEW_CLASS_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Missing space before ':::' class annotation. Add at least one space before ':::className'.",
+        suggestion,
+      };
+    case 'DESC_MISSING_SPACE':
+      return {
+        code: 'TREEVIEW_CLASS_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: "Missing space before '##' description annotation. Add at least one space before '## description'.",
+        suggestion,
+      };
+    case 'CLASS_INVALID_NAME':
+      return {
+        code: 'TREEVIEW_CLASS_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Invalid class annotation '${truncateHintExcerpt(err.rawToken ?? ':::', 24)}'. Class names after ':::' must start with an ASCII letter or '_' (for example, ':::highlight').`,
+      };
+    case 'STANDALONE_ANNOTATION':
+      return {
+        code: 'TREEVIEW_CLASS_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Standalone '${err.rawToken ?? ':::'}' annotation has no node name. Place a filename or directory name before '${err.rawToken ?? ':::'}'.`,
+      };
+    case 'TRAILING_WHITESPACE':
+      return {
+        code: 'TREEVIEW_TRAILING_WHITESPACE',
+        line: err.line,
+        column: err.col,
+        hint: 'Trailing spaces or tabs are lexed as an indentation token in TreeView diagrams and collide with the next line. Remove the trailing whitespace.',
+        suggestion,
+      };
+    case 'BLANK_WHITESPACE_LINE':
+      return {
+        code: 'TREEVIEW_TRAILING_WHITESPACE',
+        line: err.line,
+        column: err.col,
+        hint: 'Blank line containing spaces or tabs is lexed as a dangling indentation token in TreeView diagrams. Make the blank line completely empty or remove it.',
+      };
+    case 'INDENTED_COMMENT':
+      return {
+        code: 'TREEVIEW_TRAILING_WHITESPACE',
+        line: err.line,
+        column: err.col,
+        hint: "Leading spaces before '%%' comment are lexed as a dangling indentation token in TreeView diagrams. Start '%%' comments at column 1.",
+        suggestion,
+      };
+    case 'INLINE_COMMENT_WS':
+      return {
+        code: 'TREEVIEW_TRAILING_WHITESPACE',
+        line: err.line,
+        column: err.col,
+        hint: "Spaces before an inline '%%' comment are lexed as a dangling indentation token in TreeView diagrams. Move '%%' comments onto their own unindented line.",
+      };
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -81482,6 +83436,7 @@ export function buildErrorDiagnostic(
   const isTreemap = isTreemapDiagram(options?.diagramType, headerLine);
   const isVenn = isVennDiagram(options?.diagramType, headerLine);
   const isUsecase = isUsecaseDiagram(options?.diagramType, headerLine);
+  const isTreeView = isTreeViewDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -81697,6 +83652,17 @@ export function buildErrorDiagnostic(
       effectiveParsedColumn = Math.max(1, rawLines[lastNonEmpty].trimEnd().length + 1);
     }
   }
+  // In `treeView` (`parser.ts:51-53`), `remapErrorLines` remaps `error.message` past skipped
+  // box-drawing `│` lines without mutating `error.result` (`extractLangiumPosition`).
+  if (isTreeView && parsedPos.hasExplicitPosition && !/^Line \d+:\s/.test(message)) {
+    const tvRemappedMatch = /(?:lexer|parse) error on line (\d+),\s*column (\d+)/i.exec(message);
+    if (tvRemappedMatch) {
+      const msgLine = Math.max(1, Number.parseInt(tvRemappedMatch[1], 10));
+      if (msgLine !== effectiveCleanedLine) {
+        effectiveCleanedLine = msgLine;
+      }
+    }
+  }
   const mapped = parsedPos.hasExplicitPosition
     ? mapCleanedLineToRawLine(
         effectiveCleanedLine,
@@ -81774,6 +83740,9 @@ export function buildErrorDiagnostic(
   const treemapStructure = isTreemap ? scanTreemapStructure(rawLines, headerIdx) : undefined;
   const vennStructure = isVenn ? scanVennStructure(rawLines, headerIdx) : undefined;
   const usecaseStructure = isUsecase ? scanUsecaseStructure(rawLines, headerIdx) : undefined;
+  const treeViewStructure = isTreeView
+    ? scanTreeViewStructure(rawLines, headerIdx, frontmatterLineOffset)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -81862,6 +83831,9 @@ export function buildErrorDiagnostic(
     isUsecase,
     usecaseStructure,
     usecaseRawLines: rawLines,
+    isTreeView,
+    treeViewStructure,
+    treeViewRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -82042,7 +84014,8 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
+      preserveSuggestionIndent:
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
       diagramType: options?.diagramType,
     });
   }
@@ -82063,7 +84036,8 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
+      preserveSuggestionIndent:
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
       diagramType: options?.diagramType,
     });
   }
@@ -82202,6 +84176,14 @@ export function buildErrorDiagnostic(
       headerIdx,
       usecaseStructure
     );
+  } else if (isTreeView && treeViewStructure) {
+    syntaxMistake = detectTreeViewSyntaxMistakes(
+      message,
+      rawLines,
+      baseLine,
+      headerIdx,
+      treeViewStructure
+    );
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -82214,7 +84196,8 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
+      preserveSuggestionIndent:
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
       diagramType: options?.diagramType,
     });
   }
@@ -82235,15 +84218,24 @@ export function buildErrorDiagnostic(
       rawLines,
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
-      preserveSuggestionIndent: isMindmap || isKanban || isTreemap || isVenn || isUsecase,
+      preserveSuggestionIndent:
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
       diagramType: options?.diagramType,
     });
+  }
+
+  let fallbackColumn = baseColumn;
+  if (isTreeView && treeViewStructure?.isBoxDrawingMode) {
+    const tvCtx = treeViewStructure.lineContexts[baseLine - 1];
+    if (tvCtx && tvCtx.preprocessedIndentLen > 0 && baseColumn > tvCtx.preprocessedIndentLen) {
+      fallbackColumn = tvCtx.boxPrefixLen + (baseColumn - tvCtx.preprocessedIndentLen);
+    }
   }
 
   return finalizeDiagnostic({
     message,
     line: baseLine,
-    column: baseColumn,
+    column: fallbackColumn,
     endLine: mappedEndLine,
     endColumn: parsedPos.endColumn,
     rawLines,
