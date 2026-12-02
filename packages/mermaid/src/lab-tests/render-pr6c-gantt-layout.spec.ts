@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { reset, setConfig } from '../config.js';
 import { diagram as ganttDiagram } from '../diagrams/gantt/ganttDiagram.js';
 import type { Diagram } from '../Diagram.js';
@@ -43,9 +43,12 @@ function installSvgBBoxMock(options?: {
           options?.onTaskTextBBox?.(id);
         }
         const cls = this.getAttribute('class') ?? '';
-        const fontSize = cls.split(/\s+/).includes('vertText')
+        const clsList = cls.split(/\s+/);
+        const fontSize = clsList.includes('vertText')
           ? 15
-          : Number(this.getAttribute('font-size') ?? 11) || 11;
+          : clsList.includes('titleText')
+            ? 18
+            : Number(this.getAttribute('font-size') ?? 11) || 11;
         const tspans = [...this.querySelectorAll('tspan')];
         const width =
           tspans.length > 0
@@ -412,6 +415,138 @@ describe('PR #R6C Gantt CJK section leftPadding, unified label placement & clipp
     dateFormat YYYY-MM-DD`
       );
       expect(svgEmpty.outerHTML).not.toContain('NaN');
+    } finally {
+      restore();
+    }
+  });
+
+  afterEach(() => {
+    reset();
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('batches all task label getBBox reads before writing x attributes and handles large barHeight milestones, left-edge vert & long CJK titles (CROSS-P1-1 & CROSS-P2-1)', async () => {
+    const ops: ('read-bbox' | 'write-x')[] = [];
+    const setAttrDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute');
+    const setAttrSpy = vi.spyOn(Element.prototype, 'setAttribute').mockImplementation(function (
+      this: Element,
+      name: string,
+      value: string
+    ) {
+      if (
+        this.tagName.toLowerCase() === 'text' &&
+        name === 'x' &&
+        (this.getAttribute('id') ?? '').endsWith('-text')
+      ) {
+        ops.push('write-x');
+      }
+      if (typeof setAttrDesc?.value === 'function') {
+        Reflect.apply(setAttrDesc.value as (k: string, v: string) => void, this, [name, value]);
+      }
+    });
+
+    const restore = installSvgBBoxMock({
+      onTaskTextBBox: () => {
+        ops.push('read-bbox');
+      },
+    });
+    try {
+      // 1. Single-reflow batching: ALL task getBBox() reads complete before the first task x write
+      setConfig({ gantt: { useWidth: 800 } });
+      await renderGantt(
+        'gantt-batch-reflow',
+        `gantt
+    dateFormat YYYY-MM-DD
+    section Section A
+    Task 1 :t1, 2026-01-01, 2d
+    Task 2 :t2, 2026-01-03, 2d
+    Task 3 :t3, 2026-01-05, 2d
+    Task 4 :t4, 2026-01-07, 2d
+    V1 :vert, v1, 2026-01-04, 0d`
+      );
+      const lastReadIdx = ops.lastIndexOf('read-bbox');
+      const firstWriteXIdx = ops.indexOf('write-x');
+      expect(lastReadIdx).toBeGreaterThanOrEqual(4);
+      expect(firstWriteXIdx).toBeGreaterThan(lastReadIdx);
+
+      // 2. Large barHeight (40px) rotated milestone diamond extends 0.5*sqrt(2)*40 ~= 28.3px from center;
+      // both outsideRight (early) and outsideLeft (late) labels must clear the rotated diamond tips cleanly!
+      setConfig({ gantt: { useWidth: 700, barHeight: 40 } });
+      const svgMs40 = await renderGantt(
+        'gantt-ms40',
+        `gantt
+    dateFormat YYYY-MM-DD
+    section S
+    Launch :milestone, m40, 2026-01-03, 0d
+    Main :t1, 2026-01-01, 10d
+    Finish :milestone, m40end, 2026-01-11, 0d`
+      );
+      const m40Rect = svgMs40.querySelector('rect#gantt-ms40-m40')!;
+      const m40Text = svgMs40.querySelector('text#gantt-ms40-m40-text')!;
+      const rectCenterX =
+        Number(m40Rect.getAttribute('x')) + Number(m40Rect.getAttribute('width')) / 2;
+      const diamondHalfW = Math.SQRT1_2 * 40;
+      expect(Number(m40Text.getAttribute('x'))).toBeGreaterThanOrEqual(
+        rectCenterX + diamondHalfW + 3
+      );
+
+      const m40EndRect = svgMs40.querySelector('rect#gantt-ms40-m40end')!;
+      const m40EndText = svgMs40.querySelector('text#gantt-ms40-m40end-text')!;
+      const endCenterX =
+        Number(m40EndRect.getAttribute('x')) + Number(m40EndRect.getAttribute('width')) / 2;
+      expect(m40EndText.getAttribute('class') ?? '').toContain('taskTextOutsideLeft');
+      expect(Number(m40EndText.getAttribute('x'))).toBeLessThanOrEqual(
+        endCenterX - diamondHalfW - 3
+      );
+
+      // 3. Left-edge vert marker at minTaskStartTime with long CJK label must not clip past x = 0,
+      // and long CJK Gantt title on a narrow container must expand viewBox so both sides stay inside!
+      setConfig({ gantt: { useWidth: 360 } });
+      const svgEdge = await renderGantt(
+        'gantt-left-vert-title',
+        `gantt
+    title 跨境电商核心系统全链路大促高可用架构演进与灰度发布排期总览
+    dateFormat YYYY-MM-DD
+    section S
+    大促核心零点开闸观测点 :vert, vleft, 2026-01-01, 0d
+    Task :t1, 2026-01-01, 5d`
+      );
+      const vLeft = svgEdge.querySelector('text#gantt-left-vert-title-vleft-text')!;
+      const vLeftW = estimateLineWidth(vLeft.textContent ?? '', 15);
+      expect(Number(vLeft.getAttribute('x')) - vLeftW / 2).toBeGreaterThanOrEqual(4);
+
+      const titleEl = svgEdge.querySelector('text.titleText')!;
+      const titleW = estimateLineWidth(titleEl.textContent ?? '', 18);
+      const vbParts = (svgEdge.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+      const titleCenterX = Number(titleEl.getAttribute('x'));
+      expect(titleCenterX - titleW / 2).toBeGreaterThanOrEqual(vbParts[0] + 4);
+      expect(titleCenterX + titleW / 2).toBeLessThanOrEqual(vbParts[0] + vbParts[2] - 4);
+    } finally {
+      setAttrSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it('scales linearly on a 400-task, 40-section Gantt chart without O(N^2) slowdown (CROSS-P1-1)', async () => {
+    const restore = installSvgBBoxMock();
+    try {
+      const lines = ['gantt', '  dateFormat YYYY-MM-DD'];
+      for (let s = 0; s < 40; s++) {
+        lines.push(`  section 业务域阶段${s}`);
+        for (let k = 0; k < 10; k++) {
+          const day = String(1 + ((s * 3 + k) % 27)).padStart(2, '0');
+          lines.push(`  任务${s}_${k} :t_${s}_${k}, 2026-01-${day}, 2d`);
+        }
+      }
+      setConfig({ gantt: { useWidth: 1200 } });
+      const t0 = performance.now();
+      const svg = await renderGantt('gantt-scale-400', lines.join('\n'));
+      const elapsed = performance.now() - t0;
+
+      expect(svg.querySelectorAll('text.sectionTitle')).toHaveLength(40);
+      expect(svg.querySelectorAll('rect.section')).toHaveLength(400);
+      expect(elapsed).toBeLessThan(1500);
     } finally {
       restore();
     }
