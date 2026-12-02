@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1259,6 +1259,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'treeView-beta',
   'ishikawa-beta',
   'ishikawa',
+  'wardley-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2233,6 +2234,25 @@ const ISHIKAWA_EXCLUDED_HEADER_WORD_RE =
   /^(?:ishikari|fish(?!(?:[\t ]+|[_-])?bones?\b)(?:es|ed|ing|er(?:s|man|men|y|ies)?|y)?|herring(?!(?:[\t ]+|[_-])?bones?\b)s?|cause(?!(?:[\t ]+|[_-])?(?:(?:and|&)(?:[\t ]+|[_-])?)?effect\b)(?:s|d|ing|al(?:ity)?)?|effect(?:s|ed|ing|ive(?:ly|ness)?)?)(?:$|[\s!,.:;?：；])/i;
 const ISHIKAWA_HEADER_ALIAS_TOKEN_RE =
   /^(?:ishikawa(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)?|fish[_-]?bones?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|herring[_-]?bones?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|cause[_-]?(?:and[_-]?)?effect(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?)$/i;
+const WARDLEY_EXCLUDED_HEADER_WORD_RE =
+  /^(?:ward(?:s|ed|ing|ens?|ers?|robes?|ships?)?|hardly|warmly|wildly|worldly|weakly|widely|weirdly)(?:$|[\s!,.:;?：；])/i;
+const WARDLEY_HEADER_ALIAS_TOKEN_RE =
+  /^wardley(?:[_-]?(?:beta|alpha|v\d+|maps?|diagrams?|charts?)|s)?$/i;
+
+const normalizeWardleyHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[:;：；]+$/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const stripped = /^[:;：；]+[\t ]*(.+)$/.exec(trimmed)?.[1]?.trim() ?? trimmed;
+  return stripped.length === 0 ? '' : ` ${stripped}`;
+};
 
 const isJsWhitespaceCode = (code: number): boolean =>
   code === 0x20 ||
@@ -3147,6 +3167,23 @@ const detectUnknownDiagramHeader = (
             .suggestion,
         };
       }
+      if (
+        !WARDLEY_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        WARDLEY_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeWardleyHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `wardley-beta${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Wardley diagram header '${displayToken}'. Use ASCII 'wardley-beta'.`,
+          suggestion: evaluateWardleyPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
     }
   }
 
@@ -3363,6 +3400,25 @@ const detectUnknownDiagramHeader = (
         column,
         hint: `Invalid Ishikawa diagram header '${displayToken}${truncateHintExcerpt(spacedCauseEffect[0], 24)}'. Start the diagram with 'ishikawa-beta' (or 'ishikawa') on its own line.`,
         suggestion: evaluateIshikawaPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+
+  // Spaced Wardley headers (`wardley map`, `wardley beta`, `wardley diagram`, `wardley chart`, etc.)
+  if ((lowerToken === 'wardley' || lowerToken === 'wardleys') && headerRest !== undefined) {
+    const spacedWardley =
+      /^[\t ]+(?:beta|alpha|v\d+|maps?|diagrams?|charts?)(?=$|[\s:;：；]|%%)/i.exec(headerRest);
+    if (spacedWardley) {
+      const afterSpaced = headerRest.slice(spacedWardley[0].length);
+      const normalizedRest = normalizeWardleyHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `wardley-beta${normalizedRest}` : undefined;
+      return {
+        code: 'WARDLEY_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Wardley diagram header '${displayToken}${truncateHintExcerpt(spacedWardley[0], 24)}'. Start the diagram with 'wardley-beta'.`,
+        suggestion: evaluateWardleyPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
           .suggestion,
       };
     }
@@ -3654,7 +3710,9 @@ const detectUnknownDiagramHeader = (
                                                   ? normalizeUsecaseHeaderRest(headerRest)
                                                   : canonical === 'treeView-beta'
                                                     ? normalizeTreeViewHeaderRest(headerRest)
-                                                    : headerRest;
+                                                    : canonical === 'wardley-beta'
+                                                      ? normalizeWardleyHeaderRest(headerRest)
+                                                      : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -3680,6 +3738,18 @@ const detectUnknownDiagramHeader = (
           column,
           hint: "Diagram headers are case-sensitive. Did you mean 'treeView-beta'?",
           suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
+      if (canonical === 'wardley-beta') {
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint: "Diagram headers are case-sensitive. Did you mean 'wardley-beta'?",
+          suggestion: evaluateWardleyPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
             .suggestion,
         };
       }
@@ -3977,6 +4047,25 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Wardley aliases checked BEFORE fuzzy Levenshtein (`wardley`, `wardleys`,
+  // `wardley_beta`, `wardleyBeta`, `wardleyMap`, `wardley-map`, `wardleyDiagram`, `wardleyChart`, etc.)
+  if (
+    !WARDLEY_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'wardley-beta' &&
+    WARDLEY_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeWardleyHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `wardley-beta${normalizedRest}` : undefined;
+    return {
+      code: 'WARDLEY_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Wardley diagram header '${displayToken}'. Wardley maps require the '-beta' suffix — start the diagram with 'wardley-beta'.`,
+      suggestion: evaluateWardleyPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -4022,6 +4111,9 @@ const detectUnknownDiagramHeader = (
         (canonical === 'ishikawa' || canonical === 'ishikawa-beta') &&
         ISHIKAWA_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
       ) {
+        continue;
+      }
+      if (canonical === 'wardley-beta' && WARDLEY_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -4093,7 +4185,9 @@ const detectUnknownDiagramHeader = (
                                                     : bestKeyword === 'ishikawa' ||
                                                         bestKeyword === 'ishikawa-beta'
                                                       ? normalizeIshikawaHeaderRest(headerRest)
-                                                      : headerRest;
+                                                      : bestKeyword === 'wardley-beta'
+                                                        ? normalizeWardleyHeaderRest(headerRest)
+                                                        : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -4116,9 +4210,16 @@ const detectUnknownDiagramHeader = (
                   headerLineNumber,
                   normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
                 ).suggestion
-              : normalizedRest !== undefined
-                ? `${bestKeyword}${normalizedRest}`
-                : undefined;
+              : bestKeyword === 'wardley-beta'
+                ? evaluateWardleyPatchedLine(
+                    rawLines,
+                    headerIdx,
+                    headerLineNumber,
+                    normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
+                  ).suggestion
+                : normalizedRest !== undefined
+                  ? `${bestKeyword}${normalizedRest}`
+                  : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -4794,6 +4895,34 @@ export function isIshikawaDiagram(diagramType?: string, headerLine?: string): bo
   return dt === 'ishikawa' || dt === 'ishikawa-beta';
 }
 
+const WARDLEY_HEADER_FALLBACK_RE =
+  /^wardley(?:-beta|(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|maps?|diagrams?|charts?)|s)?(?=$|[\s:;：；]|%%))/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Wardley map (`wardley-beta`). Guards strictly against `diagramType === 'error'`,
+ * other known diagram types, and colliding English words (`ward*`, `hardly`, `warmly`,
+ * `wildly`, `worldly`, `weakly`, `widely`, `weirdly`).
+ */
+export function isWardleyDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'wardley' && dt !== 'wardley-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (WARDLEY_EXCLUDED_HEADER_WORD_RE.test(afterLeadingDir)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return WARDLEY_HEADER_FALLBACK_RE.test(afterLeadingDir);
+    }
+  }
+  return dt === 'wardley' || dt === 'wardley-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -4902,6 +5031,9 @@ interface FullwidthScanOptions {
   treeViewRawLines?: readonly string[];
   isIshikawa?: boolean;
   ishikawaStructure?: IshikawaDiagramStructure;
+  isWardley?: boolean;
+  wardleyStructure?: WardleyDiagramStructure;
+  wardleyRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -5857,6 +5989,18 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isIshikawa) {
+    return undefined;
+  }
+  if (options.isWardley && options.wardleyStructure) {
+    return scanWardleyLineForFullwidth(
+      options.wardleyRawLines ?? [],
+      line,
+      lineNumber,
+      options.wardleyStructure.headerIdx,
+      options.wardleyStructure
+    );
+  }
+  if (options.isWardley) {
     return undefined;
   }
   if (
@@ -84569,6 +84713,4137 @@ const detectIshikawaSyntaxMistakes = (
   }
 };
 
+export interface WardleyLineContext {
+  isHeaderLine: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  isBlank: boolean;
+  inAccDescr: boolean;
+  inPipeline: boolean;
+}
+
+export interface WardleyDeclaredNode {
+  name: string;
+  rawName: string;
+  line: number;
+  col: number;
+  kind: 'component' | 'anchor';
+}
+
+export interface WardleyPipelineDecl {
+  parent: string;
+  rawParent: string;
+  line: number;
+  parentCol: number;
+  indent: string;
+  rawPrefix: string;
+  commentSuffix: string;
+  hadMidLineDirective: boolean;
+}
+
+export interface WardleyOutOfRangeCoord {
+  kind:
+    | 'anchor'
+    | 'component'
+    | 'note'
+    | 'pipeline-component'
+    | 'evolve'
+    | 'annotations'
+    | 'annotation'
+    | 'accelerator'
+    | 'deaccelerator';
+  name: string;
+  axis: 'visibility' | 'evolution' | 'target';
+  contextLabel: string;
+  value: number;
+  rawValue: string;
+  line: number;
+  col: number;
+}
+
+type WardleyStructureErrorKind =
+  | 'HEADER_CASE_MISMATCH'
+  | 'HEADER_SYNTAX'
+  | 'HEADER_FULLWIDTH'
+  | 'BODY_FULLWIDTH'
+  | 'COORDINATE_SYNTAX'
+  | 'UNQUOTED_NAME'
+  | 'NOTE_UNQUOTED'
+  | 'UNCLOSED_STRING'
+  | 'PIPELINE_SYNTAX'
+  | 'ANNOTATION_SYNTAX'
+  | 'DECORATOR_SYNTAX'
+  | 'LINK_SYNTAX'
+  | 'EVOLUTION_SYNTAX'
+  | 'TREND_SYNTAX'
+  | 'ACCDESCR_SYNTAX';
+
+interface WardleyFullwidthIssue {
+  column: number;
+  token: string;
+  ascii: string;
+}
+
+interface WardleyStructureError {
+  kind: WardleyStructureErrorKind;
+  line: number;
+  col: number;
+  detail?: string;
+  rawToken?: string;
+  candidateLine?: string;
+  fwIssues?: WardleyFullwidthIssue[];
+  fwTotal?: number;
+}
+
+export interface WardleyDiagramStructure {
+  headerIdx: number;
+  scanStartIdx: number;
+  valid: boolean;
+  hasSemanticError: boolean;
+  lineContexts: WardleyLineContext[];
+  validStatementLines: Set<number>;
+  declaredNodes: Map<string, WardleyDeclaredNode>;
+  pipelines: WardleyPipelineDecl[];
+  undefinedPipelines: WardleyPipelineDecl[];
+  outOfRangeCoords: WardleyOutOfRangeCoord[];
+  firstError?: WardleyStructureError;
+}
+
+interface WardleyPostDirLine {
+  text: string;
+  rawLine: number;
+  colOffset: number;
+  rawPrefix: string;
+  hadMidLineDirective: boolean;
+  directiveOnly: boolean;
+}
+
+const WARDLEY_RESERVED_PREFIXES: readonly string[] = [
+  'wardley-beta',
+  'deaccelerator',
+  'accelerator',
+  'annotations',
+  'annotation',
+  'outsource',
+  'component',
+  'evolution',
+  'pipeline',
+  'inertia',
+  'market',
+  'anchor',
+  'evolve',
+  'build',
+  'label',
+  'size',
+  'note',
+  'buy',
+];
+
+const WARDLEY_STRATEGY_SET = new Set(['build', 'buy', 'outsource', 'market']);
+
+const isWardleyAsciiLetter = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+
+const isWardleyAsciiDigit = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const isWardleyHorizontalWs = (code: number): boolean => code === 0x20 || code === 0x09;
+
+const isWardleyNameBodyChar = (text: string, pos: number): boolean => {
+  const code = text.charCodeAt(pos);
+  if (
+    isWardleyAsciiLetter(code) ||
+    isWardleyAsciiDigit(code) ||
+    code === 0x5f ||
+    code === 0x28 ||
+    code === 0x29 ||
+    code === 0x26
+  ) {
+    return true;
+  }
+  return code === 0x2d && text.charCodeAt(pos + 1) !== 0x3e;
+};
+
+const isWardleySpaceWordStart = (code: number): boolean =>
+  isWardleyAsciiLetter(code) || code === 0x28;
+
+const skipWardleyHorizontalWs = (text: string, pos: number): number => {
+  let i = pos;
+  while (i < text.length && isWardleyHorizontalWs(text.charCodeAt(i))) {
+    i++;
+  }
+  return i;
+};
+
+const matchWardleyKeywordAt = (text: string, pos: number, keyword: string): boolean => {
+  if (!text.startsWith(keyword, pos)) {
+    return false;
+  }
+  const after = pos + keyword.length;
+  if (after >= text.length) {
+    return true;
+  }
+  const nextCode = text.charCodeAt(after);
+  return !isWardleyAsciiLetter(nextCode) && !isWardleyAsciiDigit(nextCode) && nextCode !== 0x5f;
+};
+
+const findWardleyReservedPrefix = (text: string, pos: number): string | undefined => {
+  for (const prefix of WARDLEY_RESERVED_PREFIXES) {
+    if (text.startsWith(prefix, pos)) {
+      return prefix;
+    }
+  }
+  if (
+    text.startsWith('title', pos) &&
+    (pos + 5 >= text.length || isJsWhitespaceCode(text.charCodeAt(pos + 5)))
+  ) {
+    return 'title';
+  }
+  if (text.startsWith('accTitle', pos)) {
+    return 'accTitle';
+  }
+  if (text.startsWith('accDescr', pos)) {
+    return 'accDescr';
+  }
+  return undefined;
+};
+
+const unescapeWardleyString = (inner: string): string => {
+  if (!inner.includes('\\')) {
+    return inner;
+  }
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner.charAt(i);
+    if (ch === '\\' && i + 1 < inner.length) {
+      i++;
+      out += inner.charAt(i);
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+};
+
+const escapeWardleyDoubleQuoted = (raw: string): string => {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charAt(i);
+    if (ch === '\\' || ch === '"') {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+};
+
+interface WardleyStringReadResult {
+  ok: boolean;
+  end: number;
+  value?: string;
+  unclosed?: boolean;
+  quoteChar?: '"' | "'";
+}
+
+const readWardleyStringAt = (text: string, pos: number): WardleyStringReadResult => {
+  const quote = text.charAt(pos);
+  if (quote !== '"' && quote !== "'") {
+    return { ok: false, end: pos };
+  }
+  let i = pos + 1;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return {
+        ok: true,
+        end: i + 1,
+        value: unescapeWardleyString(text.slice(pos + 1, i)),
+      };
+    }
+    i++;
+  }
+  return { ok: false, end: text.length, unclosed: true, quoteChar: quote };
+};
+
+interface WardleyNameReadResult {
+  ok: boolean;
+  end: number;
+  value?: string;
+  raw?: string;
+  unclosed?: boolean;
+  quoteChar?: '"' | "'";
+  reservedPrefix?: string;
+}
+
+const readWardleyNameAt = (text: string, pos: number): WardleyNameReadResult => {
+  if (pos >= text.length) {
+    return { ok: false, end: pos };
+  }
+  const ch = text.charAt(pos);
+  if (ch === '"' || ch === "'") {
+    const strRes = readWardleyStringAt(text, pos);
+    if (!strRes.ok) {
+      return {
+        ok: false,
+        end: strRes.end,
+        unclosed: strRes.unclosed,
+        quoteChar: strRes.quoteChar,
+      };
+    }
+    return {
+      ok: true,
+      end: strRes.end,
+      value: strRes.value,
+      raw: text.slice(pos, strRes.end),
+    };
+  }
+  const reservedPrefix = findWardleyReservedPrefix(text, pos);
+  if (reservedPrefix !== undefined) {
+    return { ok: false, end: pos, reservedPrefix };
+  }
+  const firstCode = text.charCodeAt(pos);
+  if (isWardleyAsciiLetter(firstCode)) {
+    let p = pos + 1;
+    while (p < text.length && isWardleyNameBodyChar(text, p)) {
+      p++;
+    }
+    while (p < text.length) {
+      const saved = p;
+      while (p < text.length && isWardleyHorizontalWs(text.charCodeAt(p))) {
+        p++;
+      }
+      if (p > saved && p < text.length && isWardleySpaceWordStart(text.charCodeAt(p))) {
+        p++;
+        while (p < text.length && isWardleyNameBodyChar(text, p)) {
+          p++;
+        }
+      } else {
+        p = saved;
+        break;
+      }
+    }
+    const raw = text.slice(pos, p);
+    return { ok: true, end: p, value: raw, raw };
+  }
+  if (firstCode === 0x5f) {
+    let p = pos + 1;
+    let lastValid = p;
+    while (p < text.length) {
+      const c = text.charCodeAt(p);
+      if (isWardleyAsciiLetter(c) || isWardleyAsciiDigit(c) || c === 0x5f) {
+        p++;
+        lastValid = p;
+      } else if (c === 0x2d) {
+        p++;
+      } else {
+        break;
+      }
+    }
+    const raw = text.slice(pos, lastValid);
+    return { ok: true, end: lastValid, value: raw, raw };
+  }
+  return { ok: false, end: pos };
+};
+
+const isValidUnquotedWardleyName = (name: string): boolean => {
+  if (name.length === 0) {
+    return false;
+  }
+  const res = readWardleyNameAt(name, 0);
+  return res.ok && res.end === name.length && !name.startsWith('"') && !name.startsWith("'");
+};
+
+const formatWardleyIdentifier = (name: string): string =>
+  isValidUnquotedWardleyName(name) ? name : `"${escapeWardleyDoubleQuoted(name)}"`;
+
+const stripWardleyInlineComment = (text: string): { code: string; commentSuffix: string } => {
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === ';' && i + 1 < text.length) {
+      break;
+    }
+    if (ch === '%' && text.charAt(i + 1) === '%') {
+      return { code: text.slice(0, i), commentSuffix: text.slice(i) };
+    }
+  }
+  return { code: text, commentSuffix: '' };
+};
+
+const WARDLEY_FULLWIDTH_MULTI_RULES: readonly { token: string; ascii: string }[] = [
+  { token: '——>', ascii: '->' },
+  { token: '－－>', ascii: '->' },
+  { token: '—>', ascii: '->' },
+  { token: '–>', ascii: '->' },
+  { token: '－>', ascii: '->' },
+  { token: '→', ascii: '->' },
+];
+
+const WARDLEY_FULLWIDTH_SINGLE_MAP = new Map<string, string>([
+  ['，', ','],
+  ['【', '['],
+  ['】', ']'],
+  ['［', '['],
+  ['］', ']'],
+  ['（', '('],
+  ['）', ')'],
+  ['｛', '{'],
+  ['｝', '}'],
+  ['“', '"'],
+  ['”', '"'],
+  ['‘', "'"],
+  ['’', "'"],
+  ['；', ';'],
+  ['．', '.'],
+  ['－', '-'],
+  ['＠', '@'],
+  ['／', '/'],
+  ['\u3000', ' '],
+]);
+
+const collectWardleyFullwidthIssues = (
+  code: string,
+  colOffset: number
+): {
+  issues: WardleyFullwidthIssue[];
+  total: number;
+  corrected: string;
+} => {
+  let lastDoubleQuote = -1;
+  let lastSingleQuote = -1;
+  for (let i = code.length - 1; i >= 0; i--) {
+    const ch = code.charAt(i);
+    if (lastDoubleQuote === -1 && ch === '"') {
+      lastDoubleQuote = i;
+    }
+    if (lastSingleQuote === -1 && ch === "'") {
+      lastSingleQuote = i;
+    }
+    if (lastDoubleQuote !== -1 && lastSingleQuote !== -1) {
+      break;
+    }
+  }
+
+  const issues: WardleyFullwidthIssue[] = [];
+  let total = 0;
+  let corrected = '';
+  let copiedFrom = 0;
+  const buildCorrected = code.length <= MAX_SUGGESTION_LENGTH;
+  let inQuote: '"' | "'" | 'curlyDouble' | 'curlySingle' | null = null;
+
+  const record = (idx: number, token: string, ascii: string): void => {
+    total++;
+    if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+      issues.push({ column: colOffset + idx + 1, token, ascii });
+    }
+    if (buildCorrected) {
+      corrected += code.slice(copiedFrom, idx) + ascii;
+      copiedFrom = idx + token.length;
+    }
+  };
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (inQuote === 'curlyDouble') {
+        if (ch === '”') {
+          record(i, '”', '"');
+          inQuote = null;
+        } else if (ch === '"') {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (inQuote === 'curlySingle') {
+        if (ch === '’') {
+          record(i, '’', "'");
+          inQuote = null;
+        } else if (ch === "'") {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+        continue;
+      }
+      if (inQuote === '"' && ch === '”' && lastDoubleQuote <= i) {
+        record(i, '”', '"');
+        inQuote = null;
+      } else if (inQuote === "'" && ch === '’' && lastSingleQuote <= i) {
+        record(i, '’', "'");
+        inQuote = null;
+      }
+      continue;
+    }
+
+    if (ch === '+' && code.charAt(i + 1) === "'") {
+      const closeSingleQuote = code.indexOf("'", i + 2);
+      if (closeSingleQuote !== -1) {
+        i = closeSingleQuote;
+        continue;
+      }
+    }
+    if (ch === ';' && i + 1 < code.length) {
+      break;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '“') {
+      record(i, '“', '"');
+      inQuote = 'curlyDouble';
+      continue;
+    }
+    if (ch === '‘') {
+      record(i, '‘', "'");
+      inQuote = 'curlySingle';
+      continue;
+    }
+
+    let matchedMulti = false;
+    for (const rule of WARDLEY_FULLWIDTH_MULTI_RULES) {
+      if (code.startsWith(rule.token, i)) {
+        record(i, rule.token, rule.ascii);
+        i += rule.token.length - 1;
+        matchedMulti = true;
+        break;
+      }
+    }
+    if (matchedMulti) {
+      continue;
+    }
+
+    const mapped = WARDLEY_FULLWIDTH_SINGLE_MAP.get(ch);
+    if (mapped !== undefined) {
+      record(i, ch, mapped);
+      if (ch === '；') {
+        break;
+      }
+    }
+  }
+
+  return {
+    issues,
+    total,
+    corrected: buildCorrected ? corrected + code.slice(copiedFrom) : code,
+  };
+};
+
+interface WardleyCoordNumberCheck {
+  ok: boolean;
+  num?: number;
+  raw: string;
+  fixed?: string;
+  detail?:
+    | 'INTEGER'
+    | 'LEADING_DOT'
+    | 'TRAILING_DOT'
+    | 'NEGATIVE'
+    | 'LEADING_ZERO'
+    | 'DECIMAL_IN_INT'
+    | 'INVALID_VALUE';
+}
+
+const classifyWardleyCoordToken = (
+  raw: string,
+  options: { allowInt: boolean; allowDecimals: boolean; allowNegative: boolean }
+): WardleyCoordNumberCheck => {
+  if (/^\d+\.\d+$/.test(raw)) {
+    if (!options.allowDecimals) {
+      return { ok: false, raw, detail: 'DECIMAL_IN_INT' };
+    }
+    return { ok: true, num: Number(raw), raw };
+  }
+  if (/^-\d+\.\d+$/.test(raw)) {
+    return { ok: false, raw, detail: options.allowDecimals ? 'NEGATIVE' : 'DECIMAL_IN_INT' };
+  }
+  if (/^(?:0|[1-9]\d*)$/.test(raw)) {
+    if (options.allowInt) {
+      return { ok: true, num: Number(raw), raw };
+    }
+    return { ok: false, raw, fixed: `${raw}.0`, detail: 'INTEGER' };
+  }
+  if (/^-(?:0|[1-9]\d*)$/.test(raw)) {
+    if (options.allowInt && options.allowNegative) {
+      return { ok: true, num: Number(raw), raw };
+    }
+    return { ok: false, raw, detail: 'NEGATIVE' };
+  }
+  if (/^0\d+$/.test(raw)) {
+    if (options.allowInt) {
+      return { ok: false, raw, fixed: String(Number(raw)), detail: 'LEADING_ZERO' };
+    }
+    return { ok: false, raw, fixed: `${raw}.0`, detail: 'INTEGER' };
+  }
+  if (/^\.\d+$/.test(raw)) {
+    if (!options.allowDecimals) {
+      return { ok: false, raw, detail: 'DECIMAL_IN_INT' };
+    }
+    return { ok: false, raw, fixed: `0${raw}`, detail: 'LEADING_DOT' };
+  }
+  if (/^\d+\.$/.test(raw)) {
+    if (!options.allowDecimals) {
+      return { ok: false, raw, detail: 'DECIMAL_IN_INT' };
+    }
+    return { ok: false, raw, fixed: `${raw}0`, detail: 'TRAILING_DOT' };
+  }
+  return { ok: false, raw, detail: 'INVALID_VALUE' };
+};
+
+interface WardleyCoordBlockResult {
+  ok: boolean;
+  end: number;
+  values?: { num: number; raw: string; col: number }[];
+  errorKind?: 'COORDINATE_SYNTAX' | 'PIPELINE_SYNTAX';
+  errorDetail?: string;
+  errorCol?: number;
+  errorToken?: string;
+  fixedBlock?: string;
+}
+
+const parseWardleyCoordBlock = (
+  text: string,
+  pos: number,
+  colOffset: number,
+  options: {
+    expectedCount: 1 | 2;
+    allowInt: boolean;
+    allowDecimals: boolean;
+    allowNegative: boolean;
+    inPipeline?: boolean;
+  }
+): WardleyCoordBlockResult => {
+  const openCh = text.charAt(pos);
+  const isParen = openCh === '(';
+  if (openCh !== '[' && !isParen) {
+    return {
+      ok: false,
+      end: pos,
+      errorKind: 'COORDINATE_SYNTAX',
+      errorDetail: 'MISSING_BRACKET',
+      errorCol: colOffset + pos + 1,
+      errorToken: text.slice(pos).trim(),
+    };
+  }
+  const closeCh = isParen ? ')' : ']';
+  const closeIdx = text.indexOf(closeCh, pos + 1);
+  const altCloseIdx = closeIdx === -1 ? text.indexOf(isParen ? ']' : ')', pos + 1) : closeIdx;
+  if (altCloseIdx === -1) {
+    return {
+      ok: false,
+      end: text.length,
+      errorKind: 'COORDINATE_SYNTAX',
+      errorDetail: 'UNCLOSED_BRACKET',
+      errorCol: colOffset + pos + 1,
+      errorToken: openCh,
+    };
+  }
+  const inner = text.slice(pos + 1, altCloseIdx);
+  const rawParts = inner.split(',');
+  const parts: { text: string; startInText: number }[] = [];
+  let cursor = pos + 1;
+  for (const part of rawParts) {
+    let lead = 0;
+    while (lead < part.length && isWardleyHorizontalWs(part.charCodeAt(lead))) {
+      lead++;
+    }
+    const trimmed = part.trim();
+    parts.push({ text: trimmed, startInText: cursor + lead });
+    cursor += part.length + 1;
+  }
+
+  // Handle missing comma inside `[0.5 0.6]` when expectedCount === 2
+  if (options.expectedCount === 2 && parts.length === 1 && parts[0].text.length > 0) {
+    const spaceSplit = parts[0].text.split(/[\t ]+/).filter((p) => p.length > 0);
+    if (spaceSplit.length === 2) {
+      const c1 = classifyWardleyCoordToken(spaceSplit[0], options);
+      const c2 = classifyWardleyCoordToken(spaceSplit[1], options);
+      const f1 = c1.ok ? c1.raw : c1.fixed;
+      const f2 = c2.ok ? c2.raw : c2.fixed;
+      return {
+        ok: false,
+        end: altCloseIdx + 1,
+        errorKind: 'COORDINATE_SYNTAX',
+        errorDetail: 'MISSING_COMMA',
+        errorCol: colOffset + parts[0].startInText + spaceSplit[0].length + 1,
+        errorToken: inner.trim(),
+        fixedBlock: f1 !== undefined && f2 !== undefined ? `[${f1}, ${f2}]` : undefined,
+      };
+    }
+  }
+
+  // Pipeline 2D coordinate `[vis, evo]` instead of 1D `[evo]`
+  if (options.inPipeline && options.expectedCount === 1 && parts.length === 2) {
+    const c2 = classifyWardleyCoordToken(parts[1].text, options);
+    const f2 = c2.ok ? c2.raw : c2.fixed;
+    return {
+      ok: false,
+      end: altCloseIdx + 1,
+      errorKind: 'PIPELINE_SYNTAX',
+      errorDetail: 'PIPELINE_2D_COORD',
+      errorCol: colOffset + pos + 1,
+      errorToken: text.slice(pos, altCloseIdx + 1),
+      fixedBlock: f2 !== undefined ? `[${f2}]` : undefined,
+    };
+  }
+
+  if (parts.length !== options.expectedCount) {
+    return {
+      ok: false,
+      end: altCloseIdx + 1,
+      errorKind: 'COORDINATE_SYNTAX',
+      errorDetail:
+        parts.length < options.expectedCount ? 'MISSING_SECOND_COORD' : 'TOO_MANY_COORDS',
+      errorCol: colOffset + pos + 1,
+      errorToken: text.slice(pos, altCloseIdx + 1),
+    };
+  }
+
+  const values: { num: number; raw: string; col: number }[] = [];
+  const fixedParts: string[] = [];
+  let canFixAll = true;
+  let firstBadDetail: string | undefined;
+  let firstBadCol: number | undefined;
+  let firstBadToken: string | undefined;
+
+  for (const part of parts) {
+    const check = classifyWardleyCoordToken(part.text, options);
+    if (check.ok && check.num !== undefined) {
+      values.push({ num: check.num, raw: check.raw, col: colOffset + part.startInText + 1 });
+      fixedParts.push(check.raw);
+    } else {
+      firstBadDetail ??= check.detail ?? 'INVALID_VALUE';
+      firstBadCol ??= colOffset + part.startInText + 1;
+      firstBadToken ??= check.raw;
+      if (check.fixed !== undefined) {
+        fixedParts.push(check.fixed);
+      } else {
+        canFixAll = false;
+      }
+    }
+  }
+
+  if (firstBadDetail !== undefined) {
+    return {
+      ok: false,
+      end: altCloseIdx + 1,
+      errorKind: 'COORDINATE_SYNTAX',
+      errorDetail: firstBadDetail,
+      errorCol: firstBadCol,
+      errorToken: firstBadToken,
+      fixedBlock: canFixAll ? `[${fixedParts.join(', ')}]` : undefined,
+    };
+  }
+
+  if (isParen || text.charAt(altCloseIdx) !== ']') {
+    return {
+      ok: false,
+      end: altCloseIdx + 1,
+      errorKind: 'COORDINATE_SYNTAX',
+      errorDetail: 'PARENS_INSTEAD_OF_BRACKETS',
+      errorCol: colOffset + pos + 1,
+      errorToken: text.slice(pos, altCloseIdx + 1),
+      fixedBlock: `[${fixedParts.join(', ')}]`,
+    };
+  }
+
+  return { ok: true, end: altCloseIdx + 1, values };
+};
+
+const readWardleyLinkPortAt = (text: string, pos: number): number => {
+  if (text.startsWith('+<>', pos)) {
+    return pos + 3;
+  }
+  if (text.startsWith('+>', pos) || text.startsWith('+<', pos)) {
+    return pos + 2;
+  }
+  return pos;
+};
+
+const readWardleyLinkArrowAt = (text: string, pos: number): number => {
+  if (text.startsWith('-.->', pos)) {
+    return pos + 4;
+  }
+  if (text.startsWith('-->', pos)) {
+    return pos + 3;
+  }
+  if (text.startsWith('->', pos)) {
+    return pos + 2;
+  }
+  if (text.charAt(pos) === '>') {
+    return pos + 1;
+  }
+  if (text.charAt(pos) === '+' && text.charAt(pos + 1) === "'") {
+    const closeIdx = text.indexOf("'", pos + 2);
+    if (closeIdx !== -1) {
+      if (text.startsWith('<>', closeIdx + 1)) {
+        return closeIdx + 3;
+      }
+      const nextCh = text.charAt(closeIdx + 1);
+      if (nextCh === '<' || nextCh === '>') {
+        return closeIdx + 2;
+      }
+    }
+  }
+  return pos;
+};
+
+const findWardleyTokenOutsideQuotes = (
+  text: string,
+  tokens: readonly string[]
+): { index: number; token: string } | undefined => {
+  const stopAtSemicolon = !tokens.includes(';');
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inQuote !== null) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === ';' && stopAtSemicolon) {
+      break;
+    }
+    for (const tok of tokens) {
+      if (text.startsWith(tok, i)) {
+        return { index: i, token: tok };
+      }
+    }
+  }
+  return undefined;
+};
+
+interface WardleyEvolveCheck {
+  component: string;
+  target: number;
+  rawValue: string;
+  line: number;
+  col: number;
+}
+
+/**
+ * Live-parity O(N) structural scanner for `wardley-beta`, mirroring `removeDirectives`
+ * (including multiline `%%{...}%%` closing `}}%%` prefix preservation), `cleanupComments`,
+ * `wardley.langium` terminals/rules (`WARDLEY_NUMBER`, `CoordinateValue`, `NAME_WITH_SPACES`,
+ * `STRATEGY`/`KW_*` prefix-stealing, `Pipeline`, `Note`, `Annotation`, `Link`, `Evolution`,
+ * `Evolve`), and `wardleyParser.ts` semantic checks (`> 100` coordinates and undefined
+ * pipeline parents).
+ */
+const scanWardleyStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  scanStartIdx = headerIdx
+): WardleyDiagramStructure => {
+  const lineContexts: WardleyLineContext[] = rawLines.map((_, idx) => ({
+    isHeaderLine: idx === headerIdx,
+    inDirective: false,
+    isComment: false,
+    isBlank: false,
+    inAccDescr: false,
+    inPipeline: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const declaredNodes = new Map<string, WardleyDeclaredNode>();
+  const pipelines: WardleyPipelineDecl[] = [];
+  const outOfRangeCoords: WardleyOutOfRangeCoord[] = [];
+  const evolveChecks: WardleyEvolveCheck[] = [];
+
+  const safeStart = Math.max(
+    0,
+    Math.min(scanStartIdx, headerIdx, Math.max(0, rawLines.length - 1))
+  );
+
+  let firstError: WardleyStructureError | undefined;
+  const recordError = (err: WardleyStructureError): void => {
+    firstError ??= err;
+  };
+
+  let cachedLastCloseBraceIdx: number | undefined;
+  const getLastCloseBraceLineIdx = (): number => {
+    if (cachedLastCloseBraceIdx !== undefined) {
+      return cachedLastCloseBraceIdx;
+    }
+    let found = -1;
+    for (let k = rawLines.length - 1; k >= safeStart; k--) {
+      if ((rawLines[k] ?? '').includes('}')) {
+        found = k;
+        break;
+      }
+    }
+    cachedLastCloseBraceIdx = found;
+    return found;
+  };
+
+  // 1. O(N) `removeDirectives` mirror with multiline `}}%%` prefix & exact raw-column preservation
+  let anyDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    if ((rawLines[i] ?? '').includes('%%{')) {
+      anyDirective = true;
+      break;
+    }
+  }
+
+  const postDirLines: WardleyPostDirLine[] = [];
+  if (!anyDirective) {
+    for (let i = safeStart; i < rawLines.length; i++) {
+      postDirLines.push({
+        text: rawLines[i] ?? '',
+        rawLine: i + 1,
+        colOffset: 0,
+        rawPrefix: '',
+        hadMidLineDirective: false,
+        directiveOnly: false,
+      });
+    }
+  } else {
+    const sliceText = rawLines.slice(safeStart).join('\n');
+    const sliceLen = sliceText.length;
+    let pos = 0;
+    let curRawLine = safeStart + 1;
+    let curLineStartInSlice = 0;
+    let lineText = '';
+    let lineStartRawLine = curRawLine;
+    let lineColOffset = 0;
+    let lineHadDirective = false;
+    let lineHadMidLineDirective = false;
+    let lineHadNonDirectiveNonWs = false;
+
+    const pushLine = (): void => {
+      const isDirectiveOnly = lineHadDirective && !lineHadNonDirectiveNonWs;
+      if (isDirectiveOnly) {
+        const ctx = lineContexts[lineStartRawLine - 1];
+        if (ctx) {
+          ctx.inDirective = true;
+        }
+      }
+      const rawPrefix =
+        lineColOffset > 0 ? (rawLines[lineStartRawLine - 1] ?? '').slice(0, lineColOffset) : '';
+      postDirLines.push({
+        text: lineText,
+        rawLine: lineStartRawLine,
+        colOffset: lineColOffset,
+        rawPrefix,
+        hadMidLineDirective: lineHadMidLineDirective,
+        directiveOnly: isDirectiveOnly,
+      });
+    };
+
+    while (pos < sliceLen) {
+      const code = sliceText.charCodeAt(pos);
+      if (code === 0x0a) {
+        pushLine();
+        pos++;
+        curRawLine++;
+        curLineStartInSlice = pos;
+        lineText = '';
+        lineStartRawLine = curRawLine;
+        lineColOffset = 0;
+        lineHadDirective = false;
+        lineHadMidLineDirective = false;
+        lineHadNonDirectiveNonWs = false;
+        continue;
+      }
+
+      if (
+        code === 0x25 &&
+        sliceText.charCodeAt(pos + 1) === 0x25 &&
+        sliceText.charCodeAt(pos + 2) === 0x7b
+      ) {
+        let k = pos + 3;
+        while (k < sliceLen && isJsWhitespaceCode(sliceText.charCodeAt(k))) {
+          k++;
+        }
+        if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
+          lineHadDirective = true;
+          if (lineHadNonDirectiveNonWs) {
+            lineHadMidLineDirective = true;
+          }
+          const closeIdx = sliceText.indexOf('}%%', k);
+          const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
+          let crossedNewline = false;
+          for (let j = pos; j < dirEnd; j++) {
+            if (sliceText.charCodeAt(j) === 0x0a) {
+              crossedNewline = true;
+              const startCtx = lineContexts[curRawLine - 1];
+              if (startCtx && !lineHadNonDirectiveNonWs) {
+                startCtx.inDirective = true;
+              }
+              curRawLine++;
+              curLineStartInSlice = j + 1;
+              const ctx = lineContexts[curRawLine - 1];
+              if (ctx) {
+                ctx.inDirective = true;
+              }
+            }
+          }
+          if (!lineHadNonDirectiveNonWs) {
+            lineText = '';
+            if (crossedNewline) {
+              lineStartRawLine = curRawLine;
+            }
+            lineColOffset = dirEnd - curLineStartInSlice;
+          }
+          pos = dirEnd;
+          continue;
+        }
+        lineText += '%%{';
+        lineHadNonDirectiveNonWs = true;
+        pos += 3;
+        continue;
+      }
+
+      const chunkStart = pos;
+      while (pos < sliceLen) {
+        const c = sliceText.charCodeAt(pos);
+        if (
+          c === 0x0a ||
+          (c === 0x25 &&
+            sliceText.charCodeAt(pos + 1) === 0x25 &&
+            sliceText.charCodeAt(pos + 2) === 0x7b)
+        ) {
+          break;
+        }
+        if (!lineHadNonDirectiveNonWs && !isJsWhitespaceCode(c)) {
+          lineHadNonDirectiveNonWs = true;
+        }
+        pos++;
+      }
+      lineText += sliceText.slice(chunkStart, pos);
+    }
+    pushLine();
+  }
+
+  let inAccDescr: { openLine: number; openCol: number } | undefined;
+  let inPipeline:
+    | {
+        parent: string;
+        openLine: number;
+        openCol: number;
+        componentCount: number;
+      }
+    | undefined;
+  let seenHeader = false;
+  let seenAnnotationsBox = false;
+
+  const checkPairRange = (
+    kind: WardleyOutOfRangeCoord['kind'],
+    name: string,
+    contextPrefix: string,
+    v0: { num: number; raw: string; col: number },
+    v1: { num: number; raw: string; col: number },
+    rawLine: number
+  ): void => {
+    // `wardleyParser.ts:25-26` checks `evolution` (2nd arg) BEFORE `visibility` (1st arg)
+    if (v1.num > 100) {
+      outOfRangeCoords.push({
+        kind,
+        name,
+        axis: 'evolution',
+        contextLabel: `${contextPrefix} evolution`,
+        value: v1.num,
+        rawValue: v1.raw,
+        line: rawLine,
+        col: v1.col,
+      });
+    }
+    if (v0.num > 100) {
+      outOfRangeCoords.push({
+        kind,
+        name,
+        axis: 'visibility',
+        contextLabel: `${contextPrefix} visibility`,
+        value: v0.num,
+        rawValue: v0.raw,
+        line: rawLine,
+        col: v0.col,
+      });
+    }
+  };
+
+  const tryRecordFullwidth = (
+    code: string,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean
+  ): boolean => {
+    const fw = collectWardleyFullwidthIssues(code, colOffset);
+    if (fw.issues.length === 0) {
+      return false;
+    }
+    recordError({
+      kind: 'BODY_FULLWIDTH',
+      line: rawLine,
+      col: fw.issues[0].column,
+      fwIssues: fw.issues,
+      fwTotal: fw.total,
+      candidateLine: hadMidLineDirective
+        ? undefined
+        : `${rawPrefix}${fw.corrected}${commentSuffix}`,
+    });
+    return true;
+  };
+
+  const parseLabelTail = (
+    code: string,
+    pos: number,
+    colOffset: number
+  ): {
+    ok: boolean;
+    end: number;
+    error?: WardleyStructureError;
+    fixedTail?: string;
+  } => {
+    const p = skipWardleyHorizontalWs(code, pos);
+    if (p >= code.length) {
+      return { ok: true, end: p };
+    }
+    if (!matchWardleyKeywordAt(code, p, 'label')) {
+      return { ok: false, end: p };
+    }
+    const afterLabel = skipWardleyHorizontalWs(code, p + 5);
+    const coordRes = parseWardleyCoordBlock(code, afterLabel, colOffset, {
+      expectedCount: 2,
+      allowInt: true,
+      allowDecimals: false,
+      allowNegative: true,
+    });
+    if (!coordRes.ok) {
+      return {
+        ok: false,
+        end: coordRes.end,
+        error: {
+          kind: 'COORDINATE_SYNTAX',
+          line: 0,
+          col: coordRes.errorCol ?? colOffset + afterLabel + 1,
+          detail: coordRes.errorDetail,
+          rawToken: coordRes.errorToken,
+        },
+        fixedTail: coordRes.fixedBlock !== undefined ? `label ${coordRes.fixedBlock}` : undefined,
+      };
+    }
+    return { ok: true, end: coordRes.end };
+  };
+
+  const parseComponentTail = (
+    code: string,
+    tailStart: number,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean
+  ): boolean => {
+    const startPos = skipWardleyHorizontalWs(code, tailStart);
+    if (startPos >= code.length) {
+      return true;
+    }
+
+    // Strict `wardley.langium:47-51`: `label? decorator? (inertia | '(' inertia ')')?`
+    let p = startPos;
+    let labelError: { error?: WardleyStructureError; fixedTail?: string; end: number } | undefined;
+    if (matchWardleyKeywordAt(code, p, 'label')) {
+      const labelRes = parseLabelTail(code, p, colOffset);
+      if (labelRes.ok) {
+        p = skipWardleyHorizontalWs(code, labelRes.end);
+      } else {
+        labelError = labelRes;
+      }
+    }
+
+    if (labelError === undefined) {
+      if (code.charAt(p) === '(') {
+        const closeParen = code.indexOf(')', p + 1);
+        if (closeParen !== -1) {
+          const inner = code.slice(p + 1, closeParen).trim();
+          if (WARDLEY_STRATEGY_SET.has(inner)) {
+            p = skipWardleyHorizontalWs(code, closeParen + 1);
+          }
+        }
+      }
+      if (matchWardleyKeywordAt(code, p, 'inertia')) {
+        p = skipWardleyHorizontalWs(code, p + 7);
+      } else if (code.charAt(p) === '(') {
+        const closeParen = code.indexOf(')', p + 1);
+        if (closeParen !== -1 && code.slice(p + 1, closeParen).trim() === 'inertia') {
+          p = skipWardleyHorizontalWs(code, closeParen + 1);
+        }
+      }
+      if (p >= code.length) {
+        return true;
+      }
+    }
+
+    // Failed strict component tail — check fullwidth in tail first (e.g. `（build）`, `【10，20】`)
+    if (
+      tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+    ) {
+      return false;
+    }
+
+    if (labelError?.error) {
+      const before = code.slice(0, startPos);
+      const after = code.slice(labelError.end);
+      recordError({
+        ...labelError.error,
+        line: rawLine,
+        candidateLine:
+          !hadMidLineDirective && labelError.fixedTail !== undefined
+            ? `${rawPrefix}${before}${labelError.fixedTail}${after}${commentSuffix}`
+            : undefined,
+      });
+      return false;
+    }
+
+    // Loose clause scan to diagnose uppercase decorators, wrong order, bare strategies, unknown decorators
+    const tailText = code.slice(startPos).trimEnd();
+    let cur = startPos;
+    let labelPart: string | undefined;
+    let strategyPart: string | undefined;
+    let inertiaPart: string | undefined;
+    let hadCaseIssue = false;
+    let hadOrderIssue = false;
+    let hadBareStrategy = false;
+    let unknownDecorator: { col: number; raw: string } | undefined;
+    let isInvalidTail = false;
+    let clauseIndex = 0;
+
+    while (cur < code.length) {
+      cur = skipWardleyHorizontalWs(code, cur);
+      if (cur >= code.length) {
+        break;
+      }
+      if (matchAsciiCaseInsensitiveAt(code, cur, 'label')) {
+        const afterWord = cur + 5;
+        if (afterWord < code.length && !isWardleyAsciiLetter(code.charCodeAt(afterWord))) {
+          if (code.slice(cur, afterWord) !== 'label') {
+            hadCaseIssue = true;
+          }
+          if (clauseIndex > 0) {
+            hadOrderIssue = true;
+          }
+          const bracketStart = skipWardleyHorizontalWs(code, afterWord);
+          const coordRes = parseWardleyCoordBlock(code, bracketStart, colOffset, {
+            expectedCount: 2,
+            allowInt: true,
+            allowDecimals: false,
+            allowNegative: true,
+          });
+          if (!coordRes.ok || labelPart !== undefined) {
+            isInvalidTail = true;
+            break;
+          }
+          labelPart = `label ${code.slice(bracketStart, coordRes.end)}`;
+          cur = coordRes.end;
+          clauseIndex = Math.max(clauseIndex, 1);
+          continue;
+        }
+      }
+      if (code.charAt(cur) === '(') {
+        const closeParen = code.indexOf(')', cur + 1);
+        if (closeParen === -1) {
+          isInvalidTail = true;
+          break;
+        }
+        const rawInner = code.slice(cur + 1, closeParen).trim();
+        const lowerInner = rawInner.toLowerCase();
+        if (WARDLEY_STRATEGY_SET.has(lowerInner)) {
+          if (strategyPart !== undefined) {
+            isInvalidTail = true;
+            break;
+          }
+          if (rawInner !== lowerInner) {
+            hadCaseIssue = true;
+          }
+          if (clauseIndex > 1) {
+            hadOrderIssue = true;
+          }
+          strategyPart = `(${lowerInner})`;
+          cur = closeParen + 1;
+          clauseIndex = Math.max(clauseIndex, 2);
+          continue;
+        }
+        if (lowerInner === 'inertia') {
+          if (inertiaPart !== undefined) {
+            isInvalidTail = true;
+            break;
+          }
+          if (rawInner !== 'inertia') {
+            hadCaseIssue = true;
+          }
+          inertiaPart = '(inertia)';
+          cur = closeParen + 1;
+          clauseIndex = Math.max(clauseIndex, 3);
+          continue;
+        }
+        unknownDecorator = { col: colOffset + cur + 1, raw: code.slice(cur, closeParen + 1) };
+        break;
+      }
+      let wordEnd = cur;
+      while (wordEnd < code.length && isWardleyAsciiLetter(code.charCodeAt(wordEnd))) {
+        wordEnd++;
+      }
+      if (wordEnd > cur) {
+        const word = code.slice(cur, wordEnd);
+        const lowerWord = word.toLowerCase();
+        if (lowerWord === 'inertia') {
+          if (inertiaPart !== undefined) {
+            isInvalidTail = true;
+            break;
+          }
+          if (word !== 'inertia') {
+            hadCaseIssue = true;
+          }
+          inertiaPart = 'inertia';
+          cur = wordEnd;
+          clauseIndex = Math.max(clauseIndex, 3);
+          continue;
+        }
+        if (WARDLEY_STRATEGY_SET.has(lowerWord)) {
+          if (strategyPart !== undefined) {
+            isInvalidTail = true;
+            break;
+          }
+          hadBareStrategy = true;
+          if (clauseIndex > 1) {
+            hadOrderIssue = true;
+          }
+          strategyPart = `(${lowerWord})`;
+          cur = wordEnd;
+          clauseIndex = Math.max(clauseIndex, 2);
+          continue;
+        }
+      }
+      isInvalidTail = true;
+      break;
+    }
+
+    if (unknownDecorator !== undefined) {
+      recordError({
+        kind: 'DECORATOR_SYNTAX',
+        line: rawLine,
+        col: unknownDecorator.col,
+        detail: 'UNKNOWN_DECORATOR',
+        rawToken: unknownDecorator.raw,
+      });
+      return false;
+    }
+
+    if (!isInvalidTail && (hadCaseIssue || hadOrderIssue || hadBareStrategy)) {
+      const parts: string[] = [];
+      if (labelPart !== undefined) {
+        parts.push(labelPart);
+      }
+      if (strategyPart !== undefined) {
+        parts.push(strategyPart);
+      }
+      if (inertiaPart !== undefined) {
+        parts.push(inertiaPart);
+      }
+      const prefix = code.slice(0, startPos);
+      const detail = hadOrderIssue
+        ? 'CLAUSE_ORDER'
+        : hadBareStrategy
+          ? 'BARE_STRATEGY'
+          : 'CASE_MISMATCH';
+      recordError({
+        kind: 'DECORATOR_SYNTAX',
+        line: rawLine,
+        col: colOffset + startPos + 1,
+        detail,
+        rawToken: tailText,
+        candidateLine:
+          !hadMidLineDirective && parts.length > 0
+            ? `${rawPrefix}${prefix}${parts.join(' ')}${commentSuffix}`
+            : undefined,
+      });
+      return false;
+    }
+
+    recordError({
+      kind: 'DECORATOR_SYNTAX',
+      line: rawLine,
+      col: colOffset + p + 1,
+      detail: 'INVALID_TAIL',
+      rawToken: code.slice(p).trim(),
+    });
+    return false;
+  };
+
+  const findBracketOrParenStart = (code: string, from: number): number => {
+    let inQuote: '"' | "'" | null = null;
+    let lastParen = -1;
+    for (let i = from; i < code.length; i++) {
+      const ch = code.charAt(i);
+      if (inQuote !== null) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === inQuote) {
+          inQuote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        continue;
+      }
+      if (ch === '[') {
+        return i;
+      }
+      if (ch === '(') {
+        lastParen = i;
+      }
+    }
+    return lastParen;
+  };
+
+  const parseNamedCoordStatement = (
+    keyword: 'component' | 'anchor' | 'accelerator' | 'deaccelerator',
+    code: string,
+    kwPos: number,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean,
+    pipelineMode: boolean
+  ): boolean => {
+    const afterKw = skipWardleyHorizontalWs(code, kwPos + keyword.length);
+    if (afterKw >= code.length) {
+      recordError({
+        kind: 'COORDINATE_SYNTAX',
+        line: rawLine,
+        col: colOffset + kwPos + 1,
+        detail: 'MISSING_NAME',
+        rawToken: keyword,
+      });
+      return false;
+    }
+
+    const nameRes = readWardleyNameAt(code, afterKw);
+    if (nameRes.unclosed) {
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'UNCLOSED_STRING',
+        line: rawLine,
+        col: colOffset + afterKw + 1,
+        rawToken: nameRes.quoteChar,
+      });
+      return false;
+    }
+
+    let coordStart = nameRes.ok ? skipWardleyHorizontalWs(code, nameRes.end) : afterKw;
+    let reachedCoords =
+      nameRes.ok &&
+      coordStart < code.length &&
+      (code.charAt(coordStart) === '[' || code.charAt(coordStart) === '(');
+
+    // `NAME_WITH_SPACES` allows `(` after spaces (e.g., `(BPE)`), so `anchor Customer (0.5, 0.7)`
+    // absorbs `Customer (0` before stopping at `.`. Detect parenthesized coordinates cleanly before
+    // falling into `UNQUOTED_NAME`.
+    if (!reachedCoords) {
+      const parenCoordIdx = findBracketOrParenStart(code, afterKw);
+      if (parenCoordIdx > afterKw && code.charAt(parenCoordIdx) === '(') {
+        const beforeParen = code.slice(afterKw, parenCoordIdx).trimEnd();
+        const beforeCheck = readWardleyNameAt(beforeParen, 0);
+        if (beforeCheck.ok && beforeCheck.end === beforeParen.length) {
+          coordStart = parenCoordIdx;
+          reachedCoords = true;
+        }
+      }
+    }
+
+    if (!reachedCoords) {
+      // Check fullwidth quotes/brackets around a valid/quoted name first (e.g. `component “茶杯” [0.5, 0.5]`, `component "茶杯" 【0.5, 0.5】`)
+      const firstCh = code.charAt(afterKw);
+      const startsWithFwToken =
+        firstCh === '“' ||
+        firstCh === '”' ||
+        firstCh === '‘' ||
+        firstCh === '’' ||
+        firstCh === '\u3000';
+      const coordIdx = findBracketOrParenStart(code, afterKw);
+      if (
+        (startsWithFwToken ||
+          (nameRes.ok &&
+            coordStart < code.length &&
+            (code.charAt(coordStart) === '【' ||
+              code.charAt(coordStart) === '［' ||
+              code.charAt(coordStart) === '\u3000'))) &&
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+
+      if (coordIdx > afterKw) {
+        const rawUnquoted = code.slice(afterKw, coordIdx).trimEnd();
+        const quotedName = `"${escapeWardleyDoubleQuoted(rawUnquoted)}"`;
+        const candidate = hadMidLineDirective
+          ? undefined
+          : `${rawPrefix}${code.slice(0, afterKw)}${quotedName} ${code.slice(coordIdx)}${commentSuffix}`;
+        recordError({
+          kind: 'UNQUOTED_NAME',
+          line: rawLine,
+          col: colOffset + afterKw + 1,
+          detail: nameRes.reservedPrefix !== undefined ? 'RESERVED_PREFIX' : 'INVALID_CHARS',
+          rawToken: nameRes.reservedPrefix ?? rawUnquoted,
+          candidateLine: candidate,
+        });
+        return false;
+      }
+
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'COORDINATE_SYNTAX',
+        line: rawLine,
+        col: colOffset + (nameRes.ok ? coordStart : afterKw) + 1,
+        detail: 'MISSING_COORDS',
+        rawToken: code.slice(kwPos).trim(),
+      });
+      return false;
+    }
+
+    // Name is valid; now validate coordinates
+    const coordRes = parseWardleyCoordBlock(code, coordStart, colOffset, {
+      expectedCount: pipelineMode ? 1 : 2,
+      allowInt: false,
+      allowDecimals: true,
+      allowNegative: false,
+      inPipeline: pipelineMode,
+    });
+    if (!coordRes.ok) {
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: coordRes.errorKind ?? 'COORDINATE_SYNTAX',
+        line: rawLine,
+        col: coordRes.errorCol ?? colOffset + coordStart + 1,
+        detail: coordRes.errorDetail,
+        rawToken: coordRes.errorToken,
+        candidateLine:
+          !hadMidLineDirective && coordRes.fixedBlock !== undefined
+            ? `${rawPrefix}${code.slice(0, coordStart)}${coordRes.fixedBlock}${code.slice(coordRes.end)}${commentSuffix}`
+            : undefined,
+      });
+      return false;
+    }
+
+    const nodeName = nameRes.value ?? '';
+    const nodeRaw = nameRes.raw ?? nodeName;
+    if (pipelineMode && coordRes.values) {
+      const evolutionVal = coordRes.values[0];
+      if (evolutionVal.num > 100) {
+        outOfRangeCoords.push({
+          kind: 'pipeline-component',
+          name: nodeName,
+          axis: 'evolution',
+          contextLabel: `Pipeline component "${nodeName}" evolution`,
+          value: evolutionVal.num,
+          rawValue: evolutionVal.raw,
+          line: rawLine,
+          col: evolutionVal.col,
+        });
+      }
+      const afterCoords = skipWardleyHorizontalWs(code, coordRes.end);
+      if (afterCoords < code.length) {
+        if (matchWardleyKeywordAt(code, afterCoords, 'label')) {
+          const labelRes = parseLabelTail(code, afterCoords, colOffset);
+          if (labelRes.ok && skipWardleyHorizontalWs(code, labelRes.end) >= code.length) {
+            return true;
+          }
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          if (labelRes.error) {
+            recordError({
+              ...labelRes.error,
+              line: rawLine,
+              candidateLine:
+                !hadMidLineDirective && labelRes.fixedTail !== undefined
+                  ? `${rawPrefix}${code.slice(0, afterCoords)}${labelRes.fixedTail}${code.slice(labelRes.end)}${commentSuffix}`
+                  : undefined,
+            });
+            return false;
+          }
+        }
+        recordError({
+          kind: 'PIPELINE_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterCoords + 1,
+          detail: 'PIPELINE_DECORATOR',
+          rawToken: code.slice(afterCoords).trim(),
+        });
+        return false;
+      }
+      return true;
+    }
+
+    if (coordRes.values && coordRes.values.length === 2) {
+      if (keyword === 'component' || keyword === 'anchor') {
+        declaredNodes.set(nodeName, {
+          name: nodeName,
+          rawName: nodeRaw,
+          line: rawLine,
+          col: colOffset + afterKw + 1,
+          kind: keyword,
+        });
+      }
+      const labelPrefix =
+        keyword === 'component'
+          ? `Component "${nodeName}"`
+          : keyword === 'anchor'
+            ? `Anchor "${nodeName}"`
+            : keyword === 'accelerator'
+              ? `Accelerator "${nodeName}"`
+              : `Deaccelerator "${nodeName}"`;
+      checkPairRange(
+        keyword,
+        nodeName,
+        labelPrefix,
+        coordRes.values[0],
+        coordRes.values[1],
+        rawLine
+      );
+    }
+
+    if (keyword === 'component') {
+      return parseComponentTail(
+        code,
+        coordRes.end,
+        rawLine,
+        colOffset,
+        rawPrefix,
+        commentSuffix,
+        hadMidLineDirective
+      );
+    }
+
+    const tail = skipWardleyHorizontalWs(code, coordRes.end);
+    if (tail < code.length) {
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'DECORATOR_SYNTAX',
+        line: rawLine,
+        col: colOffset + tail + 1,
+        detail: 'UNEXPECTED_TAIL',
+        rawToken: code.slice(tail).trim(),
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const parseTopLevelStatement = (
+    code: string,
+    statementStart: number,
+    rawLine: number,
+    colOffset: number,
+    rawPrefix: string,
+    commentSuffix: string,
+    hadMidLineDirective: boolean
+  ): boolean => {
+    const p = skipWardleyHorizontalWs(code, statementStart);
+    if (p >= code.length) {
+      return true;
+    }
+
+    // 1. `title`, `accTitle`, `accDescr` (CJK full-width safe zones!)
+    if (
+      code.startsWith('title', p) &&
+      (p + 5 >= code.length || isWardleyHorizontalWs(code.charCodeAt(p + 5)))
+    ) {
+      validStatementLines.add(rawLine);
+      return true;
+    }
+    if (code.startsWith('accTitle', p)) {
+      const afterAcc = skipWardleyHorizontalWs(code, p + 8);
+      if (code.charAt(afterAcc) === ':') {
+        validStatementLines.add(rawLine);
+        return true;
+      }
+      if (code.charAt(afterAcc) === '：') {
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: colOffset + afterAcc + 1,
+          fwIssues: [{ column: colOffset + afterAcc + 1, token: '：', ascii: ':' }],
+          fwTotal: 1,
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, afterAcc)}:${code.slice(afterAcc + 1)}${commentSuffix}`,
+        });
+        return false;
+      }
+    }
+    if (code.startsWith('accDescr', p)) {
+      const afterAcc = skipWardleyHorizontalWs(code, p + 8);
+      if (code.charAt(afterAcc) === ':') {
+        validStatementLines.add(rawLine);
+        return true;
+      }
+      if (code.charAt(afterAcc) === '{') {
+        const closeBrace = code.indexOf('}', afterAcc + 1);
+        if (closeBrace !== -1) {
+          const afterClose = skipWardleyHorizontalWs(code, closeBrace + 1);
+          if (afterClose < code.length) {
+            recordError({
+              kind: 'ACCDESCR_SYNTAX',
+              line: rawLine,
+              col: colOffset + afterClose + 1,
+              detail: 'TRAILING_AFTER_CLOSE',
+              rawToken: code.slice(afterClose).trim(),
+            });
+            return false;
+          }
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (getLastCloseBraceLineIdx() >= rawLine) {
+          inAccDescr = { openLine: rawLine, openCol: colOffset + afterAcc + 1 };
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        recordError({
+          kind: 'ACCDESCR_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterAcc + 1,
+          detail: 'UNCLOSED_ACCDESCR',
+          rawToken: '{',
+        });
+        return false;
+      }
+      if (code.charAt(afterAcc) === '：' || code.charAt(afterAcc) === '｛') {
+        const tok = code.charAt(afterAcc);
+        const ascii = tok === '：' ? ':' : '{';
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: colOffset + afterAcc + 1,
+          fwIssues: [{ column: colOffset + afterAcc + 1, token: tok, ascii }],
+          fwTotal: 1,
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, afterAcc)}${ascii}${code.slice(afterAcc + 1)}${commentSuffix}`,
+        });
+        return false;
+      }
+    }
+
+    // 2. `size [width, height]`
+    if (matchWardleyKeywordAt(code, p, 'size')) {
+      const afterSize = skipWardleyHorizontalWs(code, p + 4);
+      const coordRes = parseWardleyCoordBlock(code, afterSize, colOffset, {
+        expectedCount: 2,
+        allowInt: true,
+        allowDecimals: false,
+        allowNegative: false,
+      });
+      if (coordRes.ok && skipWardleyHorizontalWs(code, coordRes.end) >= code.length) {
+        validStatementLines.add(rawLine);
+        return true;
+      }
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      const plainSizeMatch = /^(\d+)[\t ]*[,Xx][\t ]*(\d+)$/.exec(code.slice(afterSize).trim());
+      if (plainSizeMatch) {
+        recordError({
+          kind: 'COORDINATE_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterSize + 1,
+          detail: 'MISSING_BRACKET',
+          rawToken: code.slice(afterSize).trim(),
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, afterSize)}[${plainSizeMatch[1]}, ${plainSizeMatch[2]}]${commentSuffix}`,
+        });
+        return false;
+      }
+      recordError({
+        kind: 'COORDINATE_SYNTAX',
+        line: rawLine,
+        col: coordRes.errorCol ?? colOffset + afterSize + 1,
+        detail: coordRes.errorDetail,
+        rawToken: coordRes.errorToken,
+        candidateLine:
+          !hadMidLineDirective && coordRes.fixedBlock !== undefined
+            ? `${rawPrefix}${code.slice(0, afterSize)}${coordRes.fixedBlock}${code.slice(coordRes.end)}${commentSuffix}`
+            : undefined,
+      });
+      return false;
+    }
+
+    // 3. `evolution Stage1 -> Stage2 ...`
+    if (matchWardleyKeywordAt(code, p, 'evolution')) {
+      const afterEvolution = skipWardleyHorizontalWs(code, p + 9);
+      const evolutionBody = code.slice(afterEvolution).trimEnd();
+      if (evolutionBody.length === 0) {
+        recordError({
+          kind: 'EVOLUTION_SYNTAX',
+          line: rawLine,
+          col: colOffset + p + 1,
+          detail: 'EMPTY_EVOLUTION',
+        });
+        return false;
+      }
+
+      const parseStageSegment = (
+        segment: string,
+        segmentStart: number
+      ): {
+        ok: boolean;
+        fixedStage?: string;
+        err?: WardleyStructureError;
+      } => {
+        const leadWs = skipWardleyHorizontalWs(segment, 0);
+        const trimmed = segment.slice(leadWs).trimEnd();
+        if (trimmed.length === 0) {
+          return {
+            ok: false,
+            err: {
+              kind: 'EVOLUTION_SYNTAX',
+              line: rawLine,
+              col: colOffset + segmentStart + 1,
+              detail: 'EMPTY_STAGE',
+            },
+          };
+        }
+        const stageBaseCol = colOffset + segmentStart + leadWs;
+        let sPos = 0;
+        const name1 = readWardleyNameAt(trimmed, sPos);
+        if (name1.unclosed) {
+          return {
+            ok: false,
+            err: {
+              kind: 'UNCLOSED_STRING',
+              line: rawLine,
+              col: stageBaseCol + 1,
+              rawToken: name1.quoteChar,
+            },
+          };
+        }
+        if (!name1.ok) {
+          const atIdx = trimmed.indexOf('@');
+          const slashIdx = trimmed.indexOf('/');
+          const splitIdx =
+            atIdx === -1 ? slashIdx : slashIdx === -1 ? atIdx : Math.min(atIdx, slashIdx);
+          const rawName1 = (splitIdx === -1 ? trimmed : trimmed.slice(0, splitIdx)).trim();
+          const rest1 = splitIdx === -1 ? '' : trimmed.slice(splitIdx);
+          return {
+            ok: false,
+            fixedStage: `"${escapeWardleyDoubleQuoted(rawName1)}"${rest1}`,
+            err: {
+              kind: 'UNQUOTED_NAME',
+              line: rawLine,
+              col: stageBaseCol + 1,
+              detail: name1.reservedPrefix !== undefined ? 'RESERVED_PREFIX' : 'INVALID_CHARS',
+              rawToken: name1.reservedPrefix ?? rawName1,
+            },
+          };
+        }
+        sPos = skipWardleyHorizontalWs(trimmed, name1.end);
+        let fixedPart = name1.raw ?? trimmed.slice(0, name1.end);
+        let stageErr: WardleyStructureError | undefined;
+        if (trimmed.charAt(sPos) === '@') {
+          sPos = skipWardleyHorizontalWs(trimmed, sPos + 1);
+          let numEnd = sPos;
+          while (numEnd < trimmed.length) {
+            const c = trimmed.charAt(numEnd);
+            if (isWardleyHorizontalWs(c.charCodeAt(0)) || c === '/') {
+              break;
+            }
+            numEnd++;
+          }
+          const rawBoundary = trimmed.slice(sPos, numEnd);
+          const boundaryCheck = classifyWardleyCoordToken(rawBoundary, {
+            allowInt: false,
+            allowDecimals: true,
+            allowNegative: false,
+          });
+          if (!boundaryCheck.ok) {
+            stageErr = {
+              kind: 'COORDINATE_SYNTAX',
+              line: rawLine,
+              col: stageBaseCol + sPos + 1,
+              detail: boundaryCheck.detail,
+              rawToken: rawBoundary,
+            };
+            fixedPart += `@${boundaryCheck.fixed ?? rawBoundary}`;
+          } else {
+            fixedPart += `@${rawBoundary}`;
+          }
+          sPos = skipWardleyHorizontalWs(trimmed, numEnd);
+        }
+        if (trimmed.charAt(sPos) === '/') {
+          sPos = skipWardleyHorizontalWs(trimmed, sPos + 1);
+          const name2 = readWardleyNameAt(trimmed, sPos);
+          if (!name2.ok || skipWardleyHorizontalWs(trimmed, name2.end) < trimmed.length) {
+            const rawName2 = trimmed.slice(sPos).trim();
+            return {
+              ok: false,
+              fixedStage: `${fixedPart} / "${escapeWardleyDoubleQuoted(rawName2)}"`,
+              err: {
+                kind: 'UNQUOTED_NAME',
+                line: rawLine,
+                col: stageBaseCol + sPos + 1,
+                detail: name2.reservedPrefix !== undefined ? 'RESERVED_PREFIX' : 'INVALID_CHARS',
+                rawToken: name2.reservedPrefix ?? rawName2,
+              },
+            };
+          }
+          fixedPart += ` / ${name2.raw ?? ''}`;
+          sPos = skipWardleyHorizontalWs(trimmed, name2.end);
+        }
+        if (sPos < trimmed.length) {
+          return {
+            ok: false,
+            err: {
+              kind: 'EVOLUTION_SYNTAX',
+              line: rawLine,
+              col: stageBaseCol + sPos + 1,
+              detail: 'INVALID_STAGE',
+              rawToken: trimmed.slice(sPos),
+            },
+          };
+        }
+        if (stageErr !== undefined) {
+          return { ok: false, fixedStage: fixedPart, err: stageErr };
+        }
+        return { ok: true, fixedStage: fixedPart };
+      };
+
+      // Split stages by `->` outside quotes
+      const stageSegments: { text: string; start: number }[] = [];
+      let inQuote: '"' | "'" | null = null;
+      let segmentStart = afterEvolution;
+      for (let i = afterEvolution; i < code.length; i++) {
+        const ch = code.charAt(i);
+        if (inQuote !== null) {
+          if (ch === '\\') {
+            i++;
+            continue;
+          }
+          if (ch === inQuote) {
+            inQuote = null;
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inQuote = ch;
+          continue;
+        }
+        if (code.startsWith('-->', i) || code.startsWith('==>', i)) {
+          break;
+        }
+        if (code.startsWith('->', i)) {
+          stageSegments.push({ text: code.slice(segmentStart, i), start: segmentStart });
+          i += 1;
+          segmentStart = i + 1;
+        }
+      }
+      stageSegments.push({ text: code.slice(segmentStart), start: segmentStart });
+
+      const wrongArrow = findWardleyTokenOutsideQuotes(evolutionBody, ['-->', '==>', '=>']);
+      if (wrongArrow !== undefined) {
+        let fixedBody = '';
+        let copyFrom = 0;
+        let replaceQuote: '"' | "'" | null = null;
+        for (let i = 0; i < evolutionBody.length; i++) {
+          const ch = evolutionBody.charAt(i);
+          if (replaceQuote !== null) {
+            if (ch === '\\') {
+              i++;
+            } else if (ch === replaceQuote) {
+              replaceQuote = null;
+            }
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            replaceQuote = ch;
+            continue;
+          }
+          const matchLen =
+            evolutionBody.startsWith('-->', i) || evolutionBody.startsWith('==>', i)
+              ? 3
+              : evolutionBody.startsWith('=>', i)
+                ? 2
+                : 0;
+          if (matchLen > 0) {
+            fixedBody += `${evolutionBody.slice(copyFrom, i)}->`;
+            copyFrom = i + matchLen;
+            i += matchLen - 1;
+          }
+        }
+        fixedBody += evolutionBody.slice(copyFrom);
+        recordError({
+          kind: 'EVOLUTION_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterEvolution + wrongArrow.index + 1,
+          detail: 'WRONG_ARROW',
+          rawToken: wrongArrow.token,
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, afterEvolution)}${fixedBody}${commentSuffix}`,
+        });
+        return false;
+      }
+
+      if (stageSegments.length >= 2) {
+        let firstStageErr: WardleyStructureError | undefined;
+        const fixedStages: string[] = [];
+        let canFix = true;
+        for (const segment of stageSegments) {
+          const res = parseStageSegment(segment.text, segment.start);
+          if (!res.ok) {
+            firstStageErr ??= res.err;
+            if (res.fixedStage !== undefined) {
+              fixedStages.push(res.fixedStage);
+            } else {
+              canFix = false;
+            }
+          } else {
+            fixedStages.push(segment.text.trim());
+          }
+        }
+        if (firstStageErr === undefined) {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (
+          firstStageErr.kind !== 'UNQUOTED_NAME' &&
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        recordError({
+          ...firstStageErr,
+          candidateLine:
+            !hadMidLineDirective && canFix
+              ? `${rawPrefix}${code.slice(0, afterEvolution)}${fixedStages.join(' -> ')}${commentSuffix}`
+              : undefined,
+        });
+        return false;
+      }
+
+      // Single segment (no `->`): check comma/pipe/semicolon separation or fullwidth arrows
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      const sepHit = findWardleyTokenOutsideQuotes(evolutionBody, [',', '|', ';']);
+      if (sepHit !== undefined) {
+        const splitChar = sepHit.token;
+        const rawList = evolutionBody
+          .split(splitChar)
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        if (rawList.length >= 2) {
+          recordError({
+            kind: 'EVOLUTION_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterEvolution + sepHit.index + 1,
+            detail: 'WRONG_SEPARATOR',
+            rawToken: splitChar,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterEvolution)}${rawList.join(' -> ')}${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+      recordError({
+        kind: 'EVOLUTION_SYNTAX',
+        line: rawLine,
+        col: colOffset + afterEvolution + 1,
+        detail: 'SINGLE_STAGE',
+        rawToken: evolutionBody,
+      });
+      return false;
+    }
+
+    // 4. `anchor`, `component`, `accelerator`, `deaccelerator`
+    if (matchWardleyKeywordAt(code, p, 'component')) {
+      const ok = parseNamedCoordStatement(
+        'component',
+        code,
+        p,
+        rawLine,
+        colOffset,
+        rawPrefix,
+        commentSuffix,
+        hadMidLineDirective,
+        false
+      );
+      if (ok) {
+        validStatementLines.add(rawLine);
+      }
+      return ok;
+    }
+    if (matchWardleyKeywordAt(code, p, 'anchor')) {
+      const ok = parseNamedCoordStatement(
+        'anchor',
+        code,
+        p,
+        rawLine,
+        colOffset,
+        rawPrefix,
+        commentSuffix,
+        hadMidLineDirective,
+        false
+      );
+      if (ok) {
+        validStatementLines.add(rawLine);
+      }
+      return ok;
+    }
+    if (matchWardleyKeywordAt(code, p, 'accelerator')) {
+      const ok = parseNamedCoordStatement(
+        'accelerator',
+        code,
+        p,
+        rawLine,
+        colOffset,
+        rawPrefix,
+        commentSuffix,
+        hadMidLineDirective,
+        false
+      );
+      if (ok) {
+        validStatementLines.add(rawLine);
+      }
+      return ok;
+    }
+    if (matchWardleyKeywordAt(code, p, 'deaccelerator')) {
+      const ok = parseNamedCoordStatement(
+        'deaccelerator',
+        code,
+        p,
+        rawLine,
+        colOffset,
+        rawPrefix,
+        commentSuffix,
+        hadMidLineDirective,
+        false
+      );
+      if (ok) {
+        validStatementLines.add(rawLine);
+      }
+      return ok;
+    }
+
+    // 5. `pipeline <Parent> {`
+    if (matchWardleyKeywordAt(code, p, 'pipeline')) {
+      const afterPipe = skipWardleyHorizontalWs(code, p + 8);
+      if (afterPipe >= code.length) {
+        recordError({
+          kind: 'PIPELINE_SYNTAX',
+          line: rawLine,
+          col: colOffset + p + 1,
+          detail: 'MISSING_PARENT',
+        });
+        return false;
+      }
+      const nameRes = readWardleyNameAt(code, afterPipe);
+      if (nameRes.unclosed) {
+        if (
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        recordError({
+          kind: 'UNCLOSED_STRING',
+          line: rawLine,
+          col: colOffset + afterPipe + 1,
+          rawToken: nameRes.quoteChar,
+        });
+        return false;
+      }
+
+      const openBraceIdx = code.indexOf('{', afterPipe);
+      if (
+        !nameRes.ok ||
+        (openBraceIdx !== -1 && skipWardleyHorizontalWs(code, nameRes.end) < openBraceIdx)
+      ) {
+        const firstCh = code.charAt(afterPipe);
+        const afterNamePos = nameRes.ok ? skipWardleyHorizontalWs(code, nameRes.end) : -1;
+        if (
+          (firstCh === '“' ||
+            firstCh === '”' ||
+            firstCh === '‘' ||
+            firstCh === '’' ||
+            firstCh === '\u3000' ||
+            (afterNamePos !== -1 && code.charAt(afterNamePos) === '\u3000')) &&
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        if (openBraceIdx > afterPipe) {
+          const rawParentName = code.slice(afterPipe, openBraceIdx).trimEnd();
+          recordError({
+            kind: 'UNQUOTED_NAME',
+            line: rawLine,
+            col: colOffset + afterPipe + 1,
+            detail: nameRes.reservedPrefix !== undefined ? 'RESERVED_PREFIX' : 'INVALID_CHARS',
+            rawToken: nameRes.reservedPrefix ?? rawParentName,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterPipe)}"${escapeWardleyDoubleQuoted(rawParentName)}" ${code.slice(openBraceIdx)}${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+
+      if (nameRes.ok) {
+        const afterName = skipWardleyHorizontalWs(code, nameRes.end);
+        const parentName = nameRes.value ?? '';
+        const parentRaw = nameRes.raw ?? parentName;
+        if (code.charAt(afterName) === '{') {
+          const afterBrace = skipWardleyHorizontalWs(code, afterName + 1);
+          if (afterBrace >= code.length) {
+            inPipeline = {
+              parent: parentName,
+              openLine: rawLine,
+              openCol: colOffset + p + 1,
+              componentCount: 0,
+            };
+            pipelines.push({
+              parent: parentName,
+              rawParent: parentRaw,
+              line: rawLine,
+              parentCol: colOffset + afterPipe + 1,
+              indent: code.slice(0, p),
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective,
+            });
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          const restAfterBrace = code.slice(afterBrace).trim();
+          recordError({
+            kind: 'PIPELINE_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterBrace + 1,
+            detail: restAfterBrace === '}' ? 'EMPTY_PIPELINE' : 'ONE_LINE_PIPELINE',
+            rawToken: restAfterBrace,
+          });
+          return false;
+        }
+        if (code.charAt(afterName) === '[' || code.charAt(afterName) === '(') {
+          recordError({
+            kind: 'PIPELINE_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterName + 1,
+            detail: 'RANGE_BRACKETS',
+            rawToken: code.slice(afterName).trim(),
+          });
+          return false;
+        }
+        if (
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        if (afterName >= code.length) {
+          recordError({
+            kind: 'PIPELINE_SYNTAX',
+            line: rawLine,
+            col: colOffset + nameRes.end + 1,
+            detail: 'MISSING_OPEN_BRACE',
+            rawToken: parentRaw,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.trimEnd()} {${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'PIPELINE_SYNTAX',
+        line: rawLine,
+        col: colOffset + afterPipe + 1,
+        detail: 'INVALID_HEADER',
+        rawToken: code.slice(afterPipe).trim(),
+      });
+      return false;
+    }
+
+    // 6. `note "text" [vis, evo]`
+    if (matchWardleyKeywordAt(code, p, 'note')) {
+      const afterNote = skipWardleyHorizontalWs(code, p + 4);
+      if (afterNote >= code.length) {
+        recordError({
+          kind: 'NOTE_UNQUOTED',
+          line: rawLine,
+          col: colOffset + p + 1,
+          detail: 'EMPTY_NOTE',
+        });
+        return false;
+      }
+      const firstCh = code.charAt(afterNote);
+      if (firstCh === '"' || firstCh === "'") {
+        const strRes = readWardleyStringAt(code, afterNote);
+        if (!strRes.ok) {
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'UNCLOSED_STRING',
+            line: rawLine,
+            col: colOffset + afterNote + 1,
+            rawToken: strRes.quoteChar,
+          });
+          return false;
+        }
+        const coordStart = skipWardleyHorizontalWs(code, strRes.end);
+        const coordRes = parseWardleyCoordBlock(code, coordStart, colOffset, {
+          expectedCount: 2,
+          allowInt: false,
+          allowDecimals: true,
+          allowNegative: false,
+        });
+        if (!coordRes.ok) {
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'COORDINATE_SYNTAX',
+            line: rawLine,
+            col: coordRes.errorCol ?? colOffset + coordStart + 1,
+            detail: coordRes.errorDetail,
+            rawToken: coordRes.errorToken,
+            candidateLine:
+              !hadMidLineDirective && coordRes.fixedBlock !== undefined
+                ? `${rawPrefix}${code.slice(0, coordStart)}${coordRes.fixedBlock}${code.slice(coordRes.end)}${commentSuffix}`
+                : undefined,
+          });
+          return false;
+        }
+        if (skipWardleyHorizontalWs(code, coordRes.end) < code.length) {
+          recordError({
+            kind: 'COORDINATE_SYNTAX',
+            line: rawLine,
+            col: colOffset + skipWardleyHorizontalWs(code, coordRes.end) + 1,
+            detail: 'UNEXPECTED_TAIL',
+            rawToken: code.slice(coordRes.end).trim(),
+          });
+          return false;
+        }
+        if (coordRes.values && coordRes.values.length === 2) {
+          const noteText = strRes.value ?? '';
+          checkPairRange(
+            'note',
+            noteText,
+            `Note "${noteText}"`,
+            coordRes.values[0],
+            coordRes.values[1],
+            rawLine
+          );
+        }
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      // Fullwidth quotes or ideographic space around note text (`note “text” [0.5, 0.5]`, `note\\u3000"text" [0.5, 0.5]`)
+      if (
+        (firstCh === '“' ||
+          firstCh === '”' ||
+          firstCh === '‘' ||
+          firstCh === '’' ||
+          firstCh === '\u3000') &&
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+
+      // Reversed order: `note [0.30, 0.49] "text"` or `note [0.30, 0.49] unquoted text`
+      if (firstCh === '[') {
+        const closeBracket = code.indexOf(']', afterNote + 1);
+        if (closeBracket !== -1) {
+          const coordPart = code.slice(afterNote, closeBracket + 1);
+          const restText = code.slice(closeBracket + 1).trim();
+          if (restText.length > 0) {
+            const quotedRest =
+              (restText.startsWith('"') && restText.endsWith('"')) ||
+              (restText.startsWith("'") && restText.endsWith("'"))
+                ? restText
+                : `"${escapeWardleyDoubleQuoted(restText)}"`;
+            recordError({
+              kind: 'NOTE_UNQUOTED',
+              line: rawLine,
+              col: colOffset + afterNote + 1,
+              detail: 'REVERSED_ORDER',
+              rawToken: coordPart,
+              candidateLine: hadMidLineDirective
+                ? undefined
+                : `${rawPrefix}${code.slice(0, afterNote)}${quotedRest} ${coordPart}${commentSuffix}`,
+            });
+            return false;
+          }
+        }
+      }
+
+      // Unquoted note text before `[vis, evo]` (or `(vis, evo)`)
+      const coordIdx = findBracketOrParenStart(code, afterNote);
+      if (coordIdx > afterNote) {
+        const rawNoteText = code.slice(afterNote, coordIdx).trimEnd();
+        const quotedNote = `"${escapeWardleyDoubleQuoted(rawNoteText)}"`;
+        recordError({
+          kind: 'NOTE_UNQUOTED',
+          line: rawLine,
+          col: colOffset + afterNote + 1,
+          detail: 'UNQUOTED_NOTE',
+          rawToken: rawNoteText,
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, afterNote)}${quotedNote} ${code.slice(coordIdx)}${commentSuffix}`,
+        });
+        return false;
+      }
+
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'NOTE_UNQUOTED',
+        line: rawLine,
+        col: colOffset + afterNote + 1,
+        detail: 'UNQUOTED_NOTE',
+        rawToken: code.slice(afterNote).trim(),
+      });
+      return false;
+    }
+
+    // 7. `annotations [x, y]` (plural — accepts `CoordinateValue`: decimals OR integers!)
+    if (matchWardleyKeywordAt(code, p, 'annotations')) {
+      const afterKw = skipWardleyHorizontalWs(code, p + 11);
+      const coordRes = parseWardleyCoordBlock(code, afterKw, colOffset, {
+        expectedCount: 2,
+        allowInt: true,
+        allowDecimals: true,
+        allowNegative: false,
+      });
+      if (coordRes.ok && skipWardleyHorizontalWs(code, coordRes.end) >= code.length) {
+        if (!seenAnnotationsBox && coordRes.values && coordRes.values.length === 2) {
+          seenAnnotationsBox = true;
+          checkPairRange(
+            'annotations',
+            '',
+            'Annotations box',
+            coordRes.values[0],
+            coordRes.values[1],
+            rawLine
+          );
+        }
+        validStatementLines.add(rawLine);
+        return true;
+      }
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'COORDINATE_SYNTAX',
+        line: rawLine,
+        col: coordRes.errorCol ?? colOffset + afterKw + 1,
+        detail: coordRes.errorDetail,
+        rawToken: coordRes.errorToken,
+        candidateLine:
+          !hadMidLineDirective && coordRes.fixedBlock !== undefined
+            ? `${rawPrefix}${code.slice(0, afterKw)}${coordRes.fixedBlock}${code.slice(coordRes.end)}${commentSuffix}`
+            : undefined,
+      });
+      return false;
+    }
+
+    // 8. `annotation INT, [x, y] STRING` (`CoordinateValue`: decimals OR integers!)
+    if (matchWardleyKeywordAt(code, p, 'annotation')) {
+      const afterKw = skipWardleyHorizontalWs(code, p + 10);
+      let numEnd = afterKw;
+      while (
+        numEnd < code.length &&
+        (isWardleyAsciiDigit(code.charCodeAt(numEnd)) || code.charAt(numEnd) === '.')
+      ) {
+        numEnd++;
+      }
+      const rawNum = code.slice(afterKw, numEnd);
+      if (rawNum.length === 0) {
+        recordError({
+          kind: 'ANNOTATION_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterKw + 1,
+          detail: 'MISSING_NUMBER',
+        });
+        return false;
+      }
+      if (!/^(?:0|[1-9]\d*)$/.test(rawNum)) {
+        const parsedInt = /^\d+\.\d+$/.test(rawNum)
+          ? String(Math.trunc(Number(rawNum)))
+          : undefined;
+        recordError({
+          kind: 'ANNOTATION_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterKw + 1,
+          detail: 'INVALID_NUMBER',
+          rawToken: rawNum,
+          candidateLine:
+            !hadMidLineDirective && parsedInt !== undefined
+              ? `${rawPrefix}${code.slice(0, afterKw)}${parsedInt}${code.slice(numEnd)}${commentSuffix}`
+              : undefined,
+        });
+        return false;
+      }
+
+      const afterNum = skipWardleyHorizontalWs(code, numEnd);
+      if (
+        code.charAt(afterNum) === '，' &&
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      if (code.charAt(afterNum) !== ',') {
+        const candidate =
+          !hadMidLineDirective && (code.charAt(afterNum) === '[' || code.charAt(afterNum) === '(')
+            ? `${rawPrefix}${code.slice(0, numEnd)}, ${code.slice(afterNum)}${commentSuffix}`
+            : undefined;
+        recordError({
+          kind: 'ANNOTATION_SYNTAX',
+          line: rawLine,
+          col: colOffset + afterNum + 1,
+          detail: 'MISSING_COMMA',
+          rawToken: code.slice(afterNum).trim(),
+          candidateLine: candidate,
+        });
+        return false;
+      }
+
+      const coordStart = skipWardleyHorizontalWs(code, afterNum + 1);
+      if (code.startsWith('[[', coordStart)) {
+        recordError({
+          kind: 'ANNOTATION_SYNTAX',
+          line: rawLine,
+          col: colOffset + coordStart + 1,
+          detail: 'MULTI_COORD',
+          rawToken: '[[...]]',
+        });
+        return false;
+      }
+      const coordRes = parseWardleyCoordBlock(code, coordStart, colOffset, {
+        expectedCount: 2,
+        allowInt: true,
+        allowDecimals: true,
+        allowNegative: false,
+      });
+      if (!coordRes.ok) {
+        if (
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        recordError({
+          kind: 'COORDINATE_SYNTAX',
+          line: rawLine,
+          col: coordRes.errorCol ?? colOffset + coordStart + 1,
+          detail: coordRes.errorDetail,
+          rawToken: coordRes.errorToken,
+          candidateLine:
+            !hadMidLineDirective && coordRes.fixedBlock !== undefined
+              ? `${rawPrefix}${code.slice(0, coordStart)}${coordRes.fixedBlock}${code.slice(coordRes.end)}${commentSuffix}`
+              : undefined,
+        });
+        return false;
+      }
+
+      const textStart = skipWardleyHorizontalWs(code, coordRes.end);
+      if (textStart >= code.length) {
+        recordError({
+          kind: 'ANNOTATION_SYNTAX',
+          line: rawLine,
+          col: colOffset + coordRes.end + 1,
+          detail: 'MISSING_TEXT',
+        });
+        return false;
+      }
+      const textCh = code.charAt(textStart);
+      if (textCh === '"' || textCh === "'") {
+        const strRes = readWardleyStringAt(code, textStart);
+        if (!strRes.ok) {
+          if (
+            tryRecordFullwidth(
+              code,
+              rawLine,
+              colOffset,
+              rawPrefix,
+              commentSuffix,
+              hadMidLineDirective
+            )
+          ) {
+            return false;
+          }
+          recordError({
+            kind: 'UNCLOSED_STRING',
+            line: rawLine,
+            col: colOffset + textStart + 1,
+            rawToken: strRes.quoteChar,
+          });
+          return false;
+        }
+        if (skipWardleyHorizontalWs(code, strRes.end) < code.length) {
+          recordError({
+            kind: 'ANNOTATION_SYNTAX',
+            line: rawLine,
+            col: colOffset + skipWardleyHorizontalWs(code, strRes.end) + 1,
+            detail: 'UNEXPECTED_TAIL',
+            rawToken: code.slice(strRes.end).trim(),
+          });
+          return false;
+        }
+        if (coordRes.values && coordRes.values.length === 2) {
+          checkPairRange(
+            'annotation',
+            rawNum,
+            `Annotation ${rawNum}`,
+            coordRes.values[0],
+            coordRes.values[1],
+            rawLine
+          );
+        }
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      if (
+        (textCh === '“' || textCh === '”' || textCh === '‘' || textCh === '’') &&
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+
+      const rawAnnotationText = code.slice(textStart).trimEnd();
+      recordError({
+        kind: 'UNQUOTED_NAME',
+        line: rawLine,
+        col: colOffset + textStart + 1,
+        detail: 'ANNOTATION_UNQUOTED',
+        rawToken: rawAnnotationText,
+        candidateLine: hadMidLineDirective
+          ? undefined
+          : `${rawPrefix}${code.slice(0, textStart)}"${escapeWardleyDoubleQuoted(rawAnnotationText)}"${commentSuffix}`,
+      });
+      return false;
+    }
+
+    // 9. `evolve <Name> <WARDLEY_NUMBER>`
+    if (matchWardleyKeywordAt(code, p, 'evolve')) {
+      const afterKw = skipWardleyHorizontalWs(code, p + 6);
+      if (afterKw >= code.length) {
+        recordError({
+          kind: 'TREND_SYNTAX',
+          line: rawLine,
+          col: colOffset + p + 1,
+          detail: 'EMPTY_EVOLVE',
+        });
+        return false;
+      }
+
+      const nameRes = readWardleyNameAt(code, afterKw);
+      if (nameRes.unclosed) {
+        if (
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        recordError({
+          kind: 'UNCLOSED_STRING',
+          line: rawLine,
+          col: colOffset + afterKw + 1,
+          rawToken: nameRes.quoteChar,
+        });
+        return false;
+      }
+
+      if (nameRes.ok) {
+        let evolveNameEnd = nameRes.end;
+        let evolveNameVal = nameRes.value ?? '';
+        const initialTargetStart = skipWardleyHorizontalWs(code, evolveNameEnd);
+        const initialRest = code.slice(initialTargetStart).trimEnd();
+        const hasCleanTargetStart =
+          /^\d+\.\d+$/.test(initialRest) ||
+          initialRest.startsWith('->') ||
+          initialRest.startsWith('[') ||
+          initialRest.startsWith('(');
+        if (!hasCleanTargetStart) {
+          const parenCoordIdx = findBracketOrParenStart(code, afterKw);
+          if (parenCoordIdx > afterKw && code.charAt(parenCoordIdx) === '(') {
+            const beforeParen = code.slice(afterKw, parenCoordIdx).trimEnd();
+            const beforeCheck = readWardleyNameAt(beforeParen, 0);
+            if (beforeCheck.ok && beforeCheck.end === beforeParen.length) {
+              evolveNameEnd = parenCoordIdx;
+              evolveNameVal = beforeCheck.value ?? '';
+            }
+          }
+        }
+        const targetStart = skipWardleyHorizontalWs(code, evolveNameEnd);
+        const restTrim = code.slice(targetStart).trimEnd();
+        // Check `evolve Power -> 0.8` or `evolve Power [0.8]` or `evolve Power (0.8)`
+        const arrowTarget = /^->[\t ]*([^\t ]+)$/.exec(restTrim);
+        if (arrowTarget) {
+          const targetCheck = classifyWardleyCoordToken(arrowTarget[1], {
+            allowInt: false,
+            allowDecimals: true,
+            allowNegative: false,
+          });
+          const fixedTarget = targetCheck.ok ? targetCheck.raw : targetCheck.fixed;
+          recordError({
+            kind: 'TREND_SYNTAX',
+            line: rawLine,
+            col: colOffset + targetStart + 1,
+            detail: 'EVOLVE_ARROW',
+            rawToken: '->',
+            candidateLine:
+              !hadMidLineDirective && fixedTarget !== undefined
+                ? `${rawPrefix}${code.slice(0, targetStart)}${fixedTarget}${commentSuffix}`
+                : undefined,
+          });
+          return false;
+        }
+        const bracketTarget = /^[([][\t ]*([^\s)\]]+)[\t ]*[)\]]$/.exec(restTrim);
+        if (bracketTarget) {
+          const targetCheck = classifyWardleyCoordToken(bracketTarget[1], {
+            allowInt: false,
+            allowDecimals: true,
+            allowNegative: false,
+          });
+          const fixedTarget = targetCheck.ok ? targetCheck.raw : targetCheck.fixed;
+          recordError({
+            kind: 'COORDINATE_SYNTAX',
+            line: rawLine,
+            col: colOffset + targetStart + 1,
+            detail: 'EVOLVE_BRACKETS',
+            rawToken: restTrim,
+            candidateLine:
+              !hadMidLineDirective && fixedTarget !== undefined
+                ? `${rawPrefix}${code.slice(0, targetStart)}${fixedTarget}${commentSuffix}`
+                : undefined,
+          });
+          return false;
+        }
+        // Check `evolve Power 0.62 label [10, -5]` (unsupported label on evolve)
+        const trailingLabel = /^(\d+\.\d+)[\t ]+label\b/.exec(restTrim);
+        if (trailingLabel) {
+          recordError({
+            kind: 'TREND_SYNTAX',
+            line: rawLine,
+            col: colOffset + targetStart + trailingLabel[1].length + 1,
+            detail: 'EVOLVE_LABEL',
+            rawToken: 'label',
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, targetStart)}${trailingLabel[1]}${commentSuffix}`,
+          });
+          return false;
+        }
+
+        const checkTarget = classifyWardleyCoordToken(restTrim, {
+          allowInt: false,
+          allowDecimals: true,
+          allowNegative: false,
+        });
+        if (checkTarget.ok && checkTarget.num !== undefined) {
+          evolveChecks.push({
+            component: evolveNameVal,
+            target: checkTarget.num,
+            rawValue: checkTarget.raw,
+            line: rawLine,
+            col: colOffset + targetStart + 1,
+          });
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (
+          tryRecordFullwidth(
+            code,
+            rawLine,
+            colOffset,
+            rawPrefix,
+            commentSuffix,
+            hadMidLineDirective
+          )
+        ) {
+          return false;
+        }
+        if (checkTarget.fixed !== undefined || checkTarget.detail === 'NEGATIVE') {
+          recordError({
+            kind: 'COORDINATE_SYNTAX',
+            line: rawLine,
+            col: colOffset + targetStart + 1,
+            detail: checkTarget.detail,
+            rawToken: restTrim,
+            candidateLine:
+              !hadMidLineDirective && checkTarget.fixed !== undefined
+                ? `${rawPrefix}${code.slice(0, targetStart)}${checkTarget.fixed}${commentSuffix}`
+                : undefined,
+          });
+          return false;
+        }
+      }
+
+      // Unquoted invalid name in `evolve <BadName> <decimal>`
+      const evolutionTrim = code.slice(afterKw).trimEnd();
+      const firstCh = evolutionTrim.charAt(0);
+      if (
+        (firstCh === '“' ||
+          firstCh === '”' ||
+          firstCh === '‘' ||
+          firstCh === '’' ||
+          firstCh === '\u3000') &&
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      const lastSpace = Math.max(evolutionTrim.lastIndexOf(' '), evolutionTrim.lastIndexOf('\t'));
+      if (lastSpace > 0) {
+        const candidateName = evolutionTrim.slice(0, lastSpace).trimEnd();
+        const candidateNum = evolutionTrim.slice(lastSpace + 1);
+        if (/^\d+\.\d+$/.test(candidateNum)) {
+          recordError({
+            kind: 'UNQUOTED_NAME',
+            line: rawLine,
+            col: colOffset + afterKw + 1,
+            detail: nameRes.reservedPrefix !== undefined ? 'RESERVED_PREFIX' : 'INVALID_CHARS',
+            rawToken: nameRes.reservedPrefix ?? candidateName,
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterKw)}"${escapeWardleyDoubleQuoted(candidateName)}" ${candidateNum}${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'TREND_SYNTAX',
+        line: rawLine,
+        col: colOffset + afterKw + 1,
+        detail: 'INVALID_EVOLVE',
+        rawToken: evolutionTrim,
+      });
+      return false;
+    }
+
+    // 10. Unmatched closing `}` outside pipeline
+    if (code.slice(p).trim() === '}') {
+      recordError({
+        kind: 'PIPELINE_SYNTAX',
+        line: rawLine,
+        col: colOffset + p + 1,
+        detail: 'UNMATCHED_CLOSE_BRACE',
+        rawToken: '}',
+      });
+      return false;
+    }
+
+    // 11. Broken trend notation from legacy docs: `Kettle -.- (0.62, 0.43)` / `Kettle -.-> (0.62, 0.43)`
+    {
+      const trendOp = findWardleyTokenOutsideQuotes(code.slice(p), ['-.->', '-.-']);
+      if (trendOp !== undefined) {
+        const afterOp = skipWardleyHorizontalWs(code, p + trendOp.index + trendOp.token.length);
+        const opNextCh = code.charAt(afterOp);
+        if (opNextCh === '(' || opNextCh === '[') {
+          const leftRaw = code.slice(p, p + trendOp.index).trimEnd();
+          const closeDelim = opNextCh === '(' ? ')' : ']';
+          const closeIdx = code.indexOf(closeDelim, afterOp + 1);
+          let candidate: string | undefined;
+          if (!hadMidLineDirective && closeIdx !== -1 && leftRaw.length > 0) {
+            const innerParts = code
+              .slice(afterOp + 1, closeIdx)
+              .split(',')
+              .map((s) => s.trim());
+            const firstPart = innerParts[0] ?? '';
+            const numCheck = classifyWardleyCoordToken(firstPart, {
+              allowInt: false,
+              allowDecimals: true,
+              allowNegative: false,
+            });
+            const fixedTarget = numCheck.ok ? numCheck.raw : numCheck.fixed;
+            if (fixedTarget !== undefined && Number(fixedTarget) <= 100) {
+              const formattedLeft =
+                (leftRaw.startsWith('"') && leftRaw.endsWith('"')) ||
+                (leftRaw.startsWith("'") && leftRaw.endsWith("'"))
+                  ? leftRaw
+                  : formatWardleyIdentifier(leftRaw);
+              candidate = `${rawPrefix}${code.slice(0, p)}evolve ${formattedLeft} ${fixedTarget}${commentSuffix}`;
+            }
+          }
+          recordError({
+            kind: 'TREND_SYNTAX',
+            line: rawLine,
+            col: colOffset + p + trendOp.index + 1,
+            detail: 'DASHED_COORD_TREND',
+            rawToken: code.slice(p + trendOp.index).trim(),
+            candidateLine: candidate,
+          });
+          return false;
+        }
+      }
+    }
+
+    // 12. Strict `Link`: `from [fromPort] [arrow] to [toPort] [LINK_LABEL]`
+    const fromRes = readWardleyNameAt(code, p);
+    if (fromRes.ok) {
+      let cur = skipWardleyHorizontalWs(code, fromRes.end);
+      const afterFromPort = readWardleyLinkPortAt(code, cur);
+      if (afterFromPort > cur) {
+        cur = skipWardleyHorizontalWs(code, afterFromPort);
+      }
+      const afterArrow = readWardleyLinkArrowAt(code, cur);
+      if (afterArrow > cur) {
+        cur = skipWardleyHorizontalWs(code, afterArrow);
+      }
+      const toRes = readWardleyNameAt(code, cur);
+      if (toRes.ok) {
+        let afterTo = skipWardleyHorizontalWs(code, toRes.end);
+        const afterToPort = readWardleyLinkPortAt(code, afterTo);
+        if (afterToPort > afterTo) {
+          afterTo = skipWardleyHorizontalWs(code, afterToPort);
+        }
+        if (afterTo >= code.length) {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(afterTo) === ';') {
+          if (afterTo + 1 < code.length) {
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          recordError({
+            kind: 'LINK_SYNTAX',
+            line: rawLine,
+            col: colOffset + afterTo + 1,
+            detail: 'EMPTY_LINK_LABEL',
+            rawToken: ';',
+            candidateLine: hadMidLineDirective
+              ? undefined
+              : `${rawPrefix}${code.slice(0, afterTo).trimEnd()}${commentSuffix}`,
+          });
+          return false;
+        }
+      }
+    }
+
+    // 13. Diagnose failed link / statement errors
+    if (fromRes.unclosed) {
+      if (
+        tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+      ) {
+        return false;
+      }
+      recordError({
+        kind: 'UNCLOSED_STRING',
+        line: rawLine,
+        col: colOffset + p + 1,
+        rawToken: fromRes.quoteChar,
+      });
+      return false;
+    }
+
+    // Double-quoted flow arrow `+"data">` / `+"data"<` / `+"data"<>`
+    const doubleFlowMatch = /\+"([^\n"]*)"(<>|[<>])/.exec(code.slice(p));
+    if (doubleFlowMatch) {
+      const flowCol = colOffset + p + doubleFlowMatch.index + 1;
+      const innerFlow = doubleFlowMatch[1];
+      const flowDir = doubleFlowMatch[2];
+      const canFixFlow = !innerFlow.includes("'");
+      recordError({
+        kind: 'LINK_SYNTAX',
+        line: rawLine,
+        col: flowCol,
+        detail: 'DOUBLE_QUOTED_FLOW',
+        rawToken: doubleFlowMatch[0],
+        candidateLine:
+          !hadMidLineDirective && canFixFlow
+            ? `${rawPrefix}${code.slice(0, p + doubleFlowMatch.index)}+'${innerFlow}'${flowDir}${code.slice(p + doubleFlowMatch.index + doubleFlowMatch[0].length)}${commentSuffix}`
+            : undefined,
+      });
+      return false;
+    }
+
+    // Fullwidth outside safe zones (e.g. `A ——> B`, `A -> B；标签`, `“茶杯” -> “热水”`)
+    if (
+      tryRecordFullwidth(code, rawLine, colOffset, rawPrefix, commentSuffix, hadMidLineDirective)
+    ) {
+      return false;
+    }
+
+    // Invalid ASCII link arrows (`==>`, `=>`, `<-->`, `<->`, `<--`, `<-`, `---`, `--`, `-.-`)
+    const badArrow = findWardleyTokenOutsideQuotes(code.slice(p), [
+      '<-->',
+      '<->',
+      '==>',
+      '=>',
+      '<--',
+      '<-',
+      '---',
+      '--',
+      '-.-',
+    ]);
+    if (badArrow !== undefined) {
+      const operatorIndex = p + badArrow.index;
+      // Avoid matching `-->` or `-.->` as `--` or `-.-`
+      const isActuallyValidArrow =
+        (badArrow.token === '--' && code.startsWith('-->', operatorIndex)) ||
+        (badArrow.token === '-.-' && code.startsWith('-.->', operatorIndex));
+      const replacement =
+        badArrow.token === '<->' || badArrow.token === '<-->'
+          ? '+<>'
+          : badArrow.token === '<-' || badArrow.token === '<--'
+            ? '+<'
+            : badArrow.token === '-.-'
+              ? '-.->'
+              : '->';
+      if (!isActuallyValidArrow) {
+        recordError({
+          kind: 'LINK_SYNTAX',
+          line: rawLine,
+          col: colOffset + operatorIndex + 1,
+          detail: 'INVALID_ARROW',
+          rawToken: badArrow.token,
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, operatorIndex)}${replacement}${code.slice(operatorIndex + badArrow.token.length)}${commentSuffix}`,
+        });
+        return false;
+      }
+    }
+
+    // Valid arrow/port/flow present: check missing target or unquoted invalid endpoint(s)
+    let validOp = findWardleyTokenOutsideQuotes(code.slice(p), [
+      '-.->',
+      '-->',
+      '->',
+      '+<>',
+      '+>',
+      '+<',
+    ]);
+    if (validOp === undefined) {
+      let inDoubleQuote = false;
+      for (let i = p; i < code.length; i++) {
+        const ch = code.charAt(i);
+        if (inDoubleQuote) {
+          if (ch === '\\') {
+            i++;
+          } else if (ch === '"') {
+            inDoubleQuote = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inDoubleQuote = true;
+          continue;
+        }
+        if (ch === ';') {
+          break;
+        }
+        if (ch === '+' && code.charAt(i + 1) === "'") {
+          const arrowEnd = readWardleyLinkArrowAt(code, i);
+          if (arrowEnd > i) {
+            validOp = { index: i - p, token: code.slice(i, arrowEnd) };
+            break;
+          }
+        }
+      }
+    }
+    validOp ??= findWardleyTokenOutsideQuotes(code.slice(p), ['>']);
+    if (validOp !== undefined) {
+      const operatorIndex = p + validOp.index;
+      const leftRaw = code.slice(p, operatorIndex).trimEnd();
+      let rightStart = skipWardleyHorizontalWs(code, operatorIndex + validOp.token.length);
+      let combinedOp = validOp.token;
+      // Handle `A +> -> B`
+      const chainedArrow = readWardleyLinkArrowAt(code, rightStart);
+      if (chainedArrow > rightStart) {
+        combinedOp = code.slice(operatorIndex, chainedArrow);
+        rightStart = skipWardleyHorizontalWs(code, chainedArrow);
+      }
+      const rightFull = code.slice(rightStart);
+      const semiIdx = findWardleyTokenOutsideQuotes(rightFull, [';'])?.index ?? -1;
+      const rawRightBeforeSemi = (
+        semiIdx === -1 ? rightFull : rightFull.slice(0, semiIdx)
+      ).trimEnd();
+      const labelSuffix = semiIdx === -1 ? '' : rightFull.slice(semiIdx);
+
+      // Peel any valid trailing `toPort` (`+<>`, `+>`, `+<`) BEFORE validating target name
+      let peeledToPort = '';
+      let rightTargetRaw = rawRightBeforeSemi;
+      for (const portTok of ['+<>', '+>', '+<'] as const) {
+        if (rawRightBeforeSemi.endsWith(portTok)) {
+          const beforePort = rawRightBeforeSemi.slice(
+            0,
+            rawRightBeforeSemi.length - portTok.length
+          );
+          const trimmedBeforePort = beforePort.trimEnd();
+          if (trimmedBeforePort.length > 0) {
+            peeledToPort = beforePort.slice(trimmedBeforePort.length) + portTok;
+            rightTargetRaw = trimmedBeforePort;
+          }
+          break;
+        }
+      }
+
+      if (
+        rightTargetRaw.length === 0 ||
+        rightTargetRaw === '+<>' ||
+        rightTargetRaw === '+>' ||
+        rightTargetRaw === '+<'
+      ) {
+        recordError({
+          kind: 'LINK_SYNTAX',
+          line: rawLine,
+          col: colOffset + operatorIndex + 1,
+          detail: 'MISSING_TARGET',
+          rawToken: combinedOp,
+        });
+        return false;
+      }
+
+      // Reject chained links (`Cup -> Tea -> Power`, `A -> B +> C`, `A -> B > C`)
+      const chainedLinkOp = findWardleyTokenOutsideQuotes(rightTargetRaw, [
+        '-.->',
+        '-->',
+        '->',
+        '+<>',
+        '+>',
+        '+<',
+        '>',
+      ]);
+      if (chainedLinkOp !== undefined) {
+        recordError({
+          kind: 'LINK_SYNTAX',
+          line: rawLine,
+          col: colOffset + rightStart + chainedLinkOp.index + 1,
+          detail: 'CHAINED_LINK',
+          rawToken: chainedLinkOp.token,
+        });
+        return false;
+      }
+
+      const leftCheck = readWardleyNameAt(leftRaw, 0);
+      const leftOk = leftCheck.ok && leftCheck.end === leftRaw.length;
+      const rightCheck = readWardleyNameAt(rightTargetRaw, 0);
+      const rightOk = rightCheck.ok && rightCheck.end === rightTargetRaw.length;
+      if (rightCheck.unclosed) {
+        recordError({
+          kind: 'UNCLOSED_STRING',
+          line: rawLine,
+          col: colOffset + rightStart + 1,
+          rawToken: rightCheck.quoteChar,
+        });
+        return false;
+      }
+
+      // Reject closed quoted string followed by trailing non-whitespace tokens (`"Cup" -> "Tea" extra`)
+      const leftStartsQuoted = leftRaw.startsWith('"') || leftRaw.startsWith("'");
+      const rightStartsQuoted = rightTargetRaw.startsWith('"') || rightTargetRaw.startsWith("'");
+      const hasLeftTrailingTokens =
+        leftStartsQuoted && leftCheck.ok && leftCheck.end < leftRaw.length;
+      const hasRightTrailingTokens =
+        rightStartsQuoted && rightCheck.ok && rightCheck.end < rightTargetRaw.length;
+      if (hasLeftTrailingTokens || hasRightTrailingTokens) {
+        const extraStart = hasLeftTrailingTokens
+          ? skipWardleyHorizontalWs(leftRaw, leftCheck.end)
+          : skipWardleyHorizontalWs(rightTargetRaw, rightCheck.end);
+        recordError({
+          kind: 'LINK_SYNTAX',
+          line: rawLine,
+          col: colOffset + (hasLeftTrailingTokens ? p : rightStart) + extraStart + 1,
+          detail: 'TRAILING_TOKENS',
+          rawToken: (hasLeftTrailingTokens ? leftRaw : rightTargetRaw).slice(extraStart),
+        });
+        return false;
+      }
+
+      if (!leftOk || !rightOk) {
+        const fixedLeft = leftOk ? leftRaw : `"${escapeWardleyDoubleQuoted(leftRaw)}"`;
+        const fixedRight = rightOk
+          ? rightTargetRaw
+          : `"${escapeWardleyDoubleQuoted(rightTargetRaw)}"`;
+        const badCol = !leftOk ? colOffset + p + 1 : colOffset + rightStart + 1;
+        const badTok = !leftOk
+          ? (leftCheck.reservedPrefix ?? leftRaw)
+          : (rightCheck.reservedPrefix ?? rightTargetRaw);
+        const badDetail =
+          (!leftOk && leftCheck.reservedPrefix !== undefined) ||
+          (leftOk && rightCheck.reservedPrefix !== undefined)
+            ? 'RESERVED_PREFIX'
+            : 'INVALID_CHARS';
+        const fixedLabelSuffix = labelSuffix === ';' ? '' : labelSuffix;
+        recordError({
+          kind: 'UNQUOTED_NAME',
+          line: rawLine,
+          col: badCol,
+          detail: badDetail,
+          rawToken: badTok,
+          candidateLine: hadMidLineDirective
+            ? undefined
+            : `${rawPrefix}${code.slice(0, p)}${fixedLeft} ${combinedOp} ${fixedRight}${peeledToPort}${fixedLabelSuffix}${commentSuffix}`,
+        });
+        return false;
+      }
+    }
+
+    recordError({
+      kind: 'LINK_SYNTAX',
+      line: rawLine,
+      col: colOffset + p + 1,
+      detail: 'INVALID_STATEMENT',
+      rawToken: code.slice(p).trim(),
+    });
+    return false;
+  };
+
+  // 2. Walk post-directive lines mirroring `cleanupComments` + `wardley.langium`
+  for (const entry of postDirLines) {
+    const rawLine = entry.rawLine;
+    const ctx = lineContexts[rawLine - 1];
+
+    if (inAccDescr !== undefined) {
+      if (ctx) {
+        ctx.inAccDescr = true;
+      }
+      const closeBrace = entry.text.indexOf('}');
+      if (closeBrace !== -1) {
+        const afterClose = skipWardleyHorizontalWs(entry.text, closeBrace + 1);
+        if (
+          afterClose < entry.text.length &&
+          !entry.text.startsWith('%%', afterClose) &&
+          !isIshikawaAllWhitespace(entry.text.slice(afterClose))
+        ) {
+          recordError({
+            kind: 'ACCDESCR_SYNTAX',
+            line: rawLine,
+            col: entry.colOffset + afterClose + 1,
+            detail: 'TRAILING_AFTER_CLOSE',
+            rawToken: entry.text.slice(afterClose).trim(),
+          });
+        }
+        inAccDescr = undefined;
+      }
+      continue;
+    }
+
+    // Blank / whitespace-only line
+    const firstNonWs = skipWardleyHorizontalWs(entry.text, 0);
+    if (firstNonWs >= entry.text.length || isIshikawaAllWhitespace(entry.text)) {
+      if (ctx && !entry.directiveOnly) {
+        ctx.isBlank = true;
+      }
+      continue;
+    }
+
+    // Full-line `%%` comment (stripped by `cleanupComments` or hidden `SINGLE_LINE_COMMENT`)
+    if (entry.text.startsWith('%%', firstNonWs) && !entry.text.startsWith('%%{', firstNonWs)) {
+      if (ctx) {
+        ctx.isComment = true;
+      }
+      continue;
+    }
+
+    const { code, commentSuffix } = stripWardleyInlineComment(entry.text);
+    const p = skipWardleyHorizontalWs(code, 0);
+    if (p >= code.length) {
+      if (ctx) {
+        ctx.isComment = true;
+      }
+      continue;
+    }
+
+    // Header line (`KW_WARDLEY: 'wardley-beta'`)
+    if (!seenHeader) {
+      seenHeader = true;
+      const afterLead = code.slice(p);
+      if (afterLead.startsWith('wardley-beta')) {
+        const afterKw = afterLead.slice(12);
+        if (afterKw.length === 0 || isIshikawaAllWhitespace(afterKw)) {
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        if (isWardleyHorizontalWs(afterKw.charCodeAt(0))) {
+          parseTopLevelStatement(
+            code,
+            p + 12,
+            rawLine,
+            entry.colOffset,
+            entry.rawPrefix,
+            commentSuffix,
+            entry.hadMidLineDirective
+          );
+          continue;
+        }
+        const firstAfter = afterKw.charAt(0);
+        const fwAscii =
+          firstAfter === '：'
+            ? ':'
+            : firstAfter === '；'
+              ? ';'
+              : firstAfter === '，'
+                ? ','
+                : firstAfter === '－' || firstAfter === '—' || firstAfter === '–'
+                  ? '-'
+                  : firstAfter === '\u3000'
+                    ? ' '
+                    : undefined;
+        const afterTrim = afterKw.slice(1).trim();
+        const errCol = entry.colOffset + p + 12 + 1;
+        if (fwAscii !== undefined) {
+          const candidate =
+            !entry.hadMidLineDirective && (afterTrim.length === 0 || afterKw.charAt(1) === ' ')
+              ? `${entry.rawPrefix}${code.slice(0, p)}wardley-beta${afterTrim.length > 0 ? ` ${afterTrim}` : ''}${commentSuffix}`
+              : undefined;
+          recordError({
+            kind: 'HEADER_FULLWIDTH',
+            line: rawLine,
+            col: errCol,
+            rawToken: firstAfter,
+            fwIssues: [{ column: errCol, token: firstAfter, ascii: fwAscii }],
+            fwTotal: 1,
+            candidateLine: candidate,
+          });
+        } else {
+          const isColonOrSemi = firstAfter === ':' || firstAfter === ';';
+          const candidate =
+            !entry.hadMidLineDirective && isColonOrSemi
+              ? `${entry.rawPrefix}${code.slice(0, p)}wardley-beta${afterTrim.length > 0 ? ` ${afterTrim}` : ''}${commentSuffix}`
+              : undefined;
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: errCol,
+            rawToken: afterKw.trim(),
+            candidateLine: candidate,
+          });
+        }
+        continue;
+      }
+
+      if (matchAsciiCaseInsensitiveAt(afterLead, 0, 'wardley-beta')) {
+        const rawKw = afterLead.slice(0, 12);
+        const afterKw = afterLead.slice(12);
+        const restTrim = afterKw.trim();
+        const cleanedRest = restTrim.length === 0 || /^[:;：；]+$/.test(restTrim) ? '' : afterKw;
+        recordError({
+          kind: 'HEADER_CASE_MISMATCH',
+          line: rawLine,
+          col: entry.colOffset + p + 1,
+          rawToken: rawKw,
+          candidateLine: entry.hadMidLineDirective
+            ? undefined
+            : `${entry.rawPrefix}${code.slice(0, p)}wardley-beta${cleanedRest}${commentSuffix}`,
+        });
+        continue;
+      }
+
+      recordError({
+        kind: 'HEADER_SYNTAX',
+        line: rawLine,
+        col: entry.colOffset + p + 1,
+        rawToken: afterLead.trim(),
+      });
+      continue;
+    }
+
+    // Inside `pipeline <Parent> { ... }` block
+    if (inPipeline !== undefined) {
+      if (ctx) {
+        ctx.inPipeline = true;
+      }
+      const trimmed = code.slice(p).trim();
+      if (trimmed === '}') {
+        if (inPipeline.componentCount === 0) {
+          recordError({
+            kind: 'PIPELINE_SYNTAX',
+            line: inPipeline.openLine,
+            col: inPipeline.openCol,
+            detail: 'EMPTY_PIPELINE',
+            rawToken: inPipeline.parent,
+          });
+        } else {
+          validStatementLines.add(rawLine);
+        }
+        inPipeline = undefined;
+        continue;
+      }
+      if (trimmed === '｝') {
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: entry.colOffset + p + 1,
+          fwIssues: [{ column: entry.colOffset + p + 1, token: '｝', ascii: '}' }],
+          fwTotal: 1,
+          candidateLine: entry.hadMidLineDirective
+            ? undefined
+            : `${entry.rawPrefix}${code.slice(0, p)}}${commentSuffix}`,
+        });
+        inPipeline = undefined;
+        continue;
+      }
+      if (matchWardleyKeywordAt(code, p, 'component')) {
+        inPipeline.componentCount++;
+        const ok = parseNamedCoordStatement(
+          'component',
+          code,
+          p,
+          rawLine,
+          entry.colOffset,
+          entry.rawPrefix,
+          commentSuffix,
+          entry.hadMidLineDirective,
+          true
+        );
+        if (ok) {
+          validStatementLines.add(rawLine);
+        }
+        continue;
+      }
+      // Missing `component` keyword inside pipeline (e.g. `  Campfire Kettle [0.35]`)
+      const bareNameRes = readWardleyNameAt(code, p);
+      if (bareNameRes.ok) {
+        const afterBareName = skipWardleyHorizontalWs(code, bareNameRes.end);
+        if (code.charAt(afterBareName) === '[') {
+          inPipeline.componentCount++;
+          recordError({
+            kind: 'PIPELINE_SYNTAX',
+            line: rawLine,
+            col: entry.colOffset + p + 1,
+            detail: 'MISSING_COMPONENT_KEYWORD',
+            rawToken: bareNameRes.raw,
+            candidateLine: entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${code.slice(0, p)}component ${code.slice(p)}${commentSuffix}`,
+          });
+          continue;
+        }
+      }
+      if (
+        tryRecordFullwidth(
+          code,
+          rawLine,
+          entry.colOffset,
+          entry.rawPrefix,
+          commentSuffix,
+          entry.hadMidLineDirective
+        )
+      ) {
+        continue;
+      }
+      recordError({
+        kind: 'PIPELINE_SYNTAX',
+        line: rawLine,
+        col: entry.colOffset + p + 1,
+        detail: 'INVALID_PIPELINE_BODY',
+        rawToken: trimmed,
+      });
+      continue;
+    }
+
+    parseTopLevelStatement(
+      code,
+      p,
+      rawLine,
+      entry.colOffset,
+      entry.rawPrefix,
+      commentSuffix,
+      entry.hadMidLineDirective
+    );
+  }
+
+  // 3. EOF checks
+  if (inAccDescr !== undefined) {
+    recordError({
+      kind: 'ACCDESCR_SYNTAX',
+      line: inAccDescr.openLine,
+      col: inAccDescr.openCol,
+      detail: 'UNCLOSED_ACCDESCR',
+      rawToken: '{',
+    });
+  }
+  if (inPipeline !== undefined) {
+    recordError({
+      kind: 'PIPELINE_SYNTAX',
+      line: inPipeline.openLine,
+      col: inPipeline.openCol,
+      detail: 'UNCLOSED_PIPELINE',
+      rawToken: inPipeline.parent,
+    });
+  }
+
+  // 4. Semantic checks mirroring `wardleyParser.ts:138-197`
+  for (const ev of evolveChecks) {
+    if (declaredNodes.has(ev.component) && ev.target > 100) {
+      outOfRangeCoords.push({
+        kind: 'evolve',
+        name: ev.component,
+        axis: 'target',
+        contextLabel: `Evolve target for "${ev.component}"`,
+        value: ev.target,
+        rawValue: ev.rawValue,
+        line: ev.line,
+        col: ev.col,
+      });
+    }
+  }
+  const undefinedPipelines = pipelines.filter((pipe) => !declaredNodes.has(pipe.parent));
+  const hasSemanticError = outOfRangeCoords.length > 0 || undefinedPipelines.length > 0;
+
+  return {
+    headerIdx,
+    scanStartIdx: safeStart,
+    valid: seenHeader && firstError === undefined,
+    hasSemanticError,
+    lineContexts,
+    validStatementLines,
+    declaredNodes,
+    pipelines,
+    undefinedPipelines,
+    outOfRangeCoords,
+    firstError,
+  };
+};
+
+const MAX_WARDLEY_PATCH_LINES = 2_000;
+
+const evaluateWardleyPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  scanStartIdx = headerIdx
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined || rawLines.length > MAX_WARDLEY_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  if (targetLine - 1 === headerIdx) {
+    const afterDir = clean.includes('%%{') ? stripInlineDirectivesLinear(clean) : clean;
+    if (!/^\s*wardley-beta/.test(afterDir)) {
+      return { resolved: false, suggestion: undefined };
+    }
+  }
+  const check = scanWardleyStructure(patched, headerIdx, scanStartIdx);
+  const fullyClean = check.valid && !check.hasSemanticError;
+  const resolved =
+    fullyClean || (check.firstError !== undefined && check.firstError.line > targetLine);
+  return {
+    resolved,
+    suggestion: fullyClean ? clean : undefined,
+  };
+};
+
+/**
+ * Zero-FP O(L) CJK full-width scanner for `wardley-beta`, strictly gated by P0-1 O(1)
+ * `structure.firstError`. Preserves all valid CJK/full-width punctuation in frontmatter,
+ * `%%` comments, `%%{...}%%` directives, `title`/`accTitle`/`accDescr`, `STRING` literals,
+ * `LINK_LABEL` (`;...`), and `LINK_ARROW` single-quoted flow labels (`+'...'`).
+ */
+const scanWardleyLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: WardleyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (
+    err === undefined ||
+    err.line !== lineNumber ||
+    line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH
+  ) {
+    return undefined;
+  }
+  if (err.kind !== 'HEADER_FULLWIDTH' && err.kind !== 'BODY_FULLWIDTH') {
+    return undefined;
+  }
+  const issues = err.fwIssues;
+  if (!issues || issues.length === 0) {
+    return undefined;
+  }
+  const totalIssues = err.fwTotal ?? issues.length;
+  const issueLines =
+    err.kind === 'HEADER_FULLWIDTH'
+      ? issues.map(
+          (issue) =>
+            `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> remove '${issue.token}'`
+        )
+      : issues.map(
+          (issue) =>
+            `  line ${lineNumber}, col ${issue.column}: full-width '${issue.token}' -> use '${issue.ascii}'`
+        );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+  const suggestion = evaluateWardleyPatchedLine(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  const leadHint =
+    err.kind === 'HEADER_FULLWIDTH'
+      ? 'Full-width punctuation detected in Wardley header:'
+      : 'Full-width punctuation detected outside quotes:';
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `${leadHint}\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const detectWardleyDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: WardleyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // 1. Line-less undefined pipeline parent (`wardleyParser.ts:141-143`)
+  const pipeMatch =
+    /^Pipeline "(.+)" must reference an existing component with coordinates\.$/.exec(message);
+  if (pipeMatch) {
+    const missingParent = pipeMatch[1];
+    const targetPipe =
+      structure.undefinedPipelines.find((p) => p.parent === missingParent) ??
+      structure.pipelines.find((p) => p.parent === missingParent) ??
+      structure.undefinedPipelines[0];
+    if (!targetPipe) {
+      return undefined;
+    }
+
+    let bestMatch: string | undefined;
+    let bestDist = Infinity;
+    let ambiguous = false;
+    let fuzzyChecks = 0;
+    const lowerMissing = missingParent.toLowerCase();
+    const maxAllowed = missingParent.length <= 5 ? 2 : 3;
+    const canUseLevenshtein = lowerMissing.length >= 2 && lowerMissing.length <= 64;
+    for (const declaredName of structure.declaredNodes.keys()) {
+      const lowerDecl = declaredName.toLowerCase();
+      if (lowerDecl === lowerMissing) {
+        bestMatch = declaredName;
+        bestDist = 0;
+        ambiguous = false;
+        break;
+      }
+      if (!canUseLevenshtein || lowerDecl.length > 64 || fuzzyChecks >= 128) {
+        continue;
+      }
+      if (Math.abs(lowerDecl.length - lowerMissing.length) > maxAllowed) {
+        continue;
+      }
+      fuzzyChecks++;
+      const dist = levenshteinDistance(lowerMissing, lowerDecl);
+      if (dist <= maxAllowed) {
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestMatch = declaredName;
+          ambiguous = false;
+        } else if (dist === bestDist) {
+          ambiguous = true;
+        }
+      }
+    }
+
+    const suggestedMatch = !ambiguous ? bestMatch : undefined;
+    let suggestion: string | undefined;
+    if (suggestedMatch !== undefined && !targetPipe.hadMidLineDirective) {
+      const candidate = `${targetPipe.rawPrefix}${targetPipe.indent}pipeline ${formatWardleyIdentifier(suggestedMatch)} {${targetPipe.commentSuffix}`;
+      suggestion = evaluateWardleyPatchedLine(
+        rawLines,
+        headerIdx,
+        targetPipe.line,
+        candidate,
+        structure.scanStartIdx
+      ).suggestion;
+    }
+
+    const displayMissing = truncateHintExcerpt(missingParent, 24);
+    const displayMatch =
+      suggestedMatch !== undefined ? truncateHintExcerpt(suggestedMatch, 24) : undefined;
+    return {
+      code: 'WARDLEY_PIPELINE_UNDEFINED_PARENT',
+      line: targetPipe.line,
+      column: targetPipe.parentCol,
+      hint:
+        displayMatch !== undefined
+          ? `Pipeline parent '${displayMissing}' does not match any declared component or anchor. Did you mean '${displayMatch}'? Declare the component with coordinates or fix the pipeline parent name.`
+          : `Pipeline parent '${displayMissing}' does not reference any declared component or anchor. Declare 'component ${displayMissing} [0.5, 0.5]' with coordinates before or after the pipeline.`,
+      suggestion,
+    };
+  }
+
+  // 2. Line-less out-of-range coordinate (`> 100`, `wardleyParser.ts:12-14`)
+  const rangeMatch =
+    /^(.+?) must be between 0-1 \(decimal\) or 0-100 \(percentage\)\. Received: (.+)$/.exec(
+      message
+    );
+  if (rangeMatch) {
+    const contextText = rangeMatch[1];
+    const receivedVal = Number(rangeMatch[2]);
+    const targetCoord =
+      structure.outOfRangeCoords.find(
+        (c) =>
+          c.contextLabel === contextText &&
+          (Number.isNaN(receivedVal) || Math.abs(c.value - receivedVal) < 1e-9)
+      ) ??
+      structure.outOfRangeCoords.find((c) => c.contextLabel === contextText) ??
+      structure.outOfRangeCoords[0];
+    if (!targetCoord) {
+      return undefined;
+    }
+    return {
+      code: 'WARDLEY_OUT_OF_RANGE_COORDINATE',
+      line: targetCoord.line,
+      column: targetCoord.col,
+      hint: `Coordinate value '${truncateHintExcerpt(targetCoord.rawValue, 16)}' for ${truncateHintExcerpt(contextText, 32)} is out of range. Use a decimal between 0.0 and 1.0 (or a percentage between 0.0 and 100.0).`,
+    };
+  }
+
+  return undefined;
+};
+
+const detectWardleySyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: WardleyDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    return undefined;
+  }
+
+  if (err.kind === 'HEADER_FULLWIDTH' || err.kind === 'BODY_FULLWIDTH') {
+    return scanWardleyLineForFullwidth(
+      rawLines,
+      rawLines[err.line - 1] ?? '',
+      err.line,
+      headerIdx,
+      structure
+    );
+  }
+
+  const suggestion = evaluateWardleyPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+
+  switch (err.kind) {
+    case 'HEADER_CASE_MISMATCH':
+      return {
+        code: 'HEADER_CASE_MISMATCH',
+        line: err.line,
+        column: err.col,
+        hint: `Wardley header '${truncateHintExcerpt(err.rawToken ?? 'wardley-beta', 24)}' must be lowercase. Use 'wardley-beta'.`,
+        suggestion,
+      };
+    case 'HEADER_SYNTAX':
+      return {
+        code: 'WARDLEY_HEADER_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Unexpected text '${truncateHintExcerpt(err.rawToken ?? '', 24)}' on the Wardley diagram header. Start with 'wardley-beta' cleanly (followed by a newline, comment, or valid Wardley statement).`,
+        suggestion,
+      };
+    case 'COORDINATE_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'INTEGER') {
+        hint = `Wardley coordinates require decimal numbers (e.g., '0.0', '1.0'), not bare integer '${displayTok}'. Add '.0' to make it a decimal.`;
+      } else if (err.detail === 'LEADING_DOT') {
+        hint = `Wardley decimal '${displayTok}' must include a leading zero (e.g., '0${displayTok}').`;
+      } else if (err.detail === 'TRAILING_DOT') {
+        hint = `Wardley decimal '${displayTok}' must include digits after the decimal point (e.g., '${displayTok}0').`;
+      } else if (err.detail === 'PARENS_INSTEAD_OF_BRACKETS') {
+        hint = `Use square brackets '[visibility, evolution]' instead of parentheses '${displayTok}' for Wardley coordinates.`;
+      } else if (err.detail === 'MISSING_COMMA') {
+        hint = `Separate Wardley coordinates with a comma inside '[visibility, evolution]' (found '${displayTok}').`;
+      } else if (err.detail === 'NEGATIVE') {
+        hint = `Negative coordinate '${displayTok}' is not allowed here. Use a decimal between 0.0 and 1.0 (or 0.0 and 100.0).`;
+      } else if (err.detail === 'DECIMAL_IN_INT') {
+        hint = `Expected an integer value instead of decimal '${displayTok}' (e.g., 'size [1200, 900]' or 'label [-60, 35]').`;
+      } else if (err.detail === 'LEADING_ZERO') {
+        hint = `Integer '${displayTok}' cannot have leading zeros (for example, use '800' instead of '0800').`;
+      } else if (err.detail === 'EVOLVE_BRACKETS') {
+        hint = `Write the target evolution value directly without brackets or parentheses: 'evolve <Component> 0.8' (found '${displayTok}').`;
+      } else if (err.detail === 'MISSING_SECOND_COORD') {
+        hint = `Expected two coordinates '[visibility, evolution]' instead of '${displayTok}'.`;
+      } else {
+        hint = `Invalid Wardley coordinate syntax '${displayTok}'. Use bracketed decimals such as '[0.5, 0.7]'.`;
+      }
+      return {
+        code: 'WARDLEY_COORDINATE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'UNQUOTED_NAME': {
+      const displayName = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'RESERVED_PREFIX'
+          ? `Unquoted name starting with reserved Wardley keyword '${displayName}' must be wrapped in quotes (for example, '"${displayName}"').`
+          : err.detail === 'ANNOTATION_UNQUOTED'
+            ? `Annotation text '${displayName}' must be wrapped in quotes (for example, '"${displayName}"').`
+            : `Unquoted Wardley name '${displayName}' contains characters not allowed in bare identifiers (such as non-ASCII text, '.', '/', ':', '+', or spaced digits). Wrap it in quotes (for example, '"${displayName}"').`;
+      return {
+        code: 'WARDLEY_UNQUOTED_NAME',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'NOTE_UNQUOTED': {
+      const displayText = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'REVERSED_ORDER'
+          ? 'Place the quoted note text before the coordinates: \'note "Text" [visibility, evolution]\'.'
+          : `Note text '${displayText}' must be wrapped in quotes: 'note "${displayText}" [visibility, evolution]'.`;
+      return {
+        code: 'WARDLEY_NOTE_UNQUOTED',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'UNCLOSED_STRING': {
+      const q = err.rawToken === "'" ? "'" : '"';
+      return {
+        code: 'WARDLEY_UNQUOTED_NAME',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed ${q === "'" ? 'single' : 'double'} quote '${q}' starting at line ${err.line}, column ${err.col}. Close the quoted string with '${q}'.`,
+      };
+    }
+    case 'PIPELINE_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'PIPELINE_2D_COORD') {
+        hint = `Pipeline child components accept only a single evolution coordinate '[evolution]' (visibility is inherited from the parent), not 2D '${displayTok}'.`;
+      } else if (err.detail === 'RANGE_BRACKETS') {
+        hint = `Mermaid Wardley pipelines use a '{ ... }' block containing child 'component <Name> [evolution]' lines rather than range brackets '${displayTok}'.`;
+      } else if (err.detail === 'ONE_LINE_PIPELINE') {
+        hint =
+          "Pipeline blocks require newlines after '{' and before '}'. Place each 'component <Name> [evolution]' on its own line inside '{ ... }'.";
+      } else if (err.detail === 'EMPTY_PIPELINE') {
+        hint =
+          "Pipeline block cannot be empty. Add at least one 'component <Name> [evolution]' inside '{ ... }'.";
+      } else if (err.detail === 'UNCLOSED_PIPELINE') {
+        hint = `Unclosed 'pipeline ${displayTok} {' block starting on line ${err.line}. Close it with '}' on its own line.`;
+      } else if (err.detail === 'MISSING_OPEN_BRACE') {
+        hint = `Missing '{' to open the pipeline block for '${displayTok}'. Write 'pipeline ${displayTok} {' followed by child components and '}'.`;
+      } else if (err.detail === 'MISSING_COMPONENT_KEYWORD') {
+        hint = `Pipeline child entries must start with the 'component' keyword (for example, 'component ${displayTok} [0.35]').`;
+      } else if (err.detail === 'PIPELINE_DECORATOR') {
+        hint = `Decorators such as '${displayTok}' are not supported on pipeline child components. Only 'label [x, y]' may follow '[evolution]' inside a pipeline.`;
+      } else if (err.detail === 'UNMATCHED_CLOSE_BRACE') {
+        hint = "Unexpected '}' without a matching opening 'pipeline <Name> {' block.";
+      } else {
+        hint = `Invalid pipeline syntax '${displayTok}'. Use 'pipeline <Parent> {' with one or more 'component <Child> [evolution]' lines and a closing '}'.`;
+      }
+      return {
+        code: 'WARDLEY_PIPELINE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'ANNOTATION_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'MISSING_COMMA') {
+        hint =
+          'Missing comma after annotation number. Write \'annotation <number>, [visibility, evolution] "Text"\'.';
+      } else if (err.detail === 'MULTI_COORD') {
+        hint =
+          "Mermaid Wardley 'annotation' supports a single coordinate pair '[x, y]' per annotation, not nested '[[...]]' coordinate lists.";
+      } else if (err.detail === 'INVALID_NUMBER') {
+        hint = `Annotation number '${displayTok}' must be a non-negative integer (for example, 'annotation 1, [0.6, 0.65] "Note"').`;
+      } else if (err.detail === 'MISSING_TEXT') {
+        hint =
+          'Annotation requires quoted text after the coordinates (for example, \'annotation 1, [0.6, 0.65] "Note"\').';
+      } else {
+        hint = `Invalid annotation syntax '${displayTok}'. Use 'annotation <number>, [visibility, evolution] "Text"'.`;
+      }
+      return {
+        code: 'WARDLEY_ANNOTATION_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'DECORATOR_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'CASE_MISMATCH') {
+        hint = `Component decorators and clauses are case-sensitive and must be lowercase (found '${displayTok}'). Use '(build)', '(buy)', '(outsource)', '(market)', '(inertia)', and 'label [x, y]'.`;
+      } else if (err.detail === 'CLAUSE_ORDER') {
+        hint = `Component clauses must appear in the order 'label [x, y]' -> '(build|buy|outsource|market)' -> '(inertia)' (found '${displayTok}').`;
+      } else if (err.detail === 'BARE_STRATEGY') {
+        hint = `Wrap the sourcing strategy in parentheses: '(build)', '(buy)', '(outsource)', or '(market)' (found '${displayTok}').`;
+      } else if (err.detail === 'UNKNOWN_DECORATOR') {
+        hint = `Unknown component decorator '${displayTok}'. Valid decorators are '(build)', '(buy)', '(outsource)', '(market)', and '(inertia)'.`;
+      } else {
+        hint = `Unexpected trailing syntax '${displayTok}' after component coordinates.`;
+      }
+      return {
+        code: 'WARDLEY_DECORATOR_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'LINK_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'DOUBLE_QUOTED_FLOW') {
+        hint = `Flow arrows use single quotes around the label: "+'label'>", "+'label'<", or "+'label'<>" (found '${displayTok}').`;
+      } else if (err.detail === 'EMPTY_LINK_LABEL') {
+        hint =
+          "Trailing ';' on a link requires label text after ';' (for example, 'A -> B; note'), or remove the trailing ';'.";
+      } else if (err.detail === 'INVALID_ARROW') {
+        hint = `Invalid Wardley link arrow '${displayTok}'. Use '->', '-->', '-.->', '+>', '+<', '+<>', or "+'label'>".`;
+      } else if (err.detail === 'MISSING_TARGET') {
+        hint = `Link arrow '${displayTok}' is missing a target component name.`;
+      } else if (err.detail === 'CHAINED_LINK') {
+        hint =
+          "Wardley maps allow only one link (two components) per line. Split chained links onto separate lines (for example, 'A -> B' and 'B -> C').";
+      } else if (err.detail === 'TRAILING_TOKENS') {
+        hint = `Unexpected trailing text '${displayTok}' in link statement. Use 'A -> B' or add a '; label' suffix.`;
+      } else {
+        hint = `Invalid Wardley statement or link '${displayTok}'. Use 'A -> B' for links, or start with a valid keyword such as 'component', 'anchor', 'evolve', 'pipeline', or 'note'.`;
+      }
+      return {
+        code: 'WARDLEY_LINK_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'EVOLUTION_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'WRONG_SEPARATOR') {
+        hint = `Separate 'evolution' stages with '->' instead of '${displayTok}' (for example, 'evolution Genesis -> Custom -> Product -> Commodity').`;
+      } else if (err.detail === 'WRONG_ARROW') {
+        hint = `Use '->' instead of '${displayTok}' between 'evolution' stages.`;
+      } else if (err.detail === 'SINGLE_STAGE') {
+        hint =
+          "An 'evolution' axis requires at least two stages separated by '->' (for example, 'evolution Genesis -> Custom -> Product -> Commodity').";
+      } else {
+        hint = `Invalid 'evolution' axis syntax '${displayTok}'. Use 'evolution Stage1 -> Stage2 -> ...'.`;
+      }
+      return {
+        code: 'WARDLEY_EVOLUTION_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'TREND_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'DASHED_COORD_TREND') {
+        hint = `Mermaid Wardley maps express evolution trends with 'evolve <Component> <target>' (for example, 'evolve Kettle 0.62'), not '${displayTok}'.`;
+      } else if (err.detail === 'EVOLVE_ARROW') {
+        hint =
+          "Omit '->' in 'evolve' statements. Write 'evolve <Component> <decimal>' (for example, 'evolve Power 0.8').";
+      } else if (err.detail === 'EVOLVE_LABEL') {
+        hint =
+          "Mermaid Wardley 'evolve' statements do not accept a trailing 'label [...]' clause. Write 'evolve <Component> <decimal>'.";
+      } else {
+        hint = `Invalid 'evolve' statement '${displayTok}'. Use 'evolve <Component> <decimal>' (for example, 'evolve Kettle 0.62').`;
+      }
+      return {
+        code: 'WARDLEY_TREND_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+    case 'ACCDESCR_SYNTAX': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'TRAILING_AFTER_CLOSE'
+          ? `Unexpected text '${displayTok}' after closing '}' of 'accDescr { ... }'. Place subsequent statements on a new line.`
+          : `Unclosed 'accDescr {' block starting at line ${err.line}, column ${err.col}. Close it with '}'.`;
+      return {
+        code: 'WARDLEY_ACCDESCR_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+      };
+    }
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -84696,6 +88971,7 @@ export function buildErrorDiagnostic(
   const isUsecase = isUsecaseDiagram(options?.diagramType, headerLine);
   const isTreeView = isTreeViewDiagram(options?.diagramType, headerLine);
   const isIshikawa = isIshikawaDiagram(options?.diagramType, headerLine);
+  const isWardley = isWardleyDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -85009,6 +89285,9 @@ export function buildErrorDiagnostic(
   const ishikawaStructure = isIshikawa
     ? scanIshikawaStructure(rawLines, headerIdx, frontmatterLineOffset)
     : undefined;
+  const wardleyStructure = isWardley
+    ? scanWardleyStructure(rawLines, headerIdx, frontmatterLineOffset)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -85102,6 +89381,9 @@ export function buildErrorDiagnostic(
     treeViewRawLines: rawLines,
     isIshikawa,
     ishikawaStructure,
+    isWardley,
+    wardleyStructure,
+    wardleyRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -85270,6 +89552,9 @@ export function buildErrorDiagnostic(
           headerIdx,
           usecaseStructure
         )
+      : undefined) ??
+    (isWardley && wardleyStructure
+      ? detectWardleyDomainErrors(message, rawLines, headerIdx, wardleyStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -85283,7 +89568,14 @@ export function buildErrorDiagnostic(
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
+        isMindmap ||
+        isKanban ||
+        isTreemap ||
+        isVenn ||
+        isUsecase ||
+        isTreeView ||
+        isIshikawa ||
+        isWardley,
       diagramType: options?.diagramType,
     });
   }
@@ -85305,7 +89597,14 @@ export function buildErrorDiagnostic(
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
+        isMindmap ||
+        isKanban ||
+        isTreemap ||
+        isVenn ||
+        isUsecase ||
+        isTreeView ||
+        isIshikawa ||
+        isWardley,
       diagramType: options?.diagramType,
     });
   }
@@ -85454,6 +89753,8 @@ export function buildErrorDiagnostic(
     );
   } else if (isIshikawa && ishikawaStructure) {
     syntaxMistake = detectIshikawaSyntaxMistakes(rawLines, headerIdx, ishikawaStructure);
+  } else if (isWardley && wardleyStructure) {
+    syntaxMistake = detectWardleySyntaxMistakes(rawLines, headerIdx, wardleyStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -85467,7 +89768,14 @@ export function buildErrorDiagnostic(
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
+        isMindmap ||
+        isKanban ||
+        isTreemap ||
+        isVenn ||
+        isUsecase ||
+        isTreeView ||
+        isIshikawa ||
+        isWardley,
       diagramType: options?.diagramType,
     });
   }
@@ -85489,7 +89797,14 @@ export function buildErrorDiagnostic(
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
+        isMindmap ||
+        isKanban ||
+        isTreemap ||
+        isVenn ||
+        isUsecase ||
+        isTreeView ||
+        isIshikawa ||
+        isWardley,
       diagramType: options?.diagramType,
     });
   }
