@@ -68,6 +68,7 @@ const LABEL_SEPARATION = 2;
 const DOT_CLEARANCE = 2;
 const GRID_CELL_SIZE = 64;
 const MAX_GRID_CELLS_PER_AXIS = 16;
+const MAX_CELLS_PER_INSERT = 16;
 const MAX_ITEMS_PER_CELL = 48;
 
 function charWeight(ch: string): number {
@@ -298,8 +299,13 @@ function overflowOutsideBounds(box: RectBox, bounds: RectBox): number {
 
 class SpatialGrid {
   private readonly cells = new Map<string, number[]>();
+  private readonly oversized: number[] = [];
+  private gridMinCx = Infinity;
+  private gridMaxCx = -Infinity;
+  private gridMinCy = Infinity;
+  private gridMaxCy = -Infinity;
 
-  private getCellBounds(
+  private getRawCellBounds(
     box: RectBox
   ): { minCx: number; maxCx: number; minCy: number; maxCy: number } | null {
     if (
@@ -313,9 +319,9 @@ class SpatialGrid {
       return null;
     }
     const minCx = Math.floor(box.x1 / GRID_CELL_SIZE);
-    const maxCx = Math.min(Math.floor(box.x2 / GRID_CELL_SIZE), minCx + MAX_GRID_CELLS_PER_AXIS);
+    const maxCx = Math.floor(box.x2 / GRID_CELL_SIZE);
     const minCy = Math.floor(box.y1 / GRID_CELL_SIZE);
-    const maxCy = Math.min(Math.floor(box.y2 / GRID_CELL_SIZE), minCy + MAX_GRID_CELLS_PER_AXIS);
+    const maxCy = Math.floor(box.y2 / GRID_CELL_SIZE);
     if (
       !Number.isSafeInteger(minCx) ||
       !Number.isSafeInteger(maxCx) ||
@@ -328,9 +334,33 @@ class SpatialGrid {
   }
 
   insert(id: number, box: RectBox): void {
-    const bounds = this.getCellBounds(box);
+    const bounds = this.getRawCellBounds(box);
     if (!bounds) {
       return;
+    }
+    const spanX = bounds.maxCx - bounds.minCx + 1;
+    const spanY = bounds.maxCy - bounds.minCy + 1;
+    if (
+      spanX > MAX_GRID_CELLS_PER_AXIS + 1 ||
+      spanY > MAX_GRID_CELLS_PER_AXIS + 1 ||
+      spanX * spanY > MAX_CELLS_PER_INSERT
+    ) {
+      if (this.oversized.length < MAX_ITEMS_PER_CELL) {
+        this.oversized.push(id);
+      }
+      return;
+    }
+    if (bounds.minCx < this.gridMinCx) {
+      this.gridMinCx = bounds.minCx;
+    }
+    if (bounds.maxCx > this.gridMaxCx) {
+      this.gridMaxCx = bounds.maxCx;
+    }
+    if (bounds.minCy < this.gridMinCy) {
+      this.gridMinCy = bounds.minCy;
+    }
+    if (bounds.maxCy > this.gridMaxCy) {
+      this.gridMaxCy = bounds.maxCy;
     }
     for (let cx = bounds.minCx; cx <= bounds.maxCx; cx++) {
       for (let cy = bounds.minCy; cy <= bounds.maxCy; cy++) {
@@ -349,12 +379,25 @@ class SpatialGrid {
 
   query(box: RectBox, out: Set<number>): void {
     out.clear();
-    const bounds = this.getCellBounds(box);
+    const bounds = this.getRawCellBounds(box);
     if (!bounds) {
       return;
     }
-    for (let cx = bounds.minCx; cx <= bounds.maxCx; cx++) {
-      for (let cy = bounds.minCy; cy <= bounds.maxCy; cy++) {
+    for (const id of this.oversized) {
+      out.add(id);
+    }
+    if (this.cells.size === 0) {
+      return;
+    }
+    const startCx = Math.max(bounds.minCx, this.gridMinCx);
+    const endCx = Math.min(bounds.maxCx, this.gridMaxCx, startCx + MAX_GRID_CELLS_PER_AXIS);
+    const startCy = Math.max(bounds.minCy, this.gridMinCy);
+    const endCy = Math.min(bounds.maxCy, this.gridMaxCy, startCy + MAX_GRID_CELLS_PER_AXIS);
+    if (startCx > endCx || startCy > endCy) {
+      return;
+    }
+    for (let cx = startCx; cx <= endCx; cx++) {
+      for (let cy = startCy; cy <= endCy; cy++) {
         const bucket = this.cells.get(`${cx},${cy}`);
         if (!bucket) {
           continue;
