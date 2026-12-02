@@ -50,6 +50,89 @@ export interface Point {
   y: number;
 }
 
+export interface GapBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/** Minimum drawn stub retained on an edge's first/last segment when a marker is attached. */
+const MIN_MARKER_STUB = 6;
+
+/**
+ * Clips segment `a -> b` against axis-aligned box `box` using Liang-Barsky.
+ * Returns `[t0, t1]` in `[0, 1]` with `t0 < t1`, or `null` if disjoint/tangent/invalid.
+ */
+export function clipSegmentToBox(a: Point, b: Point, box: GapBox): [number, number] | null {
+  if (
+    !Number.isFinite(a.x) ||
+    !Number.isFinite(a.y) ||
+    !Number.isFinite(b.x) ||
+    !Number.isFinite(b.y) ||
+    !Number.isFinite(box.x1) ||
+    !Number.isFinite(box.y1) ||
+    !Number.isFinite(box.x2) ||
+    !Number.isFinite(box.y2) ||
+    box.x1 > box.x2 ||
+    box.y1 > box.y2
+  ) {
+    return null;
+  }
+  let t0 = 0;
+  let t1 = 1;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const checks: readonly [number, number][] = [
+    [-dx, a.x - box.x1],
+    [dx, box.x2 - a.x],
+    [-dy, a.y - box.y1],
+    [dy, box.y2 - a.y],
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) {
+        return null;
+      }
+    } else if (p < 0) {
+      const r = q / p;
+      if (r > t1) {
+        return null;
+      }
+      if (r > t0) {
+        t0 = r;
+      }
+    } else {
+      const r = q / p;
+      if (r < t0) {
+        return null;
+      }
+      if (r < t1) {
+        t1 = r;
+      }
+    }
+  }
+  return t0 < t1 - ENDPOINT_EPSILON ? [t0, t1] : null;
+}
+
+function pointInGapBox(x: number, y: number, box: GapBox): boolean {
+  return (
+    x >= box.x1 - ENDPOINT_EPSILON &&
+    x <= box.x2 + ENDPOINT_EPSILON &&
+    y >= box.y1 - ENDPOINT_EPSILON &&
+    y <= box.y2 + ENDPOINT_EPSILON
+  );
+}
+
+function pushMove(parts: string[], point: Point): void {
+  const cmd = `M${pointToString(point)}`;
+  if (parts.length > 0 && parts[parts.length - 1].startsWith('M')) {
+    parts[parts.length - 1] = cmd;
+  } else {
+    parts.push(cmd);
+  }
+}
+
 export interface EdgeGeom {
   id: string;
   points: Point[];
@@ -519,7 +602,37 @@ function computeRoundedCorner(
   };
 }
 
-function rewriteEdgePath(edge: EdgeGeom, jumps: Crossing[], config: LineJumpConfig): string {
+interface SegmentGap {
+  dStart: number;
+  dEnd: number;
+}
+
+function mergeSegmentGaps(gaps: SegmentGap[]): SegmentGap[] {
+  if (gaps.length <= 1) {
+    return gaps;
+  }
+  gaps.sort((a, b) => a.dStart - b.dStart);
+  const merged: SegmentGap[] = [gaps[0]];
+  for (let i = 1; i < gaps.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = gaps[i];
+    if (cur.dStart <= prev.dEnd + 1e-3) {
+      if (cur.dEnd > prev.dEnd) {
+        prev.dEnd = cur.dEnd;
+      }
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+function rewriteEdgePath(
+  edge: EdgeGeom,
+  jumps: Crossing[],
+  config: LineJumpConfig,
+  gapBoxes?: readonly GapBox[]
+): string {
   const rawPoints = edge.points;
   if (rawPoints.length < 2) {
     return '';
@@ -530,6 +643,8 @@ function rewriteEdgePath(edge: EdgeGeom, jumps: Crossing[], config: LineJumpConf
   const rounded = edge.curve === 'rounded';
   // A hop replaces the rendered path, so it must use the renderer's exact corner contract.
   const cornerRadius = resolveEdgeCornerRadius(edge.cornerRadius);
+  const hasStartMarker = Boolean(edge.arrowTypeStart && edge.arrowTypeStart !== 'none');
+  const hasEndMarker = Boolean(edge.arrowTypeEnd && edge.arrowTypeEnd !== 'none');
 
   // Jumps are indexed into the ORIGINAL (un-offset) segment list. For mid-
   // segments (i > 0 and i < n-2) the offsets don't change anything, and for
@@ -556,7 +671,7 @@ function rewriteEdgePath(edge: EdgeGeom, jumps: Crossing[], config: LineJumpConf
   const parts: string[] = [`M${pointToString(points[0])}`];
   // Running cursor along the current segment measured from seg.a.
   // Consumed at the front by the previous corner's cutLen (for rounded) and
-  // after that by mid-segment jumps.
+  // after that by mid-segment jumps and title-clearance gaps.
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const segLen = Math.hypot(seg.b.x - seg.a.x, seg.b.y - seg.a.y);
@@ -594,6 +709,31 @@ function rewriteEdgePath(edge: EdgeGeom, jumps: Crossing[], config: LineJumpConf
       }
     }
 
+    // Compute any title-clearance gap intervals intersecting this segment.
+    const rawSegGaps: SegmentGap[] = [];
+    if (gapBoxes && gapBoxes.length > 0 && segLen > CORNER_EPSILON) {
+      const minGapStart =
+        i === 0 && hasStartMarker ? Math.max(segStartConsumed, MIN_MARKER_STUB) : segStartConsumed;
+      const maxGapEnd =
+        i === segments.length - 1 && hasEndMarker
+          ? Math.min(segEndStop, segLen - MIN_MARKER_STUB)
+          : segEndStop;
+      if (maxGapEnd > minGapStart + 1e-3) {
+        for (const box of gapBoxes) {
+          const clip = clipSegmentToBox(seg.a, seg.b, box);
+          if (!clip) {
+            continue;
+          }
+          const dStart = Math.max(minGapStart, clip[0] * segLen);
+          const dEnd = Math.min(maxGapEnd, clip[1] * segLen);
+          if (dEnd > dStart + 1e-3) {
+            rawSegGaps.push({ dStart, dEnd });
+          }
+        }
+      }
+    }
+    const segGaps = mergeSegmentGaps(rawSegGaps);
+
     // Clamp each jump to the room between the bends at either end of the
     // segment, then drop the ones with too little room to be worth drawing.
     // Dropping happens BEFORE the adjacency pass below so that a hop being
@@ -615,27 +755,80 @@ function rewriteEdgePath(edge: EdgeGeom, jumps: Crossing[], config: LineJumpConf
       }
     }
 
-    for (const j of segJumps) {
-      // Checked AGAIN after the adjacency pass, not only before it. That pass
-      // can halve a radius to keep two hops off each other, and a hop shrunk
-      // that way is just as unreadable as one squeezed by a bend — same rule,
-      // both times. Two crossings too close to carry a hop each carry none.
+    const activeJumps = segJumps.filter((j) => {
       if (j.r < minUsefulRadius) {
-        continue;
+        return false;
       }
-      parts.push(...emitJump(j, ux, uy, sweep, config.jumpStyle));
+      // Drop any line hop that would land inside an erased title-clearance gap.
+      for (const g of segGaps) {
+        if (j.d + j.r >= g.dStart - 1e-3 && j.d - j.r <= g.dEnd + 1e-3) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    type SegEvent =
+      | { kind: 'jump'; orderD: number; jump: JumpOnSegment }
+      | { kind: 'gap'; orderD: number; gap: SegmentGap };
+
+    const segEvents: SegEvent[] = [];
+    for (const jump of activeJumps) {
+      segEvents.push({ kind: 'jump', orderD: jump.d - jump.r, jump });
+    }
+    for (const gap of segGaps) {
+      segEvents.push({ kind: 'gap', orderD: gap.dStart, gap });
+    }
+    if (segEvents.length > 1) {
+      segEvents.sort((a, b) => a.orderD - b.orderD);
+    }
+
+    let cursor = segStartConsumed;
+    for (const ev of segEvents) {
+      if (ev.kind === 'jump') {
+        parts.push(...emitJump(ev.jump, ux, uy, sweep, config.jumpStyle));
+        cursor = ev.jump.d + ev.jump.r;
+      } else {
+        const startD = Math.max(ev.gap.dStart, cursor);
+        if (ev.gap.dEnd <= startD + 1e-3) {
+          continue;
+        }
+        if (startD > cursor + 1e-4) {
+          const pre = { x: seg.a.x + ux * startD, y: seg.a.y + uy * startD };
+          parts.push(`L${pointToString(pre)}`);
+        }
+        const post = { x: seg.a.x + ux * ev.gap.dEnd, y: seg.a.y + uy * ev.gap.dEnd };
+        pushMove(parts, post);
+        cursor = ev.gap.dEnd;
+      }
     }
 
     // End of segment: either a straight L to seg.b (last segment or linear),
-    // or a Q-corner into seg.b's neighborhood (rounded, middle).
+    // or a Q-corner into seg.b's neighborhood (rounded, middle). If the bend
+    // vertex itself sits inside a title gap box, skip the Q curve so no
+    // disconnected corner arc is stranded over the title glyphs.
     if (rounded && upcomingCorner) {
-      parts.push(`L${fmt(upcomingCorner.startX)},${fmt(upcomingCorner.startY)}`);
-      parts.push(
-        `Q${fmt(upcomingCorner.ctrlX)},${fmt(upcomingCorner.ctrlY)} ${fmt(upcomingCorner.endX)},${fmt(upcomingCorner.endY)}`
+      if (segEndStop > cursor + 1e-4) {
+        parts.push(`L${fmt(upcomingCorner.startX)},${fmt(upcomingCorner.startY)}`);
+      }
+      const cornerCoveredByGap = Boolean(
+        gapBoxes?.some((box) => pointInGapBox(upcomingCorner.ctrlX, upcomingCorner.ctrlY, box))
       );
-    } else {
+      if (cornerCoveredByGap) {
+        pushMove(parts, { x: upcomingCorner.endX, y: upcomingCorner.endY });
+      } else {
+        parts.push(
+          `Q${fmt(upcomingCorner.ctrlX)},${fmt(upcomingCorner.ctrlY)} ${fmt(upcomingCorner.endX)},${fmt(upcomingCorner.endY)}`
+        );
+      }
+    } else if (segLen > cursor + 1e-4 || segEvents.length === 0) {
       parts.push(`L${pointToString(seg.b)}`);
     }
+  }
+
+  // Drop any dangling trailing M command when a gap reached the end of an unmarked path.
+  while (parts.length > 1 && parts[parts.length - 1].startsWith('M')) {
+    parts.pop();
   }
 
   return parts.join(' ');
@@ -745,41 +938,21 @@ function decodeDataPoints(raw: string | null): Point[] | null {
 }
 
 /**
- * Patches the rendered SVG paths in `edgePathsGroup` for any edges that
- * cross. The true geometry is read from each path's `data-points` attribute
- * (written by edges.js at render time) so the rewrite's endpoints match
- * exactly what was originally rendered. Edges whose curve is a true
- * smoothing curve (`basis`, `monotoneX`, …) are skipped.
+ * Reads each rendered edge's actual path points from `data-points` (falling back
+ * to layout points) and returns both the rendered geometry list and a safe
+ * `data-id -> pathElement` lookup map (no selector interpolation / CSS.escape).
  */
-export function applyLineJumpsToSvg(
+export function resolveRenderedEdges(
   edgePathsGroup: D3Selection<SVGGElement>,
-  edges: EdgeGeom[],
-  config: LineJumpConfig
-): void {
-  if (!config.enabled) {
-    return;
-  }
-
+  edges: EdgeGeom[]
+): { renderedEdges: EdgeGeom[]; pathByDataId: Map<string, Element> } {
+  const pathByDataId = new Map<string, Element>();
+  const renderedEdges: EdgeGeom[] = [];
   const groupNode = edgePathsGroup.node();
   if (!groupNode) {
-    return;
+    return { renderedEdges, pathByDataId };
   }
 
-  // Build a metadata lookup so per-edge properties (curve, arrow types)
-  // survive the DOM round-trip.
-  const edgeMeta = new Map<string, EdgeGeom>();
-  for (const e of edges) {
-    edgeMeta.set(e.id, e);
-  }
-
-  // Collect geometry from each path's data-points, preferring that over the
-  // incoming `edges[].points` which came from pre-render layout state.
-  // Index the paths by their own `data-id` instead of building one selector per
-  // edge. An id is author-controlled, so interpolating it into a selector needs
-  // `CSS.escape`, which is not guaranteed outside a browser — and the fallback
-  // of using the id raw turns a trailing backslash into a `SyntaxError` that
-  // aborts the whole render. Reading the attribute avoids the selector entirely.
-  const pathByDataId = new Map<string, Element>();
   for (const el of groupNode.querySelectorAll('path[data-id]')) {
     const id = el.getAttribute('data-id');
     if (id !== null && !pathByDataId.has(id)) {
@@ -787,7 +960,6 @@ export function applyLineJumpsToSvg(
     }
   }
 
-  const renderedEdges: EdgeGeom[] = [];
   for (const e of edges) {
     const pathEl = pathByDataId.get(e.id);
     if (!pathEl) {
@@ -798,21 +970,59 @@ export function applyLineJumpsToSvg(
     renderedEdges.push({ ...e, points });
   }
 
-  const crossings = findEdgeIntersections(renderedEdges);
-  if (crossings.length === 0) {
+  return { renderedEdges, pathByDataId };
+}
+
+/**
+ * Patches the rendered SVG paths in `edgePathsGroup` for any edges that
+ * cross or have explicit clearance gap boxes (e.g. subgraph titles). The true
+ * geometry is read from each path's `data-points` attribute (written by edges.js
+ * at render time) so the rewrite's endpoints match exactly what was originally
+ * rendered. Edges whose curve is a true smoothing curve (`basis`, `monotoneX`, …)
+ * are skipped.
+ */
+export function applyLineJumpsToSvg(
+  edgePathsGroup: D3Selection<SVGGElement>,
+  edges: EdgeGeom[],
+  config: LineJumpConfig,
+  gapBoxesByEdge?: ReadonlyMap<string, readonly GapBox[]>,
+  preResolved?: { renderedEdges: EdgeGeom[]; pathByDataId: Map<string, Element> }
+): void {
+  const hasGaps = Boolean(gapBoxesByEdge && gapBoxesByEdge.size > 0);
+  if (!config.enabled && !hasGaps) {
     return;
   }
 
+  const { renderedEdges, pathByDataId } =
+    preResolved ?? resolveRenderedEdges(edgePathsGroup, edges);
+  if (renderedEdges.length === 0) {
+    return;
+  }
+
+  // Build a metadata lookup so per-edge properties (curve, arrow types)
+  // survive the DOM round-trip.
+  const edgeMeta = new Map<string, EdgeGeom>();
+  for (const e of edges) {
+    edgeMeta.set(e.id, e);
+  }
+
   const jumpsByEdge = new Map<string, Crossing[]>();
-  for (const c of crossings) {
-    const list = jumpsByEdge.get(c.jumpEdgeId) ?? [];
-    list.push(c);
-    jumpsByEdge.set(c.jumpEdgeId, list);
+  if (config.enabled) {
+    const crossings = findEdgeIntersections(renderedEdges);
+    for (const c of crossings) {
+      const list = jumpsByEdge.get(c.jumpEdgeId) ?? [];
+      list.push(c);
+      jumpsByEdge.set(c.jumpEdgeId, list);
+    }
+  }
+  if (jumpsByEdge.size === 0 && !hasGaps) {
+    return;
   }
 
   for (const renderedEdge of renderedEdges) {
-    const jumps = jumpsByEdge.get(renderedEdge.id);
-    if (!jumps || jumps.length === 0) {
+    const jumps = jumpsByEdge.get(renderedEdge.id) ?? [];
+    const gapBoxes = gapBoxesByEdge?.get(renderedEdge.id);
+    if (jumps.length === 0 && (!gapBoxes || gapBoxes.length === 0)) {
       continue;
     }
     const meta = edgeMeta.get(renderedEdge.id);
@@ -847,7 +1057,7 @@ export function applyLineJumpsToSvg(
     const preservedOValueS = dasharrayMatch ? Number.parseFloat(dasharrayMatch[1]) : null;
     const preservedOValueE = dasharrayMatch ? Number.parseFloat(dasharrayMatch[2]) : null;
 
-    const newD = rewriteEdgePath(renderedEdge, jumps, config);
+    const newD = rewriteEdgePath(renderedEdge, jumps, config, gapBoxes);
     pathEl.setAttribute('d', newD);
 
     if (
@@ -856,12 +1066,14 @@ export function applyLineJumpsToSvg(
       typeof (pathEl as SVGPathElement).getTotalLength === 'function'
     ) {
       const newLen = (pathEl as SVGPathElement).getTotalLength();
-      const onLen = Math.max(0, newLen - preservedOValueS - preservedOValueE);
-      const newDasharray = `0 ${preservedOValueS} ${onLen} ${preservedOValueE}`;
-      const cleaned = originalStyle
-        .replace(/stroke-dasharray\s*:[^;]*;?/g, `stroke-dasharray: ${newDasharray};`)
-        .replace(/;\s*;+/g, ';');
-      pathEl.setAttribute('style', cleaned);
+      if (Number.isFinite(newLen) && newLen >= 0) {
+        const onLen = Math.max(0, newLen - preservedOValueS - preservedOValueE);
+        const newDasharray = `0 ${preservedOValueS} ${onLen} ${preservedOValueE}`;
+        const cleaned = originalStyle
+          .replace(/stroke-dasharray\s*:[^;]*;?/g, `stroke-dasharray: ${newDasharray};`)
+          .replace(/;\s*;+/g, ';');
+        pathEl.setAttribute('style', cleaned);
+      }
     }
   }
 }

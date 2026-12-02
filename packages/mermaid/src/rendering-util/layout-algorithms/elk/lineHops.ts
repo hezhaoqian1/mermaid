@@ -1,10 +1,12 @@
 import {
   applyLineJumpsToSvg,
   normalizeLineHops,
+  resolveRenderedEdges,
   type EdgeGeom,
 } from '../../rendering-elements/lineJump.js';
 import type { CommonLayoutPaintContext } from '../common/index.js';
 import type { LayoutData } from '../../types.js';
+import { applyElkSubgraphTitleClearance } from './subgraphTitleClearance.js';
 /**
  * Radius of the arc drawn where one edge hops another.
  *
@@ -24,30 +26,27 @@ const JUMP_RADIUS = 6;
  * deriving it keeps the two in step without widening that surface.
  */
 interface EdgePaintGroups {
-  groups: { edgePaths: Parameters<typeof applyLineJumpsToSvg>[0] };
+  groups: {
+    clusters?: Parameters<typeof applyLineJumpsToSvg>[0];
+    edgePaths: Parameters<typeof applyLineJumpsToSvg>[0];
+  };
 }
 
 /**
- * Draw a hop where two edges cross.
+ * Post-paint ELK edge cleanup:
+ * 1. Keeps cross-boundary edges from piercing subgraph titles (shifting wide
+ *    titles into free horizontal slots, or gapping unavoidable crossings).
+ * 2. Draws a hop where two edges cross (when `elk.lineHops` is enabled).
  *
- * Runs as `afterPaint`, because a hop is a property of the rendered path rather
- * than of the layout: the crossings are only known once every edge has been
- * emitted, and the fix is to rewrite the `d` of the edge that gives way.
- *
- * ELK's curve is compatible either way — `applyElkEdgeLayout` sets `rounded`
- * for a routed edge and `linear` for its straight-line fallback, and
- * `curveSupportsLineHops` accepts both. An edge that takes a hop loses its
- * corner rounding in exchange, which is the trade the line-jump module
- * documents.
+ * Runs as `afterPaint` in a single unified path rewrite so rounded corners,
+ * title-clearance gaps, line hops, arrow marker offsets, and `neo` stroke-dasharray
+ * compose cleanly without overwriting each other.
  */
 export function applyElkLineJumps(
   data4Layout: LayoutData,
   { measure }: CommonLayoutPaintContext<unknown, EdgePaintGroups>
 ): void {
   const lineHops = normalizeLineHops(data4Layout.config?.elk?.lineHops);
-  if (lineHops === false) {
-    return;
-  }
 
   const edgeGeometries: EdgeGeom[] = data4Layout.edges
     .filter(
@@ -64,9 +63,26 @@ export function applyElkLineJumps(
       arrowTypeEnd: edge.arrowTypeEnd,
     }));
 
-  applyLineJumpsToSvg(measure.groups.edgePaths, edgeGeometries, {
-    enabled: true,
-    jumpRadius: JUMP_RADIUS,
-    jumpStyle: lineHops,
-  });
+  const preResolved = resolveRenderedEdges(measure.groups.edgePaths, edgeGeometries);
+  const titleGapBoxes = applyElkSubgraphTitleClearance(
+    data4Layout,
+    measure.groups.clusters,
+    preResolved.renderedEdges
+  );
+
+  if (lineHops === false && titleGapBoxes.size === 0) {
+    return;
+  }
+
+  applyLineJumpsToSvg(
+    measure.groups.edgePaths,
+    edgeGeometries,
+    {
+      enabled: lineHops !== false,
+      jumpRadius: JUMP_RADIUS,
+      jumpStyle: lineHops || 'arc',
+    },
+    titleGapBoxes,
+    preResolved
+  );
 }
