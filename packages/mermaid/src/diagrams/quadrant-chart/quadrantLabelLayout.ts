@@ -28,6 +28,24 @@ export interface AxisClampResult {
   changed: boolean;
 }
 
+export interface AxisLabelInput {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSize: number;
+  rotation: number;
+  verticalPos: 'left' | 'center' | 'right';
+}
+
+export interface AxisLabelResolved {
+  x: number;
+  y: number;
+  lines: string[];
+  changed: boolean;
+}
+
 const CLOSING_PUNCTUATION = new Set([
   '）',
   ')',
@@ -64,12 +82,17 @@ const NARROW_ASCII_RE = /[ ,.1:;Ifijlrt]/;
 const ASCII_WORD_CHAR_RE = /[\w-]/;
 
 const PLOT_EDGE_PADDING = 4;
+const AXIS_PAIR_GAP = 10;
 const LABEL_SEPARATION = 2;
 const DOT_CLEARANCE = 2;
 const GRID_CELL_SIZE = 64;
+const MIN_GRID_CELL_SIZE = 16;
 const MAX_GRID_CELLS_PER_AXIS = 16;
-const MAX_CELLS_PER_INSERT = 16;
+const MAX_CELLS_PER_INSERT = 25;
 const MAX_ITEMS_PER_CELL = 48;
+const PACKED_COORD_LIMIT = 1_000_000;
+const PACKED_COORD_OFFSET = 1_048_576;
+const PACKED_COORD_STRIDE = 2_097_152;
 
 function charWeight(ch: string): number {
   if (CJK_WIDE_RE.test(ch)) {
@@ -206,32 +229,70 @@ export function wrapQuadrantTextLines(
         continue;
       }
       // Line-start rule: avoid starting the next line with closing punctuation (including paired
-      // CJK closing marks like `），` or `）。`) when bounded.
-      if (
-        tok.text.length === 1 &&
-        CLOSING_PUNCTUATION.has(tok.text) &&
-        currentW + tok.width <= maxWidth * 1.06
-      ) {
-        current.push(tok);
-        currentW += tok.width;
-        let absorbed = 1;
-        while (
-          absorbed < MAX_BOUND_PUNCTUATION &&
-          i + 1 < flatTokens.length &&
-          flatTokens[i + 1].text.length === 1 &&
-          CLOSING_PUNCTUATION.has(flatTokens[i + 1].text) &&
-          currentW + flatTokens[i + 1].width <= maxWidth * 1.06
-        ) {
-          i++;
-          const extra = flatTokens[i];
-          remainingW -= extra.width;
-          current.push(extra);
-          currentW += extra.width;
-          absorbed++;
+      // CJK closing marks like `），` or `）。`) while never exceeding `maxWidth`.
+      if (tok.text.length === 1 && CLOSING_PUNCTUATION.has(tok.text)) {
+        if (currentW + tok.width <= maxWidth) {
+          current.push(tok);
+          currentW += tok.width;
+          let absorbed = 1;
+          while (
+            absorbed < MAX_BOUND_PUNCTUATION &&
+            i + 1 < flatTokens.length &&
+            flatTokens[i + 1].text.length === 1 &&
+            CLOSING_PUNCTUATION.has(flatTokens[i + 1].text) &&
+            currentW + flatTokens[i + 1].width <= maxWidth
+          ) {
+            i++;
+            const extra = flatTokens[i];
+            remainingW -= extra.width;
+            current.push(extra);
+            currentW += extra.width;
+            absorbed++;
+          }
+          lines.push(current);
+          current = [];
+          currentW = 0;
+          continue;
         }
-        lines.push(current);
-        current = [];
-        currentW = 0;
+        // `currentW + tok.width > maxWidth`: carry trailing closing punctuation plus one anchor
+        // token (and any newly exposed trailing opening brackets) onto the next line so the
+        // current line strictly stays `<= maxWidth` and the next line never opens with closing punctuation.
+        const carried: Token[] = [];
+        let carriedW = 0;
+        if (current.length > 1) {
+          while (
+            current.length > 1 &&
+            carried.length < MAX_BOUND_PUNCTUATION + 1 &&
+            !current[current.length - 1].isSpace &&
+            carriedW + current[current.length - 1].width + tok.width <= maxWidth
+          ) {
+            const pulled = current.pop()!;
+            carried.unshift(pulled);
+            carriedW += pulled.width;
+            if (!(pulled.text.length === 1 && CLOSING_PUNCTUATION.has(pulled.text))) {
+              break;
+            }
+          }
+          while (
+            current.length > 1 &&
+            carried.length < MAX_BOUND_PUNCTUATION + 2 &&
+            current[current.length - 1].text.length === 1 &&
+            OPENING_PUNCTUATION.has(current[current.length - 1].text) &&
+            carriedW + current[current.length - 1].width + tok.width <= maxWidth
+          ) {
+            const openTok = current.pop()!;
+            carried.unshift(openTok);
+            carriedW += openTok.width;
+          }
+        }
+        while (current.length > 0 && current[current.length - 1].isSpace) {
+          current.pop();
+        }
+        if (current.length > 0) {
+          lines.push(current);
+        }
+        current = [...carried, tok];
+        currentW = carriedW + tok.width;
         continue;
       }
       // Line-end rule: pull trailing opening brackets onto the next line.
@@ -298,12 +359,21 @@ function overflowOutsideBounds(box: RectBox, bounds: RectBox): number {
 }
 
 class SpatialGrid {
-  private readonly cells = new Map<string, number[]>();
+  private readonly cellSize: number;
+  private readonly cells = new Map<number, number[]>();
+  private readonly farCells = new Map<string, number[]>();
   private readonly oversized: number[] = [];
+  private readonly seenStamp: Int32Array;
+  private queryStamp = 0;
   private gridMinCx = Infinity;
   private gridMaxCx = -Infinity;
   private gridMinCy = Infinity;
   private gridMaxCy = -Infinity;
+
+  constructor(cellSize: number, capacity: number) {
+    this.cellSize = Math.max(MIN_GRID_CELL_SIZE, cellSize);
+    this.seenStamp = new Int32Array(Math.max(1, capacity));
+  }
 
   private getRawCellBounds(
     box: RectBox
@@ -318,10 +388,11 @@ class SpatialGrid {
     ) {
       return null;
     }
-    const minCx = Math.floor(box.x1 / GRID_CELL_SIZE);
-    const maxCx = Math.floor(box.x2 / GRID_CELL_SIZE);
-    const minCy = Math.floor(box.y1 / GRID_CELL_SIZE);
-    const maxCy = Math.floor(box.y2 / GRID_CELL_SIZE);
+    const inv = 1 / this.cellSize;
+    const minCx = Math.floor(box.x1 * inv);
+    const maxCx = Math.floor(box.x2 * inv);
+    const minCy = Math.floor(box.y1 * inv);
+    const maxCy = Math.floor(box.y2 * inv);
     if (
       !Number.isSafeInteger(minCx) ||
       !Number.isSafeInteger(maxCx) ||
@@ -331,6 +402,30 @@ class SpatialGrid {
       return null;
     }
     return { minCx, maxCx, minCy, maxCy };
+  }
+
+  private getBucket(cx: number, cy: number, create: boolean): number[] | undefined {
+    if (
+      cx >= -PACKED_COORD_LIMIT &&
+      cx <= PACKED_COORD_LIMIT &&
+      cy >= -PACKED_COORD_LIMIT &&
+      cy <= PACKED_COORD_LIMIT
+    ) {
+      const key = (cx + PACKED_COORD_OFFSET) * PACKED_COORD_STRIDE + (cy + PACKED_COORD_OFFSET);
+      let bucket = this.cells.get(key);
+      if (!bucket && create) {
+        bucket = [];
+        this.cells.set(key, bucket);
+      }
+      return bucket;
+    }
+    const farKey = `${cx},${cy}`;
+    let bucket = this.farCells.get(farKey);
+    if (!bucket && create) {
+      bucket = [];
+      this.farCells.set(farKey, bucket);
+    }
+    return bucket;
   }
 
   insert(id: number, box: RectBox): void {
@@ -364,12 +459,7 @@ class SpatialGrid {
     }
     for (let cx = bounds.minCx; cx <= bounds.maxCx; cx++) {
       for (let cy = bounds.minCy; cy <= bounds.maxCy; cy++) {
-        const key = `${cx},${cy}`;
-        let bucket = this.cells.get(key);
-        if (!bucket) {
-          bucket = [];
-          this.cells.set(key, bucket);
-        }
+        const bucket = this.getBucket(cx, cy, true)!;
         if (bucket.length < MAX_ITEMS_PER_CELL) {
           bucket.push(id);
         }
@@ -377,16 +467,25 @@ class SpatialGrid {
     }
   }
 
-  query(box: RectBox, out: Set<number>): void {
-    out.clear();
+  query(box: RectBox, out: number[]): void {
+    out.length = 0;
     const bounds = this.getRawCellBounds(box);
     if (!bounds) {
       return;
     }
-    for (const id of this.oversized) {
-      out.add(id);
+    if (this.queryStamp >= 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.queryStamp = 0;
     }
-    if (this.cells.size === 0) {
+    const stamp = ++this.queryStamp;
+    const seen = this.seenStamp;
+    for (const id of this.oversized) {
+      if (seen[id] !== stamp) {
+        seen[id] = stamp;
+        out.push(id);
+      }
+    }
+    if (this.cells.size === 0 && this.farCells.size === 0) {
       return;
     }
     const startCx = Math.max(bounds.minCx, this.gridMinCx);
@@ -398,12 +497,15 @@ class SpatialGrid {
     }
     for (let cx = startCx; cx <= endCx; cx++) {
       for (let cy = startCy; cy <= endCy; cy++) {
-        const bucket = this.cells.get(`${cx},${cy}`);
+        const bucket = this.getBucket(cx, cy, false);
         if (!bucket) {
           continue;
         }
         for (const id of bucket) {
-          out.add(id);
+          if (seen[id] !== stamp) {
+            seen[id] = stamp;
+            out.push(id);
+          }
         }
       }
     }
@@ -511,8 +613,16 @@ export function resolvePointLabelPlacements(
     return makeLabelBox(pt.defaultLabelX, pt.defaultLabelY, pt.labelW, pt.labelH);
   });
 
-  const dotGrid = new SpatialGrid();
-  const defaultLabelGrid = new SpatialGrid();
+  const plotW = Math.max(1, plotBounds.x2 - plotBounds.x1);
+  const plotH = Math.max(1, plotBounds.y2 - plotBounds.y1);
+  const rawCellSize =
+    Number.isFinite(plotW) && Number.isFinite(plotH) && Number.isFinite(plotW * plotH)
+      ? Math.round(Math.sqrt((plotW * plotH) / Math.max(1, n)))
+      : GRID_CELL_SIZE;
+  const adaptiveCellSize = Math.max(MIN_GRID_CELL_SIZE, Math.min(GRID_CELL_SIZE, rawCellSize));
+
+  const dotGrid = new SpatialGrid(adaptiveCellSize, n);
+  const defaultLabelGrid = new SpatialGrid(adaptiveCellSize, n);
   for (let i = 0; i < n; i++) {
     if (Number.isFinite(points[i].x) && Number.isFinite(points[i].y)) {
       dotGrid.insert(i, dotBoxes[i]);
@@ -523,7 +633,7 @@ export function resolvePointLabelPlacements(
     }
   }
 
-  const queryBuf = new Set<number>();
+  const queryBuf: number[] = [];
   const hasConflict: boolean[] = Array.from({ length: n }, () => false);
 
   for (let i = 0; i < n; i++) {
@@ -578,7 +688,7 @@ export function resolvePointLabelPlacements(
   }
 
   const placedBoxes: (RectBox | null)[] = Array.from({ length: n }, () => null);
-  const placedGrid = new SpatialGrid();
+  const placedGrid = new SpatialGrid(adaptiveCellSize, n);
 
   // Pass 1: Lock all conflict-free points at exact default positions.
   const conflictingIndices: number[] = [];
@@ -688,6 +798,9 @@ export function resolvePointLabelPlacements(
       dotGrid.query(paddedBox, queryBuf);
       for (const j of queryBuf) {
         score += overlapArea(paddedBox, dotBoxes[j]) * 1000;
+        if (score >= bestScore) {
+          break;
+        }
       }
       if (score >= bestScore) {
         continue;
@@ -699,6 +812,9 @@ export function resolvePointLabelPlacements(
         const pb = placedBoxes[j];
         if (pb) {
           score += overlapArea(paddedBox, pb) * 500;
+          if (score >= bestScore) {
+            break;
+          }
         }
       }
       if (score >= bestScore) {
@@ -788,4 +904,214 @@ export function clampAxisLabelPosition(
   }
 
   return { x, y, changed: false };
+}
+
+function estimateMaxWrappedLineWidth(
+  fullText: string,
+  measuredWidth: number,
+  lines: readonly string[]
+): number {
+  if (lines.length <= 1) {
+    return measuredWidth;
+  }
+  let totalRaw = 0;
+  for (const ch of [...fullText]) {
+    totalRaw += charWeight(ch);
+  }
+  if (totalRaw <= 0) {
+    return measuredWidth;
+  }
+  const scale = measuredWidth / totalRaw;
+  let maxW = 0;
+  for (const line of lines) {
+    let w = 0;
+    for (const ch of [...line]) {
+      w += charWeight(ch) * scale;
+    }
+    if (w > maxW) {
+      maxW = w;
+    }
+  }
+  return maxW;
+}
+
+function separateIntervalPair(
+  posA: number,
+  wA: number,
+  posB: number,
+  wB: number,
+  minBound: number,
+  maxBound: number
+): { posA: number; posB: number } {
+  const overlap = posA + wA / 2 + AXIS_PAIR_GAP - (posB - wB / 2);
+  if (overlap <= 0) {
+    return { posA, posB };
+  }
+  const slackA = Math.max(0, posA - wA / 2 - minBound);
+  const slackB = Math.max(0, maxBound - (posB + wB / 2));
+  let shiftA = Math.min(slackA, overlap / 2);
+  let shiftB = Math.min(slackB, overlap / 2);
+  let rem = overlap - shiftA - shiftB;
+  if (rem > 0) {
+    const extraA = Math.min(slackA - shiftA, rem);
+    shiftA += extraA;
+    rem -= extraA;
+    const extraB = Math.min(slackB - shiftB, rem);
+    shiftB += extraB;
+  }
+  return { posA: posA - shiftA, posB: posB + shiftB };
+}
+
+/**
+ * Resolves axis label clamping and opposing-pair collision avoidance (separating
+ * within available axis slack first, or wrapping into balanced lines when the pair
+ * physically exceeds the axis span). Non-colliding labels stay strictly untouched.
+ */
+export function resolveAxisLabels(
+  labels: readonly AxisLabelInput[],
+  chartWidth: number,
+  chartHeight: number,
+  plotBounds?: RectBox
+): AxisLabelResolved[] {
+  const results: AxisLabelResolved[] = labels.map((label) => {
+    const clamped = clampAxisLabelPosition(
+      label.x,
+      label.y,
+      label.width,
+      label.height,
+      label.rotation,
+      label.verticalPos,
+      chartWidth,
+      chartHeight
+    );
+    return {
+      x: clamped.x,
+      y: clamped.y,
+      lines: [label.text],
+      changed: clamped.changed,
+    };
+  });
+
+  const resolvePair = (
+    indices: number[],
+    axis: 'x' | 'y',
+    minBound: number,
+    maxBound: number
+  ): void => {
+    if (indices.length !== 2) {
+      return;
+    }
+    const spanLen = maxBound - minBound;
+    if (!Number.isFinite(spanLen) || spanLen <= AXIS_PAIR_GAP + 24) {
+      return;
+    }
+    const getPos = (idx: number) => (axis === 'x' ? results[idx].x : results[idx].y);
+    const getOrigPos = (idx: number) => (axis === 'x' ? labels[idx].x : labels[idx].y);
+    const [idxA, idxB] =
+      getPos(indices[0]) <= getPos(indices[1])
+        ? [indices[0], indices[1]]
+        : [indices[1], indices[0]];
+
+    const labelA = labels[idxA];
+    const labelB = labels[idxB];
+    let posA = getPos(idxA);
+    let posB = getPos(idxB);
+    let wA = labelA.width;
+    let wB = labelB.width;
+
+    // Fast path: non-colliding pair -> preserve exact single-label positions (0px drift).
+    if (posA + wA / 2 + AXIS_PAIR_GAP <= posB - wB / 2) {
+      return;
+    }
+
+    let linesA = results[idxA].lines;
+    let linesB = results[idxB].lines;
+
+    if (wA + wB + AXIS_PAIR_GAP <= spanLen) {
+      // Both labels fit single-line on this axis: push apart cleanly within bounds.
+      const sep = separateIntervalPair(posA, wA, posB, wB, minBound, maxBound);
+      posA = sep.posA;
+      posB = sep.posB;
+    } else {
+      // Single-line sum exceeds axis span: wrap overflowing label(s) into fair half-slots.
+      const halfSlot = Math.max(24, Math.floor((spanLen - AXIS_PAIR_GAP) / 2));
+      let maxWA = halfSlot;
+      let maxWB = halfSlot;
+      if (wA <= halfSlot) {
+        maxWA = wA;
+        maxWB = Math.max(24, Math.floor(spanLen - AXIS_PAIR_GAP - wA));
+      } else if (wB <= halfSlot) {
+        maxWB = wB;
+        maxWA = Math.max(24, Math.floor(spanLen - AXIS_PAIR_GAP - wB));
+      }
+
+      if (wA > maxWA) {
+        linesA = wrapQuadrantTextLines(labelA.text, wA, maxWA);
+        wA = estimateMaxWrappedLineWidth(labelA.text, wA, linesA);
+      }
+      if (wB > maxWB) {
+        linesB = wrapQuadrantTextLines(labelB.text, wB, maxWB);
+        wB = estimateMaxWrappedLineWidth(labelB.text, wB, linesB);
+      }
+
+      // Re-clamp near original quadrant centers now that spans are compact.
+      posA = clampFinite(getOrigPos(idxA), minBound + wA / 2, maxBound - wA / 2);
+      posB = clampFinite(getOrigPos(idxB), minBound + wB / 2, maxBound - wB / 2);
+      const sep = separateIntervalPair(posA, wA, posB, wB, minBound, maxBound);
+      posA = sep.posA;
+      posB = sep.posB;
+    }
+
+    const apply = (idx: number, pos: number, lines: string[]) => {
+      const rounded = Math.round(pos * 100) / 100;
+      const orig = labels[idx];
+      if (axis === 'x') {
+        results[idx] = {
+          x: rounded,
+          y: results[idx].y,
+          lines,
+          changed: results[idx].changed || Math.abs(rounded - orig.x) > 0.5 || lines.length > 1,
+        };
+      } else {
+        results[idx] = {
+          x: results[idx].x,
+          y: rounded,
+          lines,
+          changed: results[idx].changed || Math.abs(rounded - orig.y) > 0.5 || lines.length > 1,
+        };
+      }
+    };
+    apply(idxA, posA, linesA);
+    apply(idxB, posB, linesB);
+  };
+
+  const xCenterIndices: number[] = [];
+  const yCenterIndices: number[] = [];
+  for (const [i, l] of labels.entries()) {
+    if (l.width <= 0 || l.verticalPos !== 'center') {
+      continue;
+    }
+    if (l.rotation === 0) {
+      xCenterIndices.push(i);
+    } else if (l.rotation === -90) {
+      yCenterIndices.push(i);
+    }
+  }
+
+  resolvePair(xCenterIndices, 'x', PLOT_EDGE_PADDING, chartWidth - PLOT_EDGE_PADDING);
+
+  let yMinBound = PLOT_EDGE_PADDING;
+  let yMaxBound = chartHeight - PLOT_EDGE_PADDING;
+  if (
+    plotBounds &&
+    Number.isFinite(plotBounds.y1) &&
+    Number.isFinite(plotBounds.y2) &&
+    plotBounds.y1 < plotBounds.y2
+  ) {
+    yMinBound = Math.max(PLOT_EDGE_PADDING, plotBounds.y1);
+    yMaxBound = Math.min(chartHeight - PLOT_EDGE_PADDING, plotBounds.y2);
+  }
+  resolvePair(yCenterIndices, 'y', yMinBound, yMaxBound);
+
+  return results;
 }

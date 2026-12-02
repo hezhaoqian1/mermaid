@@ -14,9 +14,10 @@ import type {
   TextVerticalPos,
 } from './quadrantBuilder.js';
 import {
-  clampAxisLabelPosition,
+  resolveAxisLabels,
   resolvePointLabelPlacements,
   wrapQuadrantTextLines,
+  type AxisLabelInput,
   type PointLabelInput,
   type RectBox,
 } from './quadrantLabelLayout.js';
@@ -245,16 +246,33 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
     }
   }
 
-  const finalHeight = height + extraTitleHeight;
-  if (extraTitleHeight > 0) {
-    const shiftDown = `translate(0, ${extraTitleHeight})`;
-    quadrantsGroup.attr('transform', shiftDown);
-    borderGroup.attr('transform', shiftDown);
-    dataPointGroup.attr('transform', shiftDown);
-    labelGroup.attr('transform', shiftDown);
-    svg.attr('viewBox', '0 0 ' + width + ' ' + finalHeight);
-    configureSvgSize(svg, finalHeight, width, conf.quadrantChart?.useMaxWidth ?? true);
+  // Compute plot bounds once for both opposing axis-label layout and point collision avoidance.
+  let plotLeft = Number.POSITIVE_INFINITY;
+  let plotTop = Number.POSITIVE_INFINITY;
+  let plotRight = Number.NEGATIVE_INFINITY;
+  let plotBottom = Number.NEGATIVE_INFINITY;
+  for (const q of quadrantData.quadrants) {
+    if (q.x < plotLeft) {
+      plotLeft = q.x;
+    }
+    if (q.y < plotTop) {
+      plotTop = q.y;
+    }
+    if (q.x + q.width > plotRight) {
+      plotRight = q.x + q.width;
+    }
+    if (q.y + q.height > plotBottom) {
+      plotBottom = q.y + q.height;
+    }
   }
+  const hasPlotBounds =
+    Number.isFinite(plotLeft) &&
+    Number.isFinite(plotTop) &&
+    Number.isFinite(plotRight) &&
+    Number.isFinite(plotBottom);
+  const plotBounds: RectBox | undefined = hasPlotBounds
+    ? { x1: plotLeft, y1: plotTop, x2: plotRight, y2: plotBottom }
+    : undefined;
 
   // 2. Wrap overflowing quadrant headers inside their quadrant rect and collect header obstacle boxes.
   const quadrantTitleBoxes: RectBox[] = [];
@@ -299,52 +317,106 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
     });
   }
 
-  // 3. Clamp overflowing axis labels inside viewBox margins.
-  for (const [i, axisLabel] of quadrantData.axisLabels.entries()) {
-    const aNode = axisTextNodes[i];
-    const aBox = axisBBoxes[i];
-    if (!aNode || aBox.width <= 0) {
-      continue;
+  // 3. Clamp and resolve opposing axis labels (separating or wrapping when pairs collide).
+  let extraTopXAxisH = 0;
+  let extraBottomXAxisH = 0;
+  let extraLeftYAxisW = 0;
+  let extraRightYAxisW = 0;
+
+  if (quadrantData.axisLabels.length > 0) {
+    const axisInputs: AxisLabelInput[] = quadrantData.axisLabels.map((axisLabel, i) => ({
+      text: axisLabel.text,
+      x: axisLabel.x,
+      y: axisLabel.y,
+      width: axisBBoxes[i]?.width ?? 0,
+      height: axisBBoxes[i]?.height ?? 0,
+      fontSize: axisLabel.fontSize,
+      rotation: axisLabel.rotation,
+      verticalPos: axisLabel.verticalPos,
+    }));
+    const resolvedAxes = resolveAxisLabels(axisInputs, width, height, plotBounds);
+
+    for (const [i, axisLabel] of quadrantData.axisLabels.entries()) {
+      const aNode = axisTextNodes[i];
+      const res = resolvedAxes[i];
+      if (!aNode || !res || res.lines.length <= 1) {
+        continue;
+      }
+      const axisFontSize =
+        Number.isFinite(axisLabel.fontSize) && axisLabel.fontSize > 0 ? axisLabel.fontSize : 16;
+      const lineHeight = Math.max(1, Math.round(axisFontSize * 1.25));
+      renderWrappedTextLines(aNode, res.lines, lineHeight);
+      const extraSpan = (res.lines.length - 1) * lineHeight;
+      if (axisLabel.rotation === 0) {
+        if (hasPlotBounds && axisLabel.y >= plotBottom) {
+          if (extraSpan > extraBottomXAxisH) {
+            extraBottomXAxisH = extraSpan;
+          }
+        } else if (extraSpan > extraTopXAxisH) {
+          extraTopXAxisH = extraSpan;
+        }
+      } else if (axisLabel.rotation === -90) {
+        if (hasPlotBounds && axisLabel.x >= plotRight) {
+          if (extraSpan > extraRightYAxisW) {
+            extraRightYAxisW = extraSpan;
+          }
+        } else if (extraSpan > extraLeftYAxisW) {
+          extraLeftYAxisW = extraSpan;
+        }
+      }
     }
-    const clamped = clampAxisLabelPosition(
-      axisLabel.x,
-      axisLabel.y,
-      aBox.width,
-      aBox.height,
-      axisLabel.rotation,
-      axisLabel.verticalPos,
-      width,
-      height
-    );
-    if (clamped.changed) {
-      aNode.setAttribute(
-        'transform',
-        getTransformation({ x: clamped.x, y: clamped.y, rotation: axisLabel.rotation })
-      );
+
+    for (const [i, axisLabel] of quadrantData.axisLabels.entries()) {
+      const aNode = axisTextNodes[i];
+      const res = resolvedAxes[i];
+      if (!aNode || !res) {
+        continue;
+      }
+      let finalX = res.x;
+      let finalY = res.y;
+      if (axisLabel.rotation === 0) {
+        finalX += extraLeftYAxisW;
+        if (hasPlotBounds && axisLabel.y >= plotBottom) {
+          finalY += extraTopXAxisH;
+        }
+      } else if (axisLabel.rotation === -90) {
+        if (hasPlotBounds && axisLabel.x >= plotRight) {
+          finalX += extraLeftYAxisW;
+        }
+        finalY += extraTopXAxisH;
+      }
+      if (res.changed || finalX !== axisLabel.x || finalY !== axisLabel.y) {
+        aNode.setAttribute(
+          'transform',
+          getTransformation({ x: finalX, y: finalY, rotation: axisLabel.rotation })
+        );
+      }
     }
   }
 
-  // 4. Resolve clustered / boundary / large-radius data-point label collisions cleanly.
-  if (quadrantData.points.length > 0 && quadrantData.quadrants.length > 0) {
-    let plotLeft = Number.POSITIVE_INFINITY;
-    let plotTop = Number.POSITIVE_INFINITY;
-    let plotRight = Number.NEGATIVE_INFINITY;
-    let plotBottom = Number.NEGATIVE_INFINITY;
-    for (const q of quadrantData.quadrants) {
-      if (q.x < plotLeft) {
-        plotLeft = q.x;
-      }
-      if (q.y < plotTop) {
-        plotTop = q.y;
-      }
-      if (q.x + q.width > plotRight) {
-        plotRight = q.x + q.width;
-      }
-      if (q.y + q.height > plotBottom) {
-        plotBottom = q.y + q.height;
-      }
-    }
+  const finalWidth = width + extraLeftYAxisW + extraRightYAxisW;
+  const finalHeight = height + extraTitleHeight + extraTopXAxisH + extraBottomXAxisH;
+  const plotShiftX = extraLeftYAxisW;
+  const plotShiftY = extraTitleHeight + extraTopXAxisH;
+  if (plotShiftX > 0 || plotShiftY > 0) {
+    const plotShift = `translate(${plotShiftX}, ${plotShiftY})`;
+    quadrantsGroup.attr('transform', plotShift);
+    borderGroup.attr('transform', plotShift);
+    dataPointGroup.attr('transform', plotShift);
+  }
+  if (extraTitleHeight > 0) {
+    labelGroup.attr('transform', `translate(0, ${extraTitleHeight})`);
+  }
+  if (extraLeftYAxisW > 0 || extraRightYAxisW > 0) {
+    titleGroup.attr('transform', `translate(${(extraLeftYAxisW + extraRightYAxisW) / 2}, 0)`);
+  }
+  if (finalWidth !== width || finalHeight !== height) {
+    svg.attr('viewBox', '0 0 ' + finalWidth + ' ' + finalHeight);
+    configureSvgSize(svg, finalHeight, finalWidth, conf.quadrantChart?.useMaxWidth ?? true);
+  }
 
+  // 4. Resolve clustered / boundary / large-radius data-point label collisions cleanly.
+  if (quadrantData.points.length > 0 && plotBounds) {
     const rawPointTextPadding = conf.quadrantChart?.pointTextPadding;
     const pointTextPadding =
       Number.isFinite(rawPointTextPadding) && rawPointTextPadding >= 0 ? rawPointTextPadding : 5;
@@ -359,11 +431,7 @@ export const draw = (txt: string, id: string, _version: string, diagObj: Diagram
       textPadding: pointTextPadding,
     }));
 
-    const placements = resolvePointLabelPlacements(
-      labelInputs,
-      { x1: plotLeft, y1: plotTop, x2: plotRight, y2: plotBottom },
-      quadrantTitleBoxes
-    );
+    const placements = resolvePointLabelPlacements(labelInputs, plotBounds, quadrantTitleBoxes);
 
     for (const [i, placement] of placements.entries()) {
       const pNode = pointTextNodes[i];
