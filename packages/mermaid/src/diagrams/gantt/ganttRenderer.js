@@ -82,6 +82,38 @@ const getMaxIntersections = (tasks, orderOffset) => {
 
 let w;
 const MAX_TICK_COUNT = 10000;
+const SECTION_LABEL_X = 10;
+const SECTION_GRID_CLEARANCE = 12;
+const MIN_PLOT_WIDTH = 240;
+
+/**
+ * Returns `value` when it is a finite non-negative number, otherwise `fallback`.
+ *
+ * @param {unknown} value
+ * @param {number} fallback
+ * @returns {number}
+ */
+const toNonNegativeFinite = (value, fallback) =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+
+/**
+ * Safely reads a finite non-negative bounding-box width from an SVG element.
+ *
+ * @param {SVGGraphicsElement | null | undefined} element
+ * @returns {number}
+ */
+const safeGetBBoxWidth = (element) => {
+  if (!element || typeof element.getBBox !== 'function') {
+    return 0;
+  }
+  try {
+    const bbox = element.getBBox();
+    return bbox && Number.isFinite(bbox.width) && bbox.width > 0 ? bbox.width : 0;
+  } catch {
+    return 0;
+  }
+};
+
 export const draw = function (text, id, version, diagObj) {
   const conf = getConfig().gantt;
 
@@ -102,11 +134,11 @@ export const draw = function (text, id, version, diagObj) {
   const elem = doc.getElementById(id);
   w = elem.parentElement.offsetWidth;
 
-  if (w === undefined) {
+  if (w === undefined || !Number.isFinite(w) || w < 0) {
     w = 1200;
   }
 
-  if (conf.useWidth !== undefined) {
+  if (conf.useWidth !== undefined && Number.isFinite(conf.useWidth) && conf.useWidth >= 0) {
     w = conf.useWidth;
   }
 
@@ -124,11 +156,11 @@ export const draw = function (text, id, version, diagObj) {
   }
 
   categories = checkUnique(categories);
-  const categoryHeights = {};
+  const categoryHeights = Object.create(null);
 
   let h = 2 * conf.topPadding;
   if (diagObj.db.getDisplayMode() === 'compact' || conf.displayMode === 'compact') {
-    const categoryElements = {};
+    const categoryElements = Object.create(null);
     for (const element of tasksWithoutVert) {
       if (categoryElements[element.section] === undefined) {
         categoryElements[element.section] = [element];
@@ -155,17 +187,113 @@ export const draw = function (text, id, version, diagObj) {
   elem.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
   const svg = root.select(`[id="${id}"]`);
 
+  const baseLeftPadding = toNonNegativeFinite(conf.leftPadding, 75);
+  const baseRightPadding = toNonNegativeFinite(conf.rightPadding, 75);
+
+  const measureMaxSectionLabelWidth = () => {
+    const sectionNames = Object.keys(categoryHeights).filter((name) => name.trim().length > 0);
+    if (sectionNames.length === 0) {
+      return 0;
+    }
+    const measureGroup = svg
+      .append('g')
+      .attr('class', 'section-title-measure')
+      .style('visibility', 'hidden');
+    let maxWidth = 0;
+    try {
+      const measureNode = measureGroup.node();
+      if (!measureNode) {
+        return 0;
+      }
+      const labels = [];
+      for (const name of sectionNames) {
+        const rows = name.split(common.lineBreakRegex);
+        const svgLabel = doc.createElementNS('http://www.w3.org/2000/svg', 'text');
+        svgLabel.setAttribute('x', String(SECTION_LABEL_X));
+        if (conf.sectionFontSize !== undefined) {
+          svgLabel.setAttribute('font-size', String(conf.sectionFontSize));
+        }
+        svgLabel.setAttribute('class', 'sectionTitle');
+        for (const [j, row] of rows.entries()) {
+          const tspan = doc.createElementNS('http://www.w3.org/2000/svg', 'tspan');
+          tspan.setAttribute('x', String(SECTION_LABEL_X));
+          if (j > 0) {
+            tspan.setAttribute('dy', '1em');
+          }
+          tspan.textContent = row;
+          svgLabel.appendChild(tspan);
+        }
+        measureNode.appendChild(svgLabel);
+        labels.push(svgLabel);
+      }
+      // Batch layout reads after all DOM writes to collapse measurement into a single reflow
+      for (const svgLabel of labels) {
+        const measured = safeGetBBoxWidth(svgLabel);
+        if (measured > maxWidth) {
+          maxWidth = measured;
+        }
+      }
+    } finally {
+      measureGroup.remove();
+    }
+    return maxWidth;
+  };
+
+  const minTaskStartTime = min(taskArray, function (d) {
+    return d.startTime;
+  });
+  const maxTaskEndTime = max(taskArray, function (d) {
+    return d.endTime;
+  });
+
+  // Account for early milestones whose rotated diamond protrudes left of the first grid line
+  let maxMilestoneLeftOverhang = 0;
+  if (minTaskStartTime !== undefined && maxTaskEndTime !== undefined) {
+    const minMs = Number(minTaskStartTime);
+    const maxMs = Number(maxTaskEndTime);
+    const spanMs = maxMs - minMs;
+    const tentativePlotW = Math.max(1, w - baseLeftPadding - baseRightPadding);
+    const milestoneHalfExtent = Math.ceil(toNonNegativeFinite(conf.barHeight, 20) * 0.6 + 2);
+    for (const task of tasksWithoutVert) {
+      if (!task.milestone) {
+        continue;
+      }
+      const centerMs = 0.5 * (Number(task.startTime) + Number(task.endTime));
+      const relX =
+        spanMs > 0 && Number.isFinite(centerMs)
+          ? ((centerMs - minMs) / spanMs) * tentativePlotW
+          : 0;
+      const overhang = milestoneHalfExtent - relX;
+      if (overhang > maxMilestoneLeftOverhang) {
+        maxMilestoneLeftOverhang = Math.ceil(overhang);
+      }
+    }
+  }
+
+  const maxSectionWidth = measureMaxSectionLabelWidth();
+  const sectionRightEdge = SECTION_LABEL_X + maxSectionWidth;
+  const maxAllowedLeftPadding = Math.max(
+    baseLeftPadding,
+    Math.floor(w - baseRightPadding - MIN_PLOT_WIDTH)
+  );
+  const collidesWithGrid = sectionRightEdge > baseLeftPadding;
+  const collidesWithStartMilestone =
+    maxMilestoneLeftOverhang > 0 && sectionRightEdge > baseLeftPadding - maxMilestoneLeftOverhang;
+  const effectiveLeftPadding =
+    maxSectionWidth > 0 && (collidesWithGrid || collidesWithStartMilestone)
+      ? Math.min(
+          Math.ceil(sectionRightEdge + SECTION_GRID_CLEARANCE + maxMilestoneLeftOverhang),
+          maxAllowedLeftPadding
+        )
+      : baseLeftPadding;
+
   // Set timescale
   const timeScale = scaleTime()
-    .domain([
-      min(taskArray, function (d) {
-        return d.startTime;
-      }),
-      max(taskArray, function (d) {
-        return d.endTime;
-      }),
-    ])
-    .rangeRound([0, w - conf.leftPadding - conf.rightPadding]);
+    .domain([minTaskStartTime, maxTaskEndTime])
+    .rangeRound([0, w - effectiveLeftPadding - baseRightPadding]);
+
+  let maxContentRight = w;
+  let sectionBackgroundRects = null;
 
   /**
    * @param a
@@ -189,12 +317,18 @@ export const draw = function (text, id, version, diagObj) {
 
   makeGantt(taskArray, w, h);
 
-  configureSvgSize(svg, h, w, conf.useMaxWidth);
+  const finalW = w > 0 && maxContentRight > w ? maxContentRight : w;
+  if (finalW > w) {
+    elem.setAttribute('viewBox', '0 0 ' + finalW + ' ' + h);
+    sectionBackgroundRects?.attr('width', Math.max(finalW - baseRightPadding / 2, finalW - 4));
+  }
+
+  configureSvgSize(svg, h, finalW, conf.useMaxWidth);
 
   svg
     .append('text')
     .text(diagObj.db.getDiagramTitle())
-    .attr('x', w / 2)
+    .attr('x', finalW / 2)
     .attr('y', conf.titleTopMargin)
     .attr('class', 'titleText');
 
@@ -207,7 +341,7 @@ export const draw = function (text, id, version, diagObj) {
     const barHeight = conf.barHeight;
     const gap = barHeight + conf.barGap;
     const topPadding = conf.topPadding;
-    const leftPadding = conf.leftPadding;
+    const leftPadding = effectiveLeftPadding;
 
     const colorScale = scaleLinear()
       .domain([0, categories.length])
@@ -250,7 +384,7 @@ export const draw = function (text, id, version, diagObj) {
       tasksWithoutVert.find((item) => item.order === id)
     );
     // Draw background rects covering the entire width of the graph, these form the section rows.
-    svg
+    sectionBackgroundRects = svg
       .append('g')
       .selectAll('rect')
       .data(uniqueTasks)
@@ -263,7 +397,7 @@ export const draw = function (text, id, version, diagObj) {
         return i * theGap + theTopPad - 2;
       })
       .attr('width', function () {
-        return w - conf.rightPadding / 2;
+        return w - baseRightPadding / 2;
       })
       .attr('height', theGap)
       .attr('class', function (d) {
@@ -273,8 +407,8 @@ export const draw = function (text, id, version, diagObj) {
           }
         }
         return 'section section0';
-      })
-      .enter();
+      });
+    sectionBackgroundRects.enter();
 
     // Draw the rects representing the tasks
     const rectangles = svg.append('g').selectAll('rect').data(theArray).enter();
@@ -391,6 +525,70 @@ export const draw = function (text, id, version, diagObj) {
         return res + taskClass;
       });
 
+    const placementCache = new WeakMap();
+    const resolveTaskLabelPlacement = (textEl, d) => {
+      const cached = placementCache.get(textEl);
+      if (cached) {
+        return cached;
+      }
+
+      let startX = timeScale(d.startTime);
+      let endX = timeScale(d.renderEndTime ?? d.endTime);
+      if (d.milestone) {
+        startX += 0.5 * (timeScale(d.endTime) - timeScale(d.startTime)) - 0.5 * theBarHeight;
+        endX = startX + theBarHeight;
+      }
+
+      if (d.vert) {
+        // Apply .vertText before measuring so CSS font-size (15px) is reflected in getBBox()
+        textEl.setAttribute('class', 'vertText');
+      }
+
+      const textWidth = safeGetBBoxWidth(textEl);
+      const rightOverflowThreshold = theSidePad + 0.5 * baseLeftPadding;
+
+      if (d.vert) {
+        const x = timeScale(d.startTime) + theSidePad;
+        const mode =
+          textWidth > endX - startX
+            ? endX + textWidth + rightOverflowThreshold > w
+              ? 'outsideLeft'
+              : 'outsideRight'
+            : 'inside';
+        const placement = { x, mode, textWidth };
+        placementCache.set(textEl, placement);
+        if (w > 0 && x + textWidth / 2 + 10 > maxContentRight) {
+          maxContentRight = Math.ceil(x + textWidth / 2 + 10);
+        }
+        return placement;
+      }
+
+      let x;
+      let mode;
+      // Place non-empty milestone labels outside the rotated diamond, and overflowed task labels outside their bar
+      if ((d.milestone && textWidth > 0) || textWidth > endX - startX) {
+        const overflowsRight = endX + textWidth + rightOverflowThreshold > w;
+        const fitsOutsideLeft = startX - 5 >= textWidth;
+        if (overflowsRight && fitsOutsideLeft) {
+          x = startX + theSidePad - 5;
+          mode = 'outsideLeft';
+        } else {
+          x = endX + theSidePad + 5;
+          mode = 'outsideRight';
+          if (w > 0 && x + textWidth + 10 > maxContentRight) {
+            maxContentRight = Math.ceil(x + textWidth + 10);
+          }
+        }
+      } else {
+        x = (endX - startX) / 2 + startX + theSidePad;
+        mode = 'inside';
+      }
+
+      const placement = { x, mode, textWidth };
+      placementCache.set(textEl, placement);
+      return placement;
+    };
+
     // Append task labels
     rectangles
       .append('text')
@@ -402,29 +600,7 @@ export const draw = function (text, id, version, diagObj) {
       })
       .attr('font-size', conf.fontSize)
       .attr('x', function (d) {
-        let startX = timeScale(d.startTime);
-        let endX = timeScale(d.renderEndTime || d.endTime);
-        if (d.milestone) {
-          startX += 0.5 * (timeScale(d.endTime) - timeScale(d.startTime)) - 0.5 * theBarHeight;
-          endX = startX + theBarHeight;
-        }
-
-        if (d.vert) {
-          return timeScale(d.startTime) + theSidePad;
-        }
-
-        const textWidth = this.getBBox().width;
-
-        // Check id text width > width of rectangle
-        if (textWidth > endX - startX) {
-          if (endX + textWidth + 1.5 * conf.leftPadding > w) {
-            return startX + theSidePad - 5;
-          } else {
-            return endX + theSidePad + 5;
-          }
-        } else {
-          return (endX - startX) / 2 + startX + theSidePad;
-        }
+        return resolveTaskLabelPlacement(this, d).x;
       })
       .attr('y', function (d, i) {
         // Ignore the incoming i value and use our order instead
@@ -440,13 +616,7 @@ export const draw = function (text, id, version, diagObj) {
       })
       .attr('text-height', theBarHeight)
       .attr('class', function (d) {
-        const startX = timeScale(d.startTime);
-        let endX = timeScale(d.endTime);
-        if (d.milestone) {
-          endX = startX + theBarHeight;
-        }
-
-        const textWidth = this.getBBox().width;
+        const { mode, textWidth } = resolveTaskLabelPlacement(this, d);
 
         let classStr = '';
         if (d.classes.length > 0) {
@@ -489,24 +659,21 @@ export const draw = function (text, id, version, diagObj) {
           taskType += ' vertText';
         }
 
-        // Check id text width > width of rectangle
-        if (textWidth > endX - startX) {
-          if (endX + textWidth + 1.5 * conf.leftPadding > w) {
-            return classStr + ' taskTextOutsideLeft taskTextOutside' + secNum + ' ' + taskType;
-          } else {
-            return (
-              classStr +
-              ' taskTextOutsideRight taskTextOutside' +
-              secNum +
-              ' ' +
-              taskType +
-              ' width-' +
-              textWidth
-            );
-          }
-        } else {
-          return classStr + ' taskText taskText' + secNum + ' ' + taskType + ' width-' + textWidth;
+        if (mode === 'outsideLeft') {
+          return classStr + ' taskTextOutsideLeft taskTextOutside' + secNum + ' ' + taskType;
         }
+        if (mode === 'outsideRight') {
+          return (
+            classStr +
+            ' taskTextOutsideRight taskTextOutside' +
+            secNum +
+            ' ' +
+            taskType +
+            ' width-' +
+            textWidth
+          );
+        }
+        return classStr + ' taskText taskText' + secNum + ' ' + taskType + ' width-' + textWidth;
       });
 
     const securityLevel = getConfig().securityLevel;
@@ -863,13 +1030,18 @@ export const draw = function (text, id, version, diagObj) {
       return;
     }
 
-    const todayG = svg.append('g').attr('class', 'today');
     const today = new Date();
+    const todayX = timeScale(today) + theSidePad;
+    if (!Number.isFinite(todayX)) {
+      return;
+    }
+
+    const todayG = svg.append('g').attr('class', 'today');
     const todayLine = todayG.append('line');
 
     todayLine
-      .attr('x1', timeScale(today) + theSidePad)
-      .attr('x2', timeScale(today) + theSidePad)
+      .attr('x1', todayX)
+      .attr('x2', todayX)
       .attr('y1', conf.titleTopMargin)
       .attr('y2', h - conf.titleTopMargin)
       .attr('class', 'today');
@@ -886,7 +1058,7 @@ export const draw = function (text, id, version, diagObj) {
    * @param arr
    */
   function checkUnique(arr) {
-    const hash = {};
+    const hash = Object.create(null);
     const result = [];
     for (let i = 0, l = arr.length; i < l; ++i) {
       if (!Object.prototype.hasOwnProperty.call(hash, arr[i])) {
