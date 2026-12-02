@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram float32 float64 fullwidth functionalrequirement gitgraph guid int32 int64 interfacerequirement jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate allowmixing attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl datastore datetime deactivat deactive deactivte deactvate dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leftright levenshtein linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs quadrantchart requirementdiagram rgbacolor rgbcolor rightleft sankey seqdiagram sequencechart sequencediagram sequencediagrams skinparam smallint spaceline spacelist statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1257,6 +1257,8 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'usecase-beta',
   'swimlane-beta',
   'treeView-beta',
+  'ishikawa-beta',
+  'ishikawa',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2227,6 +2229,74 @@ const TREEVIEW_EXCLUDED_HEADER_WORD_RE =
   /^(?:tree(?!(?:[\t ]+|[_-])?views?\b)(?:s|d|less|tops?|houses?|lines?|frogs?)?|view(?:s|ed|ing|ers?|points?)?|review(?:s|ed|ing|ers?)?|preview(?:s|ed|ing)?|overviews?|interview(?:s|ed|ing|ers?)?)(?:$|[\s!,.:;?：；])/i;
 const TREEVIEW_HEADER_ALIAS_TOKEN_RE =
   /^tree[_-]?views?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?$/i;
+const ISHIKAWA_EXCLUDED_HEADER_WORD_RE =
+  /^(?:ishikari|fish(?!(?:[\t ]+|[_-])?bones?\b)(?:es|ed|ing|er(?:s|man|men|y|ies)?|y)?|herring(?!(?:[\t ]+|[_-])?bones?\b)s?|cause(?!(?:[\t ]+|[_-])?(?:(?:and|&)(?:[\t ]+|[_-])?)?effect\b)(?:s|d|ing|al(?:ity)?)?|effect(?:s|ed|ing|ive(?:ly|ness)?)?)(?:$|[\s!,.:;?：；])/i;
+const ISHIKAWA_HEADER_ALIAS_TOKEN_RE =
+  /^(?:ishikawa(?:[_-]?(?:beta|alpha|v\d+|diagram|chart)|s)?|fish[_-]?bones?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|herring[_-]?bones?(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?|cause[_-]?(?:and[_-]?)?effect(?:[_-]?(?:beta|alpha|v\d+|diagram|chart))?)$/i;
+
+const isJsWhitespaceCode = (code: number): boolean =>
+  code === 0x20 ||
+  code === 0x09 ||
+  code === 0x0a ||
+  code === 0x0d ||
+  code === 0x0b ||
+  code === 0x0c ||
+  code === 0xa0 ||
+  code === 0x1680 ||
+  (code >= 0x2000 && code <= 0x200a) ||
+  code === 0x2028 ||
+  code === 0x2029 ||
+  code === 0x202f ||
+  code === 0x205f ||
+  code === 0x3000 ||
+  code === 0xfeff;
+
+const compactIshikawaInlineDirectives = (text: string): string | undefined => {
+  let pos = 0;
+  let out = '';
+  while (pos < text.length) {
+    while (pos < text.length && isJsWhitespaceCode(text.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= text.length) {
+      break;
+    }
+    if (!text.startsWith('%%{', pos)) {
+      return undefined;
+    }
+    const closeIdx = text.indexOf('}%%', pos + 3);
+    if (closeIdx === -1) {
+      out += text.slice(pos).trimEnd();
+      return out;
+    }
+    out += text.slice(pos, closeIdx + 3);
+    pos = closeIdx + 3;
+  }
+  return out.length > 0 ? out : undefined;
+};
+
+const normalizeIshikawaHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[:;：；]+$/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (trimmed.startsWith('%%{')) {
+    const compacted = compactIshikawaInlineDirectives(trimmed);
+    if (compacted !== undefined) {
+      return compacted;
+    }
+  }
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return ` ${trimmed}`;
+  }
+  return undefined;
+};
 
 const normalizeTreeViewHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
@@ -3059,6 +3129,24 @@ const detectUnknownDiagramHeader = (
             .suggestion,
         };
       }
+      if (
+        !ISHIKAWA_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        ISHIKAWA_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)
+      ) {
+        const canonical = usecasePrefixLower === 'ishikawa' ? 'ishikawa' : 'ishikawa-beta';
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeIshikawaHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Ishikawa diagram header '${displayToken}'. Use ASCII '${canonical}'.`,
+          suggestion: evaluateIshikawaPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+            .suggestion,
+        };
+      }
     }
   }
 
@@ -3205,6 +3293,76 @@ const detectUnknownDiagramHeader = (
         column,
         hint: `Invalid TreeView diagram header '${displayToken}${truncateHintExcerpt(spacedTree[0], 24)}'. Use 'treeView-beta' on its own line.`,
         suggestion: evaluateTreeViewPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+
+  // Spaced Ishikawa headers (`fishbone diagram`, `fishbone chart`, `fishbone beta`, `fish bone`, `herringbone diagram`, `cause effect`, `cause and effect`)
+  if (
+    (lowerToken === 'fishbone' ||
+      lowerToken === 'fishbones' ||
+      lowerToken === 'herringbone' ||
+      lowerToken === 'herringbones' ||
+      lowerToken === 'cause-effect' ||
+      lowerToken === 'cause_effect' ||
+      lowerToken === 'causeeffect' ||
+      lowerToken === 'cause-and-effect' ||
+      lowerToken === 'cause_and_effect' ||
+      lowerToken === 'causeandeffect') &&
+    headerRest !== undefined
+  ) {
+    const spacedIshikawa = /^[\t ]+(?:beta|alpha|v\d+|diagram|chart)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedIshikawa) {
+      const afterSpaced = headerRest.slice(spacedIshikawa[0].length);
+      const normalizedRest = normalizeIshikawaHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `ishikawa-beta${normalizedRest}` : undefined;
+      return {
+        code: 'ISHIKAWA_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Ishikawa diagram header '${displayToken}${truncateHintExcerpt(spacedIshikawa[0], 24)}'. Start the diagram with 'ishikawa-beta' (or 'ishikawa') on its own line.`,
+        suggestion: evaluateIshikawaPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+  if ((lowerToken === 'fish' || lowerToken === 'herring') && headerRest !== undefined) {
+    const spacedBone =
+      /^[\t ]+bones?(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedBone) {
+      const afterSpaced = headerRest.slice(spacedBone[0].length);
+      const normalizedRest = normalizeIshikawaHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `ishikawa-beta${normalizedRest}` : undefined;
+      return {
+        code: 'ISHIKAWA_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Ishikawa diagram header '${displayToken}${truncateHintExcerpt(spacedBone[0], 24)}'. Start the diagram with 'ishikawa-beta' (or 'ishikawa') on its own line.`,
+        suggestion: evaluateIshikawaPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+          .suggestion,
+      };
+    }
+  }
+  if (lowerToken === 'cause' && headerRest !== undefined) {
+    const spacedCauseEffect =
+      /^[\t ]+(?:(?:and|&)[\t ]+)?effect(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedCauseEffect) {
+      const afterSpaced = headerRest.slice(spacedCauseEffect[0].length);
+      const normalizedRest = normalizeIshikawaHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `ishikawa-beta${normalizedRest}` : undefined;
+      return {
+        code: 'ISHIKAWA_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Ishikawa diagram header '${displayToken}${truncateHintExcerpt(spacedCauseEffect[0], 24)}'. Start the diagram with 'ishikawa-beta' (or 'ishikawa') on its own line.`,
+        suggestion: evaluateIshikawaPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
           .suggestion,
       };
     }
@@ -3442,6 +3600,9 @@ const detectUnknownDiagramHeader = (
   }
 
   for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
+    if (canonical === 'ishikawa' || canonical === 'ishikawa-beta') {
+      continue;
+    }
     if (canonical.toLowerCase() === lowerToken && canonical !== token) {
       const normalizedRest =
         canonical === 'gitGraph'
@@ -3795,6 +3956,27 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit Ishikawa aliases checked BEFORE fuzzy Levenshtein (`fishbone`, `fishbone-beta`,
+  // `fishboneDiagram`, `ishikawaDiagram`, `ishikawa_beta`, `ishikawaBeta`, `herringbone`,
+  // `causeEffect`, `cause-and-effect`, etc.)
+  if (
+    !ISHIKAWA_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'ishikawa' &&
+    lowerToken !== 'ishikawa-beta' &&
+    ISHIKAWA_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeIshikawaHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `ishikawa-beta${normalizedRest}` : undefined;
+    return {
+      code: 'ISHIKAWA_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Ishikawa diagram header '${displayToken}'. Start the diagram with 'ishikawa-beta' (or 'ishikawa') on its own line.`,
+      suggestion: evaluateIshikawaPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -3836,6 +4018,12 @@ const detectUnknownDiagramHeader = (
       if (canonical === 'treeView-beta' && TREEVIEW_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
+      if (
+        (canonical === 'ishikawa' || canonical === 'ishikawa-beta') &&
+        ISHIKAWA_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
+      ) {
+        continue;
+      }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
         continue;
       }
@@ -3843,6 +4031,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       const dist = levenshteinDistance(lowerToken, canonical.toLowerCase());
+      if (dist === 0 && (canonical === 'ishikawa' || canonical === 'ishikawa-beta')) {
+        continue;
+      }
       if (dist < bestDist) {
         bestDist = dist;
         bestKeyword = canonical;
@@ -3899,7 +4090,10 @@ const detectUnknownDiagramHeader = (
                                                   ? normalizeUsecaseHeaderRest(headerRest)
                                                   : bestKeyword === 'treeView-beta'
                                                     ? normalizeTreeViewHeaderRest(headerRest)
-                                                    : headerRest;
+                                                    : bestKeyword === 'ishikawa' ||
+                                                        bestKeyword === 'ishikawa-beta'
+                                                      ? normalizeIshikawaHeaderRest(headerRest)
+                                                      : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -3915,9 +4109,16 @@ const detectUnknownDiagramHeader = (
                 headerLineNumber,
                 normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
               ).suggestion
-            : normalizedRest !== undefined
-              ? `${bestKeyword}${normalizedRest}`
-              : undefined;
+            : bestKeyword === 'ishikawa' || bestKeyword === 'ishikawa-beta'
+              ? evaluateIshikawaPatchedLine(
+                  rawLines,
+                  headerIdx,
+                  headerLineNumber,
+                  normalizedRest !== undefined ? `${bestKeyword}${normalizedRest}` : undefined
+                ).suggestion
+              : normalizedRest !== undefined
+                ? `${bestKeyword}${normalizedRest}`
+                : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -4565,6 +4766,34 @@ export function isTreeViewDiagram(diagramType?: string, headerLine?: string): bo
   return dt === 'treeview' || dt === 'treeview-beta';
 }
 
+const ISHIKAWA_HEADER_FALLBACK_RE =
+  /^(?:ishikawa(?:-beta)?\b|(?:ishikawa[_-]?(?:beta|alpha|v\d+|diagram|chart)|ishikawas|fish[_-]?bones?(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|diagram|chart))?|herring[_-]?bones?(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|diagram|chart))?|cause[_-]?(?:and[_-]?)?effect(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|diagram|chart))?|fish[\t ]+bones?(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?|herring[\t ]+bones?(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?|cause[\t ]+(?:(?:and|&)[\t ]+)?effect(?:[\t ]+(?:beta|alpha|v\d+|diagram|chart))?)(?=$|[\s:;：；]|%%))/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Ishikawa diagram (`ishikawa` or `ishikawa-beta`). Guards strictly against
+ * `diagramType === 'error'`, other known diagram types, and colliding English/proper words
+ * (`fish*`, `herring`, `cause*`, `effect*`, `ishikari`).
+ */
+export function isIshikawaDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'ishikawa' && dt !== 'ishikawa-beta')) {
+    return false;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (ISHIKAWA_EXCLUDED_HEADER_WORD_RE.test(afterLeadingDir)) {
+      return false;
+    }
+    if (dt.length === 0) {
+      return ISHIKAWA_HEADER_FALLBACK_RE.test(afterLeadingDir);
+    }
+  }
+  return dt === 'ishikawa' || dt === 'ishikawa-beta';
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -4671,6 +4900,8 @@ interface FullwidthScanOptions {
   isTreeView?: boolean;
   treeViewStructure?: TreeViewDiagramStructure;
   treeViewRawLines?: readonly string[];
+  isIshikawa?: boolean;
+  ishikawaStructure?: IshikawaDiagramStructure;
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -5618,6 +5849,16 @@ const scanLineForFullwidth = (
   if (options.isTreeView) {
     return undefined;
   }
+  if (options.isIshikawa && options.ishikawaStructure) {
+    return scanIshikawaLineForFullwidth(
+      lineNumber,
+      options.ishikawaStructure.headerIdx,
+      options.ishikawaStructure
+    );
+  }
+  if (options.isIshikawa) {
+    return undefined;
+  }
   if (
     options.isSequence || options.isState ? isSequenceCommentRawLine(line) : isCommentRawLine(line)
   ) {
@@ -6050,6 +6291,9 @@ const detectFullwidthInNeighborhood = (
     candidateIndices.push(primaryIdx - 1);
   }
   for (const idx of candidateIndices) {
+    if (options.isIshikawa && idx > bodyStartIdx) {
+      continue;
+    }
     const hit = scanLineForFullwidth(rawLines[idx] ?? '', idx + 1, options);
     if (hit) {
       return hit;
@@ -6065,6 +6309,16 @@ const detectFullwidthInBody = (
   options: FullwidthScanOptions
 ): DiagnosticMistakeMatch | undefined => {
   const primaryIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
+  if (options.isIshikawa) {
+    if (
+      bodyStartIdx < rawLines.length &&
+      bodyStartIdx !== primaryIdx &&
+      bodyStartIdx !== primaryIdx - 1
+    ) {
+      return scanLineForFullwidth(rawLines[bodyStartIdx], bodyStartIdx + 1, options);
+    }
+    return undefined;
+  }
   for (let idx = bodyStartIdx; idx < rawLines.length; idx++) {
     if (idx === primaryIdx || idx === primaryIdx - 1) {
       continue;
@@ -83311,6 +83565,1010 @@ const detectTreeViewSyntaxMistakes = (
   }
 };
 
+export interface IshikawaLineContext {
+  isHeaderLine: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  isBlank: boolean;
+}
+
+type IshikawaStructureErrorKind =
+  | 'HEADER_TRAILING_SPACE'
+  | 'BLANK_LINE_AFTER_HEADER'
+  | 'EMPTY_DIAGRAM'
+  | 'RESERVED_KEYWORD_NODE'
+  | 'HEADER_DUPLICATE_KEYWORD'
+  | 'COMMENT_BLANK_LINE';
+
+interface IshikawaStructureError {
+  kind: IshikawaStructureErrorKind;
+  line: number;
+  col: number;
+  rawToken?: string;
+  headerKeyword?: string;
+  hadInlineDirective?: boolean;
+  directiveOnly?: boolean;
+  isDuplicateHeader?: boolean;
+  isMalformedDirectiveComment?: boolean;
+  candidateLine?: string;
+}
+
+export interface IshikawaDiagramStructure {
+  headerIdx: number;
+  scanStartIdx: number;
+  valid: boolean;
+  lineContexts: IshikawaLineContext[];
+  firstError?: IshikawaStructureError;
+}
+
+interface IshikawaPostDirLine {
+  text: string;
+  rawLine: number;
+  hasTrailingNewline: boolean;
+  hadInlineDirective: boolean;
+  directiveOnly: boolean;
+  closedMultilineDirective: boolean;
+}
+
+const splitIshikawaLeadingDirectives = (
+  rawLine: string,
+  closedMultilineDirective: boolean
+): { prefix: string; rest: string } => {
+  let prefix = '';
+  let rest = rawLine;
+  if (closedMultilineDirective) {
+    const closeIdx = rest.indexOf('}%%');
+    if (closeIdx !== -1) {
+      const openIdx = rest.indexOf('%%{');
+      if (openIdx === -1 || closeIdx < openIdx) {
+        prefix = rest.slice(0, closeIdx + 3);
+        rest = rest.slice(closeIdx + 3);
+      }
+    }
+  }
+  if (rest.includes('%%{')) {
+    const inline = splitLeadingInlineDirectives(rest);
+    return { prefix: prefix + inline.prefix, rest: inline.rest };
+  }
+  return { prefix, rest };
+};
+
+interface IshikawaSpacelineMeta {
+  start: number;
+  end: number;
+  subKind: 'COMMENT' | 'WS_NL';
+  commentStart: number;
+}
+
+type IshikawaParserState =
+  | 'START'
+  | 'START_SPACE_LINES'
+  | 'AFTER_ISHIKAWA'
+  | 'AFTER_ISHIKAWA_NL'
+  | 'STATEMENT_SPACELIST'
+  | 'NEED_STOP'
+  | 'AFTER_STOP';
+
+const isIshikawaAllWhitespace = (text: string): boolean => {
+  for (let i = 0; i < text.length; i++) {
+    if (!isJsWhitespaceCode(text.charCodeAt(i))) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isIshikawaAsciiWordCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39) ||
+  (code >= 0x41 && code <= 0x5a) ||
+  (code >= 0x61 && code <= 0x7a) ||
+  code === 0x5f;
+
+const findFirstIshikawaWsOutsideDirectives = (text: string): number => {
+  let pos = 0;
+  while (pos < text.length) {
+    if (text.startsWith('%%{', pos)) {
+      const closeIdx = text.indexOf('}%%', pos + 3);
+      if (closeIdx === -1) {
+        return -1;
+      }
+      pos = closeIdx + 3;
+      continue;
+    }
+    if (isJsWhitespaceCode(text.charCodeAt(pos))) {
+      return pos;
+    }
+    pos++;
+  }
+  return -1;
+};
+
+const findIshikawaLineIndexForOffset = (lineStarts: readonly number[], offset: number): number => {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= offset) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+};
+
+/**
+ * Live-parity O(N) structural scanner for `ishikawa` / `ishikawa-beta`, mirroring
+ * `removeDirectives`, `cleanupComments` (`.trimStart()`, `^\s*%%(?!{)[^\n]+\n?`, and blank
+ * whitespace-only lines swallowed before stripped `%% ...` comments), `Diagram.fromText`
+ * trailing `\n`, `ishikawa.jison` strict top-to-bottom non-flex lexer Rules 1–8, and its
+ * exact grammar state machine.
+ */
+const scanIshikawaStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  scanStartIdx = headerIdx
+): IshikawaDiagramStructure => {
+  const lineContexts: IshikawaLineContext[] = rawLines.map((_, idx) => ({
+    isHeaderLine: idx === headerIdx,
+    inDirective: false,
+    isComment: false,
+    isBlank: false,
+  }));
+  const safeStart = Math.max(
+    0,
+    Math.min(scanStartIdx, headerIdx, Math.max(0, rawLines.length - 1))
+  );
+
+  // 1. O(N) `removeDirectives` mirror (preserves exact raw line numbers & directive metadata)
+  let anyDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    if ((rawLines[i] ?? '').includes('%%{')) {
+      anyDirective = true;
+      break;
+    }
+  }
+
+  const postDirLines: IshikawaPostDirLine[] = [];
+  if (!anyDirective) {
+    for (let i = safeStart; i < rawLines.length; i++) {
+      const line = rawLines[i] ?? '';
+      postDirLines.push({
+        text: line,
+        rawLine: i + 1,
+        hasTrailingNewline: i < rawLines.length - 1,
+        hadInlineDirective: false,
+        directiveOnly: false,
+        closedMultilineDirective: false,
+      });
+    }
+  } else {
+    const sliceText = rawLines.slice(safeStart).join('\n');
+    const sliceLen = sliceText.length;
+    let pos = 0;
+    let curRawLine = safeStart + 1;
+    let lineText = '';
+    let lineStartRawLine = curRawLine;
+    let lineHadDirective = false;
+    let lineHadNonDirectiveNonWs = false;
+    let lineClosedMultilineDirective = false;
+
+    while (pos < sliceLen) {
+      const code = sliceText.charCodeAt(pos);
+      if (code === 0x0a) {
+        const isDirectiveOnly =
+          lineHadDirective && !lineHadNonDirectiveNonWs && isIshikawaAllWhitespace(lineText);
+        if (isDirectiveOnly) {
+          const ctx = lineContexts[lineStartRawLine - 1];
+          if (ctx) {
+            ctx.inDirective = true;
+          }
+        }
+        postDirLines.push({
+          text: lineText,
+          rawLine: lineStartRawLine,
+          hasTrailingNewline: true,
+          hadInlineDirective: lineHadDirective,
+          directiveOnly: isDirectiveOnly,
+          closedMultilineDirective: lineClosedMultilineDirective,
+        });
+        pos++;
+        curRawLine++;
+        lineText = '';
+        lineStartRawLine = curRawLine;
+        lineHadDirective = false;
+        lineHadNonDirectiveNonWs = false;
+        lineClosedMultilineDirective = false;
+        continue;
+      }
+
+      if (
+        code === 0x25 &&
+        sliceText.charCodeAt(pos + 1) === 0x25 &&
+        sliceText.charCodeAt(pos + 2) === 0x7b
+      ) {
+        let k = pos + 3;
+        while (k < sliceLen && isJsWhitespaceCode(sliceText.charCodeAt(k))) {
+          k++;
+        }
+        if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
+          lineHadDirective = true;
+          const dirStartRawLine = curRawLine;
+          const closeIdx = sliceText.indexOf('}%%', k);
+          const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
+          for (let j = pos; j < dirEnd; j++) {
+            if (sliceText.charCodeAt(j) === 0x0a) {
+              curRawLine++;
+              const ctx = lineContexts[curRawLine - 1];
+              if (ctx) {
+                ctx.inDirective = true;
+              }
+            }
+          }
+          if (curRawLine > dirStartRawLine && !lineHadNonDirectiveNonWs) {
+            lineClosedMultilineDirective = true;
+          }
+          pos = dirEnd;
+          continue;
+        }
+        if (!lineHadNonDirectiveNonWs) {
+          lineStartRawLine = curRawLine;
+        }
+        lineText += '%%{';
+        lineHadNonDirectiveNonWs = true;
+        pos += 3;
+        continue;
+      }
+
+      const chunkStart = pos;
+      const hadNonWsBefore = lineHadNonDirectiveNonWs;
+      while (pos < sliceLen) {
+        const c = sliceText.charCodeAt(pos);
+        if (
+          c === 0x0a ||
+          (c === 0x25 &&
+            sliceText.charCodeAt(pos + 1) === 0x25 &&
+            sliceText.charCodeAt(pos + 2) === 0x7b)
+        ) {
+          break;
+        }
+        if (!lineHadNonDirectiveNonWs && !isJsWhitespaceCode(c)) {
+          lineHadNonDirectiveNonWs = true;
+        }
+        pos++;
+      }
+      if (!hadNonWsBefore && lineHadNonDirectiveNonWs) {
+        lineStartRawLine = curRawLine;
+      }
+      lineText += sliceText.slice(chunkStart, pos);
+    }
+
+    const finalDirectiveOnly =
+      lineHadDirective && !lineHadNonDirectiveNonWs && isIshikawaAllWhitespace(lineText);
+    if (finalDirectiveOnly) {
+      const ctx = lineContexts[lineStartRawLine - 1];
+      if (ctx) {
+        ctx.inDirective = true;
+      }
+    }
+    postDirLines.push({
+      text: lineText,
+      rawLine: lineStartRawLine,
+      hasTrailingNewline: false,
+      hadInlineDirective: lineHadDirective,
+      directiveOnly: finalDirectiveOnly,
+      closedMultilineDirective: lineClosedMultilineDirective,
+    });
+  }
+
+  // 2. O(N) `cleanupComments` mirror (`comments.ts`: swallows blank lines before `^\s*%%(?!{).+`, then `.trimStart()`)
+  const survivingLines: IshikawaPostDirLine[] = [];
+  const pendingBlank: IshikawaPostDirLine[] = [];
+  for (const entry of postDirLines) {
+    let firstNonWs = -1;
+    for (let i = 0; i < entry.text.length; i++) {
+      if (!isJsWhitespaceCode(entry.text.charCodeAt(i))) {
+        firstNonWs = i;
+        break;
+      }
+    }
+    if (firstNonWs === -1) {
+      pendingBlank.push(entry);
+      const ctx = lineContexts[entry.rawLine - 1];
+      if (ctx && !entry.directiveOnly) {
+        ctx.isBlank = true;
+      }
+      continue;
+    }
+    if (
+      firstNonWs + 2 < entry.text.length &&
+      entry.text.charCodeAt(firstNonWs) === 0x25 &&
+      entry.text.charCodeAt(firstNonWs + 1) === 0x25 &&
+      entry.text.charCodeAt(firstNonWs + 2) !== 0x7b
+    ) {
+      pendingBlank.length = 0;
+      const ctx = lineContexts[entry.rawLine - 1];
+      if (ctx) {
+        ctx.isComment = true;
+      }
+      continue;
+    }
+    for (const blank of pendingBlank) {
+      survivingLines.push(blank);
+    }
+    pendingBlank.length = 0;
+    survivingLines.push(entry);
+  }
+  for (const blank of pendingBlank) {
+    survivingLines.push(blank);
+  }
+
+  let survivingStart = 0;
+  while (
+    survivingStart < survivingLines.length &&
+    isIshikawaAllWhitespace(survivingLines[survivingStart].text)
+  ) {
+    survivingStart++;
+  }
+  if (survivingStart < survivingLines.length) {
+    const first = survivingLines[survivingStart];
+    let leadLen = 0;
+    while (leadLen < first.text.length && isJsWhitespaceCode(first.text.charCodeAt(leadLen))) {
+      leadLen++;
+    }
+    if (leadLen > 0) {
+      survivingLines[survivingStart] = {
+        ...first,
+        text: first.text.slice(leadLen),
+      };
+    }
+  }
+
+  const activeLines: IshikawaPostDirLine[] = [];
+  const lineStarts: number[] = [];
+  const cleanedParts: string[] = [];
+  let totalOffset = 0;
+  for (let i = survivingStart; i < survivingLines.length; i++) {
+    const entry = survivingLines[i];
+    lineStarts.push(totalOffset);
+    activeLines.push(entry);
+    cleanedParts.push(entry.text);
+    totalOffset += entry.text.length;
+    if (entry.hasTrailingNewline) {
+      cleanedParts.push('\n');
+      totalOffset += 1;
+    }
+  }
+  // `Diagram.fromText` appends `\n` before calling `ishikawa.jison`
+  cleanedParts.push('\n');
+  const cleanedForLex = cleanedParts.join('');
+
+  if (activeLines.length === 0) {
+    return {
+      headerIdx,
+      scanStartIdx: safeStart,
+      valid: false,
+      lineContexts,
+    };
+  }
+
+  // 3. Exact `ishikawa.jison` strict top-to-bottom lexer + grammar state machine
+  let state: IshikawaParserState = 'START';
+  let headerKeyword = 'ishikawa-beta';
+  let headerRawLine = headerIdx + 1;
+  let headerClosedMultilineDirective = false;
+  let lastStopSpaceline: IshikawaSpacelineMeta | undefined;
+  let lastStatementSpaceline:
+    | (IshikawaSpacelineMeta & {
+        fromAfterIshikawa: boolean;
+        prevStopSpaceline?: IshikawaSpacelineMeta;
+      })
+    | undefined;
+  let firstError: IshikawaStructureError | undefined;
+  let parseFailed = false;
+
+  const buildHeaderTrailingSpaceError = (): IshikawaStructureError => {
+    const rawHeader = rawLines[headerRawLine - 1] ?? '';
+    const { prefix: hdrDirPrefix, rest: effectiveHeader } = splitIshikawaLeadingDirectives(
+      rawHeader,
+      headerClosedMultilineDirective
+    );
+    const { ws: leadWs, rest: afterLead } = extractLeadingWhitespace(effectiveHeader);
+    const kwMatch = /^(ishikawa(?:-beta)?)(.*)$/i.exec(afterLead);
+    if (!kwMatch) {
+      return {
+        kind: 'HEADER_TRAILING_SPACE',
+        line: headerRawLine,
+        col: Math.min(hdrDirPrefix.length + leadWs.length + 1, rawHeader.length + 1),
+        headerKeyword,
+        hadInlineDirective: false,
+      };
+    }
+    const kw = kwMatch[1];
+    const afterKw = kwMatch[2];
+    const hadInlineDir = afterKw.includes('%%{');
+    const firstWsIdx = findFirstIshikawaWsOutsideDirectives(afterKw);
+    const col =
+      hdrDirPrefix.length + leadWs.length + kw.length + (firstWsIdx === -1 ? 0 : firstWsIdx) + 1;
+    let candidateLine: string | undefined;
+    if (isIshikawaAllWhitespace(afterKw)) {
+      candidateLine = `${hdrDirPrefix}${leadWs}${kw}`;
+    } else if (hadInlineDir) {
+      const compacted = compactIshikawaInlineDirectives(afterKw);
+      if (compacted !== undefined) {
+        candidateLine = `${hdrDirPrefix}${leadWs}${kw}${compacted}`;
+      }
+    }
+    return {
+      kind: 'HEADER_TRAILING_SPACE',
+      line: headerRawLine,
+      col,
+      headerKeyword: kw,
+      hadInlineDirective: hadInlineDir,
+      candidateLine,
+    };
+  };
+
+  const buildReservedKeywordError = (tokenStart: number): IshikawaStructureError => {
+    const entry = activeLines[findIshikawaLineIndexForOffset(lineStarts, tokenStart)];
+    const targetRawLine = entry.rawLine;
+    const rawLineText = rawLines[targetRawLine - 1] ?? '';
+
+    if (targetRawLine === headerRawLine) {
+      const { prefix: hdrDirPrefix, rest: effectiveHeader } = splitIshikawaLeadingDirectives(
+        rawLineText,
+        entry.closedMultilineDirective
+      );
+      const { ws: leadWs, rest: afterLead } = extractLeadingWhitespace(effectiveHeader);
+      const kwMatch = /^(ishikawa(?:-beta)?)(.*)$/i.exec(afterLead);
+      const kwLen = kwMatch ? kwMatch[1].length : headerKeyword.length;
+      const afterKw = kwMatch ? kwMatch[2] : '';
+      const { prefix: tailDirPrefix, rest: afterTailDir } = afterKw.includes('%%{')
+        ? splitLeadingInlineDirectives(afterKw)
+        : { prefix: '', rest: afterKw };
+      const { ws: gapWs, rest: tailNode } = extractLeadingWhitespace(afterTailDir);
+      const col = Math.min(
+        hdrDirPrefix.length + leadWs.length + kwLen + tailDirPrefix.length + gapWs.length + 1,
+        rawLineText.length + 1
+      );
+      const trimmedTail = tailNode.trimEnd();
+      return {
+        kind: 'HEADER_DUPLICATE_KEYWORD',
+        line: targetRawLine,
+        col,
+        rawToken: trimmedTail,
+        headerKeyword,
+        isDuplicateHeader: /^ishikawa(?:-beta)?$/i.test(trimmedTail),
+      };
+    }
+
+    const { prefix: lineDirPrefix, rest: lineAfterDir } = splitIshikawaLeadingDirectives(
+      rawLineText,
+      entry.closedMultilineDirective
+    );
+    const { ws: leadWs, rest: afterWs } = extractLeadingWhitespace(lineAfterDir);
+    const col = Math.min(lineDirPrefix.length + leadWs.length + 1, rawLineText.length + 1);
+    const nodeText = afterWs.trimEnd();
+    const isDuplicateHeader =
+      /^ishikawa-beta$/i.test(nodeText) || (leadWs.length === 0 && /^ishikawa$/i.test(nodeText));
+    return {
+      kind: 'RESERVED_KEYWORD_NODE',
+      line: targetRawLine,
+      col,
+      rawToken: nodeText,
+      headerKeyword,
+      isDuplicateHeader,
+      candidateLine: isDuplicateHeader ? undefined : `${lineDirPrefix}${leadWs}"${nodeText}"`,
+    };
+  };
+
+  const buildEmptyDiagramError = (): IshikawaStructureError => {
+    const rawHeader = rawLines[headerRawLine - 1] ?? '';
+    const { prefix: hdrDirPrefix, rest: effectiveHeader } = splitIshikawaLeadingDirectives(
+      rawHeader,
+      headerClosedMultilineDirective
+    );
+    const { ws: leadWs } = extractLeadingWhitespace(effectiveHeader);
+    return {
+      kind: 'EMPTY_DIAGRAM',
+      line: headerRawLine,
+      col: Math.min(hdrDirPrefix.length + leadWs.length + 1, rawHeader.length + 1),
+      headerKeyword,
+    };
+  };
+
+  const buildCommentBlankLineError = (
+    statementSpaceline: IshikawaSpacelineMeta & { prevStopSpaceline?: IshikawaSpacelineMeta }
+  ): IshikawaStructureError => {
+    const commentMeta = statementSpaceline.prevStopSpaceline;
+    if (commentMeta?.subKind === 'COMMENT') {
+      const commentEntry =
+        activeLines[findIshikawaLineIndexForOffset(lineStarts, commentMeta.commentStart)];
+      const rawLineText = rawLines[commentEntry.rawLine - 1] ?? '';
+      const { prefix: lineDirPrefix, rest: lineAfterDir } = splitIshikawaLeadingDirectives(
+        rawLineText,
+        commentEntry.closedMultilineDirective
+      );
+      const { ws: leadWs, rest: trimmedComment } = extractLeadingWhitespace(lineAfterDir);
+      const isBareComment = trimmedComment.trimEnd() === '%%';
+      const isMalformedDirective = trimmedComment.startsWith('%%{');
+      return {
+        kind: 'COMMENT_BLANK_LINE',
+        line: commentEntry.rawLine,
+        col: Math.min(lineDirPrefix.length + leadWs.length + 1, rawLineText.length + 1),
+        isMalformedDirectiveComment: isMalformedDirective,
+        candidateLine: isBareComment ? `${lineDirPrefix}${leadWs}%% comment` : undefined,
+      };
+    }
+    const blankOffset = Math.min(statementSpaceline.start + 1, cleanedForLex.length - 1);
+    const blankEntry = activeLines[findIshikawaLineIndexForOffset(lineStarts, blankOffset)];
+    return {
+      kind: 'COMMENT_BLANK_LINE',
+      line: blankEntry.rawLine,
+      col: 1,
+    };
+  };
+
+  const feedToken = (
+    type: 'SPACELINE' | 'ISHIKAWA' | 'NL' | 'SPACELIST' | 'TEXT' | 'EOF',
+    start: number,
+    end: number,
+    subKind: 'COMMENT' | 'WS_NL' = 'WS_NL',
+    commentStart = start
+  ): boolean => {
+    switch (state) {
+      case 'START':
+        if (type === 'ISHIKAWA') {
+          const headerEntry = activeLines[findIshikawaLineIndexForOffset(lineStarts, start)];
+          headerKeyword = cleanedForLex.slice(start, end);
+          headerRawLine = headerEntry.rawLine;
+          headerClosedMultilineDirective = headerEntry.closedMultilineDirective;
+          state = 'AFTER_ISHIKAWA';
+          return true;
+        }
+        if (type === 'SPACELINE') {
+          state = 'START_SPACE_LINES';
+          return true;
+        }
+        parseFailed = true;
+        return false;
+
+      case 'START_SPACE_LINES':
+        if (type === 'ISHIKAWA') {
+          const headerEntry = activeLines[findIshikawaLineIndexForOffset(lineStarts, start)];
+          headerKeyword = cleanedForLex.slice(start, end);
+          headerRawLine = headerEntry.rawLine;
+          headerClosedMultilineDirective = headerEntry.closedMultilineDirective;
+          state = 'AFTER_ISHIKAWA';
+          return true;
+        }
+        if (type === 'SPACELINE' || type === 'NL') {
+          return true;
+        }
+        parseFailed = true;
+        return false;
+
+      case 'AFTER_ISHIKAWA':
+        if (type === 'NL') {
+          state = 'AFTER_ISHIKAWA_NL';
+          return true;
+        }
+        if (type === 'SPACELIST') {
+          state = 'STATEMENT_SPACELIST';
+          return true;
+        }
+        if (type === 'TEXT') {
+          lastStatementSpaceline = undefined;
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'SPACELINE') {
+          lastStatementSpaceline = {
+            start,
+            end,
+            subKind,
+            commentStart,
+            fromAfterIshikawa: true,
+          };
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'EOF') {
+          firstError = buildEmptyDiagramError();
+          parseFailed = true;
+          return false;
+        }
+        if (type === 'ISHIKAWA') {
+          firstError = buildReservedKeywordError(start);
+          parseFailed = true;
+          return false;
+        }
+        parseFailed = true;
+        return false;
+
+      case 'AFTER_ISHIKAWA_NL':
+        if (type === 'SPACELIST') {
+          state = 'STATEMENT_SPACELIST';
+          return true;
+        }
+        if (type === 'TEXT') {
+          lastStatementSpaceline = undefined;
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'SPACELINE') {
+          lastStatementSpaceline = {
+            start,
+            end,
+            subKind,
+            commentStart,
+            fromAfterIshikawa: false,
+          };
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'EOF') {
+          firstError = buildEmptyDiagramError();
+          parseFailed = true;
+          return false;
+        }
+        if (type === 'ISHIKAWA') {
+          firstError = buildReservedKeywordError(start);
+          parseFailed = true;
+          return false;
+        }
+        parseFailed = true;
+        return false;
+
+      case 'STATEMENT_SPACELIST':
+        if (type === 'TEXT') {
+          lastStatementSpaceline = undefined;
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'NL' || type === 'EOF') {
+          lastStopSpaceline = undefined;
+          state = 'AFTER_STOP';
+          return true;
+        }
+        if (type === 'SPACELINE') {
+          lastStopSpaceline = { start, end, subKind, commentStart };
+          state = 'AFTER_STOP';
+          return true;
+        }
+        if (type === 'ISHIKAWA') {
+          firstError = buildReservedKeywordError(start);
+          parseFailed = true;
+          return false;
+        }
+        parseFailed = true;
+        return false;
+
+      case 'NEED_STOP':
+        if (type === 'NL' || type === 'EOF') {
+          lastStopSpaceline = undefined;
+          lastStatementSpaceline = undefined;
+          state = 'AFTER_STOP';
+          return true;
+        }
+        if (type === 'SPACELINE') {
+          lastStopSpaceline = { start, end, subKind, commentStart };
+          lastStatementSpaceline = undefined;
+          state = 'AFTER_STOP';
+          return true;
+        }
+        if (lastStatementSpaceline !== undefined) {
+          if (
+            lastStatementSpaceline.fromAfterIshikawa &&
+            lastStatementSpaceline.subKind === 'WS_NL'
+          ) {
+            if (cleanedForLex.charCodeAt(lastStatementSpaceline.start) !== 0x0a) {
+              firstError = buildHeaderTrailingSpaceError();
+            } else {
+              const blankOffset = Math.min(
+                lastStatementSpaceline.start + 1,
+                cleanedForLex.length - 1
+              );
+              const blankEntry =
+                activeLines[findIshikawaLineIndexForOffset(lineStarts, blankOffset)];
+              firstError = {
+                kind: 'BLANK_LINE_AFTER_HEADER',
+                line: blankEntry.rawLine,
+                col: 1,
+                headerKeyword,
+                directiveOnly: blankEntry.directiveOnly,
+              };
+            }
+          } else {
+            firstError = buildCommentBlankLineError(lastStatementSpaceline);
+          }
+        } else if (type === 'ISHIKAWA') {
+          firstError = buildReservedKeywordError(start);
+        }
+        parseFailed = true;
+        return false;
+
+      case 'AFTER_STOP':
+        if (type === 'NL') {
+          lastStopSpaceline = undefined;
+          return true;
+        }
+        if (type === 'EOF') {
+          return true;
+        }
+        if (type === 'SPACELINE') {
+          lastStatementSpaceline = {
+            start,
+            end,
+            subKind,
+            commentStart,
+            fromAfterIshikawa: false,
+            prevStopSpaceline: lastStopSpaceline,
+          };
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'SPACELIST') {
+          state = 'STATEMENT_SPACELIST';
+          return true;
+        }
+        if (type === 'TEXT') {
+          lastStatementSpaceline = undefined;
+          state = 'NEED_STOP';
+          return true;
+        }
+        if (type === 'ISHIKAWA') {
+          firstError = buildReservedKeywordError(start);
+          parseFailed = true;
+          return false;
+        }
+        parseFailed = true;
+        return false;
+    }
+  };
+
+  const scanLen = cleanedForLex.length;
+  let scanPos = 0;
+  while (scanPos < scanLen) {
+    let wsEnd = scanPos;
+    let lastNl = -1;
+    while (wsEnd < scanLen && isJsWhitespaceCode(cleanedForLex.charCodeAt(wsEnd))) {
+      if (cleanedForLex.charCodeAt(wsEnd) === 0x0a) {
+        lastNl = wsEnd;
+      }
+      wsEnd++;
+    }
+
+    // Rule 1: \s*\%\%.* -> 'SPACELINE'
+    if (
+      wsEnd + 1 < scanLen &&
+      cleanedForLex.charCodeAt(wsEnd) === 0x25 &&
+      cleanedForLex.charCodeAt(wsEnd + 1) === 0x25
+    ) {
+      let end = wsEnd + 2;
+      while (end < scanLen) {
+        const c = cleanedForLex.charCodeAt(end);
+        if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
+          break;
+        }
+        end++;
+      }
+      if (!feedToken('SPACELINE', scanPos, end, 'COMMENT', wsEnd)) {
+        break;
+      }
+      scanPos = end;
+      continue;
+    }
+
+    // Rules 2 & 3: "ishikawa-beta" | "ishikawa" (case-insensitive, no \b) -> 'ISHIKAWA'
+    if (wsEnd === scanPos) {
+      if (matchAsciiCaseInsensitiveAt(cleanedForLex, scanPos, 'ishikawa-beta')) {
+        if (!feedToken('ISHIKAWA', scanPos, scanPos + 13)) {
+          break;
+        }
+        scanPos += 13;
+        continue;
+      }
+      if (matchAsciiCaseInsensitiveAt(cleanedForLex, scanPos, 'ishikawa')) {
+        if (!feedToken('ISHIKAWA', scanPos, scanPos + 8)) {
+          break;
+        }
+        scanPos += 8;
+        continue;
+      }
+    }
+
+    // Rule 4: [\s]+[\n] -> 'SPACELINE'
+    if (lastNl > scanPos) {
+      if (!feedToken('SPACELINE', scanPos, lastNl + 1, 'WS_NL', scanPos)) {
+        break;
+      }
+      scanPos = lastNl + 1;
+      continue;
+    }
+
+    // Rule 5: [\n]+ -> 'NL'
+    if (cleanedForLex.charCodeAt(scanPos) === 0x0a) {
+      if (!feedToken('NL', scanPos, scanPos + 1)) {
+        break;
+      }
+      scanPos += 1;
+      continue;
+    }
+
+    // Rule 6: [\s]+ -> 'SPACELIST'
+    if (wsEnd > scanPos) {
+      if (!feedToken('SPACELIST', scanPos, wsEnd)) {
+        break;
+      }
+      scanPos = wsEnd;
+      continue;
+    }
+
+    // Rule 7: [^\n]+ -> 'TEXT'
+    let textEnd = scanPos;
+    while (textEnd < scanLen && cleanedForLex.charCodeAt(textEnd) !== 0x0a) {
+      textEnd++;
+    }
+    if (!feedToken('TEXT', scanPos, textEnd)) {
+      break;
+    }
+    scanPos = textEnd;
+  }
+
+  const valid = !parseFailed && feedToken('EOF', scanLen, scanLen);
+  return {
+    headerIdx,
+    scanStartIdx: safeStart,
+    valid,
+    lineContexts,
+    firstError,
+  };
+};
+
+const MAX_ISHIKAWA_PATCH_LINES = 2_000;
+
+const evaluateIshikawaPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  scanStartIdx = headerIdx
+): { resolved: boolean; suggestion: string | undefined } => {
+  if (candidateLine === undefined || rawLines.length > MAX_ISHIKAWA_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const orig = rawLines[targetLine - 1] ?? '';
+  if (clean === orig) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const patched = [...rawLines];
+  patched[targetLine - 1] = clean;
+  if (targetLine - 1 === headerIdx) {
+    const afterDir = clean.includes('%%{') ? stripInlineDirectivesLinear(clean) : clean;
+    if (!/^\s*ishikawa(?:-beta)?\b/i.test(afterDir)) {
+      return { resolved: false, suggestion: undefined };
+    }
+  }
+  const check = scanIshikawaStructure(patched, headerIdx, scanStartIdx);
+  const resolved =
+    check.valid || (check.firstError !== undefined && check.firstError.line > targetLine);
+  return {
+    resolved,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+/**
+ * Zero-FP O(1) CJK full-width scanner for `ishikawa` / `ishikawa-beta`, strictly gated by
+ * P0-1 O(1) `structure.firstError`. Exempts all body lines (`lineNumber > headerIdx + 1`)
+ * because every body line is lexed as free-text `TEXT: [^\n]+`, where CJK full-width
+ * punctuation (`：`, `（`, `）`, `，`, etc.) is 100% valid.
+ */
+const scanIshikawaLineForFullwidth = (
+  lineNumber: number,
+  headerIdx: number,
+  structure: IshikawaDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (lineNumber > headerIdx + 1) {
+    return undefined;
+  }
+  const err = structure.firstError;
+  if (err === undefined || err.line !== lineNumber) {
+    return undefined;
+  }
+  return undefined;
+};
+
+const detectIshikawaSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: IshikawaDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    return undefined;
+  }
+
+  const suggestion = evaluateIshikawaPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  const headerKw = truncateHintExcerpt(err.headerKeyword ?? 'ishikawa-beta', 20);
+
+  switch (err.kind) {
+    case 'HEADER_TRAILING_SPACE':
+      return {
+        code: 'ISHIKAWA_HEADER_TRAILING_SPACE',
+        line: err.line,
+        column: err.col,
+        hint: err.hadInlineDirective
+          ? `Trailing whitespace on the '${headerKw}' header line (including spaces before an inline '%%{...}%%' directive) is lexed as a blank-line token and breaks Ishikawa parsing. Remove the space before '%%{...}%%' or move the directive above the header.`
+          : `Trailing whitespace after '${headerKw}' on the header line is lexed as a blank-line token and breaks Ishikawa parsing. Remove the trailing spaces.`,
+        suggestion,
+      };
+    case 'BLANK_LINE_AFTER_HEADER':
+      return {
+        code: 'ISHIKAWA_BLANK_LINE_AFTER_HEADER',
+        line: err.line,
+        column: err.col,
+        hint: err.directiveOnly
+          ? `A '%%{...}%%' directive immediately after '${headerKw}' leaves an empty line that Ishikawa rejects. Move the directive above '${headerKw}' or attach it directly to the header line without spaces.`
+          : `Blank line immediately after '${headerKw}' is not allowed. Remove the blank line so the root node starts directly on the next line.`,
+      };
+    case 'EMPTY_DIAGRAM':
+      return {
+        code: 'ISHIKAWA_EMPTY_DIAGRAM',
+        line: err.line,
+        column: err.col,
+        hint: `Ishikawa diagram has no root effect or cause nodes after '${headerKw}'. Add a root node on the next line (for example, '    Blurry Photo').`,
+      };
+    case 'HEADER_DUPLICATE_KEYWORD': {
+      const displayTok = truncateHintExcerpt(err.rawToken ?? 'ishikawa', 24);
+      return {
+        code: 'ISHIKAWA_RESERVED_KEYWORD_NODE',
+        line: err.line,
+        column: err.col,
+        hint: err.isDuplicateHeader
+          ? `Duplicate '${displayTok}' keyword on the header line. Write '${headerKw}' once, followed by the root node on the next line.`
+          : `Text '${displayTok}' on the header line starts with the reserved keyword 'ishikawa' and is lexed as a duplicate header. Move the root node to the next line and wrap it in quotes (for example, '"${displayTok}"').`,
+      };
+    }
+    case 'RESERVED_KEYWORD_NODE': {
+      const displayName = truncateHintExcerpt(err.rawToken ?? 'ishikawa', 24);
+      return {
+        code: 'ISHIKAWA_RESERVED_KEYWORD_NODE',
+        line: err.line,
+        column: err.col,
+        hint: err.isDuplicateHeader
+          ? `Duplicate diagram header '${displayName}' is not allowed in the diagram body. Remove the duplicate header line, or wrap it in quotes (for example, '"${displayName}"') if you intended it as a node label.`
+          : `Node label '${displayName}' starts with the reserved keyword 'ishikawa' and is lexed as a diagram header. Wrap the label in quotes (for example, '"${displayName}"') so it is parsed as node text.`,
+        suggestion,
+      };
+    }
+    case 'COMMENT_BLANK_LINE':
+      return {
+        code: 'ISHIKAWA_COMMENT_BLANK_LINE',
+        line: err.line,
+        column: err.col,
+        hint: err.isMalformedDirectiveComment
+          ? "A malformed '%%{' directive followed by a blank line breaks Ishikawa parsing. Remove the blank line or fix the directive."
+          : "A bare '%%' comment followed by a blank line breaks Ishikawa parsing because empty '%%' lines are not stripped before lexing. Add comment text after '%%' (for example, '%% comment') or remove the blank line.",
+        suggestion,
+      };
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -83437,6 +84695,7 @@ export function buildErrorDiagnostic(
   const isVenn = isVennDiagram(options?.diagramType, headerLine);
   const isUsecase = isUsecaseDiagram(options?.diagramType, headerLine);
   const isTreeView = isTreeViewDiagram(options?.diagramType, headerLine);
+  const isIshikawa = isIshikawaDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -83452,6 +84711,7 @@ export function buildErrorDiagnostic(
   const c4JisonHash = isC4 ? extractJisonHash(error) : undefined;
   const kanbanJisonHash = isKanban ? extractJisonHash(error) : undefined;
   const vennJisonHash = isVenn ? extractJisonHash(error) : undefined;
+  const ishikawaJisonHash = isIshikawa ? extractJisonHash(error) : undefined;
   const rawSequenceToken = sequenceJisonHash?.token;
   const rawSequenceTextHasNewline =
     typeof sequenceJisonHash?.text === 'string' && /[\n\r]/.test(sequenceJisonHash.text);
@@ -83519,6 +84779,8 @@ export function buildErrorDiagnostic(
     vennJisonHash.expected.includes("'SET'") &&
     vennJisonHash.expected.includes("'UNION'") &&
     vennJisonHash.expected.includes("'STYLE'");
+  const isIshikawaStatementBoundary =
+    Array.isArray(ishikawaJisonHash?.expected) && ishikawaJisonHash.expected.includes("'TEXT'");
   const advanceLookahead =
     isClass ||
     isEr ||
@@ -83538,7 +84800,8 @@ export function buildErrorDiagnostic(
     (isBlock && isBlockStatementBoundary && !rawBlockTextHasNewline) ||
     (isC4 && isC4StatementBoundary && !rawC4TextHasNewline) ||
     (isKanban && isKanbanStatementBoundary) ||
-    (isVenn && isVennStatementBoundary && !rawVennTextHasNewline);
+    (isVenn && isVennStatementBoundary && !rawVennTextHasNewline) ||
+    (isIshikawa && isIshikawaStatementBoundary);
   const effectiveCleanedText = isSankey
     ? buildSankeyEffectiveCleanedText(rawLines, frontmatterLineOffset, options?.cleanedText)
     : options?.cleanedText;
@@ -83743,6 +85006,9 @@ export function buildErrorDiagnostic(
   const treeViewStructure = isTreeView
     ? scanTreeViewStructure(rawLines, headerIdx, frontmatterLineOffset)
     : undefined;
+  const ishikawaStructure = isIshikawa
+    ? scanIshikawaStructure(rawLines, headerIdx, frontmatterLineOffset)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -83834,6 +85100,8 @@ export function buildErrorDiagnostic(
     isTreeView,
     treeViewStructure,
     treeViewRawLines: rawLines,
+    isIshikawa,
+    ishikawaStructure,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -84015,7 +85283,7 @@ export function buildErrorDiagnostic(
       hint: domainMistake.hint,
       suggestion: domainMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
       diagramType: options?.diagramType,
     });
   }
@@ -84037,7 +85305,7 @@ export function buildErrorDiagnostic(
       hint: localFullwidthMistake.hint,
       suggestion: localFullwidthMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
       diagramType: options?.diagramType,
     });
   }
@@ -84184,6 +85452,8 @@ export function buildErrorDiagnostic(
       headerIdx,
       treeViewStructure
     );
+  } else if (isIshikawa && ishikawaStructure) {
+    syntaxMistake = detectIshikawaSyntaxMistakes(rawLines, headerIdx, ishikawaStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -84197,7 +85467,7 @@ export function buildErrorDiagnostic(
       hint: syntaxMistake.hint,
       suggestion: syntaxMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
       diagramType: options?.diagramType,
     });
   }
@@ -84219,7 +85489,7 @@ export function buildErrorDiagnostic(
       hint: bodyFullwidthMistake.hint,
       suggestion: bodyFullwidthMistake.suggestion,
       preserveSuggestionIndent:
-        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView,
+        isMindmap || isKanban || isTreemap || isVenn || isUsecase || isTreeView || isIshikawa,
       diagramType: options?.diagramType,
     });
   }
