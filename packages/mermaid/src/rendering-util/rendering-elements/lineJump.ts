@@ -345,6 +345,125 @@ function buildIndexedEdge(edge: EdgeGeom, origIndex: number): IndexedEdge | null
   return { origIndex, edge, segments, minX, maxX, minY, maxY };
 }
 
+/**
+ * Coordinate-compressed 1D closed-interval segment tree for 2D Y-sweep edge box
+ * pairing in strict O(E log E + K log E) time in both TD and LR layouts.
+ */
+class EdgeIntervalSegTree {
+  private readonly n: number;
+  private readonly cover: (Set<number> | undefined)[];
+  private readonly subCount: Int32Array;
+  private readonly seenStamp: Int32Array;
+  private stamp = 0;
+
+  constructor(coordCount: number, maxId: number) {
+    this.n = coordCount;
+    const size = Math.max(1, coordCount * 4);
+    this.cover = Array.from({ length: size }, () => undefined);
+    this.subCount = new Int32Array(size);
+    this.seenStamp = new Int32Array(Math.max(1, maxId + 1));
+  }
+
+  add(id: number, ql: number, qr: number): void {
+    if (this.n === 0 || ql > qr) {
+      return;
+    }
+    this.update(1, 0, this.n - 1, ql, qr, id, true);
+  }
+
+  remove(id: number, ql: number, qr: number): void {
+    if (this.n === 0 || ql > qr) {
+      return;
+    }
+    this.update(1, 0, this.n - 1, ql, qr, id, false);
+  }
+
+  query(ql: number, qr: number, cb: (id: number) => void): void {
+    if (this.n === 0 || ql > qr || this.subCount[1] === 0) {
+      return;
+    }
+    this.stamp++;
+    if (this.stamp >= 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.stamp = 1;
+    }
+    this.queryNode(1, 0, this.n - 1, ql, qr, cb);
+  }
+
+  private update(
+    node: number,
+    l: number,
+    r: number,
+    ql: number,
+    qr: number,
+    id: number,
+    inserting: boolean
+  ): number {
+    if (ql <= l && r <= qr) {
+      let bucket = this.cover[node];
+      if (inserting) {
+        if (!bucket) {
+          bucket = new Set<number>();
+          this.cover[node] = bucket;
+        }
+        if (bucket.has(id)) {
+          return 0;
+        }
+        bucket.add(id);
+        this.subCount[node] += 1;
+        return 1;
+      }
+      if (!bucket?.delete(id)) {
+        return 0;
+      }
+      this.subCount[node] -= 1;
+      return -1;
+    }
+    const mid = (l + r) >> 1;
+    let delta = 0;
+    if (ql <= mid) {
+      delta += this.update(node << 1, l, mid, ql, qr, id, inserting);
+    }
+    if (qr > mid) {
+      delta += this.update((node << 1) | 1, mid + 1, r, ql, qr, id, inserting);
+    }
+    this.subCount[node] += delta;
+    return delta;
+  }
+
+  private queryNode(
+    node: number,
+    l: number,
+    r: number,
+    ql: number,
+    qr: number,
+    cb: (id: number) => void
+  ): void {
+    if (this.subCount[node] === 0) {
+      return;
+    }
+    const bucket = this.cover[node];
+    if (bucket) {
+      for (const id of bucket) {
+        if (this.seenStamp[id] !== this.stamp) {
+          this.seenStamp[id] = this.stamp;
+          cb(id);
+        }
+      }
+    }
+    if (l === r) {
+      return;
+    }
+    const mid = (l + r) >> 1;
+    if (ql <= mid && this.subCount[node << 1] > 0) {
+      this.queryNode(node << 1, l, mid, ql, qr, cb);
+    }
+    if (qr > mid && this.subCount[(node << 1) | 1] > 0) {
+      this.queryNode((node << 1) | 1, mid + 1, r, ql, qr, cb);
+    }
+  }
+}
+
 export function findEdgeIntersections(edges: EdgeGeom[]): Crossing[] {
   const crossings: Crossing[] = [];
   const indexed: IndexedEdge[] = [];
@@ -358,30 +477,80 @@ export function findEdgeIntersections(edges: EdgeGeom[]): Crossing[] {
     return crossings;
   }
 
-  // Sweep-line by minX to prune disjoint edge bounding boxes in O(E log E + overlapping pairs)
-  // instead of O(E^2), then sort candidate pairs by (origIndexA, origIndexB) to preserve
-  // exact crossing emission order and tie-breaking semantics.
-  const byMinX = [...indexed].sort((a, b) => a.minX - b.minX);
+  // 2D Y-sweep paired with a coordinate-compressed X interval segment tree so
+  // disjoint edge bounding boxes are pruned in strict O(E log E + K log E) time
+  // in BOTH vertically stacked TD pipelines and horizontally laid out LR graphs,
+  // then sorted by (origIndexA, origIndexB) to preserve exact emission order.
+  const halfEps = ENDPOINT_EPSILON * 0.5;
+  interface EdgeYSweepEvent {
+    y: number;
+    kind: 0 | 1; // 0 = start, 1 = end (starts before ends at identical Y)
+    idx: number;
+  }
+  const events: EdgeYSweepEvent[] = [];
+  const rawXs: number[] = [];
+  for (const [idx, item] of indexed.entries()) {
+    const x1 = item.minX - halfEps;
+    const x2 = item.maxX + halfEps;
+    const y1 = item.minY - halfEps;
+    const y2 = item.maxY + halfEps;
+    if (
+      !Number.isFinite(x1) ||
+      !Number.isFinite(x2) ||
+      !Number.isFinite(y1) ||
+      !Number.isFinite(y2)
+    ) {
+      continue;
+    }
+    rawXs.push(x1, x2);
+    events.push({ y: y1, kind: 0, idx }, { y: y2, kind: 1, idx });
+  }
+  if (events.length < 4) {
+    return crossings;
+  }
+
+  rawXs.sort((a, b) => a - b);
+  const xToIdx = new Map<number, number>();
+  let coordCount = 0;
+  for (const x of rawXs) {
+    if (!xToIdx.has(x)) {
+      xToIdx.set(x, coordCount++);
+    }
+  }
+
+  const xL = new Int32Array(indexed.length);
+  const xR = new Int32Array(indexed.length);
+  for (const [idx, item] of indexed.entries()) {
+    const l = xToIdx.get(item.minX - halfEps);
+    const r = xToIdx.get(item.maxX + halfEps);
+    if (l !== undefined && r !== undefined) {
+      xL[idx] = l;
+      xR[idx] = r;
+    }
+  }
+
+  events.sort((a, b) => (a.y !== b.y ? a.y - b.y : a.kind - b.kind));
+
+  const edgeTree = new EdgeIntervalSegTree(coordCount, indexed.length);
   const candidatePairs: [IndexedEdge, IndexedEdge][] = [];
 
-  for (let i = 0; i < byMinX.length; i++) {
-    const itemA = byMinX[i];
-    for (let j = i + 1; j < byMinX.length; j++) {
-      const itemB = byMinX[j];
-      if (itemB.minX > itemA.maxX + ENDPOINT_EPSILON) {
-        break;
-      }
-      if (
-        itemA.maxY + ENDPOINT_EPSILON < itemB.minY ||
-        itemB.maxY + ENDPOINT_EPSILON < itemA.minY
-      ) {
-        continue;
-      }
-      if (itemA.origIndex < itemB.origIndex) {
-        candidatePairs.push([itemA, itemB]);
-      } else {
-        candidatePairs.push([itemB, itemA]);
-      }
+  for (const ev of events) {
+    const idx = ev.idx;
+    const ql = xL[idx];
+    const qr = xR[idx];
+    if (ev.kind === 0) {
+      const itemA = indexed[idx];
+      edgeTree.query(ql, qr, (otherIdx) => {
+        const itemB = indexed[otherIdx];
+        if (itemA.origIndex < itemB.origIndex) {
+          candidatePairs.push([itemA, itemB]);
+        } else {
+          candidatePairs.push([itemB, itemA]);
+        }
+      });
+      edgeTree.add(idx, ql, qr);
+    } else {
+      edgeTree.remove(idx, ql, qr);
     }
   }
 
@@ -1032,6 +1201,15 @@ export function applyLineJumpsToSvg(
     return;
   }
 
+  interface PendingNeoDashUpdate {
+    pathEl: SVGPathElement;
+    originalStyle: string;
+    neoDashSpec: NeoStrokeDashSpec;
+  }
+  const pendingNeoDashUpdates: PendingNeoDashUpdate[] = [];
+
+  // Phase 1 (write-only): rewrite all edge `d` attributes first without triggering
+  // interleaved SVG layout flushes via `getTotalLength()`.
   for (const renderedEdge of renderedEdges) {
     const jumps = jumpsByEdge.get(renderedEdge.id) ?? [];
     const gapBoxes = gapBoxesByEdge?.get(renderedEdge.id);
@@ -1070,14 +1248,26 @@ export function applyLineJumpsToSvg(
     pathEl.setAttribute('d', newD);
 
     if (neoDashSpec && typeof (pathEl as SVGPathElement).getTotalLength === 'function') {
-      const newLen = (pathEl as SVGPathElement).getTotalLength();
-      if (Number.isFinite(newLen) && newLen >= 0) {
-        const newDasharray = formatNeoStrokeDasharray(neoDashSpec, newLen);
-        const cleaned = originalStyle
-          .replace(/stroke-dasharray\s*:[^;]*;?/g, `stroke-dasharray: ${newDasharray};`)
-          .replace(/;\s*;+/g, ';');
-        pathEl.setAttribute('style', cleaned);
-      }
+      pendingNeoDashUpdates.push({
+        pathEl: pathEl as SVGPathElement,
+        originalStyle,
+        neoDashSpec,
+      });
+    }
+  }
+
+  // Phase 2 (read-only): batch all `getTotalLength()` reads into a single layout pass.
+  const measuredLengths = pendingNeoDashUpdates.map((entry) => entry.pathEl.getTotalLength());
+
+  // Phase 3 (write-only): apply all recomputed `neo` `stroke-dasharray` styles.
+  for (const [idx, entry] of pendingNeoDashUpdates.entries()) {
+    const newLen = measuredLengths[idx];
+    if (Number.isFinite(newLen) && newLen >= 0) {
+      const newDasharray = formatNeoStrokeDasharray(entry.neoDashSpec, newLen);
+      const cleaned = entry.originalStyle
+        .replace(/stroke-dasharray\s*:[^;]*;?/g, `stroke-dasharray: ${newDasharray};`)
+        .replace(/;\s*;+/g, ';');
+      entry.pathEl.setAttribute('style', cleaned);
     }
   }
 }

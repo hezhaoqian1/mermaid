@@ -771,6 +771,69 @@ describe('lineJump', () => {
       const e2 = group.node()!.querySelector('path[data-id="e2"]')!;
       expect(e2.getAttribute('d')).toBe('M5,0 L5,10');
     });
+
+    it('batches all path d writes before reading getTotalLength() and updating neo styles', () => {
+      const n = 10;
+      const edges: EdgeGeom[] = [
+        {
+          id: 'spine',
+          points: [
+            { x: 100, y: 0 },
+            { x: 100, y: n * 30 + 30 },
+          ],
+          curve: 'linear',
+        },
+        ...Array.from({ length: n }, (_, i) => ({
+          id: `h${i}`,
+          points: [
+            { x: 0, y: (i + 1) * 30 },
+            { x: 200, y: (i + 1) * 30 },
+          ],
+          curve: 'linear' as const,
+        })),
+      ];
+
+      const { group } = makeGroup([
+        { id: 'spine', d: `M100,0 L100,${n * 30 + 30}` },
+        ...Array.from({ length: n }, (_, i) => ({
+          id: `h${i}`,
+          d: `M0,${(i + 1) * 30} L200,${(i + 1) * 30}`,
+        })),
+      ]);
+
+      const ops: ('write-d' | 'read-len' | 'write-style')[] = [];
+      for (let i = 0; i < n; i++) {
+        const pathEl = group.node()!.querySelector(`path[data-id="h${i}"]`)!;
+        pathEl.setAttribute('style', 'stroke-dasharray: 0 4 192 4; stroke-dashoffset: 0;');
+        const origSetAttr = pathEl.setAttribute.bind(pathEl);
+        pathEl.setAttribute = (name: string, val: string) => {
+          if (name === 'd') {
+            ops.push('write-d');
+          } else if (name === 'style') {
+            ops.push('write-style');
+          }
+          origSetAttr(name, val);
+        };
+        (pathEl as unknown as { getTotalLength: () => number }).getTotalLength = () => {
+          ops.push('read-len');
+          return 212;
+        };
+      }
+
+      applyLineJumpsToSvg(group, edges, { enabled: true, jumpRadius: 6, jumpStyle: 'arc' });
+
+      const firstReadIdx = ops.indexOf('read-len');
+      const lastReadIdx = ops.lastIndexOf('read-len');
+      const lastWriteDIdx = ops.lastIndexOf('write-d');
+      const firstWriteStyleIdx = ops.indexOf('write-style');
+
+      expect(firstReadIdx).toBeGreaterThanOrEqual(n);
+      expect(lastWriteDIdx).toBeLessThan(firstReadIdx);
+      expect(firstWriteStyleIdx).toBeGreaterThan(lastReadIdx);
+      expect(group.node()!.querySelector('path[data-id="h0"]')!.getAttribute('style')).toContain(
+        'stroke-dasharray: 0 4 204 4;'
+      );
+    });
   });
 
   describe('hops with too little room next to a bend', () => {
@@ -935,6 +998,56 @@ describe('lineJump', () => {
       // between the end of the corner and the start of the arc.
       expect(openAt - 107.071).toBeCloseTo(2, 2);
       expect(radius).toBeCloseTo(3.929, 2);
+    });
+  });
+
+  describe('large-graph TD scaling (CROSS-P1-2)', () => {
+    it('finds edge intersections in O(E log E + K log E) on 5,000 vertically stacked TD edges sharing the same X column', () => {
+      // 5,000 disjoint vertical/diagonal edges all sharing X=[100, 150] at distinct Y bands
+      // (plus 3 real crossing pairs at the top, middle, and bottom to verify exact detection).
+      const edges: EdgeGeom[] = Array.from({ length: 5000 }, (_, i) => ({
+        id: `td_${i}`,
+        points: [
+          { x: 100, y: i * 40 },
+          { x: 150, y: i * 40 + 20 },
+        ],
+        curve: 'linear',
+      }));
+      edges.push(
+        {
+          id: 'cross_top',
+          points: [
+            { x: 90, y: 10 * 40 + 10 },
+            { x: 160, y: 10 * 40 + 10 },
+          ],
+          curve: 'linear',
+        },
+        {
+          id: 'cross_mid',
+          points: [
+            { x: 90, y: 2500 * 40 + 10 },
+            { x: 160, y: 2500 * 40 + 10 },
+          ],
+          curve: 'linear',
+        },
+        {
+          id: 'cross_bot',
+          points: [
+            { x: 90, y: 4990 * 40 + 10 },
+            { x: 160, y: 4990 * 40 + 10 },
+          ],
+          curve: 'linear',
+        }
+      );
+
+      const t0 = performance.now();
+      const crossings = findEdgeIntersections(edges);
+      const elapsedMs = performance.now() - t0;
+
+      expect(crossings).toHaveLength(3);
+      expect(crossings.map((c) => c.jumpEdgeId)).toEqual(['cross_top', 'cross_mid', 'cross_bot']);
+      // 1D X-sweep degrades to 12.5M inner iterations (~70-250ms); 2D Y-sweep + X segment tree runs < 40ms.
+      expect(elapsedMs).toBeLessThan(40);
     });
   });
 });
