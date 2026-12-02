@@ -435,4 +435,69 @@ describe('PR #R6B GitGraph (LR & TB) CJK label, branch box & tag collision avoid
       }
     }
   });
+
+  it('7. TB large multi-commit graph (400 tagged + 400 labeled adjacent commits) scales without O(N^2) blowup', async () => {
+    const restore = installSvgBBoxMock();
+    try {
+      setConfig({
+        gitGraph: {
+          rotateCommitLabel: true,
+          showBranches: true,
+          showCommitLabel: true,
+          parallelCommits: true,
+        },
+      });
+      const lines: string[] = ['gitGraph TB:', '    commit id: "root"', '    branch b1'];
+      lines.push('    checkout b1');
+      for (let i = 0; i < 400; i++) {
+        lines.push(`    commit id: "t${i}" tag: "版本标签${i}"`);
+      }
+      lines.push('    checkout main', '    branch b2', '    checkout b2');
+      for (let i = 0; i < 400; i++) {
+        lines.push(`    commit id: "长中文提交记录说明${i}"`);
+      }
+      const src = lines.join('\n');
+
+      gitGraphDiagram.db.clear?.();
+      await gitGraphDiagram.parser.parse(src);
+
+      const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svgEl.setAttribute('id', 'git-tb-large-400x400');
+      document.body.appendChild(svgEl);
+
+      const t0 = performance.now();
+      await gitGraphDiagram.renderer.draw(src, 'git-tb-large-400x400', '1.0', {
+        db: gitGraphDiagram.db,
+      } as unknown as Diagram);
+      const drawMs = performance.now() - t0;
+
+      const branchLines = [...svgEl.querySelectorAll('line.branch')];
+      expect(branchLines).toHaveLength(3);
+      const gapB1B2 =
+        Number(branchLines[2].getAttribute('x1')) - Number(branchLines[1].getAttribute('x1'));
+      // Overlapping b1 tags and b2 CJK labels must expand the column step well beyond default ~97px
+      expect(gapB1B2).toBeGreaterThanOrEqual(218);
+
+      // Must produce the exact same column gap as a minimal 2-commit reference with identical max-width spans
+      const refSrc = `gitGraph TB:
+    commit id: "root"
+    branch b1
+    checkout b1
+    commit id: "t399" tag: "版本标签399"
+    checkout main
+    branch b2
+    checkout b2
+    commit id: "长中文提交记录说明399"`;
+      const svgRef = await renderGitGraph('git-tb-large-ref', refSrc);
+      const refLines = [...svgRef.querySelectorAll('line.branch')];
+      const gapRef =
+        Number(refLines[2].getAttribute('x1')) - Number(refLines[1].getAttribute('x1'));
+      expect(gapB1B2).toBe(gapRef);
+
+      // Even including jsdom SVG DOM creation for 801 commits, sweep-line keeps draw comfortably fast
+      expect(drawMs).toBeLessThan(3000);
+    } finally {
+      restore();
+    }
+  });
 });

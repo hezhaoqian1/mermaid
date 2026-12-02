@@ -1239,6 +1239,101 @@ const estimateTbBtCommitY = (
   return yByCommit;
 };
 
+interface SweepSpanEvent {
+  y: number;
+  endY: number;
+  reach: number;
+  isTag: boolean;
+}
+
+const pushMaxReachHeap = (heap: SweepSpanEvent[], item: SweepSpanEvent): void => {
+  heap.push(item);
+  let i = heap.length - 1;
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (heap[parent].reach >= heap[i].reach) {
+      break;
+    }
+    const tmp = heap[parent];
+    heap[parent] = heap[i];
+    heap[i] = tmp;
+    i = parent;
+  }
+};
+
+const popMaxReachHeap = (heap: SweepSpanEvent[]): void => {
+  if (heap.length <= 1) {
+    heap.length = 0;
+    return;
+  }
+  heap[0] = heap.pop()!;
+  let i = 0;
+  const n = heap.length;
+  while (true) {
+    const left = (i << 1) + 1;
+    const right = left + 1;
+    let largest = i;
+    if (left < n && heap[left].reach > heap[largest].reach) {
+      largest = left;
+    }
+    if (right < n && heap[right].reach > heap[largest].reach) {
+      largest = right;
+    }
+    if (largest === i) {
+      break;
+    }
+    const tmp = heap[i];
+    heap[i] = heap[largest];
+    heap[largest] = tmp;
+    i = largest;
+  }
+};
+
+/**
+ * Computes max(t.rightReach + l.leftReach + clearanceGap) over all tag/label pairs
+ * whose vertical intervals satisfy `t.maxY + clearanceGap >= l.minY && l.maxY + clearanceGap >= t.minY`
+ * in strict O((T + L) log(T + L)) time using a dual max-heap sweep line.
+ */
+const computeMaxVerticalOverlapGap = (
+  curTags: { minY: number; maxY: number; rightReach: number }[],
+  nextLabels: { minY: number; maxY: number; leftReach: number }[],
+  clearanceGap: number
+): number => {
+  if (curTags.length === 0 || nextLabels.length === 0) {
+    return 0;
+  }
+  const events: SweepSpanEvent[] = [];
+  for (const t of curTags) {
+    if (t.maxY + clearanceGap >= t.minY) {
+      events.push({ y: t.minY, endY: t.maxY + clearanceGap, reach: t.rightReach, isTag: true });
+    }
+  }
+  for (const l of nextLabels) {
+    if (l.maxY + clearanceGap >= l.minY) {
+      events.push({ y: l.minY, endY: l.maxY + clearanceGap, reach: l.leftReach, isTag: false });
+    }
+  }
+  events.sort((a, b) => a.y - b.y);
+
+  const tagHeap: SweepSpanEvent[] = [];
+  const labelHeap: SweepSpanEvent[] = [];
+  let maxNeeded = 0;
+
+  for (const ev of events) {
+    const ownHeap = ev.isTag ? tagHeap : labelHeap;
+    const otherHeap = ev.isTag ? labelHeap : tagHeap;
+    while (otherHeap.length > 0 && otherHeap[0].endY < ev.y) {
+      popMaxReachHeap(otherHeap);
+    }
+    if (otherHeap.length > 0) {
+      maxNeeded = Math.max(maxNeeded, ev.reach + otherHeap[0].reach + clearanceGap);
+    }
+    pushMaxReachHeap(ownHeap, ev);
+  }
+
+  return maxNeeded;
+};
+
 const computeBranchStepExtras = (
   branches: { name: string }[],
   branchBBoxes: DOMRect[],
@@ -1315,7 +1410,7 @@ const computeBranchStepExtras = (
           commit.branch,
           Math.max(maxTagRightTbByBranch.get(commit.branch) ?? 0, rightReach)
         );
-        const rawPos = commitY - LAYOUT_OFFSET;
+        const rawPos = dir === 'BT' && isParallelCommits ? commitY : commitY - LAYOUT_OFFSET;
         const minY = rawPos + 12 - (halfH + 2) * SQRT1_2;
         const maxY =
           rawPos +
@@ -1358,22 +1453,13 @@ const computeBranchStepExtras = (
       const labelLeftNeeded = (maxLabelLeftTbByBranch.get(nextBranch) ?? 0) + 16;
       const tagRightNeeded = (maxTagRightTbByBranch.get(curBranch) ?? 0) + 16;
       // Check actual vertical interval overlap between branch i's tags and branch i+1's commit labels
-      // (accurately covers parallelCommits: true and multi-step rotated labels/stacked tags).
-      let verticalOverlapTagLabelNeeded = 0;
+      // in O((T + L) log(T + L)) time via sweep line (covers parallelCommits: true and stacked tags).
       const curTags = tbTagSpansByBranch.get(curBranch);
       const nextLabels = tbLabelSpansByBranch.get(nextBranch);
-      if (curTags && nextLabels) {
-        for (const t of curTags) {
-          for (const l of nextLabels) {
-            if (t.maxY + LABEL_CLEARANCE_GAP >= l.minY && l.maxY + LABEL_CLEARANCE_GAP >= t.minY) {
-              verticalOverlapTagLabelNeeded = Math.max(
-                verticalOverlapTagLabelNeeded,
-                t.rightReach + l.leftReach + LABEL_CLEARANCE_GAP
-              );
-            }
-          }
-        }
-      }
+      const verticalOverlapTagLabelNeeded =
+        curTags && nextLabels
+          ? computeMaxVerticalOverlapGap(curTags, nextLabels, LABEL_CLEARANCE_GAP)
+          : 0;
       const requiredGap = Math.max(
         headerNeeded,
         labelLeftNeeded,
@@ -1970,5 +2056,54 @@ if (import.meta.vitest) {
 
     expect(closestParent).toBe('parent3');
     commitPos.clear();
+  });
+
+  it('computeMaxVerticalOverlapGap matches O(T*L) brute force and scales O((T+L) log(T+L))', () => {
+    const gap = 8;
+    // Exact equivalence across edge cases: exact ties, boundary touches, nested spans, non-overlapping spans
+    const tags = [
+      { minY: 0, maxY: 20, rightReach: 90 },
+      { minY: 28, maxY: 50, rightReach: 140 }, // touches l1 at boundary (50+8 >= 58)
+      { minY: 28, maxY: 30, rightReach: 200 }, // same minY tie, short span
+      { minY: 100, maxY: 160, rightReach: 75 },
+      { minY: 110, maxY: 120, rightReach: 180 },
+      { minY: 300, maxY: 320, rightReach: 250 }, // isolated
+    ];
+    const labels = [
+      { minY: 58, maxY: 90, leftReach: 60 },
+      { minY: 28, maxY: 40, leftReach: 110 }, // exact minY tie with two tags
+      { minY: 115, maxY: 150, leftReach: 85 },
+      { minY: 140, maxY: 170, leftReach: 130 }, // overlaps tag[3] (100..160), NOT tag[4] (110..120)
+      { minY: 400, maxY: 420, leftReach: 300 }, // isolated
+    ];
+
+    let bruteMax = 0;
+    for (const t of tags) {
+      for (const l of labels) {
+        if (t.maxY + gap >= l.minY && l.maxY + gap >= t.minY) {
+          bruteMax = Math.max(bruteMax, t.rightReach + l.leftReach + gap);
+        }
+      }
+    }
+    expect(computeMaxVerticalOverlapGap(tags, labels, gap)).toBe(bruteMax);
+    expect(computeMaxVerticalOverlapGap([], labels, gap)).toBe(0);
+    expect(computeMaxVerticalOverlapGap(tags, [], gap)).toBe(0);
+
+    // Deterministic stress test: 2000 tags x 2000 labels must finish in O(N log N) time
+    const largeTags = Array.from({ length: 2000 }, (_, i) => ({
+      minY: i * 50,
+      maxY: i * 50 + 60,
+      rightReach: 40 + (i % 17) * 5,
+    }));
+    const largeLabels = Array.from({ length: 2000 }, (_, i) => ({
+      minY: i * 50 + 10,
+      maxY: i * 50 + 55,
+      leftReach: 30 + (i % 13) * 7,
+    }));
+    const t0 = performance.now();
+    const res = computeMaxVerticalOverlapGap(largeTags, largeLabels, gap);
+    const elapsedMs = performance.now() - t0;
+    expect(res).toBeGreaterThan(200);
+    expect(elapsedMs).toBeLessThan(100);
   });
 }
