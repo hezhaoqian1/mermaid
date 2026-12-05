@@ -2,7 +2,7 @@ import type { Diagram } from '../../Diagram.js';
 import type { VennData, VennDB, VennTextData, VennStyleData } from './vennTypes.js';
 import type { DiagramRenderer, DrawDefinition } from '../../diagram-api/types.js';
 import type { VennDiagramConfig } from '../../config.type.js';
-import type { Selection } from 'd3';
+import type { BaseType, Selection } from 'd3';
 import { select as d3select } from 'd3';
 // @ts-expect-error Incorrect khroma types
 import { isDark, lighten, darken, transparentize } from 'khroma';
@@ -11,6 +11,13 @@ import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import * as venn from '@upsetjs/venn.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
 import rough from 'roughjs';
+import {
+  computeVennRegionLayout,
+  computeVennTitleLayout,
+  type VennCircleSpec,
+  type VennPlacedLabel,
+  type VennRegionLayoutResult,
+} from './vennLayout.js';
 
 type DummyD3Root = Selection<HTMLDivElement, unknown, null, undefined>;
 
@@ -62,10 +69,15 @@ export const draw: DrawDefinition = (
 
   // Configurable viewBox size with scale factor for proportional rendering
   const svgWidth = config?.width ?? 800;
-  const svgHeight = config?.height ?? 450;
+  const baseSvgHeight = config?.height ?? 450;
   const REFERENCE_WIDTH = 1600;
   const scale = svgWidth / REFERENCE_WIDTH;
-  const titleHeight = title ? 48 * scale : 0;
+  const baseTitleHeight = title ? 48 * scale : 0;
+  const titleLayout = title ? computeVennTitleLayout(title, svgWidth, scale) : undefined;
+  const titleHeight = titleLayout ? titleLayout.titleHeight : 0;
+  const vennAreaHeight = Math.max(120, baseSvgHeight - baseTitleHeight);
+  const svgHeight = vennAreaHeight + titleHeight;
+  const padding = config?.padding ?? 15;
 
   const defaultTextColor = themeVariables.primaryTextColor ?? themeVariables.textColor;
 
@@ -73,47 +85,136 @@ export const draw: DrawDefinition = (
   const svg = selectSvgElement(id);
   svg.attr('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
 
-  if (title) {
-    svg
-      .append('text')
-      .text(title)
-      .attr('class', 'venn-title')
-      .attr('font-size', `${32 * scale}px`)
-      .attr('text-anchor', 'middle')
-      .attr('dominant-baseline', 'middle')
-      .attr('x', '50%')
-      .attr('y', 32 * scale)
-      .style('fill', themeVariables.vennTitleTextColor || themeVariables.titleColor);
+  if (titleLayout && titleLayout.lines.length > 0) {
+    const titleColor = themeVariables.vennTitleTextColor ?? themeVariables.titleColor;
+    if (titleLayout.lines.length === 1) {
+      svg
+        .append('text')
+        .text(titleLayout.lines[0])
+        .attr('class', 'venn-title')
+        .attr('font-size', `${titleLayout.fontSize}px`)
+        .style('font-size', `${titleLayout.fontSize}px`)
+        .attr('text-anchor', 'middle')
+        .attr('dominant-baseline', 'middle')
+        .attr('x', '50%')
+        .attr('y', titleLayout.firstLineY)
+        .style('fill', titleColor);
+    } else {
+      const titleEl = svg
+        .append('text')
+        .attr('class', 'venn-title')
+        .attr('font-size', `${titleLayout.fontSize}px`)
+        .style('font-size', `${titleLayout.fontSize}px`)
+        .attr('text-anchor', 'middle')
+        .attr('dominant-baseline', 'middle')
+        .attr('x', svgWidth / 2)
+        .attr('y', titleLayout.firstLineY)
+        .style('fill', titleColor);
+      for (const [idx, line] of titleLayout.lines.entries()) {
+        titleEl
+          .append('tspan')
+          .attr('x', svgWidth / 2)
+          .attr('dy', idx === 0 ? 0 : titleLayout.lineHeight)
+          .text(line);
+      }
+    }
   }
 
   // Get the original SVG output of Venn.js from a dummy root
   const dummyD3root: DummyD3Root = d3select(document.createElement('div'));
-  const vennDiagram = venn
-    .VennDiagram()
-    .width(svgWidth)
-    .height(svgHeight - titleHeight);
+  const vennDiagram = venn.VennDiagram().width(svgWidth).height(vennAreaHeight).padding(padding);
   dummyD3root.datum(renderSets).call(vennDiagram as never);
 
   const roughSvg = isHandDrawn
     ? rough.svg(dummyD3root.select('svg').node() as SVGSVGElement)
     : undefined;
 
-  // Compute layout areas so we can position additional text nodes
+  // Compute layout areas so we can position labels and additional text nodes accurately
   const layoutAreas = venn.layout(renderSets, {
     width: svgWidth,
-    height: svgHeight - titleHeight,
-    padding: config?.padding ?? 15,
+    height: vennAreaHeight,
+    padding,
   });
 
-  // Build a lookup table from set key to layout area
+  // Build a lookup table from set key to layout area and collect all single-set circles
   const layoutByKey = new Map<string, (typeof layoutAreas)[number]>();
+  const allCircles: VennCircleSpec[] = [];
   for (const area of layoutAreas) {
-    const key = stableSetsKey([...area.data.sets].sort());
+    const sortedSets = [...area.data.sets].sort();
+    const key = stableSetsKey(sortedSets);
     layoutByKey.set(key, area);
+    if (sortedSets.length === 1 && area.circles.length > 0) {
+      allCircles.push({
+        id: sortedSets[0],
+        x: area.circles[0].x,
+        y: area.circles[0].y,
+        radius: area.circles[0].radius,
+      });
+    }
+  }
+
+  // Group text nodes by normalized sorted set key
+  const nodesByArea = new Map<string, VennTextData[]>();
+  for (const node of textNodes) {
+    const key = stableSetsKey([...node.sets].sort());
+    const existing = nodesByArea.get(key);
+    if (existing) {
+      existing.push(node);
+    } else {
+      nodesByArea.set(key, [node]);
+    }
+  }
+
+  // Precompute circle-contained label + text-node layout for every Venn region
+  const regionLayoutByKey = new Map<string, VennRegionLayoutResult>();
+  for (const [key, area] of layoutByKey.entries()) {
+    if (!area.text) {
+      continue;
+    }
+    const ownerSetIds = new Set(area.data.sets);
+    const owners =
+      allCircles.length > 0
+        ? allCircles.filter((c) => ownerSetIds.has(c.id))
+        : area.circles.map((c, idx) => ({
+            id: area.data.sets[idx] ?? String(idx),
+            x: c.x,
+            y: c.y,
+            radius: c.radius,
+          }));
+    const others = allCircles.filter((c) => !ownerSetIds.has(c.id));
+    const resolvedLabel =
+      area.data.label ?? (area.data.sets.length === 1 ? (area.data.sets[0] ?? '') : '');
+    const areaItems = (nodesByArea.get(key) ?? []).map((node) => ({
+      id: node.id,
+      text: node.label ?? node.id,
+    }));
+
+    regionLayoutByKey.set(
+      key,
+      computeVennRegionLayout({
+        anchorX: area.text.x,
+        anchorY: area.text.y,
+        label: resolvedLabel,
+        items: areaItems,
+        owners,
+        others,
+        scale,
+        canvasWidth: svgWidth,
+        canvasHeight: vennAreaHeight,
+      })
+    );
   }
 
   if (textNodes.length > 0) {
-    renderTextNodes(config, layoutByKey, dummyD3root, textNodes, scale, styleByKey);
+    renderTextNodes(
+      config,
+      layoutByKey,
+      nodesByArea,
+      regionLayoutByKey,
+      dummyD3root,
+      scale,
+      styleByKey
+    );
   }
 
   // Style the set circles with theme colors
@@ -162,10 +263,14 @@ export const draw: DrawDefinition = (
     // Blend border color toward black (light theme) or white (dark theme) for readable text
     const textColor: string =
       customStyle?.color || (themeDark ? lighten(baseColor, 30) : darken(baseColor, 30));
-    group
-      .select('text')
-      .style('font-size', `${48 * scale}px`)
-      .style('fill', textColor);
+    const textSel = group.select('text');
+    const regionLayout = regionLayoutByKey.get(setsKey);
+    if (regionLayout?.label) {
+      applyPlacedLabel(textSel, regionLayout.label, regionLayout.items.length > 0);
+    } else {
+      textSel.style('font-size', `${48 * scale}px`);
+    }
+    textSel.style('fill', textColor);
   });
 
   // Style the union labels
@@ -199,22 +304,36 @@ export const draw: DrawDefinition = (
         group.select('path').style('fill-opacity', 0);
       }
 
-      group
-        .select('text')
-        .style('font-size', `${48 * scale}px`)
-        .style('fill', customStyle?.color ?? themeVariables.vennSetTextColor ?? defaultTextColor);
+      const textSel = group.select('text');
+      const regionLayout = regionLayoutByKey.get(setsKey);
+      if (regionLayout?.label) {
+        applyPlacedLabel(textSel, regionLayout.label, regionLayout.items.length > 0);
+      } else {
+        textSel.style('font-size', `${48 * scale}px`);
+      }
+      textSel.style(
+        'fill',
+        customStyle?.color ?? themeVariables.vennSetTextColor ?? defaultTextColor
+      );
     });
   } else {
-    dummyD3root
-      .selectAll('.venn-intersection text')
-      .style('font-size', `${48 * scale}px`)
-      .style('fill', (e) => {
-        const data = e as VennData;
-        const setsKey = stableSetsKey([...data.sets].sort());
-        return (
-          styleByKey.get(setsKey)?.color ?? themeVariables.vennSetTextColor ?? defaultTextColor
-        );
-      });
+    dummyD3root.selectAll('.venn-intersection').each(function (d) {
+      const group = d3select(this as Element);
+      const data = d as VennData;
+      const setsKey = stableSetsKey([...data.sets].sort());
+      const customStyle = styleByKey.get(setsKey);
+      const textSel = group.select('text');
+      const regionLayout = regionLayoutByKey.get(setsKey);
+      if (regionLayout?.label) {
+        applyPlacedLabel(textSel, regionLayout.label, regionLayout.items.length > 0);
+      } else {
+        textSel.style('font-size', `${48 * scale}px`);
+      }
+      textSel.style(
+        'fill',
+        customStyle?.color ?? themeVariables.vennSetTextColor ?? defaultTextColor
+      );
+    });
     dummyD3root
       .selectAll('.venn-intersection path')
       .style('fill-opacity', (e) => {
@@ -240,6 +359,35 @@ export const draw: DrawDefinition = (
   configureSvgSize(svg, svgHeight, svgWidth, config?.useMaxWidth ?? true);
 };
 
+function applyPlacedLabel(
+  textSel: Selection<BaseType, unknown, null, undefined>,
+  placed: VennPlacedLabel,
+  isSectionHeader: boolean
+) {
+  if (textSel.empty() || placed.lines.length === 0) {
+    return;
+  }
+  const firstLineY = placed.y - ((placed.lines.length - 1) * placed.lineHeight) / 2;
+  textSel
+    .attr('x', placed.x)
+    .attr('y', firstLineY)
+    .attr('dy', null)
+    .attr('text-anchor', 'middle')
+    .style('font-size', `${placed.fontSize}px`);
+  if (isSectionHeader) {
+    textSel.style('font-weight', '600');
+  }
+  textSel.selectAll('*').remove();
+  textSel.text(null);
+  for (const [idx, line] of placed.lines.entries()) {
+    textSel
+      .append('tspan')
+      .attr('x', placed.x)
+      .attr('dy', idx === 0 ? '0.35em' : placed.lineHeight)
+      .text(line);
+  }
+}
+
 function stableSetsKey(setIds: string[]): string {
   return setIds.join('|');
 }
@@ -247,8 +395,9 @@ function stableSetsKey(setIds: string[]): string {
 function renderTextNodes(
   config: Required<VennDiagramConfig>,
   layoutByKey: Map<string, venn.IVennLayout<VennData>>,
+  nodesByArea: Map<string, VennTextData[]>,
+  regionLayoutByKey: Map<string, VennRegionLayoutResult>,
   dummyD3root: DummyD3Root,
-  textNodes: VennTextData[],
   scale: number,
   styleByKey: Map<string, Record<string, string>>
 ) {
@@ -256,115 +405,84 @@ function renderTextNodes(
   const vennSvg = dummyD3root.select('svg');
   const textGroup = vennSvg.append('g').attr('class', 'venn-text-nodes');
 
-  // Group text nodes by the set key they belong to
-  const nodesByArea = new Map<string, VennTextData[]>();
-  for (const node of textNodes) {
-    const key = stableSetsKey(node.sets);
-    const existing = nodesByArea.get(key);
-    if (existing) {
-      existing.push(node);
-    } else {
-      nodesByArea.set(key, [node]);
-    }
-  }
-
-  // For each area, compute a text box and place nodes in a grid.
+  // For each area, place nodes using precomputed circle-contained row bands.
   for (const [key, nodes] of nodesByArea.entries()) {
     const area = layoutByKey.get(key);
-    if (!area?.text) {
+    const regionLayout = regionLayoutByKey.get(key);
+    if (!area?.text || !regionLayout || regionLayout.items.length === 0) {
       continue;
     }
-    // Calculate the center point and a safe inner radius for text.
     const centerX = area.text.x;
     const centerY = area.text.y;
-    const minCircleRadius = Math.min(...area.circles.map((c) => c.radius));
-    const innerRadiusRaw = Math.min(
-      ...area.circles.map((c) => c.radius - Math.hypot(centerX - c.x, centerY - c.y))
-    );
-    let innerRadius = Number.isFinite(innerRadiusRaw) ? Math.max(0, innerRadiusRaw) : 0;
-    if (innerRadius === 0 && Number.isFinite(minCircleRadius)) {
-      innerRadius = minCircleRadius * 0.6;
+    const nodeById = new Map<string, VennTextData>();
+    for (const node of nodes) {
+      nodeById.set(node.id, node);
     }
 
     // Render text area container
     const areaGroup = textGroup
       .append('g')
       .attr('class', 'venn-text-area')
-      .attr('font-size', `${40 * scale}px`);
+      .attr('font-size', `${regionLayout.itemFontSize}px`)
+      .style('font-size', `${regionLayout.itemFontSize}px`);
     if (useDebugLayout) {
       areaGroup
         .append('circle')
         .attr('class', 'venn-text-debug-circle')
         .attr('cx', centerX)
         .attr('cy', centerY)
-        .attr('r', innerRadius)
+        .attr('r', regionLayout.innerRadius)
         .attr('fill', 'none')
         .attr('stroke', 'purple')
         .attr('stroke-width', 1.5 * scale)
         .attr('stroke-dasharray', `${6 * scale} ${4 * scale}`);
     }
 
-    // Compute a grid within the area for placing text nodes
-    const innerWidth = Math.max(80 * scale, innerRadius * 2 * 0.95);
-    const innerHeight = Math.max(60 * scale, innerRadius * 2 * 0.95);
-    const hasLabel = area.data.label && area.data.label.length > 0;
-    const labelOffsetBase = hasLabel ? Math.min(32 * scale, innerRadius * 0.25) : 0;
-    const labelOffset = labelOffsetBase + (nodes.length <= 2 ? 30 * scale : 0);
-    const startX = centerX - innerWidth / 2;
-    const startY = centerY - innerHeight / 2 + labelOffset;
-    const cols = Math.max(1, Math.ceil(Math.sqrt(nodes.length)));
-    const rows = Math.max(1, Math.ceil(nodes.length / cols));
-    const cellWidth = innerWidth / cols;
-    const cellHeight = innerHeight / rows;
-
-    // Place each node into a grid cell
-    for (const [i, node] of nodes.entries()) {
-      const col = i % cols;
-      const row = Math.floor(i / cols);
-      const x = startX + cellWidth * (col + 0.5);
-      const y = startY + cellHeight * (row + 0.5);
-
+    for (const placedItem of regionLayout.items) {
       if (useDebugLayout) {
         areaGroup
           .append('rect')
           .attr('class', 'venn-text-debug-cell')
-          .attr('x', startX + cellWidth * col)
-          .attr('y', startY + cellHeight * row)
-          .attr('width', cellWidth)
-          .attr('height', cellHeight)
+          .attr('x', placedItem.cellX)
+          .attr('y', placedItem.cellY)
+          .attr('width', placedItem.cellWidth)
+          .attr('height', placedItem.cellHeight)
           .attr('fill', 'none')
           .attr('stroke', 'teal')
           .attr('stroke-width', 1 * scale)
           .attr('stroke-dasharray', `${4 * scale} ${3 * scale}`);
       }
 
-      const boxWidth = cellWidth * 0.9;
-      const boxHeight = cellHeight * 0.9;
-
-      // foreignObject lets us use HTML styling for auto-wrap
+      // foreignObject lets us center pre-wrapped text cleanly inside exact cell bounds
       const container = areaGroup
         .append('foreignObject')
         .attr('class', 'venn-text-node-fo')
-        .attr('width', boxWidth)
-        .attr('height', boxHeight)
-        .attr('x', x - boxWidth / 2)
-        .attr('y', y - boxHeight / 2)
+        .attr('width', placedItem.width)
+        .attr('height', placedItem.height)
+        .attr('x', placedItem.x)
+        .attr('y', placedItem.y)
         .attr('overflow', 'visible');
 
-      const textColor = styleByKey.get(node.id)?.color;
+      const sourceNode = nodeById.get(placedItem.id);
+      const rawText = sourceNode?.label ?? placedItem.id;
+      const isSingleLine = placedItem.lines.length <= 1;
+      const displayText = isSingleLine ? rawText : placedItem.lines.join('\n');
+      const textColor = styleByKey.get(placedItem.id)?.color;
       const text = container
         .append('xhtml:span')
         .attr('class', 'venn-text-node')
         .style('display', 'flex')
         .style('width', '100%')
         .style('height', '100%')
-        .style('white-space', 'normal')
+        .style('font-size', `${regionLayout.itemFontSize}px`)
+        .style('line-height', '1.22')
+        .style('white-space', isSingleLine ? 'nowrap' : 'pre-line')
         .style('align-items', 'center')
         .style('justify-content', 'center')
         .style('text-align', 'center')
-        .style('overflow-wrap', 'normal')
+        .style('overflow-wrap', 'break-word')
         .style('word-break', 'normal')
-        .text(node.label ?? node.id);
+        .text(displayText);
 
       if (textColor) {
         text.style('color', textColor);
