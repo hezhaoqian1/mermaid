@@ -6,6 +6,11 @@ import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
 import { parseFontSize } from '../../utils.js';
 import type { IshikawaDB } from './ishikawaDb.js';
+import {
+  computeIshikawaBranchSpan,
+  computeIshikawaSlotYs,
+  wrapIshikawaText,
+} from './ishikawaLayout.js';
 import type { IshikawaNode } from './ishikawaTypes.js';
 import rough from 'roughjs';
 
@@ -21,14 +26,27 @@ const SPINE_BASE_LENGTH = 250;
 const BONE_STUB = 30;
 const BONE_BASE = 60;
 const BONE_PER_CHILD = 5;
+const LABEL_BONE_GAP = 6;
+const PAIR_HORIZONTAL_GAP = 28;
+const SUB_LABEL_MAX_VISUAL_UNITS = 10;
+const CAUSE_LABEL_MAX_VISUAL_UNITS = 11;
 const ANGLE = (82 * Math.PI) / 180;
 const COS_A = Math.cos(ANGLE);
 const SIN_A = Math.sin(ANGLE);
 
 const applyPaddedViewBox = (svgEl: SVG, pad: number, maxW: boolean) => {
-  const bbox = svgEl.node()!.getBBox();
-  const w = bbox.width + pad * 2;
-  const h = bbox.height + pad * 2;
+  const bbox = svgEl.node()?.getBBox?.();
+  if (
+    !bbox ||
+    !Number.isFinite(bbox.x) ||
+    !Number.isFinite(bbox.y) ||
+    !Number.isFinite(bbox.width) ||
+    !Number.isFinite(bbox.height)
+  ) {
+    return;
+  }
+  const w = Math.max(1, bbox.width) + pad * 2;
+  const h = Math.max(1, bbox.height) + pad * 2;
   configureSvgSize(svgEl, h, w, maxW);
   svgEl.attr('viewBox', `${bbox.x - pad} ${bbox.y - pad} ${w} ${h}`);
 };
@@ -96,6 +114,11 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
 
   spineX -= 20;
 
+  const lineHeight = Math.round(fontSize * 1.25);
+  const flattenedByCause = causes.map((cause, idx) =>
+    flattenTree(cause.children ?? [], idx % 2 === 0 ? -1 : 1)
+  );
+
   const upperCauses = causes.filter((_, i) => i % 2 === 0);
   const lowerCauses = causes.filter((_, i) => i % 2 === 1);
 
@@ -116,6 +139,25 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   upperLen = Math.max(upperLen, upperStats.max * minSpacing);
   lowerLen = Math.max(lowerLen, lowerStats.max * minSpacing);
 
+  // Account for actual wrapped multi-line label heights so no vertical collisions occur.
+  for (const [idx, flat] of flattenedByCause.entries()) {
+    const slotMetrics = flat.yOrder.map((entryIdx) => ({
+      lineCount: flat.entries[entryIdx].lineCount,
+    }));
+    const neededSpan = computeIshikawaBranchSpan(
+      slotMetrics,
+      fontSize,
+      lineHeight,
+      SIN_A,
+      SPINE_BASE_LENGTH * 0.3
+    );
+    if (idx % 2 === 0) {
+      upperLen = Math.max(upperLen, neededSpan);
+    } else {
+      lowerLen = Math.max(lowerLen, neededSpan);
+    }
+  }
+
   spineY = Math.max(upperLen, SPINE_BASE_LENGTH);
   if (spineLine) {
     spineLine.attr('y1', spineY).attr('y2', spineY);
@@ -125,18 +167,34 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   const pairCount = Math.ceil(causes.length / 2);
   for (let p = 0; p < pairCount; p++) {
     const pg = g.append('g').attr('class', 'ishikawa-pair');
-    for (const [cause, dir, len] of [
-      [causes[p * 2], -1, upperLen] as const,
-      [causes[p * 2 + 1], 1, lowerLen] as const,
+    const upperIdx = p * 2;
+    const lowerIdx = p * 2 + 1;
+    for (const [idx, dir, len] of [
+      [upperIdx, -1, upperLen] as const,
+      [lowerIdx, 1, lowerLen] as const,
     ]) {
+      const cause = causes[idx];
       if (cause) {
-        drawBranch(pg, cause, spineX, spineY, dir, len, fontSize, roughContext);
+        drawBranch(
+          pg,
+          cause,
+          flattenedByCause[idx],
+          spineX,
+          spineY,
+          dir,
+          len,
+          fontSize,
+          lineHeight,
+          roughContext
+        );
       }
     }
-    spineX = pg
-      .selectAll('text')
-      .nodes()
-      .reduce((left, n) => Math.min(left, (n as SVGGraphicsElement).getBBox().x), Infinity);
+    const pairBox = pg.node()?.getBBox?.();
+    if (pairBox && Number.isFinite(pairBox.x) && pairBox.width > 0) {
+      spineX = Math.min(spineX - 40, pairBox.x - PAIR_HORIZONTAL_GAP);
+    } else {
+      spineX -= 60;
+    }
   }
 
   if (isHandDrawn) {
@@ -172,7 +230,8 @@ const drawHead = (
   fontSize: number,
   roughContext?: RoughContext
 ): void => {
-  const maxChars = Math.max(6, Math.floor(110 / (fontSize * 0.6)));
+  const maxVisualUnits = Math.max(6, Math.round(112 / fontSize));
+  const lineHeight = Math.round(fontSize * 1.25);
   const headGroup = svg
     .append('g')
     .attr('class', 'ishikawa-head-group')
@@ -180,16 +239,22 @@ const drawHead = (
 
   const textEl = drawMultilineText(
     headGroup,
-    wrapText(label, maxChars),
+    wrapIshikawaText(label, maxVisualUnits),
     0,
     0,
     'ishikawa-head-label',
     'start',
-    fontSize
+    fontSize,
+    lineHeight,
+    'middle'
   );
-  const tb = textEl.node()!.getBBox();
-  const w = Math.max(60, tb.width + 6);
-  const h = Math.max(40, tb.height * 2 + 40);
+  const tb = textEl.node()?.getBBox?.();
+  const safeW = tb && Number.isFinite(tb.width) ? tb.width : 60;
+  const safeH = tb && Number.isFinite(tb.height) ? tb.height : fontSize;
+  const safeX = tb && Number.isFinite(tb.x) ? tb.x : 0;
+  const safeY = tb && Number.isFinite(tb.y) ? tb.y : -safeH / 2;
+  const w = Math.max(70, Math.ceil(safeW * 1.06 + 28));
+  const h = Math.max(56, safeH * 2.25 + 36);
 
   const headPath = `M 0 ${-h / 2} L 0 ${h / 2} Q ${w * 2.4} 0 0 ${-h / 2} Z`;
   if (roughContext) {
@@ -207,14 +272,20 @@ const drawHead = (
   } else {
     headGroup.insert('path', ':first-child').attr('class', 'ishikawa-head').attr('d', headPath);
   }
-  textEl.attr('transform', `translate(${(w - tb.width) / 2 - tb.x + 3},${-tb.y - tb.height / 2})`);
+  textEl.attr('transform', `translate(${12 - safeX},${-safeY - safeH / 2})`);
 };
 
 interface LabelEntry {
   text: string;
+  lineCount: number;
   depth: number;
   parentIndex: number;
   childCount: number;
+}
+
+interface FlattenedBranch {
+  entries: LabelEntry[];
+  yOrder: number[];
 }
 
 interface BoneInfo {
@@ -229,7 +300,7 @@ interface BoneInfo {
 // Flatten children so we can assign Y positions without recursion when drawing.
 // Even depths are placed in pre-order (close to the spine), odd depths in post-order
 // to keep diagonal bones within their parent wedge.
-const flattenTree = (children: IshikawaNode[], direction: 1 | -1) => {
+const flattenTree = (children: IshikawaNode[], direction: 1 | -1): FlattenedBranch => {
   const entries: LabelEntry[] = [];
   const yOrder: number[] = [];
   const walk = (nodes: IshikawaNode[], pid: number, depth: number) => {
@@ -237,9 +308,11 @@ const flattenTree = (children: IshikawaNode[], direction: 1 | -1) => {
     for (const child of ordered) {
       const idx = entries.length;
       const gc = child.children ?? [];
+      const wrapped = wrapIshikawaText(child.text, SUB_LABEL_MAX_VISUAL_UNITS);
       entries.push({
         depth,
-        text: wrapText(child.text, 15),
+        text: wrapped,
+        lineCount: splitLines(wrapped).length,
         parentIndex: pid,
         childCount: gc.length,
       });
@@ -269,44 +342,54 @@ const drawCauseLabel = (
   y: number,
   direction: 1 | -1,
   fontSize: number,
+  lineHeight: number,
   roughContext?: RoughContext
 ) => {
   const lg = svg.append('g').attr('class', 'ishikawa-label-group');
+  const wrapped = wrapIshikawaText(text, CAUSE_LABEL_MAX_VISUAL_UNITS);
   const lt = drawMultilineText(
     lg,
-    text,
+    wrapped,
     x,
-    y + 11 * direction,
+    y,
     'ishikawa-label cause',
     'middle',
-    fontSize
+    fontSize,
+    lineHeight,
+    'middle'
   );
-  const tb = lt.node()!.getBBox();
+  const tb = lt.node()?.getBBox?.();
+  const safeW = tb && Number.isFinite(tb.width) ? tb.width : wrapped.length * fontSize * 0.6;
+  const safeH = tb && Number.isFinite(tb.height) ? tb.height : lineHeight;
+  const boxPadX = 16;
+  const boxPadY = 4;
+  const boxH = safeH + boxPadY * 2;
+  const shiftY = direction * (boxH / 2 + 2);
+  lt.attr('transform', `translate(0,${shiftY})`);
+
+  const boxX = (tb && Number.isFinite(tb.x) ? tb.x : x - safeW / 2) - boxPadX;
+  const boxY = (tb && Number.isFinite(tb.y) ? tb.y : y - safeH / 2) + shiftY - boxPadY;
+  const boxW = safeW + boxPadX * 2;
+
   if (roughContext) {
-    const roughNode = roughContext.roughSvg.rectangle(
-      tb.x - 20,
-      tb.y - 2,
-      tb.width + 40,
-      tb.height + 4,
-      {
-        roughness: 1.5,
-        seed: roughContext.seed,
-        fill: roughContext.fillColor,
-        fillStyle: 'hachure',
-        fillWeight: 2.5,
-        hachureGap: 5,
-        stroke: roughContext.lineColor,
-        strokeWidth: 2,
-      }
-    );
+    const roughNode = roughContext.roughSvg.rectangle(boxX, boxY, boxW, boxH, {
+      roughness: 1.5,
+      seed: roughContext.seed,
+      fill: roughContext.fillColor,
+      fillStyle: 'hachure',
+      fillWeight: 2.5,
+      hachureGap: 5,
+      stroke: roughContext.lineColor,
+      strokeWidth: 2,
+    });
     lg.insert(() => roughNode, ':first-child').attr('class', 'ishikawa-label-box');
   } else {
     lg.insert('rect', ':first-child')
       .attr('class', 'ishikawa-label-box')
-      .attr('x', tb.x - 20)
-      .attr('y', tb.y - 2)
-      .attr('width', tb.width + 40)
-      .attr('height', tb.height + 4);
+      .attr('x', boxX)
+      .attr('y', boxY)
+      .attr('width', boxW)
+      .attr('height', boxH);
   }
 };
 
@@ -345,11 +428,13 @@ const drawArrowMarker = (
 const drawBranch = (
   svg: SVGGroup,
   node: IshikawaNode,
+  flattened: FlattenedBranch,
   startX: number,
   startY: number,
   direction: 1 | -1,
   length: number,
   fontSize: number,
+  lineHeight: number,
   roughContext?: RoughContext
 ): void => {
   const children = node.children ?? [];
@@ -363,17 +448,19 @@ const drawBranch = (
   if (roughContext) {
     drawArrowMarker(svg, startX, startY, startX - endX, startY - endY, roughContext);
   }
-  drawCauseLabel(svg, node.text, endX, endY, direction, fontSize, roughContext);
+  drawCauseLabel(svg, node.text, endX, endY, direction, fontSize, lineHeight, roughContext);
 
   if (!children.length) {
     return;
   }
 
-  const { entries, yOrder } = flattenTree(children, direction);
+  const { entries, yOrder } = flattened;
   const entryCount = entries.length;
+  const slotMetrics = yOrder.map((entryIdx) => ({ lineCount: entries[entryIdx].lineCount }));
+  const slotYs = computeIshikawaSlotYs(slotMetrics, startY, dy, fontSize, lineHeight);
   const ys = new Array<number>(entryCount);
   for (const [slot, entryIdx] of yOrder.entries()) {
-    ys[entryIdx] = startY + dy * ((slot + 1) / (entryCount + 1));
+    ys[entryIdx] = slotYs[slot];
   }
 
   const bones = new Map<number, BoneInfo>();
@@ -389,6 +476,7 @@ const drawBranch = (
   const diagonalX = -COS_A;
   const diagonalY = SIN_A * direction;
   const oddLabel = direction < 0 ? 'ishikawa-label up' : 'ishikawa-label down';
+  const oddAlign: 'up' | 'down' = direction < 0 ? 'up' : 'down';
 
   for (const [i, e] of entries.entries()) {
     const y = ys[i];
@@ -409,7 +497,17 @@ const drawBranch = (
       if (roughContext) {
         drawArrowMarker(grp, bx0, y, 1, 0, roughContext);
       }
-      drawMultilineText(grp, e.text, bx1, y, 'ishikawa-label align', 'end', fontSize);
+      drawMultilineText(
+        grp,
+        e.text,
+        bx1 - LABEL_BONE_GAP,
+        y,
+        'ishikawa-label align',
+        'end',
+        fontSize,
+        lineHeight,
+        'middle'
+      );
     } else {
       // Diagonal bone: start from evenly-spaced point on parent's horizontal, angle toward target Y
       const k = par.childrenDrawn++;
@@ -420,7 +518,17 @@ const drawBranch = (
       if (roughContext) {
         drawArrowMarker(grp, bx0, by0, bx0 - bx1, by0 - y, roughContext);
       }
-      drawMultilineText(grp, e.text, bx1, y, oddLabel, 'end', fontSize);
+      drawMultilineText(
+        grp,
+        e.text,
+        bx1 - LABEL_BONE_GAP,
+        y,
+        oddLabel,
+        'end',
+        fontSize,
+        lineHeight,
+        oddAlign
+      );
     }
 
     if (e.childCount > 0) {
@@ -438,22 +546,6 @@ const drawBranch = (
 
 const splitLines = (text: string): string[] => text.split(/<br\s*\/?>|\n/);
 
-const wrapText = (text: string, maxChars: number): string => {
-  if (text.length <= maxChars) {
-    return text;
-  }
-  const lines: string[] = [];
-  for (const word of text.split(/\s+/)) {
-    const last = lines.length - 1;
-    if (last >= 0 && lines[last].length + 1 + word.length <= maxChars) {
-      lines[last] += ' ' + word;
-    } else {
-      lines.push(word);
-    }
-  }
-  return lines.join('\n');
-};
-
 const drawMultilineText = (
   g: SVGGroup,
   text: string,
@@ -461,16 +553,28 @@ const drawMultilineText = (
   y: number,
   cls: string,
   anchor: 'middle' | 'start' | 'end',
-  fontSize: number
+  fontSize: number,
+  lineHeight = Math.round(fontSize * 1.25),
+  verticalAlign: 'middle' | 'up' | 'down' = 'middle'
 ) => {
   const lines = splitLines(text);
-  const lh = fontSize * 1.05;
+  const lh = lineHeight;
+  let startY: number;
+  if (verticalAlign === 'up') {
+    // `.ishikawa-label.up` uses CSS `dominant-baseline: baseline`; offset down by ~0.35em to center on y.
+    startY = y - ((lines.length - 1) * lh) / 2 + fontSize * 0.35;
+  } else if (verticalAlign === 'down') {
+    // `.ishikawa-label.down` uses CSS `dominant-baseline: hanging`; offset up by ~0.45em to center on y.
+    startY = y - ((lines.length - 1) * lh) / 2 - fontSize * 0.45;
+  } else {
+    startY = y - ((lines.length - 1) * lh) / 2;
+  }
   const el = g
     .append('text')
     .attr('class', cls)
     .attr('text-anchor', anchor)
     .attr('x', x)
-    .attr('y', y - ((lines.length - 1) * lh) / 2);
+    .attr('y', startY);
   for (const [i, line] of lines.entries()) {
     el.append('tspan')
       .attr('x', x)
