@@ -6,6 +6,10 @@ import { userNodeOverrides, styles2String } from './handDrawnShapeStyles.js';
 import rough from 'roughjs';
 import type { D3Selection } from '../../../types.js';
 import { formatUrl } from '../../../utils.js';
+import {
+  computeKanbanCardInnerWidth,
+  computeKanbanCardLayout,
+} from '../../../diagrams/kanban/kanbanLayout.js';
 
 const colorFromPriority = (priority: NonNullable<KanbanNode['priority']>) => {
   switch (priority) {
@@ -31,21 +35,30 @@ export async function kanbanItem<T extends SVGGraphicsElement>(
   kanbanNode.labelStyle = labelStyles || '';
 
   const labelPaddingX = 10;
+  const labelPaddingY = 10;
   const orgWidth = kanbanNode.width;
-  kanbanNode.width = (kanbanNode.width ?? 200) - 10;
+  const totalWidth = kanbanNode.width ?? 200;
+  const priority =
+    'priority' in kanbanNode && kanbanNode.priority ? kanbanNode.priority : undefined;
+  const { innerWidth } = computeKanbanCardInnerWidth(totalWidth, Boolean(priority), labelPaddingX);
+  kanbanNode.width = innerWidth;
 
   const {
     shapeSvg,
     bbox,
     label: labelElTitle,
   } = await labelHelper(parent, kanbanNode, getNodeClasses(kanbanNode));
-  const padding = kanbanNode.padding || 10;
+
+  const ticketText =
+    'ticket' in kanbanNode && kanbanNode.ticket ? String(kanbanNode.ticket).trim() : '';
+  const assignedText =
+    'assigned' in kanbanNode && kanbanNode.assigned ? String(kanbanNode.assigned).trim() : '';
 
   let ticketUrl = '';
   let link;
 
-  if ('ticket' in kanbanNode && kanbanNode.ticket && config?.kanban?.ticketBaseUrl) {
-    const rawTicketUrl = config.kanban.ticketBaseUrl.replace('#TICKET#', kanbanNode.ticket);
+  if (ticketText && config?.kanban?.ticketBaseUrl) {
+    const rawTicketUrl = config.kanban.ticketBaseUrl.replace('#TICKET#', ticketText);
     const formattedTicketUrl = formatUrl(rawTicketUrl, config);
     const isBlockedUrl =
       !formattedTicketUrl ||
@@ -68,55 +81,96 @@ export async function kanbanItem<T extends SVGGraphicsElement>(
 
   const options = {
     useHtmlLabels: kanbanNode.useHtmlLabels,
-    labelStyle: kanbanNode.labelStyle || '',
-    width: kanbanNode.width,
+    labelStyle: kanbanNode.labelStyle ?? '',
+    width: innerWidth,
     img: kanbanNode.img,
-    padding: kanbanNode.padding || 8,
+    padding: kanbanNode.padding ?? 8,
     centerLabel: false,
   };
-  let labelEl, bbox2;
-  if (link) {
-    ({ label: labelEl, bbox: bbox2 } = await insertLabel(
-      link,
-      ('ticket' in kanbanNode && kanbanNode.ticket) || '',
-      options
-    ));
-  } else {
-    ({ label: labelEl, bbox: bbox2 } = await insertLabel(
+  let labelEl;
+  let bbox2: DOMRect = {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    toJSON: () => ({}),
+  };
+  if (ticketText) {
+    if (link) {
+      ({ label: labelEl, bbox: bbox2 } = await insertLabel(link, ticketText, options));
+    } else {
+      ({ label: labelEl, bbox: bbox2 } = await insertLabel(shapeSvg, ticketText, options));
+    }
+  }
+  let labelElAssigned;
+  let bboxAssigned: DOMRect = {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    toJSON: () => ({}),
+  };
+  if (assignedText) {
+    ({ label: labelElAssigned, bbox: bboxAssigned } = await insertLabel(
       shapeSvg,
-      ('ticket' in kanbanNode && kanbanNode.ticket) || '',
+      assignedText,
       options
     ));
   }
-  const { label: labelElAssigned, bbox: bboxAssigned } = await insertLabel(
-    shapeSvg,
-    ('assigned' in kanbanNode && kanbanNode.assigned) || '',
-    options
-  );
   kanbanNode.width = orgWidth;
-  const labelPaddingY = 10;
-  const totalWidth = kanbanNode?.width || 0;
-  const heightAdj = Math.max(bbox2.height, bboxAssigned.height) / 2;
-  const totalHeight =
-    Math.max(bbox.height + labelPaddingY * 2, kanbanNode?.height || 0) + heightAdj;
-  const x = -totalWidth / 2;
+
+  const layout = computeKanbanCardLayout({
+    cardWidth: totalWidth,
+    minCardHeight: kanbanNode?.height ?? 0,
+    hasPriority: Boolean(priority),
+    titleWidth: bbox.width,
+    titleHeight: bbox.height,
+    hasTicket: Boolean(ticketText),
+    ticketWidth: bbox2.width,
+    ticketHeight: bbox2.height,
+    hasAssigned: Boolean(assignedText),
+    assignedWidth: bboxAssigned.width,
+    assignedHeight: bboxAssigned.height,
+    paddingX: labelPaddingX,
+    paddingY: labelPaddingY,
+  });
+
+  const localOriginX = (box: DOMRect): number => {
+    const { x: boxX } = box;
+    return !('left' in box) && Number.isFinite(boxX) ? boxX : 0;
+  };
+  const localOriginY = (box: DOMRect): number => {
+    const { y: boxY } = box;
+    return !('left' in box) && Number.isFinite(boxY) ? boxY : 0;
+  };
+
+  const totalHeight = layout.totalHeight;
+  const x = -layout.totalWidth / 2;
   const y = -totalHeight / 2;
   labelElTitle.attr(
     'transform',
-    'translate(' + (padding - totalWidth / 2) + ', ' + (-heightAdj - bbox.height / 2) + ')'
+    `translate(${layout.titleX - localOriginX(bbox)}, ${layout.titleY - localOriginY(bbox)})`
   );
-  labelEl.attr(
-    'transform',
-    'translate(' + (padding - totalWidth / 2) + ', ' + (-heightAdj + bbox.height / 2) + ')'
-  );
-  labelElAssigned.attr(
-    'transform',
-    'translate(' +
-      (padding + totalWidth / 2 - bboxAssigned.width - 2 * labelPaddingX) +
-      ', ' +
-      (-heightAdj + bbox.height / 2) +
-      ')'
-  );
+  if (labelEl) {
+    labelEl.attr(
+      'transform',
+      `translate(${layout.ticketX - localOriginX(bbox2)}, ${layout.ticketY - localOriginY(bbox2)})`
+    );
+  }
+  if (labelElAssigned) {
+    labelElAssigned.attr(
+      'transform',
+      `translate(${layout.assignedX - localOriginX(bboxAssigned)}, ${layout.assignedY - localOriginY(bboxAssigned)})`
+    );
+  }
 
   let rect;
 
@@ -148,8 +202,8 @@ export async function kanbanItem<T extends SVGGraphicsElement>(
       .attr('width', totalWidth)
       .attr('height', totalHeight);
 
-    const priority = 'priority' in kanbanNode && kanbanNode.priority;
-    if (priority) {
+    const priorityColor = priority ? colorFromPriority(priority) : null;
+    if (priorityColor) {
       const line = shapeSvg.append('line');
       const lineX = x + 2;
 
@@ -160,13 +214,16 @@ export async function kanbanItem<T extends SVGGraphicsElement>(
         .attr('y1', y1)
         .attr('x2', lineX)
         .attr('y2', y2)
-
         .attr('stroke-width', '4')
-        .attr('stroke', colorFromPriority(priority));
+        .attr('stroke', priorityColor);
     }
   }
 
-  updateNodeBounds(kanbanNode, rect);
+  updateNodeBounds(
+    kanbanNode,
+    rect,
+    kanbanNode.look === 'handDrawn' ? undefined : { width: layout.totalWidth, height: totalHeight }
+  );
   kanbanNode.height = totalHeight;
 
   kanbanNode.intersect = function (point) {

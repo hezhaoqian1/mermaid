@@ -380,6 +380,14 @@ const kanbanSection = async (parent, node) => {
 
   const useHtmlLabels = getEffectiveHtmlLabels(siteConfig);
 
+  const safePadding =
+    typeof node.padding === 'number' && Number.isFinite(node.padding) ? node.padding : 10;
+  const safeNodeWidth =
+    typeof node.width === 'number' && Number.isFinite(node.width) && node.width > 0
+      ? node.width
+      : 200;
+  const labelMaxWidth = Math.max(40, safeNodeWidth - safePadding * 2);
+
   // Create the label and insert it after the rect
   const labelEl = shapeSvg.insert('g').attr('class', 'cluster-label ');
 
@@ -387,7 +395,7 @@ const kanbanSection = async (parent, node) => {
     style: node.labelStyle,
     useHtmlLabels,
     isNode: true,
-    width: node.width,
+    width: labelMaxWidth,
   });
 
   // Get the size of the label
@@ -401,11 +409,12 @@ const kanbanSection = async (parent, node) => {
     dv.attr('height', bbox.height);
   }
 
-  const width = node.width <= bbox.width + node.padding ? bbox.width + node.padding : node.width;
-  if (node.width <= bbox.width + node.padding) {
-    node.diff = (width - node.width) / 2 - node.padding;
+  const width =
+    safeNodeWidth <= bbox.width + safePadding * 2 ? bbox.width + safePadding * 2 : safeNodeWidth;
+  if (safeNodeWidth <= bbox.width + safePadding * 2) {
+    node.diff = (width - safeNodeWidth) / 2 - safePadding;
   } else {
-    node.diff = -node.padding;
+    node.diff = -safePadding;
   }
 
   const height = node.height;
@@ -447,10 +456,11 @@ const kanbanSection = async (parent, node) => {
       .attr('height', height);
   }
   const { subGraphTitleTopMargin } = getSubGraphTitleMargins(siteConfig);
+  const titleTopMargin = Math.max(8, subGraphTitleTopMargin);
   labelEl.attr(
     'transform',
     // This puts the label on top of the box instead of inside it
-    `translate(${node.x - bbox.width / 2}, ${node.y - node.height / 2 + subGraphTitleTopMargin})`
+    `translate(${node.x - bbox.width / 2}, ${node.y - node.height / 2 + titleTopMargin})`
   );
 
   if (labelStyles) {
@@ -466,7 +476,7 @@ const kanbanSection = async (parent, node) => {
   node.width = rectBox.width;
   node.height = rectBox.height;
   // Used by layout engine to position subgraph in parent
-  node.offsetY = bbox.height - node.padding / 2;
+  node.offsetY = bbox.height - safePadding / 2;
 
   node.intersect = function (point) {
     return intersectRect(node, point);
