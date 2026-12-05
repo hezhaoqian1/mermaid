@@ -13,6 +13,13 @@ import { styles2String } from '../../rendering-util/rendering-elements/shapes/ha
 import { getConfig } from '../../config.js';
 import { log } from '../../logger.js';
 import type { Node } from '../../rendering-util/types.js';
+import {
+  computeTreemapLeafLayout,
+  estimateTreemapTextWidth,
+  truncateTreemapSectionLabel,
+  wrapTreemapTextLines,
+  type TreemapLeafLayout,
+} from './treemapLayout.js';
 
 const DEFAULT_INNER_PADDING = 10; // Default for inner padding between cells/sections
 const SECTION_INNER_PADDING = 10; // Default for inner padding between cells/sections
@@ -33,22 +40,13 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   }
 
   // Define dimensions
-  const titleHeight = title ? 30 : 0;
-
   const svg = selectSvgElement(id);
   // Use config dimensions or defaults
   const width = config.nodeWidth ? config.nodeWidth * SECTION_INNER_PADDING : 960;
   const height = config.nodeHeight ? config.nodeHeight * SECTION_INNER_PADDING : 500;
 
-  const svgWidth = width;
-  const svgHeight = height + titleHeight;
-
-  // Set the SVG size
-  svg.attr('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
-  configureSvgSize(svg, svgHeight, svgWidth, config.useMaxWidth);
-
   // Format for displaying values
-  let valueFormat;
+  let valueFormat: (value: number) => string;
   try {
     // Handle special format patterns
     const formatStr = config.valueFormat || ',';
@@ -75,6 +73,152 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
     // Fallback to default format
     valueFormat = format(',');
   }
+
+  // Create the hierarchical structure & layout first so we can batch-measure all text in 1 reflow.
+  const hierarchyRoot = hierarchy<TreemapNode>(root)
+    .sum((d) => d.value ?? 0)
+    .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
+
+  const treemapLayout = treemap<TreemapNode>()
+    .size([width, height])
+    .paddingTop((d) =>
+      d.children && d.children.length > 0 ? SECTION_HEADER_HEIGHT + SECTION_INNER_PADDING : 0
+    )
+    .paddingInner(treemapInnerPadding)
+    .paddingLeft((d) => (d.children && d.children.length > 0 ? SECTION_INNER_PADDING : 0))
+    .paddingRight((d) => (d.children && d.children.length > 0 ? SECTION_INNER_PADDING : 0))
+    .paddingBottom((d) => (d.children && d.children.length > 0 ? SECTION_INNER_PADDING : 0))
+    .round(true);
+
+  const treemapData = treemapLayout(hierarchyRoot);
+  const branchNodes = treemapData.descendants().filter((d) => d.children && d.children.length > 0);
+  const leafNodes = treemapData.leaves();
+
+  // Batch-measure section headers, section values, title, and sample leaves in a single hidden <g>.
+  const measuredWidths = new Map<string, number>();
+  const measureQueue: {
+    key: string;
+    text: string;
+    fontSize: number;
+    fontWeight?: string;
+    fontStyle?: string;
+    calibrate: boolean;
+  }[] = [];
+  const seenKeys = new Set<string>();
+  const enqueueMeasure = (
+    text: string,
+    fontSize: number,
+    options: { fontWeight?: string; fontStyle?: string; calibrate?: boolean } = {}
+  ) => {
+    if (!text) {
+      return;
+    }
+    const key = `${fontSize}|${options.fontWeight ?? ''}|${options.fontStyle ?? ''}|${text}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      measureQueue.push({
+        key,
+        text,
+        fontSize,
+        fontWeight: options.fontWeight,
+        fontStyle: options.fontStyle,
+        calibrate: options.calibrate ?? false,
+      });
+    }
+  };
+
+  if (title) {
+    enqueueMeasure(title, 14, { calibrate: true });
+  }
+  for (const sec of branchNodes) {
+    if (sec.depth === 0) {
+      continue;
+    }
+    enqueueMeasure(sec.data.name, 12, { fontWeight: 'bold' });
+    if (config.showValues !== false && sec.value) {
+      enqueueMeasure(valueFormat(sec.value), 10, { fontStyle: 'italic' });
+    }
+  }
+  // Sample up to 12 leaf names + values to calibrate font width ratio precisely without overhead.
+  for (const leaf of leafNodes.slice(0, 12)) {
+    enqueueMeasure(leaf.data.name, 14, { calibrate: true });
+    if (config.showValues !== false && leaf.value) {
+      enqueueMeasure(valueFormat(leaf.value), 12, { calibrate: true });
+    }
+  }
+
+  let fontCalibrationRatio = 1;
+  if (measureQueue.length > 0 && typeof svg.append === 'function') {
+    const measureGroup = svg.append('g').attr('visibility', 'hidden');
+    try {
+      const textNodes = measureQueue.map((item) => {
+        const el = measureGroup.append('text').attr('font-size', item.fontSize).text(item.text);
+        if (item.fontWeight) {
+          el.attr('font-weight', item.fontWeight);
+        }
+        if (item.fontStyle) {
+          el.attr('font-style', item.fontStyle);
+        }
+        return el.node();
+      });
+      let calibratedMeasured = 0;
+      let calibratedEstimated = 0;
+      for (const [idx, node] of textNodes.entries()) {
+        const item = measureQueue[idx];
+        const estimated = estimateTreemapTextWidth(item.text, item.fontSize, 1);
+        let measured = 0;
+        if (node && typeof node.getComputedTextLength === 'function') {
+          try {
+            const len = node.getComputedTextLength();
+            if (Number.isFinite(len) && len > 0) {
+              measured = len;
+            }
+          } catch {
+            // Fall back to proportional estimate below.
+          }
+        }
+        measuredWidths.set(item.key, measured > 0 ? measured : estimated);
+        if (item.calibrate && measured > 0 && estimated > 0) {
+          calibratedMeasured += measured;
+          calibratedEstimated += estimated;
+        }
+      }
+      if (calibratedMeasured > 0 && calibratedEstimated > 0) {
+        fontCalibrationRatio = calibratedMeasured / calibratedEstimated;
+      }
+    } finally {
+      measureGroup.remove();
+    }
+  }
+
+  const getMeasuredWidth = (
+    text: string,
+    fontSize: number,
+    fontWeight = '',
+    fontStyle = ''
+  ): number => {
+    const key = `${fontSize}|${fontWeight}|${fontStyle}|${text}`;
+    return (
+      measuredWidths.get(key) ?? estimateTreemapTextWidth(text, fontSize, fontCalibrationRatio)
+    );
+  };
+
+  // Compute wrapped title lines if title exceeds diagram width.
+  const TITLE_FONT_SIZE = 14;
+  const TITLE_LINE_HEIGHT = 20;
+  const maxTitleWidth = Math.max(120, width - 24);
+  const titleLines = title
+    ? wrapTreemapTextLines(title, getMeasuredWidth(title, TITLE_FONT_SIZE), maxTitleWidth)
+    : [];
+  const titleHeight =
+    titleLines.length > 1 ? titleLines.length * TITLE_LINE_HEIGHT + 12 : title ? 30 : 0;
+
+  const svgWidth = width;
+  const svgHeight = height + titleHeight;
+
+  // Set the SVG size
+  svg.attr('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
+  configureSvgSize(svg, svgHeight, svgWidth, config.useMaxWidth);
 
   // Create color scale
   const colorScale = scaleOrdinal<string>().range([
@@ -123,15 +267,26 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   ]);
 
   // Draw the title if it exists
-  if (title) {
-    svg
+  if (title && titleLines.length > 0) {
+    const titleEl = svg
       .append('text')
       .attr('x', svgWidth / 2)
       .attr('y', titleHeight / 2)
       .attr('class', 'treemapTitle')
       .attr('text-anchor', 'middle')
-      .attr('dominant-baseline', 'middle')
-      .text(title);
+      .attr('dominant-baseline', 'middle');
+    if (titleLines.length === 1) {
+      titleEl.text(titleLines[0]);
+    } else {
+      const startY = titleHeight / 2 - ((titleLines.length - 1) * TITLE_LINE_HEIGHT) / 2;
+      for (const [lineIdx, line] of titleLines.entries()) {
+        titleEl
+          .append('tspan')
+          .attr('x', svgWidth / 2)
+          .attr('y', startY + lineIdx * TITLE_LINE_HEIGHT)
+          .text(line);
+      }
+    }
   }
 
   // Create a main container for the treemap, translated below the title
@@ -140,28 +295,7 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
     .attr('transform', `translate(0, ${titleHeight})`)
     .attr('class', 'treemapContainer');
 
-  // Create the hierarchical structure
-  const hierarchyRoot = hierarchy<TreemapNode>(root)
-    .sum((d) => d.value ?? 0)
-    .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
-
-  // Create treemap layout
-  const treemapLayout = treemap<TreemapNode>()
-    .size([width, height])
-    .paddingTop((d) =>
-      d.children && d.children.length > 0 ? SECTION_HEADER_HEIGHT + SECTION_INNER_PADDING : 0
-    )
-    .paddingInner(treemapInnerPadding)
-    .paddingLeft((d) => (d.children && d.children.length > 0 ? SECTION_INNER_PADDING : 0))
-    .paddingRight((d) => (d.children && d.children.length > 0 ? SECTION_INNER_PADDING : 0))
-    .paddingBottom((d) => (d.children && d.children.length > 0 ? SECTION_INNER_PADDING : 0))
-    .round(true);
-
-  // Apply the treemap layout to the hierarchy
-  const treemapData = treemapLayout(hierarchyRoot);
-
   // Draw section nodes (branches - nodes with children)
-  const branchNodes = treemapData.descendants().filter((d) => d.children && d.children.length > 0);
   const sections = g
     .selectAll('.treemapSection')
     .data(branchNodes)
@@ -215,14 +349,42 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
       const styles = styles2String({ cssCompiledStyles: d.data.cssCompiledStyles } as Node);
       return styles.nodeStyles + ';' + styles.borderStyles.join(';');
     });
-  // Add section labels
+  // Add section labels (truncated analytically with actual measured value widths, zero reflow loops)
   sections
     .append('text')
     .attr('class', 'treemapSectionLabel')
     .attr('x', 6) // Keep original left padding
     .attr('y', SECTION_HEADER_HEIGHT / 2)
     .attr('dominant-baseline', 'middle')
-    .text((d) => (d.depth === 0 ? '' : d.data.name)) // Skip label for root section
+    .text((d) => {
+      if (d.depth === 0) {
+        return '';
+      }
+      const totalHeaderWidth = d.x1 - d.x0;
+      const labelXPosition = 6;
+      let spaceForTextContent: number;
+      if (config.showValues !== false && d.value) {
+        const valueText = valueFormat(d.value);
+        const valueEndsAtXRelative = totalHeaderWidth - 10;
+        const measuredValueWidth = getMeasuredWidth(valueText, 10, '', 'italic');
+        const gapBetweenLabelAndValue = 10;
+        const labelMustEndBeforeX =
+          valueEndsAtXRelative - measuredValueWidth - gapBetweenLabelAndValue;
+        spaceForTextContent = labelMustEndBeforeX - labelXPosition;
+      } else {
+        const labelOwnRightPadding = 6;
+        spaceForTextContent = totalHeaderWidth - labelXPosition - labelOwnRightPadding;
+      }
+      const actualAvailableWidth = Math.max(0, spaceForTextContent);
+      const measuredHeaderWidth = getMeasuredWidth(d.data.name, 12, 'bold');
+      return truncateTreemapSectionLabel(
+        d.data.name,
+        actualAvailableWidth,
+        12,
+        fontCalibrationRatio,
+        measuredHeaderWidth
+      );
+    })
     .attr('font-weight', 'bold')
     .attr('clip-path', (_d, i) => `url(#clip-section-${id}-${i})`) // Apply clip-path to prevent overflow
     .attr('style', (d) => {
@@ -236,51 +398,6 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
         '; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
       const styles = styles2String({ cssCompiledStyles: d.data.cssCompiledStyles } as Node);
       return labelStyles + styles.labelStyles.replace('color:', 'fill:');
-    })
-    .each(function (d) {
-      // Skip processing for root section
-      if (d.depth === 0) {
-        return;
-      }
-      const self = select(this);
-      const originalText = d.data.name;
-      self.text(originalText);
-      const totalHeaderWidth = d.x1 - d.x0;
-      const labelXPosition = 6;
-      let spaceForTextContent;
-      if (config.showValues !== false && d.value) {
-        const valueEndsAtXRelative = totalHeaderWidth - 10;
-        const estimatedValueTextActualWidth = 30;
-        const gapBetweenLabelAndValue = 10;
-        const labelMustEndBeforeX =
-          valueEndsAtXRelative - estimatedValueTextActualWidth - gapBetweenLabelAndValue;
-        spaceForTextContent = labelMustEndBeforeX - labelXPosition;
-      } else {
-        const labelOwnRightPadding = 6;
-        spaceForTextContent = totalHeaderWidth - labelXPosition - labelOwnRightPadding;
-      }
-      const minimumWidthToDisplay = 15;
-      const actualAvailableWidth = Math.max(minimumWidthToDisplay, spaceForTextContent);
-      const textNode = self.node()!;
-      const currentTextContentLength = textNode.getComputedTextLength();
-      if (currentTextContentLength > actualAvailableWidth) {
-        const ellipsis = '...';
-        let currentTruncatedText = originalText;
-        while (currentTruncatedText.length > 0) {
-          currentTruncatedText = originalText.substring(0, currentTruncatedText.length - 1);
-          if (currentTruncatedText.length === 0) {
-            self.text(ellipsis);
-            if (textNode.getComputedTextLength() > actualAvailableWidth) {
-              self.text('');
-            }
-            break;
-          }
-          self.text(currentTruncatedText + ellipsis);
-          if (textNode.getComputedTextLength() <= actualAvailableWidth) {
-            break;
-          }
-        }
-      }
     });
 
   // Add section values if enabled
@@ -309,17 +426,36 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   }
 
   // Draw the leaf nodes
-  const leafNodes = treemapData.leaves();
-
   const isComplexTreemap = leafNodes.length > 20;
 
   const baseLabelFontSize = isComplexTreemap ? 16 : 38;
   const baseValueFontSize = isComplexTreemap ? 14 : 28;
-  const minLabelFontSize = isComplexTreemap ? 4 : 8;
+  const minLabelFontSize = isComplexTreemap ? 6 : 8;
   const minValueFontSize = isComplexTreemap ? 4 : 6;
-  const labelPadding = isComplexTreemap ? 2 : 4;
-  const minDisplayThreshold = isComplexTreemap ? 8 : 10;
-  const spacingBetweenLabelAndValue = isComplexTreemap ? 1 : 2;
+  const labelPadding = isComplexTreemap ? 3 : 5;
+  const spacingBetweenLabelAndValue = isComplexTreemap ? 2 : 3;
+
+  // Analytically compute optimal multi-line wrap, font size & centered vertical positions (0 reflows).
+  const leafLayouts: TreemapLeafLayout[] = leafNodes.map((d) =>
+    computeTreemapLeafLayout({
+      label: d.data.name,
+      valueText: d.value ? valueFormat(d.value) : '',
+      nodeWidth: d.x1 - d.x0,
+      nodeHeight: d.y1 - d.y0,
+      showValue: config.showValues !== false,
+      baseLabelFontSize,
+      baseValueFontSize,
+      minLabelFontSize,
+      minValueFontSize,
+      padding: labelPadding,
+      spacing: spacingBetweenLabelAndValue,
+      calibrationRatio: fontCalibrationRatio,
+    })
+  );
+
+  // Leaves use a translucent pastel tint (fill-opacity 0.3) over the canvas background,
+  // so themeVariables.textColor ensures consistent WCAG contrast across all sections & themes.
+  const defaultLeafTextColor = themeVariables.textColor ?? '#333333';
 
   const cell = g
     .selectAll('.treemapLeafGroup')
@@ -362,165 +498,70 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
     .attr('width', (d) => Math.max(0, d.x1 - d.x0 - 4))
     .attr('height', (d) => Math.max(0, d.y1 - d.y0 - 4));
 
-  // Add node labels with clipping
-  const leafLabels = cell
+  // Add node labels with multi-line <tspan> wrapping & clipping
+  cell
     .append('text')
     .attr('class', 'treemapLabel')
     .attr('x', (d) => (d.x1 - d.x0) / 2)
-    .attr('y', (d) => (d.y1 - d.y0) / 2)
-    // .style('fill', (d) => colorScaleLabel(d.data.name))
-    .attr('style', (d) => {
+    .attr('y', (_d, i) => {
+      const layout = leafLayouts[i];
+      return layout.labelBlockTopY + layout.labelLineHeight / 2;
+    })
+    .attr('style', (d, i) => {
+      const layout = leafLayouts[i];
+      const displayStyle = layout.visible ? '' : ' display: none;';
       const labelStyles =
-        `text-anchor: middle; dominant-baseline: middle; font-size: ${baseLabelFontSize}px;fill:` +
-        colorScaleLabel(d.data.name) +
-        ';';
+        `text-anchor: middle; dominant-baseline: middle; font-size: ${layout.labelFontSize}px; fill: ${defaultLeafTextColor};` +
+        displayStyle;
       const styles = styles2String({ cssCompiledStyles: d.data.cssCompiledStyles } as Node);
       return labelStyles + styles.labelStyles.replace('color:', 'fill:');
     })
     .attr('clip-path', (_d, i) => `url(#clip-${id}-${i})`)
-    .text((d) => d.data.name);
-
-  leafLabels.each(function (d) {
-    const self = select(this);
-    const nodeWidth = d.x1 - d.x0;
-    const nodeHeight = d.y1 - d.y0;
-    const textNode = self.node()!;
-
-    const availableWidth = nodeWidth - 2 * labelPadding;
-    const availableHeight = nodeHeight - 2 * labelPadding;
-
-    if (availableWidth < minDisplayThreshold || availableHeight < minDisplayThreshold) {
-      self.style('display', 'none');
-      return;
-    }
-
-    let currentLabelFontSize = parseInt(self.style('font-size'), 10);
-    const valueScaleFactor = 0.6; // Value font size as a factor of label font size
-
-    // 1. Adjust label font size to fit width
-    while (
-      textNode.getComputedTextLength() > availableWidth &&
-      currentLabelFontSize > minLabelFontSize
-    ) {
-      currentLabelFontSize--;
-      self.style('font-size', `${currentLabelFontSize}px`);
-    }
-
-    // 2. Adjust both label and prospective value font size to fit combined height
-    let prospectiveValueFontSize = Math.max(
-      minValueFontSize,
-      Math.min(baseValueFontSize, Math.round(currentLabelFontSize * valueScaleFactor))
-    );
-    let combinedHeight =
-      currentLabelFontSize + spacingBetweenLabelAndValue + prospectiveValueFontSize;
-
-    while (combinedHeight > availableHeight && currentLabelFontSize > minLabelFontSize) {
-      currentLabelFontSize--;
-      prospectiveValueFontSize = Math.max(
-        minValueFontSize,
-        Math.min(baseValueFontSize, Math.round(currentLabelFontSize * valueScaleFactor))
-      );
-      if (
-        prospectiveValueFontSize < minValueFontSize &&
-        currentLabelFontSize === minLabelFontSize
-      ) {
-        break;
-      } // Avoid shrinking label if value is already at min
-      self.style('font-size', `${currentLabelFontSize}px`);
-      combinedHeight =
-        currentLabelFontSize + spacingBetweenLabelAndValue + prospectiveValueFontSize;
-      if (prospectiveValueFontSize <= minValueFontSize && combinedHeight > availableHeight) {
-        // If value is at min and still doesn't fit, label might need to shrink more alone
-        // This might lead to label being too small for its own text, checked next
+    .each(function (d, i) {
+      const self = select(this);
+      const layout = leafLayouts[i];
+      if (!layout.visible || layout.lines.length === 0) {
+        self.text('');
+        return;
       }
-    }
-
-    // Update label font size based on height adjustment
-    self.style('font-size', `${currentLabelFontSize}px`);
-
-    // 3. Final visibility check for the label
-    if (isComplexTreemap) {
-      if (currentLabelFontSize < minLabelFontSize || availableHeight < minLabelFontSize) {
-        self.style('display', 'none');
+      if (layout.lines.length === 1) {
+        self.text(layout.lines[0]);
+        return;
       }
-    } else {
-      if (
-        textNode.getComputedTextLength() > availableWidth ||
-        currentLabelFontSize < minLabelFontSize ||
-        availableHeight < currentLabelFontSize
-      ) {
-        self.style('display', 'none');
+      const centerX = (d.x1 - d.x0) / 2;
+      for (const [lineIdx, line] of layout.lines.entries()) {
+        self
+          .append('tspan')
+          .attr('x', centerX)
+          .attr(
+            'y',
+            layout.labelBlockTopY + lineIdx * layout.labelLineHeight + layout.labelLineHeight / 2
+          )
+          .text(line);
       }
-    }
-  });
+    });
 
   // Add node values with clipping
   if (config.showValues !== false) {
-    const leafValues = cell
+    cell
       .append('text')
       .attr('class', 'treemapValue')
       .attr('x', (d) => (d.x1 - d.x0) / 2)
-      .attr('y', function (d) {
-        // Y position calculated dynamically in leafValues.each based on final label metrics
-        return (d.y1 - d.y0) / 2; // Placeholder, will be overwritten
-      })
-      .attr('style', (d) => {
+      .attr('y', (_d, i) => leafLayouts[i].valueY)
+      .attr('style', (d, i) => {
+        const layout = leafLayouts[i];
+        const displayStyle = layout.visible && layout.showValue ? '' : ' display: none;';
         const labelStyles =
-          `text-anchor: middle; dominant-baseline: hanging; font-size: ${baseValueFontSize}px;fill:` +
-          colorScaleLabel(d.data.name) +
-          ';';
+          `text-anchor: middle; dominant-baseline: hanging; font-size: ${layout.valueFontSize}px; fill: ${defaultLeafTextColor};` +
+          displayStyle;
         const styles = styles2String({ cssCompiledStyles: d.data.cssCompiledStyles } as Node);
         return labelStyles + styles.labelStyles.replace('color:', 'fill:');
       })
-
       .attr('clip-path', (_d, i) => `url(#clip-${id}-${i})`)
-      .text((d) => (d.value ? valueFormat(d.value) : ''));
-
-    leafValues.each(function (d) {
-      const valueTextElement = select(this);
-      const parentCellNode = this.parentNode as SVGGElement | null;
-
-      if (!parentCellNode) {
-        valueTextElement.style('display', 'none');
-        return;
-      }
-
-      const labelElement = select(parentCellNode).select<SVGTextElement>('.treemapLabel');
-
-      if (labelElement.empty() || labelElement.style('display') === 'none') {
-        valueTextElement.style('display', 'none');
-        return;
-      }
-
-      const finalLabelFontSize = parseFloat(labelElement.style('font-size'));
-      const valueScaleFactor = 0.6;
-
-      const actualValueFontSize = Math.max(
-        minValueFontSize,
-        Math.min(baseValueFontSize, Math.round(finalLabelFontSize * valueScaleFactor))
-      );
-      valueTextElement.style('font-size', `${actualValueFontSize}px`);
-
-      const labelCenterY = (d.y1 - d.y0) / 2;
-      const valueTopActualY = labelCenterY + finalLabelFontSize / 2 + spacingBetweenLabelAndValue;
-      valueTextElement.attr('y', valueTopActualY);
-
-      const nodeWidth = d.x1 - d.x0;
-      const nodeTotalHeight = d.y1 - d.y0;
-      const cellBottomPadding = 4;
-      const maxValueBottomY = nodeTotalHeight - cellBottomPadding;
-      const availableWidthForValue = nodeWidth - 2 * labelPadding;
-
-      if (
-        valueTextElement.node()!.getComputedTextLength() > availableWidthForValue ||
-        valueTopActualY + actualValueFontSize > maxValueBottomY ||
-        actualValueFontSize < minValueFontSize
-      ) {
-        valueTextElement.style('display', 'none');
-      } else {
-        valueTextElement.style('display', null);
-      }
-    });
+      .text((d, i) => {
+        const layout = leafLayouts[i];
+        return layout.visible && layout.showValue && d.value ? valueFormat(d.value) : '';
+      });
   }
   const diagramPadding = config.diagramPadding ?? 8;
   setupViewPortForSVG(svg, diagramPadding, 'flowchart', config?.useMaxWidth || false);
