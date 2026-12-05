@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing aporia aporetic attr autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart refdoc refdocs requirementdiagram rgbacolor rgbcolor rightleft roundedrect sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
+// cspell:ignore accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing aporia aporetic attr automator autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1263,6 +1263,7 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'agentflow-beta',
   'cynefin-beta',
   'info',
+  'eventmodeling',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2394,6 +2395,47 @@ const normalizeInfoHeaderRest = (headerRest: string | undefined): string | undef
   return undefined;
 };
 
+const EM_EXCLUDED_HEADER_WORD_RE = /^(?:events?|models?|modell?ing)(?:$|[\s!,.:;?：；])/i;
+const EM_HEADER_ALIAS_TOKEN_RE =
+  /^event[_-]?modell?(?:ing)?(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?$/i;
+const EM_INLINE_VALID_START_RE =
+  /^(?:(?:tf|timeframe|rf|resetframe|entity|data|note|gwt)(?=$|[\t ]|\/\*)|title(?=$|[\t ]|%%)|accTitle[\t ]*:|accDescr(?:[\t ]*:|\s*{|$)|%%(?!{)|\/\/|\/\*)/;
+
+const normalizeEventModelingHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[:;：；]+$/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  if (
+    trimmed.startsWith(':') ||
+    trimmed.startsWith(';') ||
+    trimmed.startsWith('：') ||
+    trimmed.startsWith('；')
+  ) {
+    const afterPunct = trimmed.slice(1).trim();
+    if (afterPunct.length === 0) {
+      return '';
+    }
+    if (EM_INLINE_VALID_START_RE.test(afterPunct)) {
+      return ` ${afterPunct}`;
+    }
+    return undefined;
+  }
+  if (EM_INLINE_VALID_START_RE.test(trimmed)) {
+    return ` ${trimmed}`;
+  }
+  return undefined;
+};
+
 const isJsWhitespaceCode = (code: number): boolean =>
   code === 0x20 ||
   code === 0x09 ||
@@ -3374,6 +3416,28 @@ const detectUnknownDiagramHeader = (
             .suggestion,
         };
       }
+      if (
+        !EM_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower) &&
+        (usecasePrefixLower === 'eventmodeling' ||
+          EM_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower))
+      ) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeEventModelingHeaderRest(combinedRest);
+        const candidate =
+          normalizedRest !== undefined ? `eventmodeling${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Event Modeling diagram header '${displayToken}'. Use ASCII 'eventmodeling'.`,
+          suggestion: evaluateEventModelingPatchedLine(
+            rawLines,
+            headerIdx,
+            headerLineNumber,
+            candidate
+          ).suggestion,
+        };
+      }
     }
   }
 
@@ -3698,6 +3762,52 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced Event Modeling headers (`event modeling`, `event modelling`, `event model`, `EventModeling beta`)
+  if (lowerToken === 'event' && headerRest !== undefined) {
+    const spacedEm =
+      /^[\t ]+modell?(?:ing)?(?:[\t ]+(?:beta|alpha|v\d+|diagrams?|charts?))?(?=$|[\s:;：；]|%%|\/\/|\/\*)/i.exec(
+        headerRest
+      );
+    if (spacedEm) {
+      const afterSpaced = headerRest.slice(spacedEm[0].length);
+      const normalizedRest = normalizeEventModelingHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `eventmodeling${normalizedRest}` : undefined;
+      return {
+        code: 'EM_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Event Modeling diagram header '${displayToken}${truncateHintExcerpt(spacedEm[0], 24)}'. Start the diagram with 'eventmodeling'.`,
+        suggestion: evaluateEventModelingPatchedLine(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          candidate
+        ).suggestion,
+      };
+    }
+  }
+  if (lowerToken === 'eventmodeling' && headerRest !== undefined) {
+    const spacedEmSuffix =
+      /^[\t ]+(?:beta|alpha|v\d+|diagrams?|charts?)(?=$|[\s:;：；]|%%|\/\/|\/\*)/i.exec(headerRest);
+    if (spacedEmSuffix) {
+      const afterSpaced = headerRest.slice(spacedEmSuffix[0].length);
+      const normalizedRest = normalizeEventModelingHeaderRest(afterSpaced);
+      const candidate = normalizedRest !== undefined ? `eventmodeling${normalizedRest}` : undefined;
+      return {
+        code: 'EM_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Event Modeling diagram header '${displayToken}${truncateHintExcerpt(spacedEmSuffix[0], 24)}'. Start the diagram with 'eventmodeling'.`,
+        suggestion: evaluateEventModelingPatchedLine(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          candidate
+        ).suggestion,
+      };
+    }
+  }
+
   // Spaced `sequence diagram` / `sequence chart` checked BEFORE generic handling
   if (lowerToken === 'sequence' && headerRest !== undefined) {
     const spacedSeq = /^[\t ]+(?:diagram|chart)s?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
@@ -3992,7 +4102,11 @@ const detectUnknownDiagramHeader = (
                                                           ? normalizeCynefinHeaderRest(headerRest)
                                                           : canonical === 'info'
                                                             ? normalizeInfoHeaderRest(headerRest)
-                                                            : headerRest;
+                                                            : canonical === 'eventmodeling'
+                                                              ? normalizeEventModelingHeaderRest(
+                                                                  headerRest
+                                                                )
+                                                              : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -4067,6 +4181,22 @@ const detectUnknownDiagramHeader = (
           hint: "Diagram headers are case-sensitive. Did you mean 'info'?",
           suggestion: evaluateInfoPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
             .suggestion,
+        };
+      }
+      if (canonical === 'eventmodeling') {
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint: "Diagram headers are case-sensitive. Did you mean 'eventmodeling'?",
+          suggestion: evaluateEventModelingPatchedLine(
+            rawLines,
+            headerIdx,
+            headerLineNumber,
+            candidate
+          ).suggestion,
         };
       }
       return {
@@ -4467,6 +4597,40 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Exact `eventmodeling` followed by rejected delimiter (`eventmodeling:`, `eventmodeling;`, `eventmodeling{`)
+  if (lowerToken === 'eventmodeling' && token === 'eventmodeling') {
+    const normalizedRest = normalizeEventModelingHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `eventmodeling${normalizedRest}` : undefined;
+    return {
+      code: 'EM_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: column + token.length,
+      hint: `Unexpected trailing character '${truncateHintExcerpt((headerRest ?? '').trim(), 24)}' after 'eventmodeling'. Start the diagram with 'eventmodeling'.`,
+      suggestion: evaluateEventModelingPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
+  // Explicit Event Modeling aliases checked BEFORE fuzzy Levenshtein (`eventmodeling-beta`,
+  // `event-modeling`, `event_modeling`, `event-model`, `event_model`, `eventmodel`, `eventModel`,
+  // `eventmodelling`, `event-modelling`, `eventModelingDiagram`, etc.)
+  if (
+    !EM_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    lowerToken !== 'eventmodeling' &&
+    EM_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    const normalizedRest = normalizeEventModelingHeaderRest(headerRest);
+    const candidate = normalizedRest !== undefined ? `eventmodeling${normalizedRest}` : undefined;
+    return {
+      code: 'EM_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Event Modeling diagram header '${displayToken}'. Start the diagram with 'eventmodeling'.`,
+      suggestion: evaluateEventModelingPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
+        .suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -4524,6 +4688,9 @@ const detectUnknownDiagramHeader = (
         continue;
       }
       if (canonical === 'info' && INFO_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
+        continue;
+      }
+      if (canonical === 'eventmodeling' && EM_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
@@ -4611,7 +4778,11 @@ const detectUnknownDiagramHeader = (
                                                             ? normalizeCynefinHeaderRest(headerRest)
                                                             : bestKeyword === 'info'
                                                               ? normalizeInfoHeaderRest(headerRest)
-                                                              : headerRest;
+                                                              : bestKeyword === 'eventmodeling'
+                                                                ? normalizeEventModelingHeaderRest(
+                                                                    headerRest
+                                                                  )
+                                                                : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -4664,9 +4835,18 @@ const detectUnknownDiagramHeader = (
                             ? `${bestKeyword}${normalizedRest}`
                             : undefined
                         ).suggestion
-                      : normalizedRest !== undefined
-                        ? `${bestKeyword}${normalizedRest}`
-                        : undefined;
+                      : bestKeyword === 'eventmodeling'
+                        ? evaluateEventModelingPatchedLine(
+                            rawLines,
+                            headerIdx,
+                            headerLineNumber,
+                            normalizedRest !== undefined
+                              ? `${bestKeyword}${normalizedRest}`
+                              : undefined
+                          ).suggestion
+                        : normalizedRest !== undefined
+                          ? `${bestKeyword}${normalizedRest}`
+                          : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -5456,6 +5636,35 @@ export function isInfoDiagram(diagramType?: string, headerLine?: string): boolea
   return false;
 }
 
+const EM_HEADER_FALLBACK_RE =
+  /^event(?:[_-]|[\t ]+)?modell?(?:ing)?(?:(?:[_-]|[\t ]+)?(?:beta|alpha|v\d+|diagrams?|charts?))?(?=$|[\s:;：；]|%%|\/\/|\/\*)/i;
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) is a
+ * Mermaid Event Modeling diagram (`eventmodeling`). Guards strictly against
+ * `diagramType === 'error'`, other known diagram types, and bare English words
+ * (`event`, `events`, `model`, `models`, `modeling`, `modelling`).
+ */
+export function isEventModelingDiagram(diagramType?: string, headerLine?: string): boolean {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error' || (dt.length > 0 && dt !== 'eventmodeling' && dt !== 'event-modeling')) {
+    return false;
+  }
+  if (dt === 'eventmodeling' || dt === 'event-modeling') {
+    return true;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (EM_HEADER_FALLBACK_RE.test(afterLeadingDir)) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -5576,6 +5785,9 @@ interface FullwidthScanOptions {
   isInfo?: boolean;
   infoStructure?: InfoDiagramStructure;
   infoRawLines?: readonly string[];
+  isEventModeling?: boolean;
+  eventModelingStructure?: EventModelingDiagramStructure;
+  eventModelingRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -6579,6 +6791,18 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isInfo) {
+    return undefined;
+  }
+  if (options.isEventModeling && options.eventModelingStructure) {
+    return scanEventModelingLineForFullwidth(
+      options.eventModelingRawLines ?? [],
+      line,
+      lineNumber,
+      options.eventModelingStructure.headerIdx,
+      options.eventModelingStructure
+    );
+  }
+  if (options.isEventModeling) {
     return undefined;
   }
   if (
@@ -97992,6 +98216,3621 @@ const detectInfoSyntaxMistakes = (
   }
 };
 
+interface EventModelingLineContext {
+  isHeaderLine: boolean;
+  inDirective: boolean;
+  isComment: boolean;
+  isBlank: boolean;
+  inAccDescr: boolean;
+  inDataBlock: boolean;
+}
+
+type EventModelingStructureErrorKind =
+  | 'HEADER_FULLWIDTH'
+  | 'BODY_FULLWIDTH'
+  | 'HEADER_SYNTAX'
+  | 'FRAME_KEYWORD_SYNTAX'
+  | 'FRAME_ID_SYNTAX'
+  | 'ENTITY_TYPE_SYNTAX'
+  | 'ENTITY_ID_SYNTAX'
+  | 'ARROW_SYNTAX'
+  | 'DATA_REF_SYNTAX'
+  | 'DATA_BLOCK_SYNTAX'
+  | 'GWT_SYNTAX'
+  | 'UNEXPECTED_STATEMENT';
+
+interface EventModelingFullwidthIssue {
+  column: number;
+  token: string;
+  ascii: string;
+}
+
+interface EventModelingDuplicateFrameId {
+  frameId: string;
+  firstLine: number;
+  line: number;
+  col: number;
+}
+
+interface EventModelingStructureError {
+  kind: EventModelingStructureErrorKind;
+  line: number;
+  col: number;
+  detail?: string;
+  rawToken?: string;
+  extraToken?: string;
+  candidateLine?: string;
+  frameIdFixSpan?: { start: number; end: number; colOffset: number; rawPrefix: string };
+  fwIssues?: readonly EventModelingFullwidthIssue[];
+  fwTotal?: number;
+}
+
+interface EventModelingDiagramStructure {
+  headerIdx: number;
+  scanStartIdx: number;
+  valid: boolean;
+  lineContexts: readonly EventModelingLineContext[];
+  validStatementLines: ReadonlySet<number>;
+  seenFrameIds: ReadonlyMap<string, number>;
+  duplicateFrameId?: EventModelingDuplicateFrameId;
+  firstError?: EventModelingStructureError;
+}
+
+interface EventModelingPostDirLine {
+  text: string;
+  rawLine: number;
+  colOffset: number;
+  rawPrefix: string;
+  hadMidLineDirective: boolean;
+  directiveOnly: boolean;
+}
+
+interface EventModelingOpenPos {
+  line: number;
+  col: number;
+}
+
+interface EventModelingDataBlockState {
+  openLine: number;
+  openCol: number;
+  lastIndentedClose?: { line: number; col: number };
+}
+
+interface EventModelingPendingDataBlock {
+  kind: 'data' | 'note';
+  stmtLine: number;
+  stmtCol: number;
+  seenDataType: boolean;
+}
+
+interface EventModelingGwtState {
+  phase: 'EXPECT_FID' | 'EXPECT_GIVEN' | 'IN_GIVEN' | 'IN_WHEN' | 'IN_THEN';
+  gwtLine: number;
+  gwtCol: number;
+  sectionLine: number;
+  sectionCol: number;
+  sectionStmtCount: number;
+}
+
+const EM_VALID_ENTITY_TYPES = new Set<string>([
+  'rmo',
+  'readmodel',
+  'ui',
+  'cmd',
+  'command',
+  'evt',
+  'event',
+  'pcr',
+  'processor',
+]);
+
+const EM_ENTITY_TYPE_FIX_MAP = new Map<string, string>([
+  ['ui', 'ui'],
+  ['screen', 'ui'],
+  ['page', 'ui'],
+  ['form', 'ui'],
+  ['frontend', 'ui'],
+  ['client', 'ui'],
+  ['ux', 'ui'],
+  ['gui', 'ui'],
+  ['interface', 'ui'],
+  ['cmd', 'cmd'],
+  ['command', 'cmd'],
+  ['commands', 'cmd'],
+  ['action', 'cmd'],
+  ['evt', 'evt'],
+  ['event', 'evt'],
+  ['events', 'evt'],
+  ['ev', 'evt'],
+  ['rmo', 'rmo'],
+  ['readmodel', 'rmo'],
+  ['read-model', 'rmo'],
+  ['read_model', 'rmo'],
+  ['readmodels', 'rmo'],
+  ['view', 'rmo'],
+  ['projection', 'rmo'],
+  ['query', 'rmo'],
+  ['rm', 'rmo'],
+  ['pcr', 'pcr'],
+  ['processor', 'pcr'],
+  ['processors', 'pcr'],
+  ['proc', 'pcr'],
+  ['automation', 'pcr'],
+  ['automator', 'pcr'],
+  ['worker', 'pcr'],
+  ['handler', 'pcr'],
+  ['policy', 'pcr'],
+  ['reactor', 'pcr'],
+  ['translation', 'pcr'],
+]);
+
+const EM_VALID_DATA_TYPES = new Set<string>([
+  'json',
+  'jsobj',
+  'figma',
+  'salt',
+  'uri',
+  'md',
+  'html',
+  'text',
+]);
+
+const EM_DATA_TYPE_FIX_MAP = new Map<string, string>([
+  ['json', 'json'],
+  ['jsobj', 'jsobj'],
+  ['js', 'jsobj'],
+  ['javascript', 'jsobj'],
+  ['figma', 'figma'],
+  ['salt', 'salt'],
+  ['uri', 'uri'],
+  ['url', 'uri'],
+  ['link', 'uri'],
+  ['md', 'md'],
+  ['markdown', 'md'],
+  ['html', 'html'],
+  ['htm', 'html'],
+  ['text', 'text'],
+  ['txt', 'text'],
+  ['plain', 'text'],
+  ['plaintext', 'text'],
+]);
+
+const EM_VALID_FRAME_KEYWORDS = new Set<string>(['tf', 'timeframe', 'rf', 'resetframe']);
+
+const EM_FRAME_KEYWORD_FIX_MAP = new Map<string, string>([
+  ['tf', 'tf'],
+  ['timeframe', 'tf'],
+  ['time-frame', 'tf'],
+  ['time_frame', 'tf'],
+  ['frame', 'tf'],
+  ['rf', 'rf'],
+  ['resetframe', 'rf'],
+  ['reset-frame', 'rf'],
+  ['reset_frame', 'rf'],
+]);
+
+const EM_TOP_LEVEL_KEYWORDS = new Set<string>([
+  'tf',
+  'timeframe',
+  'rf',
+  'resetframe',
+  'entity',
+  'data',
+  'note',
+  'gwt',
+  'title',
+  'accTitle',
+  'accDescr',
+]);
+
+const EM_RESERVED_KEYWORDS = new Set<string>([
+  'eventmodeling',
+  'rmo',
+  'readmodel',
+  'ui',
+  'cmd',
+  'command',
+  'evt',
+  'event',
+  'pcr',
+  'processor',
+  'json',
+  'jsobj',
+  'figma',
+  'salt',
+  'uri',
+  'md',
+  'html',
+  'text',
+  'tf',
+  'timeframe',
+  'rf',
+  'resetframe',
+  'entity',
+  'data',
+  'note',
+  'gwt',
+  'given',
+  'when',
+  'then',
+]);
+
+const EM_SPACE_SHADOWED_META_KEYWORDS = new Set<string>(['title', 'accTitle', 'accDescr']);
+
+const EM_FULLWIDTH_ARROWS: readonly string[] = [
+  '——>',
+  '－－>',
+  '—>>',
+  '－>>',
+  '–>>',
+  '->＞',
+  '-＞＞',
+  '—>',
+  '–>',
+  '－>',
+  '＝>',
+  '→',
+];
+
+const isEmAsciiLetter = (code: number): boolean =>
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+const isEmAsciiDigit = (code: number): boolean => code >= 48 && code <= 57;
+
+const isEmIdStartCode = (code: number): boolean => isEmAsciiLetter(code) || code === 95;
+
+const isEmIdPartCode = (code: number): boolean =>
+  isEmAsciiLetter(code) || isEmAsciiDigit(code) || code === 95;
+
+const isEmFullwidthAsciiCode = (code: number): boolean =>
+  (code >= 0xff01 && code <= 0xff5e) || code === 0x2013 || code === 0x2014;
+
+const toEmFullwidthAsciiChar = (code: number): string | undefined => {
+  if (code >= 0xff01 && code <= 0xff5e) {
+    return String.fromCharCode(code - 0xfee0);
+  }
+  if (code === 0x2013 || code === 0x2014) {
+    return '-';
+  }
+  return undefined;
+};
+
+const isEmTokenBoundaryCode = (code: number): boolean =>
+  code === 0x20 ||
+  code === 0x09 ||
+  code === 0x3000 ||
+  code === 0x3a ||
+  code === 0x3b ||
+  code === 0x7b ||
+  code === 0x7d ||
+  code === 0x5b ||
+  code === 0x5d ||
+  code === 0x60 ||
+  code === 0x22 ||
+  code === 0x27 ||
+  code === 0xff1a ||
+  code === 0xff1b ||
+  code === 0xff5b ||
+  code === 0xff5d ||
+  code === 0x3010 ||
+  code === 0x3011 ||
+  code === 0xff3b ||
+  code === 0xff3d ||
+  code === 0x201c ||
+  code === 0x201d ||
+  code === 0x2018 ||
+  code === 0x2019;
+
+const readEmAsciiWordEnd = (code: string, pos: number): number => {
+  if (pos >= code.length) {
+    return pos;
+  }
+  const first = code.charCodeAt(pos);
+  if (!isEmIdStartCode(first)) {
+    return pos;
+  }
+  let end = pos + 1;
+  while (end < code.length) {
+    const c = code.charCodeAt(end);
+    if (isEmIdPartCode(c)) {
+      end++;
+    } else if (c === 45 && end + 1 < code.length && isEmIdPartCode(code.charCodeAt(end + 1))) {
+      end++;
+    } else {
+      break;
+    }
+  }
+  return end;
+};
+
+const readEmRawTokenEnd = (code: string, pos: number): number => {
+  let end = pos;
+  while (end < code.length) {
+    const c = code.charCodeAt(end);
+    if (isEmTokenBoundaryCode(c)) {
+      break;
+    }
+    if (
+      (c === 45 && (code.charCodeAt(end + 1) === 62 || code.charCodeAt(end + 1) === 45)) ||
+      (c === 61 && code.charCodeAt(end + 1) === 62) ||
+      (c === 60 && code.charCodeAt(end + 1) === 45) ||
+      c === 0x2192 ||
+      ((c === 0x2014 || c === 0x2013 || c === 0xff0d || c === 0xff1d) &&
+        matchEmWrongArrowAt(code, end) !== undefined)
+    ) {
+      break;
+    }
+    end++;
+  }
+  return end;
+};
+
+const isEmValidFid = (token: string): boolean => {
+  if (token.length < 1 || token.length > 3) {
+    return false;
+  }
+  for (let i = 0; i < token.length; i++) {
+    if (!isEmAsciiDigit(token.charCodeAt(i))) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isEmAllDigits = (token: string): boolean => {
+  if (token.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < token.length; i++) {
+    if (!isEmAsciiDigit(token.charCodeAt(i))) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isEmValidSingleId = (token: string): boolean => {
+  if (token.length === 0 || !isEmIdStartCode(token.charCodeAt(0))) {
+    return false;
+  }
+  if (EM_RESERVED_KEYWORDS.has(token)) {
+    return false;
+  }
+  for (let i = 1; i < token.length; i++) {
+    if (!isEmIdPartCode(token.charCodeAt(i))) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const findNextUnusedEventModelingFrameId = (
+  seenIds: ReadonlyMap<string, number>,
+  startAt = 1
+): string | undefined => {
+  const start = Math.max(1, Math.min(startAt, 999));
+  for (let n = start; n <= 999; n++) {
+    const padded = n < 10 ? `0${n}` : String(n);
+    if (!seenIds.has(padded) && !seenIds.has(String(n))) {
+      return padded;
+    }
+  }
+  for (let n = 1; n < start; n++) {
+    const padded = n < 10 ? `0${n}` : String(n);
+    if (!seenIds.has(padded) && !seenIds.has(String(n))) {
+      return padded;
+    }
+  }
+  return undefined;
+};
+
+const matchEmWrongArrowAt = (
+  code: string,
+  pos: number
+): { kind: 'valid' | 'wrong' | 'fullwidth'; token: string; length: number } | undefined => {
+  for (const fwArrow of EM_FULLWIDTH_ARROWS) {
+    if (code.startsWith(fwArrow, pos)) {
+      return { kind: 'fullwidth', token: fwArrow, length: fwArrow.length };
+    }
+  }
+  if (code.startsWith('->>', pos)) {
+    return { kind: 'valid', token: '->>', length: 3 };
+  }
+  if (code.startsWith('-.->', pos)) {
+    return { kind: 'wrong', token: '-.->', length: 4 };
+  }
+  if (code.startsWith('<-->', pos)) {
+    return { kind: 'wrong', token: '<-->', length: 4 };
+  }
+  if (code.startsWith('<->', pos)) {
+    return { kind: 'wrong', token: '<->', length: 3 };
+  }
+  if (code.startsWith('<<-', pos)) {
+    return { kind: 'wrong', token: '<<-', length: 3 };
+  }
+  if (code.startsWith('<--', pos)) {
+    return { kind: 'wrong', token: '<--', length: 3 };
+  }
+  if (code.startsWith('<-', pos)) {
+    return { kind: 'wrong', token: '<-', length: 2 };
+  }
+  if (code.startsWith('==', pos)) {
+    let end = pos + 2;
+    while (end < code.length && code.charCodeAt(end) === 61) {
+      end++;
+    }
+    while (end < code.length && code.charCodeAt(end) === 62) {
+      end++;
+    }
+    return { kind: 'wrong', token: code.slice(pos, end), length: end - pos };
+  }
+  if (code.startsWith('=>', pos)) {
+    return { kind: 'wrong', token: '=>', length: 2 };
+  }
+  if (code.startsWith('--', pos)) {
+    let end = pos + 2;
+    while (end < code.length && code.charCodeAt(end) === 45) {
+      end++;
+    }
+    while (end < code.length && code.charCodeAt(end) === 62) {
+      end++;
+    }
+    if (end > pos + 2 && code.charCodeAt(end - 1) === 62) {
+      return { kind: 'wrong', token: code.slice(pos, end), length: end - pos };
+    }
+  }
+  if (code.startsWith('->', pos)) {
+    return { kind: 'wrong', token: '->', length: 2 };
+  }
+  return undefined;
+};
+
+const replaceEmEntrySpan = (
+  entry: EventModelingPostDirLine,
+  start: number,
+  end: number,
+  replacement: string
+): string | undefined => {
+  if (entry.hadMidLineDirective) {
+    return undefined;
+  }
+  return `${entry.rawPrefix}${entry.text.slice(0, start)}${replacement}${entry.text.slice(end)}`;
+};
+
+/**
+ * Strips `//`, `%%` (non-directive), and `/* ... *\/` comments while preserving exact 0-based
+ * column indices (inline block comments are masked with equal-length spaces) and respecting
+ * `title`/`accTitle`/`accDescr` and single-line `EM_DATA_INLINE` (`{...}`, `"..."`, `'...'`).
+ */
+const stripEmLineComments = (
+  text: string,
+  inBlockComment: EventModelingOpenPos | undefined,
+  rawLine: number,
+  colOffset: number,
+  inDataOrNoteDecl: boolean
+): {
+  code: string;
+  hadComment: boolean;
+  inBlockComment: EventModelingOpenPos | undefined;
+  closedBlockCommentBeforeWs: boolean;
+} => {
+  let activeBlock = inBlockComment;
+  let hadComment = false;
+  let closedBlockCommentBeforeWs = false;
+  let startIdx = 0;
+  let out = '';
+  let copiedFrom = 0;
+
+  if (activeBlock !== undefined) {
+    hadComment = true;
+    const closeIdx = text.indexOf('*/');
+    if (closeIdx === -1) {
+      return {
+        code: '',
+        hadComment: true,
+        inBlockComment: activeBlock,
+        closedBlockCommentBeforeWs: false,
+      };
+    }
+    out = ' '.repeat(closeIdx + 2);
+    copiedFrom = closeIdx + 2;
+    startIdx = closeIdx + 2;
+    activeBlock = undefined;
+    closedBlockCommentBeforeWs =
+      startIdx < text.length && isWardleyHorizontalWs(text.charCodeAt(startIdx));
+  }
+
+  // Consume any leading `/* ... */` block comments before the first code token on this line so
+  // `/* a */ /* b */ title Foo // bar` sets `closedBlockCommentBeforeWs` and detects `isTitleOrColonAcc`.
+  while (startIdx < text.length) {
+    const wsAfter = skipWardleyHorizontalWs(text, startIdx);
+    if (text.startsWith('/*', wsAfter)) {
+      hadComment = true;
+      const closeIdx = text.indexOf('*/', wsAfter + 2);
+      if (closeIdx === -1) {
+        activeBlock = { line: rawLine, col: colOffset + wsAfter + 1 };
+        return {
+          code: copiedFrom === 0 ? text.slice(0, wsAfter) : out + text.slice(copiedFrom, wsAfter),
+          hadComment: true,
+          inBlockComment: activeBlock,
+          closedBlockCommentBeforeWs: false,
+        };
+      }
+      out += text.slice(copiedFrom, wsAfter) + ' '.repeat(closeIdx + 2 - wsAfter);
+      copiedFrom = closeIdx + 2;
+      startIdx = closeIdx + 2;
+      closedBlockCommentBeforeWs =
+        startIdx < text.length && isWardleyHorizontalWs(text.charCodeAt(startIdx));
+      continue;
+    }
+    break;
+  }
+
+  // Fast path when no comment tokens exist on the remainder of the line
+  const hasSlash = text.includes('/', startIdx);
+  const hasPct = text.includes('%%', startIdx);
+  if (!hasSlash && !hasPct) {
+    return {
+      code: copiedFrom === 0 ? text : out + text.slice(copiedFrom),
+      hadComment,
+      inBlockComment: undefined,
+      closedBlockCommentBeforeWs,
+    };
+  }
+
+  // `EM_TITLE`, `EM_ACC_TITLE`, and `EM_ACC_DESCR:` stop ONLY at `%%` — `//` and `/*` are literal text!
+  let leadPos = skipWardleyHorizontalWs(text, startIdx);
+  if (
+    text.startsWith('eventmodeling', leadPos) &&
+    leadPos + 13 < text.length &&
+    isWardleyHorizontalWs(text.charCodeAt(leadPos + 13))
+  ) {
+    leadPos = skipWardleyHorizontalWs(text, leadPos + 13);
+  }
+  const afterTitleCh = text.charAt(leadPos + 5);
+  const isTitleOrColonAcc =
+    (text.startsWith('title', leadPos) &&
+      (leadPos + 5 >= text.length ||
+        isWardleyHorizontalWs(afterTitleCh.charCodeAt(0)) ||
+        afterTitleCh === ':' ||
+        afterTitleCh === '：' ||
+        afterTitleCh === '\u3000')) ||
+    (text.startsWith('accTitle', leadPos) &&
+      text.charAt(skipWardleyHorizontalWs(text, leadPos + 8)) === ':') ||
+    (text.startsWith('accDescr', leadPos) &&
+      text.charAt(skipWardleyHorizontalWs(text, leadPos + 8)) === ':');
+  if (isTitleOrColonAcc) {
+    if (hasPct) {
+      let pctPos = text.indexOf('%%', leadPos);
+      while (pctPos !== -1) {
+        if (text.charCodeAt(pctPos + 2) !== 0x7b) {
+          return {
+            code: copiedFrom === 0 ? text.slice(0, pctPos) : out + text.slice(copiedFrom, pctPos),
+            hadComment: true,
+            inBlockComment: undefined,
+            closedBlockCommentBeforeWs,
+          };
+        }
+        pctPos = text.indexOf('%%', pctPos + 2);
+      }
+    }
+    return {
+      code: copiedFrom === 0 ? text : out + text.slice(copiedFrom),
+      hadComment,
+      inBlockComment: undefined,
+      closedBlockCommentBeforeWs,
+    };
+  }
+
+  let lastCloseBrace: number | undefined;
+  let lastDoubleQuote: number | undefined;
+  let lastSingleQuote: number | undefined;
+  const lineStartsDataOrNote =
+    inDataOrNoteDecl ||
+    (text.startsWith('data', leadPos) &&
+      leadPos + 4 < text.length &&
+      isWardleyHorizontalWs(text.charCodeAt(leadPos + 4))) ||
+    (text.startsWith('note', leadPos) &&
+      leadPos + 4 < text.length &&
+      isWardleyHorizontalWs(text.charCodeAt(leadPos + 4)));
+
+  for (let i = startIdx; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (
+      c === 97 &&
+      text.startsWith('accDescr', i) &&
+      (i === 0 || isWardleyHorizontalWs(text.charCodeAt(i - 1)))
+    ) {
+      let afterAcc = i + 8;
+      while (afterAcc < text.length && isJsWhitespaceCode(text.charCodeAt(afterAcc))) {
+        afterAcc++;
+      }
+      if (text.charCodeAt(afterAcc) === 0x7b) {
+        const closeBrace = text.indexOf('}', afterAcc + 1);
+        if (closeBrace === -1) {
+          return {
+            code: copiedFrom === 0 ? text : out + text.slice(copiedFrom),
+            hadComment,
+            inBlockComment: undefined,
+            closedBlockCommentBeforeWs,
+          };
+        }
+        i = closeBrace;
+        continue;
+      }
+    }
+
+    // `EM_DATA_INLINE` (`/\{(.*)\}|"(.*)"|'(.*)'/`) consumes `//`, `/*`, `%%` verbatim on the line
+    if (c === 0x7b && !lineStartsDataOrNote) {
+      lastCloseBrace ??= text.lastIndexOf('}');
+      if (lastCloseBrace > i) {
+        i = lastCloseBrace;
+        continue;
+      }
+    } else if (c === 0x22) {
+      lastDoubleQuote ??= text.lastIndexOf('"');
+      if (lastDoubleQuote > i) {
+        i = lastDoubleQuote;
+        continue;
+      }
+    } else if (c === 0x27) {
+      lastSingleQuote ??= text.lastIndexOf("'");
+      if (lastSingleQuote > i) {
+        i = lastSingleQuote;
+        continue;
+      }
+    } else if (c === 0x7b && lineStartsDataOrNote) {
+      // On `data`/`note` lines, `{` starts `EM_DATA_BLOCK` (`/\{[\t ]*\r?\n/`), so comments after `{` do NOT strip
+      return {
+        code: copiedFrom === 0 ? text : out + text.slice(copiedFrom),
+        hadComment,
+        inBlockComment: undefined,
+        closedBlockCommentBeforeWs,
+      };
+    }
+
+    if (c === 0x2f && text.charCodeAt(i + 1) === 0x2a) {
+      hadComment = true;
+      const closeIdx = text.indexOf('*/', i + 2);
+      if (closeIdx !== -1) {
+        out += text.slice(copiedFrom, i) + ' '.repeat(closeIdx + 2 - i);
+        copiedFrom = closeIdx + 2;
+        i = closeIdx + 1;
+        continue;
+      }
+      activeBlock = { line: rawLine, col: colOffset + i + 1 };
+      return {
+        code: copiedFrom === 0 ? text.slice(0, i) : out + text.slice(copiedFrom, i),
+        hadComment: true,
+        inBlockComment: activeBlock,
+        closedBlockCommentBeforeWs,
+      };
+    }
+
+    if (
+      (c === 0x2f && text.charCodeAt(i + 1) === 0x2f) ||
+      (c === 0x25 && text.charCodeAt(i + 1) === 0x25 && text.charCodeAt(i + 2) !== 0x7b)
+    ) {
+      return {
+        code: copiedFrom === 0 ? text.slice(0, i) : out + text.slice(copiedFrom, i),
+        hadComment: true,
+        inBlockComment: undefined,
+        closedBlockCommentBeforeWs,
+      };
+    }
+  }
+
+  return {
+    code: copiedFrom === 0 ? text : out + text.slice(copiedFrom),
+    hadComment,
+    inBlockComment: undefined,
+    closedBlockCommentBeforeWs,
+  };
+};
+
+const scanEmTokenFullwidth = (
+  code: string,
+  startPos: number,
+  endPos: number,
+  colOffset: number
+): {
+  issues: EventModelingFullwidthIssue[];
+  asciiToken: string;
+} => {
+  const issues: EventModelingFullwidthIssue[] = [];
+  let asciiToken = '';
+  let runStart = -1;
+  let runRaw = '';
+  let runAscii = '';
+
+  const flushRun = (): void => {
+    if (runStart !== -1) {
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push({ column: colOffset + runStart + 1, token: runRaw, ascii: runAscii });
+      }
+      runStart = -1;
+      runRaw = '';
+      runAscii = '';
+    }
+  };
+
+  for (let i = startPos; i < endPos; i++) {
+    const c = code.charCodeAt(i);
+    let mapped = toEmFullwidthAsciiChar(c);
+    if (mapped === undefined && (c === 0x3002 || c === 0xff0e)) {
+      mapped = '.';
+    }
+    if (mapped !== undefined) {
+      if (runStart === -1) {
+        runStart = i;
+      }
+      runRaw += code.charAt(i);
+      runAscii += mapped;
+      asciiToken += mapped;
+    } else {
+      flushRun();
+      asciiToken += code.charAt(i);
+    }
+  }
+  flushRun();
+  return { issues, asciiToken };
+};
+
+/**
+ * Live-parity O(N) structural scanner for `eventmodeling`, mirroring `removeDirectives`,
+ * `preserveCommentsWhenParsing = true`, `event-modeling.langium`, `EventModelingTokenBuilder`,
+ * and `EventModelingDB.setAst` duplicate frame ID validation.
+ */
+const scanEventModelingStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  scanStartIdx = 0
+): EventModelingDiagramStructure => {
+  const safeStart = Math.max(0, Math.min(scanStartIdx, rawLines.length));
+  const lineContexts: EventModelingLineContext[] = rawLines.map((_, idx) => ({
+    isHeaderLine: idx === headerIdx,
+    inDirective: false,
+    isComment: false,
+    isBlank: false,
+    inAccDescr: false,
+    inDataBlock: false,
+  }));
+  const validStatementLines = new Set<number>();
+  const seenFrameIds = new Map<string, number>();
+  let duplicateFrameId: EventModelingDuplicateFrameId | undefined;
+  let firstError: EventModelingStructureError | undefined;
+
+  const recordError = (err: EventModelingStructureError): void => {
+    firstError ??= err;
+  };
+  const readFirstError = (): EventModelingStructureError | undefined => firstError;
+
+  // 1. O(N) `removeDirectives` mirror with O(1) `lineHadNonDirectiveNonWs` & exact raw-column tracking
+  let anyDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    if ((rawLines[i] ?? '').includes('%%{')) {
+      anyDirective = true;
+      break;
+    }
+  }
+
+  const postDirLines: EventModelingPostDirLine[] = [];
+  if (!anyDirective) {
+    for (let i = safeStart; i < rawLines.length; i++) {
+      postDirLines.push({
+        text: rawLines[i] ?? '',
+        rawLine: i + 1,
+        colOffset: 0,
+        rawPrefix: '',
+        hadMidLineDirective: false,
+        directiveOnly: false,
+      });
+    }
+  } else {
+    const sliceText = rawLines.slice(safeStart).join('\n');
+    const sliceLen = sliceText.length;
+    let pos = 0;
+    let curRawLine = safeStart + 1;
+    let curLineStartInSlice = 0;
+    let lineText = '';
+    let lineStartRawLine = curRawLine;
+    let lineColOffset = 0;
+    let lineHadDirective = false;
+    let lineHadMidLineDirective = false;
+    let lineHadNonDirectiveNonWs = false;
+
+    const pushLine = (): void => {
+      const isDirectiveOnly = lineHadDirective && !lineHadNonDirectiveNonWs;
+      if (isDirectiveOnly) {
+        const ctx = lineContexts[lineStartRawLine - 1];
+        if (ctx) {
+          ctx.inDirective = true;
+        }
+      }
+      const rawPrefix =
+        lineColOffset > 0 ? (rawLines[lineStartRawLine - 1] ?? '').slice(0, lineColOffset) : '';
+      postDirLines.push({
+        text: lineText,
+        rawLine: lineStartRawLine,
+        colOffset: lineColOffset,
+        rawPrefix,
+        hadMidLineDirective: lineHadMidLineDirective,
+        directiveOnly: isDirectiveOnly,
+      });
+    };
+
+    while (pos < sliceLen) {
+      const code = sliceText.charCodeAt(pos);
+      if (code === 0x0a) {
+        pushLine();
+        pos++;
+        curRawLine++;
+        curLineStartInSlice = pos;
+        lineText = '';
+        lineStartRawLine = curRawLine;
+        lineColOffset = 0;
+        lineHadDirective = false;
+        lineHadMidLineDirective = false;
+        lineHadNonDirectiveNonWs = false;
+        continue;
+      }
+
+      if (
+        code === 0x25 &&
+        sliceText.charCodeAt(pos + 1) === 0x25 &&
+        sliceText.charCodeAt(pos + 2) === 0x7b
+      ) {
+        let k = pos + 3;
+        while (k < sliceLen && isJsWhitespaceCode(sliceText.charCodeAt(k))) {
+          k++;
+        }
+        if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
+          lineHadDirective = true;
+          if (lineHadNonDirectiveNonWs) {
+            lineHadMidLineDirective = true;
+          }
+          const closeIdx = sliceText.indexOf('}%%', k);
+          const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
+          let crossedNewline = false;
+          for (let j = pos; j < dirEnd; j++) {
+            if (sliceText.charCodeAt(j) === 0x0a) {
+              crossedNewline = true;
+              const startCtx = lineContexts[curRawLine - 1];
+              if (startCtx && !lineHadNonDirectiveNonWs) {
+                startCtx.inDirective = true;
+              }
+              curRawLine++;
+              curLineStartInSlice = j + 1;
+              const ctx = lineContexts[curRawLine - 1];
+              if (ctx) {
+                ctx.inDirective = true;
+              }
+            }
+          }
+          if (!lineHadNonDirectiveNonWs) {
+            lineText = '';
+            if (crossedNewline) {
+              lineStartRawLine = curRawLine;
+            }
+            lineColOffset = dirEnd - curLineStartInSlice;
+          }
+          pos = dirEnd;
+          continue;
+        }
+        lineText += '%%{';
+        lineHadNonDirectiveNonWs = true;
+        pos += 3;
+        continue;
+      }
+
+      const chunkStart = pos;
+      while (pos < sliceLen) {
+        const c = sliceText.charCodeAt(pos);
+        if (
+          c === 0x0a ||
+          (c === 0x25 &&
+            sliceText.charCodeAt(pos + 1) === 0x25 &&
+            sliceText.charCodeAt(pos + 2) === 0x7b)
+        ) {
+          break;
+        }
+        if (!lineHadNonDirectiveNonWs && !isJsWhitespaceCode(c)) {
+          lineHadNonDirectiveNonWs = true;
+        }
+        pos++;
+      }
+      lineText += sliceText.slice(chunkStart, pos);
+    }
+    pushLine();
+  }
+
+  let cachedLastCloseBraceRawLine: number | undefined;
+  const getLastCloseBraceRawLine = (): number => {
+    if (cachedLastCloseBraceRawLine !== undefined) {
+      return cachedLastCloseBraceRawLine;
+    }
+    let found = -1;
+    // `preserveCommentsWhenParsing = true`, so `%%` lines are NOT stripped before Langium
+    for (let k = postDirLines.length - 1; k >= 0; k--) {
+      if (postDirLines[k].text.includes('}')) {
+        found = postDirLines[k].rawLine;
+        break;
+      }
+    }
+    cachedLastCloseBraceRawLine = found;
+    return found;
+  };
+
+  let cachedLastCol1CloseBraceRawLine: number | undefined;
+  const getLastCol1CloseBraceRawLine = (): number => {
+    if (cachedLastCol1CloseBraceRawLine !== undefined) {
+      return cachedLastCol1CloseBraceRawLine;
+    }
+    let found = -1;
+    for (let k = postDirLines.length - 1; k >= 0; k--) {
+      const t = postDirLines[k].text;
+      if (
+        postDirLines[k].colOffset === 0 &&
+        t.length > 0 &&
+        t.charCodeAt(0) === 0x7d &&
+        (t.length === 1 || isJsWhitespaceCode(t.charCodeAt(1)))
+      ) {
+        found = postDirLines[k].rawLine;
+        break;
+      }
+    }
+    cachedLastCol1CloseBraceRawLine = found;
+    return found;
+  };
+
+  let seenHeader = false;
+  let prevClosedDataBlockEol = false;
+  let inBlockComment: EventModelingOpenPos | undefined;
+  let inAccDescr: EventModelingOpenPos | undefined;
+  let awaitingAccDescrBrace: EventModelingOpenPos | undefined;
+  let inDataBlock: EventModelingDataBlockState | undefined;
+  let pendingDataBlock: EventModelingPendingDataBlock | undefined;
+  let frameCont: 'AFTER_ID' | 'AFTER_REF' | 'EXPECT_INLINE_DATA' | undefined;
+  let frameContPos: EventModelingOpenPos | undefined;
+  let gwtState: EventModelingGwtState | undefined;
+
+  const parseEmBacktickDataType = (
+    entry: EventModelingPostDirLine,
+    code: string,
+    startPos: number
+  ): { ok: boolean; endPos: number } => {
+    const closeTick = code.indexOf('`', startPos + 1);
+    if (closeTick === -1) {
+      recordError({
+        kind: 'DATA_BLOCK_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + startPos + 1,
+        detail: 'UNCLOSED_DATA_TYPE',
+        rawToken: code.slice(startPos).trim(),
+      });
+      return { ok: false, endPos: code.length };
+    }
+    const rawType = code.slice(startPos + 1, closeTick).trim();
+    if (EM_VALID_DATA_TYPES.has(rawType)) {
+      return { ok: true, endPos: closeTick + 1 };
+    }
+    const mapped = EM_DATA_TYPE_FIX_MAP.get(rawType.toLowerCase());
+    recordError({
+      kind: 'DATA_BLOCK_SYNTAX',
+      line: entry.rawLine,
+      col: entry.colOffset + startPos + 1,
+      detail: 'INVALID_DATA_TYPE',
+      rawToken: rawType,
+      extraToken: mapped,
+      candidateLine:
+        mapped !== undefined
+          ? replaceEmEntrySpan(entry, startPos, closeTick + 1, `\`${mapped}\``)
+          : undefined,
+    });
+    return { ok: false, endPos: closeTick + 1 };
+  };
+
+  const parseEmEntityId = (
+    entry: EventModelingPostDirLine,
+    code: string,
+    pos: number,
+    allowQualified: boolean
+  ): { ok: boolean; endPos: number } => {
+    if (pos >= code.length) {
+      recordError({
+        kind: 'ENTITY_ID_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + 1,
+        detail: 'MISSING_ENTITY_ID',
+      });
+      return { ok: false, endPos: pos };
+    }
+
+    const ch = code.charAt(pos);
+    if (ch === '"' || ch === "'" || ch === '“' || ch === '‘') {
+      recordError({
+        kind: 'ENTITY_ID_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + 1,
+        detail: 'QUOTED_ID',
+        rawToken: code.slice(pos).trim(),
+      });
+      return { ok: false, endPos: code.length };
+    }
+
+    const tokEnd = readEmRawTokenEnd(code, pos);
+    if (tokEnd <= pos) {
+      recordError({
+        kind: 'ENTITY_ID_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + 1,
+        detail: 'MISSING_ENTITY_ID',
+        rawToken: code.slice(pos, pos + 1),
+      });
+      return { ok: false, endPos: pos };
+    }
+
+    const rawTok = code.slice(pos, tokEnd);
+    const fw = scanEmTokenFullwidth(code, pos, tokEnd, entry.colOffset);
+    if (fw.issues.length > 0) {
+      recordError({
+        kind: 'BODY_FULLWIDTH',
+        line: entry.rawLine,
+        col: fw.issues[0].column,
+        fwIssues: fw.issues,
+        fwTotal: fw.issues.length,
+        candidateLine: replaceEmEntrySpan(entry, pos, tokEnd, fw.asciiToken),
+      });
+      return { ok: false, endPos: tokEnd };
+    }
+
+    // Check for non-ASCII characters (e.g. `下单`)
+    for (let i = 0; i < rawTok.length; i++) {
+      if (rawTok.charCodeAt(i) >= 0x80) {
+        recordError({
+          kind: 'ENTITY_ID_SYNTAX',
+          line: entry.rawLine,
+          col: entry.colOffset + pos + 1,
+          detail: 'NON_ASCII_ID',
+          rawToken: rawTok,
+        });
+        return { ok: false, endPos: tokEnd };
+      }
+    }
+
+    // Check dot-qualified structure
+    const segments = rawTok.split('.');
+    if (!allowQualified && segments.length > 1) {
+      recordError({
+        kind: 'ENTITY_ID_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + segments[0].length + 1,
+        detail: 'DISALLOWED_QUALIFIED_ID',
+        rawToken: rawTok,
+      });
+      return { ok: false, endPos: tokEnd };
+    }
+
+    const precededByHorizontalWs = pos > 0 && isWardleyHorizontalWs(code.charCodeAt(pos - 1));
+    let allValid = true;
+    let hasHyphen = false;
+    let reservedSeg: string | undefined;
+    let reservedSegOffset = 0;
+    let segCursor = 0;
+    let fixedSegments: string[] | undefined = [];
+    for (const [segIdx, seg] of segments.entries()) {
+      const isReserved =
+        EM_RESERVED_KEYWORDS.has(seg) ||
+        (segIdx === 0 && precededByHorizontalWs && EM_SPACE_SHADOWED_META_KEYWORDS.has(seg));
+      if (isReserved) {
+        allValid = false;
+        if (reservedSeg === undefined) {
+          reservedSeg = seg;
+          reservedSegOffset = segCursor;
+        }
+        fixedSegments = undefined;
+      } else if (isEmValidSingleId(seg)) {
+        fixedSegments?.push(seg);
+      } else {
+        allValid = false;
+        if (seg.includes('-')) {
+          hasHyphen = true;
+          const replaced = seg.replaceAll('-', '_');
+          if (isEmValidSingleId(replaced)) {
+            fixedSegments?.push(replaced);
+          } else {
+            fixedSegments = undefined;
+          }
+        } else {
+          fixedSegments = undefined;
+        }
+      }
+      segCursor += seg.length + 1;
+    }
+
+    if (allValid) {
+      return { ok: true, endPos: tokEnd };
+    }
+
+    if (reservedSeg !== undefined) {
+      recordError({
+        kind: 'ENTITY_ID_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + reservedSegOffset + 1,
+        detail: 'RESERVED_KEYWORD_ID',
+        rawToken: reservedSeg,
+      });
+      return { ok: false, endPos: tokEnd };
+    }
+
+    if (hasHyphen && fixedSegments !== undefined) {
+      const fixedId = fixedSegments.join('.');
+      recordError({
+        kind: 'ENTITY_ID_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + 1,
+        detail: 'HYPHENATED_ID',
+        rawToken: rawTok,
+        extraToken: fixedId,
+        candidateLine: replaceEmEntrySpan(entry, pos, tokEnd, fixedId),
+      });
+      return { ok: false, endPos: tokEnd };
+    }
+
+    recordError({
+      kind: 'ENTITY_ID_SYNTAX',
+      line: entry.rawLine,
+      col: entry.colOffset + pos + 1,
+      detail: 'INVALID_QUALIFIED_NAME',
+      rawToken: rawTok,
+    });
+    return { ok: false, endPos: tokEnd };
+  };
+
+  const handleEmDataBlockOpen = (entry: EventModelingPostDirLine, bracePos: number): boolean => {
+    // Inspect RAW `entry.text` after `{` because `EM_DATA_BLOCK` (`/\{[\t ]*\r?\n/`) rejects
+    // even comments like `%% bad` or `// bad` on the opening `{` line.
+    const afterOpen = skipWardleyHorizontalWs(entry.text, bracePos + 1);
+    if (afterOpen < entry.text.length) {
+      if (entry.text.charAt(afterOpen) === '\u3000') {
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: entry.rawLine,
+          col: entry.colOffset + afterOpen + 1,
+          fwIssues: [{ column: entry.colOffset + afterOpen + 1, token: '\u3000', ascii: ' ' }],
+          fwTotal: 1,
+          candidateLine: replaceEmEntrySpan(entry, afterOpen, afterOpen + 1, ' '),
+        });
+        return false;
+      }
+      recordError({
+        kind: 'DATA_BLOCK_SYNTAX',
+        line: entry.rawLine,
+        col: entry.colOffset + bracePos + 1,
+        detail: 'SINGLELINE_DATA_BLOCK',
+        rawToken: entry.text.slice(bracePos).trim(),
+      });
+      return false;
+    }
+    inDataBlock = { openLine: entry.rawLine, openCol: entry.colOffset + bracePos + 1 };
+    pendingDataBlock = undefined;
+    validStatementLines.add(entry.rawLine);
+    return true;
+  };
+
+  const parseEmFrameTail = (
+    entry: EventModelingPostDirLine,
+    code: string,
+    startPos: number,
+    phase: 'AFTER_ID' | 'AFTER_REF' | 'EXPECT_INLINE_DATA'
+  ): {
+    ok: boolean;
+    endPos: number;
+    nextPhase: 'AFTER_ID' | 'AFTER_REF' | 'EXPECT_INLINE_DATA' | undefined;
+  } => {
+    const rawLine = entry.rawLine;
+    const colOffset = entry.colOffset;
+    let tailPos = skipWardleyHorizontalWs(code, startPos);
+    let curPhase: 'AFTER_ID' | 'AFTER_REF' | 'EXPECT_INLINE_DATA' | undefined = phase;
+
+    // 1. Optional repeated source frame arrows `('->>' EM_FID)*`
+    if (curPhase === 'AFTER_ID') {
+      while (tailPos < code.length) {
+        if (code.charAt(tailPos) === '\u3000') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            fwIssues: [{ column: colOffset + tailPos + 1, token: '\u3000', ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, tailPos, tailPos + 1, ' '),
+          });
+          return { ok: false, endPos: tailPos, nextPhase: undefined };
+        }
+        const arrow = matchEmWrongArrowAt(code, tailPos);
+        if (arrow === undefined) {
+          break;
+        }
+        const targetStart = skipWardleyHorizontalWs(code, tailPos + arrow.length);
+        if (arrow.kind === 'fullwidth') {
+          const targetEnd =
+            targetStart < code.length ? readEmRawTokenEnd(code, targetStart) : targetStart;
+          const targetTok = code.slice(targetStart, targetEnd);
+          const canFix = isEmValidFid(targetTok);
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            fwIssues: [{ column: colOffset + tailPos + 1, token: arrow.token, ascii: '->>' }],
+            fwTotal: 1,
+            candidateLine: canFix
+              ? replaceEmEntrySpan(entry, tailPos, tailPos + arrow.length, '->>')
+              : undefined,
+          });
+          return { ok: false, endPos: tailPos, nextPhase: undefined };
+        }
+        if (arrow.kind === 'wrong') {
+          const targetEnd =
+            targetStart < code.length ? readEmRawTokenEnd(code, targetStart) : targetStart;
+          const targetTok = code.slice(targetStart, targetEnd);
+          const canFix = isEmValidFid(targetTok);
+          recordError({
+            kind: 'ARROW_SYNTAX',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            detail: 'WRONG_ARROW',
+            rawToken: arrow.token,
+            candidateLine: canFix
+              ? replaceEmEntrySpan(entry, tailPos, tailPos + arrow.length, '->>')
+              : undefined,
+          });
+          return { ok: false, endPos: tailPos, nextPhase: undefined };
+        }
+        // Valid `->>` — must be followed by 1-3 digit `EM_FID`
+        if (targetStart >= code.length) {
+          recordError({
+            kind: 'ARROW_SYNTAX',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            detail: 'MISSING_ARROW_TARGET',
+            rawToken: '->>',
+          });
+          return { ok: false, endPos: tailPos, nextPhase: undefined };
+        }
+        if (code.charAt(targetStart) === '\u3000') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + targetStart + 1,
+            fwIssues: [{ column: colOffset + targetStart + 1, token: '\u3000', ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, targetStart, targetStart + 1, ' '),
+          });
+          return { ok: false, endPos: targetStart, nextPhase: undefined };
+        }
+        const targetEnd = readEmRawTokenEnd(code, targetStart);
+        const targetTok = code.slice(targetStart, targetEnd);
+        const targetFw = scanEmTokenFullwidth(code, targetStart, targetEnd, colOffset);
+        if (targetFw.issues.length > 0) {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: targetFw.issues[0].column,
+            fwIssues: targetFw.issues,
+            fwTotal: targetFw.issues.length,
+            candidateLine: replaceEmEntrySpan(entry, targetStart, targetEnd, targetFw.asciiToken),
+          });
+          return { ok: false, endPos: targetEnd, nextPhase: undefined };
+        }
+        if (!isEmValidFid(targetTok)) {
+          recordError({
+            kind: 'ARROW_SYNTAX',
+            line: rawLine,
+            col: colOffset + targetStart + 1,
+            detail: isEmAllDigits(targetTok) ? 'ARROW_TARGET_TOO_LONG' : 'INVALID_ARROW_TARGET',
+            rawToken: targetTok,
+          });
+          return { ok: false, endPos: targetEnd, nextPhase: undefined };
+        }
+        tailPos = skipWardleyHorizontalWs(code, targetEnd);
+      }
+    }
+
+    // 2. Optional data block reference `('[[' EM_EID ']]')?`
+    if (curPhase === 'AFTER_ID' && tailPos < code.length) {
+      const refCh = code.charAt(tailPos);
+      if (refCh === '【' || refCh === '［') {
+        const isDouble = code.startsWith('【【', tailPos) || code.startsWith('［［', tailPos);
+        const openLen = isDouble ? 2 : 1;
+        const openTok = code.slice(tailPos, tailPos + openLen);
+        const innerStart = tailPos + openLen;
+        let closePos = code.indexOf('】】', innerStart);
+        let closeLen = 2;
+        if (closePos === -1) {
+          closePos = code.indexOf('］］', innerStart);
+        }
+        if (closePos === -1) {
+          closePos = code.indexOf('】', innerStart);
+          closeLen = 1;
+        }
+        if (closePos === -1) {
+          closePos = code.indexOf('］', innerStart);
+          closeLen = 1;
+        }
+        if (closePos === -1) {
+          closePos = code.indexOf(']]', innerStart);
+          closeLen = 2;
+        }
+        const fwIssues: EventModelingFullwidthIssue[] = [
+          { column: colOffset + tailPos + 1, token: openTok, ascii: '[[' },
+        ];
+        let candidateLine: string | undefined;
+        if (closePos !== -1) {
+          const closeTok = code.slice(closePos, closePos + closeLen);
+          if (closeTok !== ']]') {
+            fwIssues.push({ column: colOffset + closePos + 1, token: closeTok, ascii: ']]' });
+          }
+          const innerRef = code.slice(innerStart, closePos).trim();
+          if (isEmValidSingleId(innerRef)) {
+            candidateLine = replaceEmEntrySpan(
+              entry,
+              tailPos,
+              closePos + closeLen,
+              `[[${innerRef}]]`
+            );
+          }
+        }
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: colOffset + tailPos + 1,
+          fwIssues,
+          fwTotal: fwIssues.length,
+          candidateLine,
+        });
+        return { ok: false, endPos: tailPos, nextPhase: undefined };
+      }
+
+      if (refCh === '[') {
+        if (code.startsWith('[[', tailPos)) {
+          const closeDouble = code.indexOf(']]', tailPos + 2);
+          if (closeDouble !== -1) {
+            const innerStart = skipWardleyHorizontalWs(code, tailPos + 2);
+            const innerEnd = code.slice(innerStart, closeDouble).trimEnd().length + innerStart;
+            if (innerEnd <= innerStart) {
+              recordError({
+                kind: 'DATA_REF_SYNTAX',
+                line: rawLine,
+                col: colOffset + tailPos + 1,
+                detail: 'EMPTY_DATA_REF',
+                rawToken: '[[]]',
+              });
+              return { ok: false, endPos: tailPos, nextPhase: undefined };
+            }
+            const innerRes = parseEmEntityId(entry, code, innerStart, false);
+            if (!innerRes.ok) {
+              return { ok: false, endPos: innerRes.endPos, nextPhase: undefined };
+            }
+            if (skipWardleyHorizontalWs(code, innerRes.endPos) !== closeDouble) {
+              recordError({
+                kind: 'DATA_REF_SYNTAX',
+                line: rawLine,
+                col: colOffset + innerRes.endPos + 1,
+                detail: 'INVALID_DATA_REF',
+                rawToken: code.slice(tailPos, closeDouble + 2),
+              });
+              return { ok: false, endPos: closeDouble + 2, nextPhase: undefined };
+            }
+            curPhase = 'AFTER_REF';
+            tailPos = skipWardleyHorizontalWs(code, closeDouble + 2);
+          } else {
+            const fwClose = code.includes('】】', tailPos + 2)
+              ? code.indexOf('】】', tailPos + 2)
+              : code.indexOf('］］', tailPos + 2);
+            if (fwClose !== -1) {
+              const closeTok = code.slice(fwClose, fwClose + 2);
+              const innerRef = code.slice(tailPos + 2, fwClose).trim();
+              recordError({
+                kind: 'BODY_FULLWIDTH',
+                line: rawLine,
+                col: colOffset + fwClose + 1,
+                fwIssues: [{ column: colOffset + fwClose + 1, token: closeTok, ascii: ']]' }],
+                fwTotal: 1,
+                candidateLine: isEmValidSingleId(innerRef)
+                  ? replaceEmEntrySpan(entry, fwClose, fwClose + 2, ']]')
+                  : undefined,
+              });
+              return { ok: false, endPos: fwClose + 2, nextPhase: undefined };
+            }
+            const singleClose = code.indexOf(']', tailPos + 2);
+            const innerEndPos =
+              singleClose !== -1 ? singleClose : readEmRawTokenEnd(code, tailPos + 2);
+            const innerRef = code.slice(tailPos + 2, innerEndPos).trim();
+            const spanEnd = singleClose !== -1 ? singleClose + 1 : innerEndPos;
+            recordError({
+              kind: 'DATA_REF_SYNTAX',
+              line: rawLine,
+              col: colOffset + tailPos + 1,
+              detail: 'UNCLOSED_DATA_REF',
+              rawToken: code.slice(tailPos, spanEnd),
+              candidateLine: isEmValidSingleId(innerRef)
+                ? replaceEmEntrySpan(entry, tailPos, spanEnd, `[[${innerRef}]]`)
+                : undefined,
+            });
+            return { ok: false, endPos: spanEnd, nextPhase: undefined };
+          }
+        } else {
+          // Single opening `[` (`[AddItem01]`)
+          const closeSingle = code.indexOf(']', tailPos + 1);
+          const innerEndPos =
+            closeSingle !== -1 ? closeSingle : readEmRawTokenEnd(code, tailPos + 1);
+          const innerRef = code.slice(tailPos + 1, innerEndPos).trim();
+          const spanEnd = closeSingle !== -1 ? closeSingle + 1 : innerEndPos;
+          recordError({
+            kind: 'DATA_REF_SYNTAX',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            detail: 'SINGLE_BRACKET',
+            rawToken: code.slice(tailPos, spanEnd),
+            candidateLine: isEmValidSingleId(innerRef)
+              ? replaceEmEntrySpan(entry, tailPos, spanEnd, `[[${innerRef}]]`)
+              : undefined,
+          });
+          return { ok: false, endPos: spanEnd, nextPhase: undefined };
+        }
+      }
+    }
+
+    // 3. Optional inline data (`('`' EmDataType '`')? EM_DATA_INLINE`)
+    if (tailPos < code.length) {
+      if ((curPhase === 'AFTER_ID' || curPhase === 'AFTER_REF') && code.charAt(tailPos) === '`') {
+        const tickPos = tailPos;
+        const dtRes = parseEmBacktickDataType(entry, code, tailPos);
+        if (!dtRes.ok) {
+          return { ok: false, endPos: dtRes.endPos, nextPhase: undefined };
+        }
+        curPhase = 'EXPECT_INLINE_DATA';
+        frameContPos = { line: rawLine, col: colOffset + tickPos + 1 };
+        tailPos = skipWardleyHorizontalWs(code, dtRes.endPos);
+      }
+
+      if (tailPos < code.length) {
+        const dataCh = code.charAt(tailPos);
+        if (dataCh === '{') {
+          const lastClose = code.lastIndexOf('}');
+          if (lastClose <= tailPos) {
+            const fwClose = code.lastIndexOf('｝');
+            if (fwClose > tailPos) {
+              recordError({
+                kind: 'BODY_FULLWIDTH',
+                line: rawLine,
+                col: colOffset + fwClose + 1,
+                fwIssues: [{ column: colOffset + fwClose + 1, token: '｝', ascii: '}' }],
+                fwTotal: 1,
+                candidateLine: replaceEmEntrySpan(entry, fwClose, fwClose + 1, '}'),
+              });
+              return { ok: false, endPos: fwClose + 1, nextPhase: undefined };
+            }
+            recordError({
+              kind: 'DATA_BLOCK_SYNTAX',
+              line: rawLine,
+              col: colOffset + tailPos + 1,
+              detail: 'MULTILINE_INLINE_DATA',
+              rawToken: '{',
+            });
+            return { ok: false, endPos: tailPos, nextPhase: undefined };
+          }
+          curPhase = undefined;
+          frameContPos = undefined;
+          tailPos = skipWardleyHorizontalWs(code, lastClose + 1);
+        } else if (dataCh === '"' || dataCh === "'") {
+          const lastQ = code.lastIndexOf(dataCh);
+          if (lastQ <= tailPos) {
+            const fwCloseCh = dataCh === '"' ? '”' : '’';
+            const fwClose = code.lastIndexOf(fwCloseCh);
+            if (fwClose > tailPos) {
+              recordError({
+                kind: 'BODY_FULLWIDTH',
+                line: rawLine,
+                col: colOffset + fwClose + 1,
+                fwIssues: [{ column: colOffset + fwClose + 1, token: fwCloseCh, ascii: dataCh }],
+                fwTotal: 1,
+                candidateLine: replaceEmEntrySpan(entry, fwClose, fwClose + 1, dataCh),
+              });
+              return { ok: false, endPos: fwClose + 1, nextPhase: undefined };
+            }
+            recordError({
+              kind: 'DATA_BLOCK_SYNTAX',
+              line: rawLine,
+              col: colOffset + tailPos + 1,
+              detail: 'UNCLOSED_INLINE_DATA',
+              rawToken: dataCh,
+              candidateLine: replaceEmEntrySpan(
+                entry,
+                code.trimEnd().length,
+                code.trimEnd().length,
+                dataCh
+              ),
+            });
+            return { ok: false, endPos: tailPos, nextPhase: undefined };
+          }
+          curPhase = undefined;
+          frameContPos = undefined;
+          tailPos = skipWardleyHorizontalWs(code, lastQ + 1);
+        } else if (dataCh === '｛' || dataCh === '“' || dataCh === '‘') {
+          const asciiOpen = dataCh === '｛' ? '{' : dataCh === '“' ? '"' : "'";
+          const fwCloseCh = dataCh === '｛' ? '｝' : dataCh === '“' ? '”' : '’';
+          const asciiClose = dataCh === '｛' ? '}' : asciiOpen;
+          const fwClose = code.lastIndexOf(fwCloseCh);
+          const asciiCloseIdx = code.lastIndexOf(asciiClose);
+          const fwIssues: EventModelingFullwidthIssue[] = [
+            { column: colOffset + tailPos + 1, token: dataCh, ascii: asciiOpen },
+          ];
+          let candidateLine: string | undefined;
+          if (fwClose > tailPos) {
+            fwIssues.push({
+              column: colOffset + fwClose + 1,
+              token: fwCloseCh,
+              ascii: asciiClose,
+            });
+            candidateLine = entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${entry.text.slice(0, tailPos)}${asciiOpen}${entry.text.slice(tailPos + 1, fwClose)}${asciiClose}${entry.text.slice(fwClose + 1)}`;
+          } else if (asciiCloseIdx > tailPos) {
+            candidateLine = replaceEmEntrySpan(entry, tailPos, tailPos + 1, asciiOpen);
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            fwIssues,
+            fwTotal: fwIssues.length,
+            candidateLine,
+          });
+          return { ok: false, endPos: tailPos, nextPhase: undefined };
+        } else if (curPhase === 'EXPECT_INLINE_DATA') {
+          recordError({
+            kind: 'DATA_BLOCK_SYNTAX',
+            line: rawLine,
+            col: colOffset + tailPos + 1,
+            detail: 'MISSING_INLINE_DATA',
+            rawToken: code.slice(tailPos).trim(),
+          });
+          return { ok: false, endPos: tailPos, nextPhase: undefined };
+        }
+      }
+    }
+
+    return { ok: true, endPos: tailPos, nextPhase: curPhase };
+  };
+
+  const parseEmLineContent = (
+    entry: EventModelingPostDirLine,
+    code: string,
+    startPos: number,
+    hadCommentOnLine: boolean,
+    allowEmMetaAtStart = false
+  ): boolean => {
+    const rawLine = entry.rawLine;
+    const colOffset = entry.colOffset;
+    let cur = skipWardleyHorizontalWs(code, startPos);
+
+    while (cur < code.length) {
+      cur = skipWardleyHorizontalWs(code, cur);
+      if (cur >= code.length) {
+        validStatementLines.add(rawLine);
+        return true;
+      }
+
+      const ch = code.charAt(cur);
+      const chCode = code.charCodeAt(cur);
+
+      // 0. Pending `data` / `note` block expecting optional `` `type` `` and `{` on its own line
+      if (pendingDataBlock !== undefined) {
+        if (ch === '\u3000') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            fwIssues: [{ column: colOffset + cur + 1, token: '\u3000', ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, cur, cur + 1, ' '),
+          });
+          return false;
+        }
+        if (ch === '`' && !pendingDataBlock.seenDataType) {
+          const dtRes = parseEmBacktickDataType(entry, code, cur);
+          if (!dtRes.ok) {
+            return false;
+          }
+          pendingDataBlock.seenDataType = true;
+          cur = dtRes.endPos;
+          continue;
+        }
+        if (ch === '{') {
+          return handleEmDataBlockOpen(entry, cur);
+        }
+        if (ch === '｛') {
+          const afterOpen = skipWardleyHorizontalWs(code, cur + 1);
+          const isSingleLine = afterOpen < code.length;
+          const fwClose = isSingleLine ? code.indexOf('｝', cur + 1) : -1;
+          const fwIssues: EventModelingFullwidthIssue[] = [
+            { column: colOffset + cur + 1, token: '｛', ascii: '{' },
+          ];
+          if (fwClose !== -1) {
+            fwIssues.push({ column: colOffset + fwClose + 1, token: '｝', ascii: '}' });
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            fwIssues,
+            fwTotal: fwIssues.length,
+            candidateLine: isSingleLine ? undefined : replaceEmEntrySpan(entry, cur, cur + 1, '{'),
+          });
+          return false;
+        }
+        recordError({
+          kind: 'DATA_BLOCK_SYNTAX',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'MISSING_DATA_BLOCK',
+          rawToken: code.slice(cur).trim(),
+        });
+        return false;
+      }
+
+      // 1. Active `gwt` state machine (supports single-line & multi-line GWT clauses)
+      if (gwtState !== undefined) {
+        if (ch === '\u3000') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            fwIssues: [{ column: colOffset + cur + 1, token: '\u3000', ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, cur, cur + 1, ' '),
+          });
+          return false;
+        }
+
+        const tokEnd = readEmRawTokenEnd(code, cur);
+        if (tokEnd <= cur) {
+          if (gwtState.phase === 'IN_THEN' && gwtState.sectionStmtCount > 0) {
+            gwtState = undefined;
+            continue;
+          }
+          recordError({
+            kind: 'GWT_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'GWT_UNEXPECTED_TOKEN',
+            rawToken: code.slice(cur, cur + 1),
+          });
+          return false;
+        }
+
+        const rawTok = code.slice(cur, tokEnd);
+        const fw = scanEmTokenFullwidth(code, cur, tokEnd, colOffset);
+        if (fw.issues.length > 0) {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: fw.issues[0].column,
+            fwIssues: fw.issues,
+            fwTotal: fw.issues.length,
+            candidateLine: replaceEmEntrySpan(entry, cur, tokEnd, fw.asciiToken),
+          });
+          return false;
+        }
+
+        const lowerTok = rawTok.toLowerCase();
+        if (gwtState.phase === 'EXPECT_FID') {
+          if (isEmValidFid(rawTok)) {
+            gwtState.phase = 'EXPECT_GIVEN';
+            cur = tokEnd;
+            continue;
+          }
+          recordError({
+            kind: 'GWT_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'GWT_INVALID_FID',
+            rawToken: rawTok,
+          });
+          return false;
+        }
+
+        if (gwtState.phase === 'EXPECT_GIVEN') {
+          if (rawTok === 'given') {
+            gwtState.phase = 'IN_GIVEN';
+            gwtState.sectionLine = rawLine;
+            gwtState.sectionCol = colOffset + cur + 1;
+            gwtState.sectionStmtCount = 0;
+            cur = tokEnd;
+            continue;
+          }
+          recordError({
+            kind: 'GWT_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'GWT_MISSING_GIVEN',
+            rawToken: rawTok,
+          });
+          return false;
+        }
+
+        // Inside `IN_GIVEN`, `IN_WHEN`, or `IN_THEN`
+        if (gwtState.phase === 'IN_GIVEN') {
+          if (rawTok === 'when') {
+            if (gwtState.sectionStmtCount === 0) {
+              recordError({
+                kind: 'GWT_SYNTAX',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'GWT_EMPTY_SECTION',
+                rawToken: 'given',
+              });
+              return false;
+            }
+            gwtState.phase = 'IN_WHEN';
+            gwtState.sectionLine = rawLine;
+            gwtState.sectionCol = colOffset + cur + 1;
+            gwtState.sectionStmtCount = 0;
+            cur = tokEnd;
+            continue;
+          }
+          if (rawTok === 'then') {
+            if (gwtState.sectionStmtCount === 0) {
+              recordError({
+                kind: 'GWT_SYNTAX',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'GWT_EMPTY_SECTION',
+                rawToken: 'given',
+              });
+              return false;
+            }
+            gwtState.phase = 'IN_THEN';
+            gwtState.sectionLine = rawLine;
+            gwtState.sectionCol = colOffset + cur + 1;
+            gwtState.sectionStmtCount = 0;
+            cur = tokEnd;
+            continue;
+          }
+        } else if (gwtState.phase === 'IN_WHEN' && rawTok === 'then') {
+          if (gwtState.sectionStmtCount === 0) {
+            recordError({
+              kind: 'GWT_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'GWT_EMPTY_SECTION',
+              rawToken: 'when',
+            });
+            return false;
+          }
+          gwtState.phase = 'IN_THEN';
+          gwtState.sectionLine = rawLine;
+          gwtState.sectionCol = colOffset + cur + 1;
+          gwtState.sectionStmtCount = 0;
+          cur = tokEnd;
+          continue;
+        }
+
+        // If `then` already has >= 1 statement and a top-level statement keyword appears, finish GWT!
+        if (
+          gwtState.phase === 'IN_THEN' &&
+          gwtState.sectionStmtCount > 0 &&
+          (EM_TOP_LEVEL_KEYWORDS.has(rawTok) || EM_FRAME_KEYWORD_FIX_MAP.has(lowerTok))
+        ) {
+          gwtState = undefined;
+          continue;
+        }
+
+        // If a top-level keyword appears BEFORE `then` has completed -> missing `then`!
+        if (
+          (gwtState.phase === 'IN_GIVEN' || gwtState.phase === 'IN_WHEN') &&
+          (EM_TOP_LEVEL_KEYWORDS.has(rawTok) || EM_FRAME_KEYWORD_FIX_MAP.has(lowerTok))
+        ) {
+          recordError({
+            kind: 'GWT_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'GWT_MISSING_THEN',
+            rawToken: rawTok,
+          });
+          return false;
+        }
+
+        // Expect `EmGwtStatement`: `EmModelEntityType EM_ID`
+        if (EM_VALID_ENTITY_TYPES.has(rawTok)) {
+          const idStart = skipWardleyHorizontalWs(code, tokEnd);
+          if (idStart >= code.length) {
+            recordError({
+              kind: 'GWT_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'GWT_MISSING_ENTITY_ID',
+              rawToken: rawTok,
+            });
+            return false;
+          }
+          const nextEnd = readEmRawTokenEnd(code, idStart);
+          const nextWord = code.slice(idStart, nextEnd);
+          if (
+            nextWord === 'given' ||
+            nextWord === 'when' ||
+            nextWord === 'then' ||
+            EM_TOP_LEVEL_KEYWORDS.has(nextWord)
+          ) {
+            recordError({
+              kind: 'GWT_SYNTAX',
+              line: rawLine,
+              col: colOffset + idStart + 1,
+              detail: 'GWT_MISSING_ENTITY_ID',
+              rawToken: rawTok,
+            });
+            return false;
+          }
+          const idRes = parseEmEntityId(entry, code, idStart, false);
+          if (!idRes.ok) {
+            return false;
+          }
+          gwtState.sectionStmtCount++;
+          cur = idRes.endPos;
+          continue;
+        }
+
+        const fixedEntityType = EM_ENTITY_TYPE_FIX_MAP.get(lowerTok);
+        if (fixedEntityType !== undefined) {
+          recordError({
+            kind: 'ENTITY_TYPE_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: rawTok,
+            extraToken: fixedEntityType,
+            candidateLine: replaceEmEntrySpan(entry, cur, tokEnd, fixedEntityType),
+          });
+          return false;
+        }
+
+        recordError({
+          kind: 'GWT_SYNTAX',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'GWT_UNEXPECTED_TOKEN',
+          rawToken: rawTok,
+        });
+        return false;
+      }
+
+      // 1b. Multi-line `tf`/`rf` frame tail continuation (`->> <fid>`, `[[DataRef]]`, `` `type` `` + inline data)
+      if (frameCont !== undefined) {
+        if (ch === '\u3000') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            fwIssues: [{ column: colOffset + cur + 1, token: '\u3000', ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, cur, cur + 1, ' '),
+          });
+          return false;
+        }
+        const isArrowCont =
+          frameCont === 'AFTER_ID' && matchEmWrongArrowAt(code, cur) !== undefined;
+        const isRefCont = frameCont === 'AFTER_ID' && (ch === '[' || ch === '【' || ch === '［');
+        const isTickCont = (frameCont === 'AFTER_ID' || frameCont === 'AFTER_REF') && ch === '`';
+        const isInlineDataCont =
+          ch === '{' || ch === '"' || ch === "'" || ch === '｛' || ch === '“' || ch === '‘';
+        if (isArrowCont || isRefCont || isTickCont || isInlineDataCont) {
+          const tailRes = parseEmFrameTail(entry, code, cur, frameCont);
+          if (!tailRes.ok) {
+            frameCont = undefined;
+            frameContPos = undefined;
+            return false;
+          }
+          frameCont = tailRes.nextPhase;
+          if (frameCont !== 'EXPECT_INLINE_DATA') {
+            frameContPos = undefined;
+          }
+          validStatementLines.add(rawLine);
+          cur = tailRes.endPos;
+          continue;
+        }
+        if (frameCont === 'EXPECT_INLINE_DATA') {
+          recordError({
+            kind: 'DATA_BLOCK_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'MISSING_INLINE_DATA',
+            rawToken: code.slice(cur).trim(),
+          });
+          frameCont = undefined;
+          frameContPos = undefined;
+          return false;
+        }
+        frameCont = undefined;
+        frameContPos = undefined;
+      }
+
+      // 2. Leading U+3000 or fullwidth keyword/punctuation outside safe zones
+      if (ch === '\u3000') {
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          fwIssues: [{ column: colOffset + cur + 1, token: '\u3000', ascii: ' ' }],
+          fwTotal: 1,
+          candidateLine: replaceEmEntrySpan(entry, cur, cur + 1, ' '),
+        });
+        return false;
+      }
+
+      if (ch === '；' || ch === '：') {
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          fwIssues: [{ column: colOffset + cur + 1, token: ch, ascii: '' }],
+          fwTotal: 1,
+          candidateLine: replaceEmEntrySpan(entry, cur, cur + 1, ''),
+        });
+        return false;
+      }
+
+      if (isEmFullwidthAsciiCode(chCode)) {
+        const tokEnd = readEmRawTokenEnd(code, cur);
+        const fw = scanEmTokenFullwidth(code, cur, tokEnd, colOffset);
+        if (fw.issues.length > 0) {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: fw.issues[0].column,
+            fwIssues: fw.issues,
+            fwTotal: fw.issues.length,
+            candidateLine: replaceEmEntrySpan(entry, cur, tokEnd, fw.asciiToken),
+          });
+          return false;
+        }
+      }
+
+      // 3. `title`, `accTitle`, `accDescr` (`event-modeling.langium:54,60-64`)
+      // Note: In upstream `event-modeling.langium`, `EM_ID` (L54) precedes `EM_ACC_DESCR`/`EM_ACC_TITLE`/`EM_TITLE`
+      // (L60-62) and `EM_WS: /\s+/` (L64). After a newline, `EM_WS` swallows `\n` + leading spaces, so `EM_ID`
+      // shadows standalone `title`/`accTitle`/`accDescr` lines! They only lex as metadata when immediately preceded
+      // by horizontal whitespace without an intervening `\n` (e.g. inline on the `eventmodeling` header line or
+      // indented right after a col-1 `}` closing an `EM_DATA_BLOCK` that consumed `\n`).
+      const canMatchEmMeta =
+        cur === startPos
+          ? allowEmMetaAtStart
+          : cur > 0 && isWardleyHorizontalWs(entry.text.charCodeAt(cur - 1));
+
+      if (code.startsWith('title', cur)) {
+        const afterWord = cur + 5;
+        const nextCh = code.charAt(afterWord);
+        const isTitleLead =
+          afterWord >= code.length ||
+          isWardleyHorizontalWs(nextCh.charCodeAt(0)) ||
+          nextCh === ':' ||
+          nextCh === '：' ||
+          nextCh === '\u3000';
+        if (isTitleLead && !canMatchEmMeta) {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'SHADOWED_META_AFTER_NEWLINE',
+            rawToken: 'title',
+          });
+          return false;
+        }
+        if (afterWord >= code.length || isWardleyHorizontalWs(nextCh.charCodeAt(0))) {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (nextCh === ':') {
+          const restAfterColon = code.slice(afterWord + 1).trim();
+          const tail = entry.text.slice(code.length);
+          const trailComment = tail.length > 0 ? ` ${tail}` : '';
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + afterWord + 1,
+            detail: 'TITLE_COLON',
+            rawToken: ':',
+            candidateLine: entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${code.slice(0, afterWord)}${restAfterColon.length > 0 ? ` ${restAfterColon}` : ''}${trailComment}`,
+          });
+          return false;
+        }
+        if (nextCh === '：' || nextCh === '\u3000') {
+          const restAfterFw = code.slice(afterWord + 1).trim();
+          const tail = entry.text.slice(code.length);
+          const trailComment = tail.length > 0 ? ` ${tail}` : '';
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterWord + 1,
+            fwIssues: [{ column: colOffset + afterWord + 1, token: nextCh, ascii: ' ' }],
+            fwTotal: 1,
+            candidateLine: entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${code.slice(0, afterWord)}${restAfterFw.length > 0 ? ` ${restAfterFw}` : ''}${trailComment}`,
+          });
+          return false;
+        }
+      }
+
+      if (code.startsWith('accTitle', cur)) {
+        const afterWord = cur + 8;
+        const afterAcc = skipWardleyHorizontalWs(code, afterWord);
+        const delimCh = code.charAt(afterAcc);
+        if (
+          !canMatchEmMeta &&
+          (afterAcc >= code.length || delimCh === ':' || delimCh === '：' || delimCh === '\u3000')
+        ) {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'SHADOWED_META_AFTER_NEWLINE',
+            rawToken: 'accTitle',
+          });
+          return false;
+        }
+        if (delimCh === ':') {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (delimCh === '：') {
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            fwIssues: [{ column: colOffset + afterAcc + 1, token: '：', ascii: ':' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, afterAcc, afterAcc + 1, ':'),
+          });
+          return false;
+        }
+        if (delimCh === '\u3000') {
+          let afterJsWs = afterAcc;
+          while (afterJsWs < code.length && isJsWhitespaceCode(code.charCodeAt(afterJsWs))) {
+            afterJsWs++;
+          }
+          const fwIssues: EventModelingFullwidthIssue[] = [
+            { column: colOffset + afterAcc + 1, token: '\u3000', ascii: ' ' },
+          ];
+          const replaceEnd = code.charAt(afterJsWs) === '：' ? afterJsWs + 1 : afterAcc + 1;
+          const repl = code.charAt(afterJsWs) === '：' ? ' :' : ' ';
+          if (code.charAt(afterJsWs) === '：') {
+            fwIssues.push({ column: colOffset + afterJsWs + 1, token: '：', ascii: ':' });
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            fwIssues,
+            fwTotal: fwIssues.length,
+            candidateLine: replaceEmEntrySpan(entry, afterAcc, replaceEnd, repl),
+          });
+          return false;
+        }
+      }
+
+      if (code.startsWith('accDescr', cur)) {
+        const afterWord = cur + 8;
+        const afterAcc = skipWardleyHorizontalWs(code, afterWord);
+        let afterJsWs = afterAcc;
+        while (afterJsWs < code.length && isJsWhitespaceCode(code.charCodeAt(afterJsWs))) {
+          afterJsWs++;
+        }
+        const delimCh = code.charAt(afterAcc);
+        if (
+          !canMatchEmMeta &&
+          (afterJsWs >= code.length ||
+            delimCh === ':' ||
+            code.charAt(afterJsWs) === '{' ||
+            delimCh === '：' ||
+            delimCh === '｛' ||
+            delimCh === '\u3000')
+        ) {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'SHADOWED_META_AFTER_NEWLINE',
+            rawToken: 'accDescr',
+          });
+          return false;
+        }
+        if (delimCh === ':') {
+          validStatementLines.add(rawLine);
+          return true;
+        }
+        if (code.charAt(afterJsWs) === '{') {
+          const braceIdx = afterJsWs;
+          const closeBrace = code.indexOf('}', braceIdx + 1);
+          if (closeBrace !== -1) {
+            cur = closeBrace + 1;
+            validStatementLines.add(rawLine);
+            continue;
+          }
+          if (getLastCloseBraceRawLine() > rawLine) {
+            inAccDescr = { line: rawLine, col: colOffset + braceIdx + 1 };
+            validStatementLines.add(rawLine);
+            return true;
+          }
+          const fwClose = code.indexOf('｝', braceIdx + 1);
+          if (fwClose !== -1 && skipWardleyHorizontalWs(code, fwClose + 1) >= code.length) {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + fwClose + 1,
+              fwIssues: [{ column: colOffset + fwClose + 1, token: '｝', ascii: '}' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, fwClose, fwClose + 1, '}'),
+            });
+            return false;
+          }
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + braceIdx + 1,
+            detail: 'UNCLOSED_ACCDESCR',
+            rawToken: '{',
+          });
+          return false;
+        }
+        if (delimCh === '：' || delimCh === '｛') {
+          if (delimCh === '｛') {
+            const hasAsciiClose =
+              code.includes('}', afterAcc + 1) || getLastCloseBraceRawLine() > rawLine;
+            const fwClose = !hasAsciiClose ? code.indexOf('｝', afterAcc + 1) : -1;
+            const fwIssues: EventModelingFullwidthIssue[] = [
+              { column: colOffset + afterAcc + 1, token: '｛', ascii: '{' },
+            ];
+            let candidate: string | undefined;
+            if (fwClose !== -1) {
+              fwIssues.push({ column: colOffset + fwClose + 1, token: '｝', ascii: '}' });
+              candidate = entry.hadMidLineDirective
+                ? undefined
+                : `${entry.rawPrefix}${entry.text.slice(0, afterAcc)}{${entry.text.slice(afterAcc + 1, fwClose)}}${entry.text.slice(fwClose + 1)}`;
+            } else {
+              candidate = replaceEmEntrySpan(entry, afterAcc, afterAcc + 1, '{');
+            }
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + afterAcc + 1,
+              fwIssues,
+              fwTotal: fwIssues.length,
+              candidateLine: candidate,
+            });
+            return false;
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            fwIssues: [{ column: colOffset + afterAcc + 1, token: '：', ascii: ':' }],
+            fwTotal: 1,
+            candidateLine: replaceEmEntrySpan(entry, afterAcc, afterAcc + 1, ':'),
+          });
+          return false;
+        }
+        if (
+          delimCh === '\u3000' &&
+          (code.charAt(afterJsWs) === ':' || code.charAt(afterJsWs) === '：')
+        ) {
+          const fwIssues: EventModelingFullwidthIssue[] = [
+            { column: colOffset + afterAcc + 1, token: '\u3000', ascii: ' ' },
+          ];
+          const replaceEnd = code.charAt(afterJsWs) === '：' ? afterJsWs + 1 : afterAcc + 1;
+          const repl = code.charAt(afterJsWs) === '：' ? ' :' : ' ';
+          if (code.charAt(afterJsWs) === '：') {
+            fwIssues.push({ column: colOffset + afterJsWs + 1, token: '：', ascii: ':' });
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + afterAcc + 1,
+            fwIssues,
+            fwTotal: fwIssues.length,
+            candidateLine: replaceEmEntrySpan(entry, afterAcc, replaceEnd, repl),
+          });
+          return false;
+        }
+        // `preserveCommentsWhenParsing = true`: `accDescr` followed by inline comment CANNOT match `\s*{`!
+        if (afterJsWs >= code.length) {
+          if (hadCommentOnLine) {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'ACCDESCR_COMMENT_BEFORE_BRACE',
+              rawToken: 'accDescr',
+            });
+            return false;
+          }
+          awaitingAccDescrBrace = { line: rawLine, col: colOffset + cur + 1 };
+          validStatementLines.add(rawLine);
+          return true;
+        }
+      }
+
+      // 4. Keyword-led statements: `tf`/`timeframe`/`rf`/`resetframe`, `entity`, `data`, `note`, `gwt`
+      const wordEnd = readEmAsciiWordEnd(code, cur);
+      if (wordEnd > cur) {
+        const word = code.slice(cur, wordEnd);
+        const lowerWord = word.toLowerCase();
+
+        // 4a. Malformed frame keyword (`TF`, `RF`, `TimeFrame`, `ResetFrame`, `time-frame`, `time_frame`, `reset-frame`, `reset_frame`, `frame`)
+        if (!EM_VALID_FRAME_KEYWORDS.has(word) && EM_FRAME_KEYWORD_FIX_MAP.has(lowerWord)) {
+          const canonKw = EM_FRAME_KEYWORD_FIX_MAP.get(lowerWord) ?? 'tf';
+          recordError({
+            kind: 'FRAME_KEYWORD_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: word,
+            extraToken: canonKw,
+            candidateLine: replaceEmEntrySpan(entry, cur, wordEnd, canonKw),
+          });
+          return false;
+        }
+
+        // 4b. `tf` | `timeframe` | `rf` | `resetframe`
+        if (EM_VALID_FRAME_KEYWORDS.has(word)) {
+          const afterKwWs = skipWardleyHorizontalWs(code, wordEnd);
+          if (afterKwWs >= code.length) {
+            recordError({
+              kind: 'FRAME_ID_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'MISSING_FRAME_ID',
+              rawToken: word,
+            });
+            return false;
+          }
+          if (code.charAt(afterKwWs) === '\u3000') {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + afterKwWs + 1,
+              fwIssues: [{ column: colOffset + afterKwWs + 1, token: '\u3000', ascii: ' ' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, afterKwWs, afterKwWs + 1, ' '),
+            });
+            return false;
+          }
+
+          // Frame ID (`EM_FID: /\d{1,3}/`)
+          const fidEnd = readEmRawTokenEnd(code, afterKwWs);
+          const fidTok = code.slice(afterKwWs, fidEnd);
+          const fidFw = scanEmTokenFullwidth(code, afterKwWs, fidEnd, colOffset);
+          if (fidFw.issues.length > 0) {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: fidFw.issues[0].column,
+              fwIssues: fidFw.issues,
+              fwTotal: fidFw.issues.length,
+              candidateLine: replaceEmEntrySpan(entry, afterKwWs, fidEnd, fidFw.asciiToken),
+            });
+            return false;
+          }
+          if (!isEmValidFid(fidTok)) {
+            const lowerFid = fidTok.toLowerCase();
+            const isMissingIdBeforeType =
+              EM_VALID_ENTITY_TYPES.has(fidTok) || EM_ENTITY_TYPE_FIX_MAP.has(lowerFid);
+            const nextId = findNextUnusedEventModelingFrameId(seenFrameIds, 1);
+            const candidateLine =
+              nextId !== undefined
+                ? isMissingIdBeforeType
+                  ? replaceEmEntrySpan(entry, afterKwWs, afterKwWs, `${nextId} `)
+                  : replaceEmEntrySpan(entry, afterKwWs, fidEnd, nextId)
+                : undefined;
+            recordError({
+              kind: 'FRAME_ID_SYNTAX',
+              line: rawLine,
+              col: colOffset + afterKwWs + 1,
+              detail: isMissingIdBeforeType
+                ? 'MISSING_FRAME_ID'
+                : isEmAllDigits(fidTok)
+                  ? 'FRAME_ID_TOO_LONG'
+                  : 'INVALID_FRAME_ID',
+              rawToken: fidTok,
+              candidateLine,
+              frameIdFixSpan: entry.hadMidLineDirective
+                ? undefined
+                : {
+                    start: afterKwWs,
+                    end: isMissingIdBeforeType ? afterKwWs : fidEnd,
+                    colOffset,
+                    rawPrefix: entry.rawPrefix,
+                  },
+            });
+            return false;
+          }
+
+          // Record frame ID & check runtime duplicate (`EventModelingDB.setAst`)
+          const prevLine = seenFrameIds.get(fidTok);
+          if (prevLine !== undefined && duplicateFrameId === undefined) {
+            duplicateFrameId = {
+              frameId: fidTok,
+              firstLine: prevLine,
+              line: rawLine,
+              col: colOffset + afterKwWs + 1,
+            };
+          } else if (prevLine === undefined) {
+            seenFrameIds.set(fidTok, rawLine);
+          }
+
+          // Entity type (`EmModelEntityType`)
+          const typeStart = skipWardleyHorizontalWs(code, fidEnd);
+          if (typeStart >= code.length) {
+            recordError({
+              kind: 'ENTITY_TYPE_SYNTAX',
+              line: rawLine,
+              col: colOffset + fidEnd + 1,
+              detail: 'MISSING_ENTITY_TYPE',
+            });
+            return false;
+          }
+          if (code.charAt(typeStart) === '\u3000') {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + typeStart + 1,
+              fwIssues: [{ column: colOffset + typeStart + 1, token: '\u3000', ascii: ' ' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, typeStart, typeStart + 1, ' '),
+            });
+            return false;
+          }
+          const typeEnd = readEmRawTokenEnd(code, typeStart);
+          const typeTok = code.slice(typeStart, typeEnd);
+          const typeFw = scanEmTokenFullwidth(code, typeStart, typeEnd, colOffset);
+          if (typeFw.issues.length > 0) {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: typeFw.issues[0].column,
+              fwIssues: typeFw.issues,
+              fwTotal: typeFw.issues.length,
+              candidateLine: replaceEmEntrySpan(entry, typeStart, typeEnd, typeFw.asciiToken),
+            });
+            return false;
+          }
+          if (!EM_VALID_ENTITY_TYPES.has(typeTok)) {
+            const lowerType = typeTok.toLowerCase();
+            // Handle two-word `read model` -> `rmo`
+            if (lowerType === 'read') {
+              const w2Start = skipWardleyHorizontalWs(code, typeEnd);
+              const w2End = readEmRawTokenEnd(code, w2Start);
+              if (w2End > w2Start && code.slice(w2Start, w2End).toLowerCase() === 'model') {
+                recordError({
+                  kind: 'ENTITY_TYPE_SYNTAX',
+                  line: rawLine,
+                  col: colOffset + typeStart + 1,
+                  rawToken: code.slice(typeStart, w2End),
+                  extraToken: 'rmo',
+                  candidateLine: replaceEmEntrySpan(entry, typeStart, w2End, 'rmo'),
+                });
+                return false;
+              }
+            }
+            const fixedType = EM_ENTITY_TYPE_FIX_MAP.get(lowerType);
+            recordError({
+              kind: 'ENTITY_TYPE_SYNTAX',
+              line: rawLine,
+              col: colOffset + typeStart + 1,
+              rawToken: typeTok,
+              extraToken: fixedType,
+              candidateLine:
+                fixedType !== undefined
+                  ? replaceEmEntrySpan(entry, typeStart, typeEnd, fixedType)
+                  : undefined,
+            });
+            return false;
+          }
+
+          // Entity identifier (`QualifiedName`)
+          const idStart = skipWardleyHorizontalWs(code, typeEnd);
+          if (idStart < code.length && code.charAt(idStart) === '\u3000') {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + idStart + 1,
+              fwIssues: [{ column: colOffset + idStart + 1, token: '\u3000', ascii: ' ' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, idStart, idStart + 1, ' '),
+            });
+            return false;
+          }
+          const idRes = parseEmEntityId(entry, code, idStart, true);
+          if (!idRes.ok) {
+            return false;
+          }
+          const tailRes = parseEmFrameTail(entry, code, idRes.endPos, 'AFTER_ID');
+          if (!tailRes.ok) {
+            frameCont = undefined;
+            frameContPos = undefined;
+            return false;
+          }
+          frameCont = tailRes.nextPhase;
+          if (frameCont !== 'EXPECT_INLINE_DATA') {
+            frameContPos = undefined;
+          }
+          validStatementLines.add(rawLine);
+          cur = tailRes.endPos;
+          continue;
+        }
+
+        // 4c. `entity <QualifiedName>`
+        if (word === 'entity') {
+          const idStart = skipWardleyHorizontalWs(code, wordEnd);
+          if (idStart < code.length && code.charAt(idStart) === '\u3000') {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + idStart + 1,
+              fwIssues: [{ column: colOffset + idStart + 1, token: '\u3000', ascii: ' ' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, idStart, idStart + 1, ' '),
+            });
+            return false;
+          }
+          const idRes = parseEmEntityId(entry, code, idStart, true);
+          if (!idRes.ok) {
+            return false;
+          }
+          validStatementLines.add(rawLine);
+          cur = idRes.endPos;
+          continue;
+        }
+
+        // 4d. `data <EM_EID> [\`type\`] <EM_DATA_BLOCK>`
+        if (word === 'data') {
+          const idStart = skipWardleyHorizontalWs(code, wordEnd);
+          if (idStart < code.length && code.charAt(idStart) === '\u3000') {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + idStart + 1,
+              fwIssues: [{ column: colOffset + idStart + 1, token: '\u3000', ascii: ' ' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, idStart, idStart + 1, ' '),
+            });
+            return false;
+          }
+          const idRes = parseEmEntityId(entry, code, idStart, false);
+          if (!idRes.ok) {
+            return false;
+          }
+          pendingDataBlock = {
+            kind: 'data',
+            stmtLine: rawLine,
+            stmtCol: colOffset + cur + 1,
+            seenDataType: false,
+          };
+          validStatementLines.add(rawLine);
+          cur = idRes.endPos;
+          continue;
+        }
+
+        // 4e. `note <EM_FID> [\`type\`] <EM_DATA_BLOCK>`
+        if (word === 'note') {
+          const fidStart = skipWardleyHorizontalWs(code, wordEnd);
+          if (fidStart >= code.length) {
+            recordError({
+              kind: 'FRAME_ID_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'MISSING_FRAME_ID',
+              rawToken: 'note',
+            });
+            return false;
+          }
+          if (code.charAt(fidStart) === '\u3000') {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: colOffset + fidStart + 1,
+              fwIssues: [{ column: colOffset + fidStart + 1, token: '\u3000', ascii: ' ' }],
+              fwTotal: 1,
+              candidateLine: replaceEmEntrySpan(entry, fidStart, fidStart + 1, ' '),
+            });
+            return false;
+          }
+          const fidEnd = readEmRawTokenEnd(code, fidStart);
+          const fidTok = code.slice(fidStart, fidEnd);
+          const fidFw = scanEmTokenFullwidth(code, fidStart, fidEnd, colOffset);
+          if (fidFw.issues.length > 0) {
+            recordError({
+              kind: 'BODY_FULLWIDTH',
+              line: rawLine,
+              col: fidFw.issues[0].column,
+              fwIssues: fidFw.issues,
+              fwTotal: fidFw.issues.length,
+              candidateLine: replaceEmEntrySpan(entry, fidStart, fidEnd, fidFw.asciiToken),
+            });
+            return false;
+          }
+          if (!isEmValidFid(fidTok)) {
+            recordError({
+              kind: 'FRAME_ID_SYNTAX',
+              line: rawLine,
+              col: colOffset + fidStart + 1,
+              detail: isEmAllDigits(fidTok) ? 'FRAME_ID_TOO_LONG' : 'INVALID_FRAME_ID',
+              rawToken: fidTok,
+            });
+            return false;
+          }
+          pendingDataBlock = {
+            kind: 'note',
+            stmtLine: rawLine,
+            stmtCol: colOffset + cur + 1,
+            seenDataType: false,
+          };
+          validStatementLines.add(rawLine);
+          cur = fidEnd;
+          continue;
+        }
+
+        // 4f. `gwt <EM_FID> given ... [when ...] then ...`
+        if (word === 'gwt') {
+          gwtState = {
+            phase: 'EXPECT_FID',
+            gwtLine: rawLine,
+            gwtCol: colOffset + cur + 1,
+            sectionLine: rawLine,
+            sectionCol: colOffset + cur + 1,
+            sectionStmtCount: 0,
+          };
+          validStatementLines.add(rawLine);
+          cur = wordEnd;
+          continue;
+        }
+      }
+
+      // 5. Stray `;` or unknown statement
+      if (ch === ';') {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'TRAILING_SEMI',
+          rawToken: ';',
+          candidateLine: replaceEmEntrySpan(entry, cur, cur + 1, ''),
+        });
+        return false;
+      }
+
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: rawLine,
+        col: colOffset + cur + 1,
+        detail: 'UNEXPECTED',
+        rawToken: code.slice(cur).trim(),
+      });
+      return false;
+    }
+
+    validStatementLines.add(rawLine);
+    return true;
+  };
+
+  // 2. Walk post-directive lines mirroring `preserveCommentsWhenParsing = true` + `event-modeling.langium`
+  for (const entry of postDirLines) {
+    if (firstError !== undefined) {
+      break;
+    }
+    const rawLine = entry.rawLine;
+    const ctx = lineContexts[rawLine - 1];
+
+    // 2a. Inside multi-line `EM_DATA_BLOCK` (`data` / `note` `{ ... }`)
+    // Comments, CJK, and nested `{ ... }` are literal data; ONLY col-1 `}` followed by EOL/ws closes!
+    if (inDataBlock !== undefined) {
+      if (ctx) {
+        ctx.inDataBlock = true;
+      }
+      if (entry.colOffset === 0 && entry.text.length > 0 && entry.text.charCodeAt(0) === 0x7d) {
+        if (entry.text.length === 1) {
+          inDataBlock = undefined;
+          prevClosedDataBlockEol = true;
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        const secondCode = entry.text.charCodeAt(1);
+        if (isWardleyHorizontalWs(secondCode)) {
+          inDataBlock = undefined;
+          prevClosedDataBlockEol = false;
+          const remainderRaw = entry.text.slice(1);
+          const remStripped = stripEmLineComments(
+            remainderRaw,
+            undefined,
+            rawLine,
+            entry.colOffset + 1,
+            false
+          );
+          inBlockComment = remStripped.inBlockComment;
+          const remWs = skipWardleyHorizontalWs(remStripped.code, 0);
+          if (remWs >= remStripped.code.length) {
+            validStatementLines.add(rawLine);
+            continue;
+          }
+          const remAllowMeta =
+            remWs > 0 && isWardleyHorizontalWs(remainderRaw.charCodeAt(remWs - 1));
+          parseEmLineContent(
+            {
+              ...entry,
+              text: remainderRaw,
+              colOffset: entry.colOffset + 1,
+              rawPrefix: `${entry.rawPrefix}}`,
+            },
+            remStripped.code,
+            remWs,
+            remStripped.hadComment,
+            remAllowMeta
+          );
+          const remErr = readFirstError();
+          if (
+            remErr !== undefined &&
+            remErr.kind === 'UNEXPECTED_STATEMENT' &&
+            remErr.line === rawLine &&
+            remErr.col === entry.colOffset + 1 + remWs + 1
+          ) {
+            firstError = {
+              kind: 'DATA_BLOCK_SYNTAX',
+              line: rawLine,
+              col: remErr.col,
+              detail: 'TRAILING_AFTER_DATA_BLOCK',
+              rawToken: remErr.rawToken,
+            };
+          }
+          continue;
+        }
+        // Col-1 `}` followed immediately by non-whitespace (e.g. `};` or `}extra`) — fails `(?:\r?\n|(?!\S))`
+        if (getLastCol1CloseBraceRawLine() <= rawLine) {
+          recordError({
+            kind: 'DATA_BLOCK_SYNTAX',
+            line: rawLine,
+            col: 2,
+            detail: 'TRAILING_AFTER_DATA_BLOCK',
+            rawToken: entry.text.slice(1).trim(),
+          });
+          inDataBlock = undefined;
+        }
+        continue;
+      }
+      // Track indented closing `}` in case EOF is reached without a column-1 `}`
+      const firstWs = skipWardleyHorizontalWs(entry.text, 0);
+      if (
+        firstWs > 0 &&
+        entry.text.charAt(firstWs) === '}' &&
+        skipWardleyHorizontalWs(entry.text, firstWs + 1) >= entry.text.length
+      ) {
+        inDataBlock.lastIndentedClose = { line: rawLine, col: entry.colOffset + firstWs + 1 };
+      }
+      continue;
+    }
+
+    const wasAfterDataBlockEol = prevClosedDataBlockEol;
+    prevClosedDataBlockEol = false;
+
+    // 2b. Inside multi-line `EM_ACC_DESCR` (`accDescr { ... }`)
+    // `preserveCommentsWhenParsing = true` -> VERY FIRST `}` closes (even on a `%%` line)!
+    if (inAccDescr !== undefined) {
+      if (ctx) {
+        ctx.inAccDescr = true;
+      }
+      const closeBrace = entry.text.indexOf('}');
+      if (closeBrace !== -1) {
+        inAccDescr = undefined;
+        const remainderRaw = entry.text.slice(closeBrace + 1);
+        const remStripped = stripEmLineComments(
+          remainderRaw,
+          undefined,
+          rawLine,
+          entry.colOffset + closeBrace + 1,
+          false
+        );
+        inBlockComment = remStripped.inBlockComment;
+        const remWs = skipWardleyHorizontalWs(remStripped.code, 0);
+        if (remWs < remStripped.code.length) {
+          const remAllowMeta =
+            remWs > 0 && isWardleyHorizontalWs(remainderRaw.charCodeAt(remWs - 1));
+          parseEmLineContent(
+            {
+              ...entry,
+              text: remainderRaw,
+              colOffset: entry.colOffset + closeBrace + 1,
+              rawPrefix: entry.rawPrefix + entry.text.slice(0, closeBrace + 1),
+            },
+            remStripped.code,
+            remWs,
+            remStripped.hadComment,
+            remAllowMeta
+          );
+        } else {
+          validStatementLines.add(rawLine);
+        }
+      }
+      continue;
+    }
+
+    // 2c. Awaiting `{` for `accDescr\n  {` (ONLY whitespace allowed — comments invalidate `\s*{`!)
+    if (awaitingAccDescrBrace !== undefined) {
+      let wsIdx = 0;
+      while (wsIdx < entry.text.length && isJsWhitespaceCode(entry.text.charCodeAt(wsIdx))) {
+        wsIdx++;
+      }
+      if (wsIdx >= entry.text.length) {
+        if (ctx && !entry.directiveOnly) {
+          ctx.isBlank = true;
+        }
+        continue;
+      }
+      const pendingAcc = awaitingAccDescrBrace;
+      awaitingAccDescrBrace = undefined;
+      if (entry.text.charAt(wsIdx) === '{') {
+        if (ctx) {
+          ctx.inAccDescr = true;
+        }
+        const closeBrace = entry.text.indexOf('}', wsIdx + 1);
+        if (closeBrace !== -1) {
+          const remainderRaw = entry.text.slice(closeBrace + 1);
+          const remStripped = stripEmLineComments(
+            remainderRaw,
+            undefined,
+            rawLine,
+            entry.colOffset + closeBrace + 1,
+            false
+          );
+          inBlockComment = remStripped.inBlockComment;
+          const remWs = skipWardleyHorizontalWs(remStripped.code, 0);
+          if (remWs < remStripped.code.length) {
+            const remAllowMeta =
+              remWs > 0 && isWardleyHorizontalWs(remainderRaw.charCodeAt(remWs - 1));
+            parseEmLineContent(
+              {
+                ...entry,
+                text: remainderRaw,
+                colOffset: entry.colOffset + closeBrace + 1,
+                rawPrefix: entry.rawPrefix + entry.text.slice(0, closeBrace + 1),
+              },
+              remStripped.code,
+              remWs,
+              remStripped.hadComment,
+              remAllowMeta
+            );
+          } else {
+            validStatementLines.add(rawLine);
+          }
+          continue;
+        }
+        if (getLastCloseBraceRawLine() > rawLine) {
+          inAccDescr = { line: rawLine, col: entry.colOffset + wsIdx + 1 };
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: entry.colOffset + wsIdx + 1,
+          detail: 'UNCLOSED_ACCDESCR',
+          rawToken: '{',
+        });
+        continue;
+      }
+      if (entry.text.charAt(wsIdx) === '｛') {
+        const hasAsciiClose =
+          entry.text.includes('}', wsIdx + 1) || getLastCloseBraceRawLine() > rawLine;
+        const fwClose = !hasAsciiClose ? entry.text.indexOf('｝', wsIdx + 1) : -1;
+        const fwIssues: EventModelingFullwidthIssue[] = [
+          { column: entry.colOffset + wsIdx + 1, token: '｛', ascii: '{' },
+        ];
+        const candidateLine = entry.hadMidLineDirective
+          ? undefined
+          : fwClose !== -1
+            ? `${entry.rawPrefix}${entry.text.slice(0, wsIdx)}{${entry.text.slice(wsIdx + 1, fwClose)}}${entry.text.slice(fwClose + 1)}`
+            : `${entry.rawPrefix}${entry.text.slice(0, wsIdx)}{${entry.text.slice(wsIdx + 1)}`;
+        if (fwClose !== -1) {
+          fwIssues.push({ column: entry.colOffset + fwClose + 1, token: '｝', ascii: '}' });
+        }
+        recordError({
+          kind: 'BODY_FULLWIDTH',
+          line: rawLine,
+          col: entry.colOffset + wsIdx + 1,
+          fwIssues,
+          fwTotal: fwIssues.length,
+          candidateLine,
+        });
+        continue;
+      }
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: pendingAcc.line,
+        col: pendingAcc.col,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: 'accDescr',
+      });
+      continue;
+    }
+
+    // 2d. Strip `%%`, `//`, `/* ... */` comments (preserving column indices!)
+    const stripped = stripEmLineComments(
+      entry.text,
+      inBlockComment,
+      rawLine,
+      entry.colOffset,
+      pendingDataBlock !== undefined
+    );
+    inBlockComment = stripped.inBlockComment;
+    const code = stripped.code;
+    const p = skipWardleyHorizontalWs(code, 0);
+    if (p >= code.length) {
+      if (ctx) {
+        if (stripped.hadComment) {
+          ctx.isComment = true;
+        } else if (!entry.directiveOnly) {
+          ctx.isBlank = true;
+        }
+      }
+      continue;
+    }
+
+    // 2e. Header line (`eventmodeling`)
+    if (!seenHeader) {
+      seenHeader = true;
+      const afterLead = code.slice(p);
+      if (afterLead.startsWith('eventmodeling')) {
+        const kwLen = 13;
+        // `EventModelingTokenBuilder` compiles `'eventmodeling'` to `/eventmodeling(?:(?=%%)|(?!\S))/`.
+        // Glued `eventmodeling//comment` or `eventmodeling/*comment*/` (without whitespace) fails live Langium!
+        if (entry.text.startsWith('//', p + kwLen) || entry.text.startsWith('/*', p + kwLen)) {
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: entry.colOffset + p + kwLen + 1,
+            detail: 'INVALID_HEADER_SUFFIX',
+            rawToken: entry.text.slice(p + kwLen, p + kwLen + 2),
+            candidateLine: entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${entry.text.slice(0, p + kwLen)} ${entry.text.slice(p + kwLen)}`,
+          });
+          continue;
+        }
+        const afterKw = afterLead.slice(kwLen);
+        if (afterKw.length === 0 || skipWardleyHorizontalWs(afterKw, 0) >= afterKw.length) {
+          validStatementLines.add(rawLine);
+          continue;
+        }
+        const firstAfter = afterKw.charAt(0);
+        const tailRaw = entry.text.slice(code.length);
+        const trailComment = tailRaw.length > 0 ? ` ${tailRaw}` : '';
+        if (isWardleyHorizontalWs(firstAfter.charCodeAt(0))) {
+          const remainderStart = skipWardleyHorizontalWs(code, p + kwLen);
+          const remainderText = code.slice(remainderStart);
+          const spacedMatch = /^(?:beta|alpha|v\d+|diagrams?|charts?)(?=$|[\s:;：；])/i.exec(
+            remainderText
+          );
+          if (spacedMatch) {
+            const afterSpaced = remainderText.slice(spacedMatch[0].length);
+            const normalizedRest = normalizeEventModelingHeaderRest(afterSpaced);
+            recordError({
+              kind: 'HEADER_SYNTAX',
+              line: rawLine,
+              col: entry.colOffset + p + 1,
+              detail: 'INVALID_HEADER_ALIAS',
+              rawToken: code.slice(p, remainderStart + spacedMatch[0].length),
+              candidateLine:
+                !entry.hadMidLineDirective && normalizedRest !== undefined
+                  ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${normalizedRest}${trailComment}`
+                  : undefined,
+            });
+            continue;
+          }
+          if (remainderText.startsWith(':') || remainderText.startsWith(';')) {
+            const normalizedRest = normalizeEventModelingHeaderRest(remainderText);
+            recordError({
+              kind: 'HEADER_SYNTAX',
+              line: rawLine,
+              col: entry.colOffset + remainderStart + 1,
+              detail: 'INVALID_HEADER_SUFFIX',
+              rawToken: remainderText.charAt(0),
+              candidateLine:
+                !entry.hadMidLineDirective && normalizedRest !== undefined
+                  ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${normalizedRest}${trailComment}`
+                  : undefined,
+            });
+            continue;
+          }
+          if (remainderText.startsWith('：') || remainderText.startsWith('；')) {
+            const fwTok = remainderText.charAt(0);
+            const normalizedRest = normalizeEventModelingHeaderRest(remainderText);
+            const fwAscii = normalizedRest !== undefined && normalizedRest.length > 0 ? ' ' : '';
+            recordError({
+              kind: 'HEADER_FULLWIDTH',
+              line: rawLine,
+              col: entry.colOffset + remainderStart + 1,
+              rawToken: fwTok,
+              fwIssues: [
+                { column: entry.colOffset + remainderStart + 1, token: fwTok, ascii: fwAscii },
+              ],
+              fwTotal: 1,
+              candidateLine:
+                !entry.hadMidLineDirective && normalizedRest !== undefined
+                  ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${normalizedRest}${trailComment}`
+                  : undefined,
+            });
+            continue;
+          }
+          const headerAllowMeta =
+            remainderStart > 0 && isWardleyHorizontalWs(entry.text.charCodeAt(remainderStart - 1));
+          parseEmLineContent(entry, code, remainderStart, stripped.hadComment, headerAllowMeta);
+          continue;
+        }
+
+        // Non-whitespace immediately after `'eventmodeling'`
+        const errCol = entry.colOffset + p + kwLen + 1;
+        if (firstAfter === '：' || firstAfter === '；' || firstAfter === '\u3000') {
+          const afterRest =
+            firstAfter === '\u3000'
+              ? normalizeEventModelingHeaderRest(afterKw.slice(1))
+              : normalizeEventModelingHeaderRest(afterKw);
+          const fwAscii =
+            firstAfter === '\u3000'
+              ? ' '
+              : afterRest !== undefined && afterRest.length > 0
+                ? ' '
+                : '';
+          recordError({
+            kind: 'HEADER_FULLWIDTH',
+            line: rawLine,
+            col: errCol,
+            rawToken: firstAfter,
+            fwIssues: [{ column: errCol, token: firstAfter, ascii: fwAscii }],
+            fwTotal: 1,
+            candidateLine:
+              !entry.hadMidLineDirective && afterRest !== undefined
+                ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}${trailComment}`
+                : undefined,
+          });
+          continue;
+        }
+        if (firstAfter === ':' || firstAfter === ';') {
+          const afterRest = normalizeEventModelingHeaderRest(afterKw);
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: errCol,
+            detail: 'INVALID_HEADER_SUFFIX',
+            rawToken: firstAfter,
+            candidateLine:
+              !entry.hadMidLineDirective && afterRest !== undefined
+                ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}${trailComment}`
+                : undefined,
+          });
+          continue;
+        }
+        if (isEmFullwidthAsciiCode(firstAfter.charCodeAt(0))) {
+          const tokEnd = readEmRawTokenEnd(code, p);
+          const fw = scanEmTokenFullwidth(code, p, tokEnd, entry.colOffset);
+          if (fw.issues.length > 0) {
+            const afterRest = normalizeEventModelingHeaderRest(code.slice(tokEnd));
+            recordError({
+              kind: 'HEADER_FULLWIDTH',
+              line: rawLine,
+              col: fw.issues[0].column,
+              fwIssues: fw.issues,
+              fwTotal: fw.issues.length,
+              candidateLine:
+                !entry.hadMidLineDirective && afterRest !== undefined
+                  ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}${trailComment}`
+                  : undefined,
+            });
+            continue;
+          }
+        }
+        const headerWordEnd = readEmAsciiWordEnd(code, p);
+        const headerWord = code.slice(p, headerWordEnd);
+        const afterRest = EM_HEADER_ALIAS_TOKEN_RE.test(headerWord)
+          ? normalizeEventModelingHeaderRest(code.slice(headerWordEnd))
+          : undefined;
+        recordError({
+          kind: 'HEADER_SYNTAX',
+          line: rawLine,
+          col: EM_HEADER_ALIAS_TOKEN_RE.test(headerWord) ? entry.colOffset + p + 1 : errCol,
+          detail: EM_HEADER_ALIAS_TOKEN_RE.test(headerWord)
+            ? 'INVALID_HEADER_ALIAS'
+            : 'INVALID_HEADER_SUFFIX',
+          rawToken: EM_HEADER_ALIAS_TOKEN_RE.test(headerWord) ? headerWord : afterKw.trim(),
+          candidateLine:
+            !entry.hadMidLineDirective && afterRest !== undefined
+              ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}${trailComment}`
+              : undefined,
+        });
+        continue;
+      }
+
+      // Non-`eventmodeling` first line (when `diagramType === 'eventmodeling'` was passed directly)
+      const tokEnd = readEmRawTokenEnd(code, p);
+      const fw = scanEmTokenFullwidth(code, p, tokEnd, entry.colOffset);
+      if (fw.issues.length > 0) {
+        const afterRest = normalizeEventModelingHeaderRest(code.slice(tokEnd));
+        recordError({
+          kind: 'HEADER_FULLWIDTH',
+          line: rawLine,
+          col: fw.issues[0].column,
+          fwIssues: fw.issues,
+          fwTotal: fw.issues.length,
+          candidateLine:
+            !entry.hadMidLineDirective && afterRest !== undefined
+              ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}`
+              : undefined,
+        });
+        continue;
+      }
+      const headerWord = tokEnd > p ? code.slice(p, tokEnd) : afterLead.trim();
+      const lowerHeaderWord = headerWord.toLowerCase();
+      const afterRest =
+        lowerHeaderWord === 'eventmodeling' || EM_HEADER_ALIAS_TOKEN_RE.test(lowerHeaderWord)
+          ? normalizeEventModelingHeaderRest(code.slice(tokEnd))
+          : undefined;
+      recordError({
+        kind: 'HEADER_SYNTAX',
+        line: rawLine,
+        col: entry.colOffset + p + 1,
+        detail: 'INVALID_HEADER',
+        rawToken: headerWord,
+        candidateLine:
+          !entry.hadMidLineDirective && afterRest !== undefined
+            ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}`
+            : undefined,
+      });
+      continue;
+    }
+
+    const allowEmMetaAtStart =
+      (wasAfterDataBlockEol && entry.colOffset === 0 && p > 0) ||
+      stripped.closedBlockCommentBeforeWs;
+    parseEmLineContent(entry, code, p, stripped.hadComment, allowEmMetaAtStart);
+  }
+
+  // 3. EOF checks
+  if (firstError === undefined) {
+    if (inBlockComment !== undefined) {
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: inBlockComment.line,
+        col: inBlockComment.col,
+        detail: 'UNCLOSED_BLOCK_COMMENT',
+        rawToken: '/*',
+      });
+    } else if (inDataBlock !== undefined) {
+      if (inDataBlock.lastIndentedClose !== undefined) {
+        recordError({
+          kind: 'DATA_BLOCK_SYNTAX',
+          line: inDataBlock.lastIndentedClose.line,
+          col: inDataBlock.lastIndentedClose.col,
+          detail: 'INDENTED_CLOSE_BRACE',
+          rawToken: '}',
+          candidateLine: '}',
+        });
+      } else {
+        recordError({
+          kind: 'DATA_BLOCK_SYNTAX',
+          line: inDataBlock.openLine,
+          col: inDataBlock.openCol,
+          detail: 'UNCLOSED_DATA_BLOCK',
+          rawToken: '{',
+        });
+      }
+    } else if (pendingDataBlock !== undefined) {
+      recordError({
+        kind: 'DATA_BLOCK_SYNTAX',
+        line: pendingDataBlock.stmtLine,
+        col: pendingDataBlock.stmtCol,
+        detail: 'MISSING_DATA_BLOCK',
+        rawToken: pendingDataBlock.kind,
+      });
+    } else if (frameCont === 'EXPECT_INLINE_DATA') {
+      recordError({
+        kind: 'DATA_BLOCK_SYNTAX',
+        line: frameContPos?.line ?? headerIdx + 1,
+        col: frameContPos?.col ?? 1,
+        detail: 'MISSING_INLINE_DATA',
+      });
+    } else if (inAccDescr !== undefined) {
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: inAccDescr.line,
+        col: inAccDescr.col,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: '{',
+      });
+    } else if (awaitingAccDescrBrace !== undefined) {
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: awaitingAccDescrBrace.line,
+        col: awaitingAccDescrBrace.col,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: 'accDescr',
+      });
+    } else if (
+      gwtState !== undefined &&
+      !(gwtState.phase === 'IN_THEN' && gwtState.sectionStmtCount > 0)
+    ) {
+      const detail =
+        gwtState.phase === 'EXPECT_FID'
+          ? 'GWT_INVALID_FID'
+          : gwtState.phase === 'EXPECT_GIVEN'
+            ? 'GWT_MISSING_GIVEN'
+            : gwtState.phase === 'IN_THEN'
+              ? 'GWT_EMPTY_SECTION'
+              : 'GWT_MISSING_THEN';
+      recordError({
+        kind: 'GWT_SYNTAX',
+        line: gwtState.sectionLine,
+        col: gwtState.sectionCol,
+        detail,
+        rawToken: gwtState.phase === 'IN_THEN' ? 'then' : 'gwt',
+      });
+    }
+  }
+
+  return {
+    headerIdx,
+    scanStartIdx: safeStart,
+    valid: seenHeader && firstError === undefined,
+    lineContexts,
+    validStatementLines,
+    seenFrameIds,
+    duplicateFrameId,
+    firstError,
+  };
+};
+
+const MAX_EM_PATCH_LINES = 2_000;
+
+const evaluateEventModelingPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  scanStartIdx = headerIdx
+): {
+  resolved: boolean;
+  suggestion: string | undefined;
+  checkStructure?: EventModelingDiagramStructure;
+} => {
+  if (candidateLine === undefined || rawLines.length > MAX_EM_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const lineIdx = targetLine - 1;
+  if (lineIdx < 0 || lineIdx >= rawLines.length) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (lineIdx === headerIdx) {
+    const afterDir = clean.includes('%%{') ? splitLeadingInlineDirectives(clean).rest : clean;
+    if (!/^\s*eventmodeling(?=$|\s|%%|\/\/|\/\*)/.test(afterDir)) {
+      return { resolved: false, suggestion: undefined };
+    }
+  }
+  const patched = [...rawLines];
+  patched[lineIdx] = clean;
+  const check = scanEventModelingStructure(patched, headerIdx, scanStartIdx);
+  const ok = check.valid && check.duplicateFrameId === undefined;
+  return {
+    resolved: ok,
+    suggestion: ok ? clean : undefined,
+    checkStructure: check,
+  };
+};
+
+const buildEventModelingDuplicateFrameDiagnostic = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: EventModelingDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const dup = structure.duplicateFrameId;
+  if (dup === undefined) {
+    return undefined;
+  }
+  const rawLineText = rawLines[dup.line - 1] ?? '';
+  const startNum = Number.parseInt(dup.frameId, 10);
+  const nextId = findNextUnusedEventModelingFrameId(
+    structure.seenFrameIds,
+    Number.isNaN(startNum) ? 1 : startNum + 1
+  );
+  let candidateLine: string | undefined;
+  const zeroCol = dup.col - 1;
+  if (nextId !== undefined && zeroCol >= 0 && rawLineText.startsWith(dup.frameId, zeroCol)) {
+    candidateLine = `${rawLineText.slice(0, zeroCol)}${nextId}${rawLineText.slice(zeroCol + dup.frameId.length)}`;
+  }
+  const suggestion = evaluateEventModelingPatchedLine(
+    rawLines,
+    headerIdx,
+    dup.line,
+    candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  return {
+    code: 'EM_DUPLICATE_FRAME_ID',
+    line: dup.line,
+    column: dup.col,
+    hint: `Duplicate frame ID '${truncateHintExcerpt(dup.frameId, 24)}' (already defined on line ${dup.firstLine}). Each 'tf'/'rf' frame in an eventmodeling diagram must have a unique 1-3 digit ID.`,
+    suggestion,
+  };
+};
+
+/**
+ * Recovers exact raw-source line & frame ID column for runtime `EventModelingDB.setAst`
+ * duplicate frame ID errors (`Duplicate event modeling frame ID "..." on line N`).
+ */
+const detectEventModelingDomainErrors = (
+  message: string,
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: EventModelingDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (/duplicate event modeling frame id/i.test(message) && structure.duplicateFrameId) {
+    return buildEventModelingDuplicateFrameDiagnostic(rawLines, headerIdx, structure);
+  }
+  return undefined;
+};
+
+/**
+ * Zero-FP O(L) CJK full-width scanner for `eventmodeling`, strictly gated by P0-1 O(1)
+ * `structure.firstError`. Preserves all valid CJK/full-width punctuation in frontmatter,
+ * `%%`/`//`/`/* ... *\/` comments, `%%{...}%%` directives, `title`/`accTitle`/`accDescr`,
+ * `EM_DATA_INLINE`, and `EM_DATA_BLOCK`.
+ */
+const scanEventModelingLineForFullwidth = (
+  rawLines: readonly string[],
+  line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: EventModelingDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (
+    err === undefined ||
+    err.line !== lineNumber ||
+    line.length > MAX_DIAGNOSTIC_RAW_TEXT_LENGTH
+  ) {
+    return undefined;
+  }
+  if (err.kind !== 'HEADER_FULLWIDTH' && err.kind !== 'BODY_FULLWIDTH') {
+    return undefined;
+  }
+  const issues = err.fwIssues;
+  if (!issues || issues.length === 0) {
+    return undefined;
+  }
+  const totalIssues = err.fwTotal ?? issues.length;
+  const issueLines = issues.map((issue) =>
+    issue.ascii.length === 0
+      ? `  line ${lineNumber}, col ${issue.column}: full-width '${truncateHintExcerpt(issue.token, 24)}' -> remove '${truncateHintExcerpt(issue.token, 24)}'`
+      : `  line ${lineNumber}, col ${issue.column}: full-width '${truncateHintExcerpt(issue.token, 24)}' -> use '${truncateHintExcerpt(issue.ascii, 24)}'`
+  );
+  if (totalIssues > issues.length) {
+    issueLines.push(`  ... and ${totalIssues - issues.length} more on line ${lineNumber}`);
+  }
+  const suggestion = evaluateEventModelingPatchedLine(
+    rawLines,
+    headerIdx,
+    lineNumber,
+    err.candidateLine,
+    structure.scanStartIdx
+  ).suggestion;
+  const leadHint =
+    err.kind === 'HEADER_FULLWIDTH'
+      ? 'Full-width punctuation detected in Event Modeling diagram header:'
+      : 'Full-width punctuation detected in Event Modeling diagram:';
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: lineNumber,
+    column: issues[0].column,
+    hint: `${leadHint}\n${issueLines.join('\n')}`,
+    suggestion,
+  };
+};
+
+const detectEventModelingSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: EventModelingDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    if (structure.duplicateFrameId !== undefined) {
+      return buildEventModelingDuplicateFrameDiagnostic(rawLines, headerIdx, structure);
+    }
+    return undefined;
+  }
+
+  if (err.kind === 'HEADER_FULLWIDTH' || err.kind === 'BODY_FULLWIDTH') {
+    return scanEventModelingLineForFullwidth(
+      rawLines,
+      rawLines[err.line - 1] ?? '',
+      err.line,
+      headerIdx,
+      structure
+    );
+  }
+
+  let evalRes = evaluateEventModelingPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.scanStartIdx
+  );
+  // If `EM_FRAME_ID_SYNTAX` collided with a forward-declared frame ID, retry once with all seen IDs
+  if (
+    !evalRes.resolved &&
+    err.kind === 'FRAME_ID_SYNTAX' &&
+    err.frameIdFixSpan !== undefined &&
+    evalRes.checkStructure?.valid &&
+    evalRes.checkStructure.duplicateFrameId !== undefined
+  ) {
+    const retryId = findNextUnusedEventModelingFrameId(evalRes.checkStructure.seenFrameIds, 1);
+    const rawLineText = rawLines[err.line - 1] ?? '';
+    const span = err.frameIdFixSpan;
+    const rawStart = span.colOffset + span.start;
+    const rawEnd = span.colOffset + span.end;
+    if (retryId !== undefined && rawStart >= 0 && rawEnd <= rawLineText.length) {
+      const repl = span.start === span.end ? `${retryId} ` : retryId;
+      const retryCandidate = `${rawLineText.slice(0, rawStart)}${repl}${rawLineText.slice(rawEnd)}`;
+      evalRes = evaluateEventModelingPatchedLine(
+        rawLines,
+        headerIdx,
+        err.line,
+        retryCandidate,
+        structure.scanStartIdx
+      );
+    }
+  }
+  const suggestion = evalRes.suggestion;
+
+  switch (err.kind) {
+    case 'HEADER_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'INVALID_HEADER_SUFFIX'
+          ? `Unexpected trailing '${tok}' after 'eventmodeling'. Start the diagram with 'eventmodeling' without trailing punctuation.`
+          : `Invalid Event Modeling diagram header '${tok}'. Start the diagram with 'eventmodeling'.`;
+      return {
+        code: 'EM_HEADER_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'FRAME_KEYWORD_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const canon = err.extraToken ?? 'tf';
+      return {
+        code: 'EM_FRAME_KEYWORD_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint: `Invalid frame keyword '${tok}'. Frame keywords are lowercase 'tf'/'timeframe' or 'rf'/'resetframe' — use '${canon}'.`,
+        suggestion,
+      };
+    }
+
+    case 'FRAME_ID_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'MISSING_FRAME_ID'
+          ? "Missing numeric frame ID after frame keyword. Provide a 1-3 digit ID (e.g. 'tf 01 evt Start')."
+          : err.detail === 'FRAME_ID_TOO_LONG'
+            ? `Frame ID '${tok}' exceeds 3 digits. Event Modeling frame IDs must be 1-3 digits (0-999).`
+            : `Invalid frame ID '${tok}'. Event Modeling frame IDs must be 1-3 ASCII digits (e.g. '01').`;
+      return {
+        code: 'EM_FRAME_ID_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'ENTITY_TYPE_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const validList =
+        "'rmo', 'readmodel', 'ui', 'cmd', 'command', 'evt', 'event', 'pcr', 'processor'";
+      const hint =
+        err.detail === 'MISSING_ENTITY_TYPE'
+          ? `Missing entity type after frame ID. Expected one of: ${validList}.`
+          : err.extraToken !== undefined
+            ? `Invalid entity type '${tok}'. Use lowercase '${err.extraToken}' (valid types: ${validList}).`
+            : `Unknown entity type '${tok}'. Expected one of: ${validList}.`;
+      return {
+        code: 'EM_ENTITY_TYPE_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'ENTITY_ID_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'RESERVED_KEYWORD_ID'
+          ? `'${tok}' is a reserved Event Modeling keyword and cannot be used as an entity identifier. Choose a non-keyword identifier.`
+          : err.detail === 'HYPHENATED_ID' && err.extraToken !== undefined
+            ? `Hyphens are not allowed in Event Modeling identifiers ('${tok}'). Use underscores instead, e.g. '${truncateHintExcerpt(err.extraToken, 24)}'.`
+            : err.detail === 'QUOTED_ID'
+              ? `Quoted strings cannot be used as entity identifiers ('${tok}'). Use an unquoted ASCII identifier (letters, digits, underscores) and put display text in inline data.`
+              : err.detail === 'NON_ASCII_ID'
+                ? `Non-ASCII characters in entity identifier '${tok}'. Event Modeling identifiers must match /[_a-zA-Z][\\w_]*/ (use inline data or a data block for localized text).`
+                : err.detail === 'DISALLOWED_QUALIFIED_ID'
+                  ? `Dot-qualified name '${tok}' is not allowed here. Provide a single identifier matching /[_a-zA-Z][\\w_]*/.`
+                  : err.detail === 'MISSING_ENTITY_ID'
+                    ? 'Missing entity identifier. Provide an ASCII identifier starting with a letter or underscore (e.g. CartUI or Inventory.AddItem).'
+                    : `Invalid entity identifier '${tok}'. Identifiers must start with an ASCII letter or underscore and contain only letters, digits, and underscores (dot-separated for qualified names).`;
+      return {
+        code: 'EM_ENTITY_ID_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'ARROW_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'WRONG_ARROW'
+          ? `Invalid relation arrow '${tok}'. Event Modeling frame relations use '->>' followed by a 1-3 digit source frame ID (e.g. '->> 01').`
+          : err.detail === 'MISSING_ARROW_TARGET'
+            ? "Missing source frame ID after '->>'. Provide a 1-3 digit frame ID (e.g. '->> 01')."
+            : err.detail === 'ARROW_TARGET_TOO_LONG'
+              ? `Source frame ID '${tok}' after '->>' exceeds 3 digits. Frame IDs must be 1-3 ASCII digits.`
+              : `Invalid relation target '${tok}' after '->>'. Expected a 1-3 digit numeric frame ID (e.g. '->> 01'), not an entity name.`;
+      return {
+        code: 'EM_ARROW_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'DATA_REF_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'SINGLE_BRACKET'
+          ? `Single-bracket data reference '${tok}' is invalid. Wrap data block references in double brackets: '[[DataName]]'.`
+          : err.detail === 'UNCLOSED_DATA_REF'
+            ? `Unclosed data block reference '${tok}'. Close it with matching ']]' (e.g. '[[DataName]]').`
+            : err.detail === 'EMPTY_DATA_REF'
+              ? "Empty data block reference '[[]]'. Provide the referenced 'data' block identifier inside '[[DataName]]'."
+              : `Invalid data block reference '${tok}'. Use '[[DataName]]' with a single ASCII identifier.`;
+      return {
+        code: 'EM_DATA_REF_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'DATA_BLOCK_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const validTypes = "'json', 'jsobj', 'figma', 'salt', 'uri', 'md', 'html', 'text'";
+      let hint: string;
+      if (err.detail === 'SINGLELINE_DATA_BLOCK') {
+        hint =
+          "Multi-line 'data'/'note' blocks require a newline immediately after '{' and a closing '}' at column 1 on its own line.";
+      } else if (err.detail === 'INDENTED_CLOSE_BRACE') {
+        hint =
+          "Closing '}' of a 'data'/'note' block must start at column 1 with no leading indentation.";
+      } else if (err.detail === 'TRAILING_AFTER_DATA_BLOCK') {
+        hint = `Unexpected trailing token '${tok}' on the closing '}' line of a 'data'/'note' block. Put subsequent statements on a new line.`;
+      } else if (err.detail === 'UNCLOSED_DATA_BLOCK') {
+        hint = "Unclosed 'data'/'note' block. Add a closing '}' at column 1 on its own line.";
+      } else if (err.detail === 'MULTILINE_INLINE_DATA') {
+        hint =
+          "Inline data '{ ... }' on 'tf'/'rf' frames must stay on a single line. For multi-line payloads, define a 'data Name' block and reference it via '[[Name]]'.";
+      } else if (err.detail === 'UNCLOSED_INLINE_DATA') {
+        hint = `Unclosed inline data delimiter '${tok}' on frame. Add a matching closing '${tok}' on the same line.`;
+      } else if (err.detail === 'INVALID_DATA_TYPE') {
+        hint =
+          err.extraToken !== undefined
+            ? `Invalid backtick data type '\`${tok}\`'. Use '\`${err.extraToken}\`' (valid types: ${validTypes}).`
+            : `Unknown backtick data type '\`${tok}\`'. Valid Event Modeling data types are: ${validTypes}.`;
+      } else if (err.detail === 'UNCLOSED_DATA_TYPE') {
+        hint = `Unclosed backtick data type '${tok}'. Close with a matching '\`' (valid types: ${validTypes}).`;
+      } else if (err.detail === 'MISSING_INLINE_DATA') {
+        hint =
+          'Backtick data type on a frame must be followed by single-line inline data (`{ ... }`, `"..."`, or `\'...\'`).';
+      } else {
+        hint = `Missing '{ ... }' data block after '${tok}'. Start the block with '{' followed by a newline and close it with '}' at column 1.`;
+      }
+      return {
+        code: 'EM_DATA_BLOCK_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'GWT_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'GWT_INVALID_FID') {
+        hint = `Invalid or missing frame ID '${tok}' after 'gwt'. Provide a 1-3 digit numeric frame ID (e.g. 'gwt 01 given ... then ...').`;
+      } else if (err.detail === 'GWT_MISSING_GIVEN') {
+        hint = `Expected 'given' after 'gwt <id>', found '${tok}'. Syntax: 'gwt <id> given <type> <name> [when <type> <name>] then <type> <name>'.`;
+      } else if (err.detail === 'GWT_MISSING_THEN') {
+        hint = "Incomplete 'gwt' specification: missing required 'then <type> <name>' clause.";
+      } else if (err.detail === 'GWT_EMPTY_SECTION') {
+        hint = `Empty '${tok}' clause in 'gwt'. Each clause requires at least one '<entityType> <EntityId>' pair (e.g. 'evt ItemAdded').`;
+      } else if (err.detail === 'GWT_MISSING_ENTITY_ID') {
+        hint = `Missing entity identifier after '${tok}' in 'gwt' clause. Provide an ASCII identifier (e.g. '${tok} CartCreated').`;
+      } else {
+        hint = `Unexpected token '${tok}' in 'gwt' block. Expected '<entityType> <EntityId>' or clause keyword ('given', 'when', 'then').`;
+      }
+      return {
+        code: 'EM_GWT_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'UNEXPECTED_STATEMENT': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'TITLE_COLON') {
+        hint =
+          "Event Modeling 'title' must not be followed directly by ':'. Write 'title <text>' separated by a space.";
+      } else if (err.detail === 'UNCLOSED_BLOCK_COMMENT') {
+        hint = "Unclosed '/* ... */' block comment. Add a matching '*/' to close the comment.";
+      } else if (err.detail === 'UNCLOSED_ACCDESCR') {
+        hint =
+          "Unclosed 'accDescr { ... }' block. Add a matching '}' to close the accessibility description.";
+      } else if (err.detail === 'ACCDESCR_COMMENT_BEFORE_BRACE') {
+        hint =
+          "Comments cannot appear between 'accDescr' and '{' because Event Modeling preserves comments during lexing. Put '{' immediately after 'accDescr' or on the next blank line.";
+      } else if (err.detail === 'SHADOWED_META_AFTER_NEWLINE') {
+        hint = `In Mermaid v12.3.0 'eventmodeling', '${tok}' on a new line is shadowed by identifier lexing after a newline. Use YAML frontmatter ('---\\ntitle: ...\\n---') or place '${tok}' on the 'eventmodeling' header line.`;
+      } else if (err.detail === 'TRAILING_SEMI') {
+        hint =
+          "Unexpected ';' in Event Modeling diagram. Statements do not use trailing semicolons.";
+      } else {
+        hint = `Unexpected statement '${tok}' in Event Modeling diagram. Valid statements start with 'tf'/'timeframe', 'rf'/'resetframe', 'entity', 'data', 'note', 'gwt', 'title', 'accTitle', or 'accDescr'.`;
+      }
+      return {
+        code: 'EM_UNEXPECTED_STATEMENT',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -98137,6 +101976,7 @@ export function buildErrorDiagnostic(
   const isAgentflow = isAgentflowDiagram(options?.diagramType, headerLine);
   const isCynefin = isCynefinDiagram(options?.diagramType, headerLine);
   const isInfo = isInfoDiagram(options?.diagramType, headerLine);
+  const isEventModeling = isEventModelingDiagram(options?.diagramType, headerLine);
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -98484,6 +102324,9 @@ export function buildErrorDiagnostic(
   const infoStructure = isInfo
     ? scanInfoStructure(rawLines, headerIdx, frontmatterLineOffset)
     : undefined;
+  const eventModelingStructure = isEventModeling
+    ? scanEventModelingStructure(rawLines, headerIdx, frontmatterLineOffset)
+    : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -98589,6 +102432,9 @@ export function buildErrorDiagnostic(
     isInfo,
     infoStructure,
     infoRawLines: rawLines,
+    isEventModeling,
+    eventModelingStructure,
+    eventModelingRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -98771,6 +102617,9 @@ export function buildErrorDiagnostic(
       : undefined) ??
     (isWardley && wardleyStructure
       ? detectWardleyDomainErrors(message, rawLines, headerIdx, wardleyStructure)
+      : undefined) ??
+    (isEventModeling && eventModelingStructure
+      ? detectEventModelingDomainErrors(message, rawLines, headerIdx, eventModelingStructure)
       : undefined);
   if (domainMistake) {
     return finalizeDiagnostic({
@@ -98794,7 +102643,8 @@ export function buildErrorDiagnostic(
         isWardley ||
         isAgentflow ||
         isCynefin ||
-        isInfo,
+        isInfo ||
+        isEventModeling,
       diagramType: options?.diagramType,
     });
   }
@@ -98826,7 +102676,8 @@ export function buildErrorDiagnostic(
         isWardley ||
         isAgentflow ||
         isCynefin ||
-        isInfo,
+        isInfo ||
+        isEventModeling,
       diagramType: options?.diagramType,
     });
   }
@@ -98983,6 +102834,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectCynefinSyntaxMistakes(rawLines, headerIdx, cynefinStructure);
   } else if (isInfo && infoStructure) {
     syntaxMistake = detectInfoSyntaxMistakes(rawLines, headerIdx, infoStructure);
+  } else if (isEventModeling && eventModelingStructure) {
+    syntaxMistake = detectEventModelingSyntaxMistakes(rawLines, headerIdx, eventModelingStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -99006,7 +102859,8 @@ export function buildErrorDiagnostic(
         isWardley ||
         isAgentflow ||
         isCynefin ||
-        isInfo,
+        isInfo ||
+        isEventModeling,
       diagramType: options?.diagramType,
     });
   }
@@ -99038,7 +102892,8 @@ export function buildErrorDiagnostic(
         isWardley ||
         isAgentflow ||
         isCynefin ||
-        isInfo,
+        isInfo ||
+        isEventModeling,
       diagramType: options?.diagramType,
     });
   }
