@@ -1,0 +1,79 @@
+[
+  {
+    "id": "01-flowchart-normal",
+    "title": "Normal Render Audit 01: Flowchart TD (Baseline ASCII)",
+    "byteIdentical": false,
+    "beforeViewBox": "4 4 360 529.511474609375",
+    "afterViewBox": "4 4 360 529.511474609375",
+    "beforeElems": 93,
+    "afterElems": 93,
+    "beforeSha": "4095d458f5be",
+    "afterSha": "160087422c4d"
+  },
+  {
+    "id": "02-sequence-normal",
+    "title": "Normal Render Audit 02: Sequence Diagram (Baseline ASCII)",
+    "byteIdentical": false,
+    "beforeViewBox": "-50 -10 450 323",
+    "afterViewBox": "-50 -10 450 329",
+    "beforeElems": 62,
+    "afterElems": 62,
+    "beforeSha": "59a633bd1da7",
+    "afterSha": "d437849ecf7d"
+  },
+  {
+    "id": "03-class-normal",
+    "title": "Normal Render Audit 03: Class Diagram (Baseline ASCII)",
+    "byteIdentical": false,
+    "beforeViewBox": "4 4 156.3515625 440",
+    "afterViewBox": "4 4 128.328125 434",
+    "beforeElems": 145,
+    "afterElems": 145,
+    "beforeSha": "df1f030cd646",
+    "afterSha": "da7ac4985fd5"
+  },
+  {
+    "id": "04-state-normal",
+    "title": "Normal Render Audit 04: State Diagram v2 (Baseline ASCII)",
+    "byteIdentical": false,
+    "beforeViewBox": "4 4 152 437",
+    "afterViewBox": "4 4 152 437",
+    "beforeElems": 68,
+    "afterElems": 68,
+    "beforeSha": "436a69843e92",
+    "afterSha": "9790e5c51bdd"
+  },
+  {
+    "id": "05-er-normal",
+    "title": "Normal Render Audit 05: ER Diagram (Baseline ASCII)",
+    "byteIdentical": false,
+    "beforeViewBox": "4 4 177.390625 499.25",
+    "afterViewBox": "4 4 162.390625 488",
+    "beforeElems": 133,
+    "afterElems": 130,
+    "beforeSha": "a56d00c3ce76",
+    "afterSha": "fd12e716d4df"
+  },
+  {
+    "id": "06-gantt-normal",
+    "title": "Normal Render Audit 06: Gantt Chart (Baseline ASCII)",
+    "byteIdentical": false,
+    "beforeViewBox": "0 0 300 148",
+    "afterViewBox": "0 0 300 148",
+    "beforeElems": 45,
+    "afterElems": 45,
+    "beforeSha": "9173bcf94d54",
+    "afterSha": "84d92421cb83"
+  },
+  {
+    "id": "07-eventmodeling-normal",
+    "title": "Normal Render Audit 07: EventModeling (Target of Commit 3fef7420)",
+    "byteIdentical": false,
+    "beforeViewBox": "-30 -30 955.6666870117188 494",
+    "afterViewBox": "-30 -30 955.6666870117188 494",
+    "beforeElems": 45,
+    "afterElems": 45,
+    "beforeSha": "974276e643f9",
+    "afterSha": "8f8388148b5f"
+  }
+]
