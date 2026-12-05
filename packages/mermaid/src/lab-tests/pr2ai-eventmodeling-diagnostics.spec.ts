@@ -1203,6 +1203,66 @@ describe('PR #2AI Event Modeling (`eventmodeling`) Diagnostics & Adversarial Str
         expect(elapsedMs, `${probe.name} took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(150);
       }
     });
+
+    it('lazily scans 450K-newline early-error input in < 150ms without allocating per-line contexts (P2 #1)', () => {
+      const input = `eventmodeling\n  tf 01 Command X${'\n'.repeat(450_000)}`;
+      const t0 = performance.now();
+      const diag = buildErrorDiagnostic(
+        new Error('Parsing failed: Parse error on line 2, column 9: unexpected'),
+        input,
+        { diagramType: 'eventmodeling' }
+      );
+      const elapsedMs = performance.now() - t0;
+
+      expect(diag.code).toBe('EM_ENTITY_TYPE_SYNTAX');
+      expect(diag.line).toBe(2);
+      expect(diag.column).toBe(9);
+      expect(diag.suggestion).toBeUndefined();
+      expect(elapsedMs, `450K-newline lazy scan took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(150);
+    });
+
+    it('bounds scanEmTokenFullwidth on a 450KB fullwidth token flood (< 150ms) and reports overflow summary on 20 runs (P2 #2)', () => {
+      const flood450k = `eventmodeling\n  tf 01 ui ${'Ａ'.repeat(450_000)}`;
+      const t0 = performance.now();
+      const diagFlood = buildErrorDiagnostic(
+        new Error('Parsing failed: Lexer error on line 2, column 12: unexpected'),
+        flood450k,
+        { diagramType: 'eventmodeling' }
+      );
+      const elapsedMs = performance.now() - t0;
+
+      expect(diagFlood.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagFlood.line).toBe(2);
+      expect((diagFlood.hint ?? '').length).toBeLessThanOrEqual(400);
+      expect(diagFlood.suggestion).toBeUndefined();
+      expect(elapsedMs, `450KB fullwidth token flood took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(
+        150
+      );
+
+      const twentyRuns = `eventmodeling\n  tf 01 ui ${'Ａa'.repeat(20)}`;
+      const diagOverflow = buildErrorDiagnostic(
+        new Error('Parsing failed: Lexer error on line 2, column 12: unexpected'),
+        twentyRuns,
+        { diagramType: 'eventmodeling' }
+      );
+      expect(diagOverflow.code).toBe('FULLWIDTH_PUNCTUATION');
+      expect(diagOverflow.line).toBe(2);
+      expect(diagOverflow.hint).toContain('and 14 more on line 2');
+    });
+
+    it('preserves non-empty truncated excerpt in > 160-char eventmodeling: header hint while omitting oversized Try: (P2 #3)', () => {
+      const longHeader = `eventmodeling:${'x'.repeat(200)}\n  tf 01 ui CartUI`;
+      const diag = buildErrorDiagnostic(
+        new Error('No diagram type detected matching given configuration for text'),
+        longHeader
+      );
+
+      expect(diag.code).toBe('EM_HEADER_SYNTAX');
+      expect(diag.line).toBe(1);
+      expect(diag.hint ?? '').not.toContain("character ''");
+      expect(diag.hint ?? '').toContain(':');
+      expect(diag.suggestion).toBeUndefined();
+    });
   });
 
   describe('7. Round-1 Audit Regressions (P0 #1–#4 & P1 #5 Grammar-Parity Edge Cases)', () => {

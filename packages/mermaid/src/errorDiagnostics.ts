@@ -4601,11 +4601,22 @@ const detectUnknownDiagramHeader = (
   if (lowerToken === 'eventmodeling' && token === 'eventmodeling') {
     const normalizedRest = normalizeEventModelingHeaderRest(headerRest);
     const candidate = normalizedRest !== undefined ? `eventmodeling${normalizedRest}` : undefined;
+    let trailStart = tokenMatch[0].length;
+    while (
+      trailStart < headerLine.length &&
+      isJsWhitespaceCode(headerLine.charCodeAt(trailStart))
+    ) {
+      trailStart++;
+    }
+    const trailExcerpt = truncateHintExcerpt(
+      headerLine.slice(trailStart, trailStart + 32).trim(),
+      24
+    );
     return {
       code: 'EM_HEADER_SYNTAX',
       line: headerLineNumber,
       column: column + token.length,
-      hint: `Unexpected trailing character '${truncateHintExcerpt((headerRest ?? '').trim(), 24)}' after 'eventmodeling'. Start the diagram with 'eventmodeling'.`,
+      hint: `Unexpected trailing character '${trailExcerpt}' after 'eventmodeling'. Start the diagram with 'eventmodeling'.`,
       suggestion: evaluateEventModelingPatchedLine(rawLines, headerIdx, headerLineNumber, candidate)
         .suggestion,
     };
@@ -98216,15 +98227,6 @@ const detectInfoSyntaxMistakes = (
   }
 };
 
-interface EventModelingLineContext {
-  isHeaderLine: boolean;
-  inDirective: boolean;
-  isComment: boolean;
-  isBlank: boolean;
-  inAccDescr: boolean;
-  inDataBlock: boolean;
-}
-
 type EventModelingStructureErrorKind =
   | 'HEADER_FULLWIDTH'
   | 'BODY_FULLWIDTH'
@@ -98269,8 +98271,6 @@ interface EventModelingDiagramStructure {
   headerIdx: number;
   scanStartIdx: number;
   valid: boolean;
-  lineContexts: readonly EventModelingLineContext[];
-  validStatementLines: ReadonlySet<number>;
   seenFrameIds: ReadonlyMap<string, number>;
   duplicateFrameId?: EventModelingDuplicateFrameId;
   firstError?: EventModelingStructureError;
@@ -98282,7 +98282,6 @@ interface EventModelingPostDirLine {
   colOffset: number;
   rawPrefix: string;
   hadMidLineDirective: boolean;
-  directiveOnly: boolean;
 }
 
 interface EventModelingOpenPos {
@@ -98928,6 +98927,8 @@ const stripEmLineComments = (
   };
 };
 
+const MAX_EM_FULLWIDTH_RUN_EXCERPT = 25;
+
 const scanEmTokenFullwidth = (
   code: string,
   startPos: number,
@@ -98935,9 +98936,12 @@ const scanEmTokenFullwidth = (
   colOffset: number
 ): {
   issues: EventModelingFullwidthIssue[];
-  asciiToken: string;
+  totalIssues: number;
+  asciiToken: string | undefined;
 } => {
   const issues: EventModelingFullwidthIssue[] = [];
+  let totalIssues = 0;
+  const buildAsciiToken = endPos - startPos <= MAX_SUGGESTION_LENGTH;
   let asciiToken = '';
   let runStart = -1;
   let runRaw = '';
@@ -98945,6 +98949,7 @@ const scanEmTokenFullwidth = (
 
   const flushRun = (): void => {
     if (runStart !== -1) {
+      totalIssues++;
       if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
         issues.push({ column: colOffset + runStart + 1, token: runRaw, ascii: runAscii });
       }
@@ -98964,16 +98969,26 @@ const scanEmTokenFullwidth = (
       if (runStart === -1) {
         runStart = i;
       }
-      runRaw += code.charAt(i);
-      runAscii += mapped;
-      asciiToken += mapped;
+      if (runRaw.length < MAX_EM_FULLWIDTH_RUN_EXCERPT) {
+        runRaw += code.charAt(i);
+        runAscii += mapped;
+      }
+      if (buildAsciiToken) {
+        asciiToken += mapped;
+      }
     } else {
       flushRun();
-      asciiToken += code.charAt(i);
+      if (buildAsciiToken) {
+        asciiToken += code.charAt(i);
+      }
     }
   }
   flushRun();
-  return { issues, asciiToken };
+  return {
+    issues,
+    totalIssues,
+    asciiToken: buildAsciiToken ? asciiToken : undefined,
+  };
 };
 
 /**
@@ -98987,15 +99002,6 @@ const scanEventModelingStructure = (
   scanStartIdx = 0
 ): EventModelingDiagramStructure => {
   const safeStart = Math.max(0, Math.min(scanStartIdx, rawLines.length));
-  const lineContexts: EventModelingLineContext[] = rawLines.map((_, idx) => ({
-    isHeaderLine: idx === headerIdx,
-    inDirective: false,
-    isComment: false,
-    isBlank: false,
-    inAccDescr: false,
-    inDataBlock: false,
-  }));
-  const validStatementLines = new Set<number>();
   const seenFrameIds = new Map<string, number>();
   let duplicateFrameId: EventModelingDuplicateFrameId | undefined;
   let firstError: EventModelingStructureError | undefined;
@@ -99005,7 +99011,8 @@ const scanEventModelingStructure = (
   };
   const readFirstError = (): EventModelingStructureError | undefined => firstError;
 
-  // 1. O(N) `removeDirectives` mirror with O(1) `lineHadNonDirectiveNonWs` & exact raw-column tracking
+  // 1. O(N) `removeDirectives` mirror with O(1) `lineHadNonDirectiveNonWs` & exact raw-column tracking.
+  // When no `%%{` directive exists (common case), avoid eager `postDirLines` allocation altogether.
   let anyDirective = false;
   for (let i = safeStart; i < rawLines.length; i++) {
     if ((rawLines[i] ?? '').includes('%%{')) {
@@ -99014,19 +99021,9 @@ const scanEventModelingStructure = (
     }
   }
 
-  const postDirLines: EventModelingPostDirLine[] = [];
-  if (!anyDirective) {
-    for (let i = safeStart; i < rawLines.length; i++) {
-      postDirLines.push({
-        text: rawLines[i] ?? '',
-        rawLine: i + 1,
-        colOffset: 0,
-        rawPrefix: '',
-        hadMidLineDirective: false,
-        directiveOnly: false,
-      });
-    }
-  } else {
+  let postDirLines: EventModelingPostDirLine[] | undefined;
+  if (anyDirective) {
+    postDirLines = [];
     const sliceText = rawLines.slice(safeStart).join('\n');
     const sliceLen = sliceText.length;
     let pos = 0;
@@ -99035,27 +99032,18 @@ const scanEventModelingStructure = (
     let lineText = '';
     let lineStartRawLine = curRawLine;
     let lineColOffset = 0;
-    let lineHadDirective = false;
     let lineHadMidLineDirective = false;
     let lineHadNonDirectiveNonWs = false;
 
     const pushLine = (): void => {
-      const isDirectiveOnly = lineHadDirective && !lineHadNonDirectiveNonWs;
-      if (isDirectiveOnly) {
-        const ctx = lineContexts[lineStartRawLine - 1];
-        if (ctx) {
-          ctx.inDirective = true;
-        }
-      }
       const rawPrefix =
         lineColOffset > 0 ? (rawLines[lineStartRawLine - 1] ?? '').slice(0, lineColOffset) : '';
-      postDirLines.push({
+      postDirLines?.push({
         text: lineText,
         rawLine: lineStartRawLine,
         colOffset: lineColOffset,
         rawPrefix,
         hadMidLineDirective: lineHadMidLineDirective,
-        directiveOnly: isDirectiveOnly,
       });
     };
 
@@ -99069,7 +99057,6 @@ const scanEventModelingStructure = (
         lineText = '';
         lineStartRawLine = curRawLine;
         lineColOffset = 0;
-        lineHadDirective = false;
         lineHadMidLineDirective = false;
         lineHadNonDirectiveNonWs = false;
         continue;
@@ -99085,7 +99072,6 @@ const scanEventModelingStructure = (
           k++;
         }
         if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
-          lineHadDirective = true;
           if (lineHadNonDirectiveNonWs) {
             lineHadMidLineDirective = true;
           }
@@ -99095,16 +99081,8 @@ const scanEventModelingStructure = (
           for (let j = pos; j < dirEnd; j++) {
             if (sliceText.charCodeAt(j) === 0x0a) {
               crossedNewline = true;
-              const startCtx = lineContexts[curRawLine - 1];
-              if (startCtx && !lineHadNonDirectiveNonWs) {
-                startCtx.inDirective = true;
-              }
               curRawLine++;
               curLineStartInSlice = j + 1;
-              const ctx = lineContexts[curRawLine - 1];
-              if (ctx) {
-                ctx.inDirective = true;
-              }
             }
           }
           if (!lineHadNonDirectiveNonWs) {
@@ -99151,10 +99129,19 @@ const scanEventModelingStructure = (
     }
     let found = -1;
     // `preserveCommentsWhenParsing = true`, so `%%` lines are NOT stripped before Langium
-    for (let k = postDirLines.length - 1; k >= 0; k--) {
-      if (postDirLines[k].text.includes('}')) {
-        found = postDirLines[k].rawLine;
-        break;
+    if (postDirLines !== undefined) {
+      for (let k = postDirLines.length - 1; k >= 0; k--) {
+        if (postDirLines[k].text.includes('}')) {
+          found = postDirLines[k].rawLine;
+          break;
+        }
+      }
+    } else {
+      for (let k = rawLines.length - 1; k >= safeStart; k--) {
+        if ((rawLines[k] ?? '').includes('}')) {
+          found = k + 1;
+          break;
+        }
       }
     }
     cachedLastCloseBraceRawLine = found;
@@ -99167,16 +99154,30 @@ const scanEventModelingStructure = (
       return cachedLastCol1CloseBraceRawLine;
     }
     let found = -1;
-    for (let k = postDirLines.length - 1; k >= 0; k--) {
-      const t = postDirLines[k].text;
-      if (
-        postDirLines[k].colOffset === 0 &&
-        t.length > 0 &&
-        t.charCodeAt(0) === 0x7d &&
-        (t.length === 1 || isJsWhitespaceCode(t.charCodeAt(1)))
-      ) {
-        found = postDirLines[k].rawLine;
-        break;
+    if (postDirLines !== undefined) {
+      for (let k = postDirLines.length - 1; k >= 0; k--) {
+        const t = postDirLines[k].text;
+        if (
+          postDirLines[k].colOffset === 0 &&
+          t.length > 0 &&
+          t.charCodeAt(0) === 0x7d &&
+          (t.length === 1 || isJsWhitespaceCode(t.charCodeAt(1)))
+        ) {
+          found = postDirLines[k].rawLine;
+          break;
+        }
+      }
+    } else {
+      for (let k = rawLines.length - 1; k >= safeStart; k--) {
+        const t = rawLines[k] ?? '';
+        if (
+          t.length > 0 &&
+          t.charCodeAt(0) === 0x7d &&
+          (t.length === 1 || isJsWhitespaceCode(t.charCodeAt(1)))
+        ) {
+          found = k + 1;
+          break;
+        }
       }
     }
     cachedLastCol1CloseBraceRawLine = found;
@@ -99278,8 +99279,11 @@ const scanEventModelingStructure = (
         line: entry.rawLine,
         col: fw.issues[0].column,
         fwIssues: fw.issues,
-        fwTotal: fw.issues.length,
-        candidateLine: replaceEmEntrySpan(entry, pos, tokEnd, fw.asciiToken),
+        fwTotal: fw.totalIssues,
+        candidateLine:
+          fw.asciiToken !== undefined
+            ? replaceEmEntrySpan(entry, pos, tokEnd, fw.asciiToken)
+            : undefined,
       });
       return { ok: false, endPos: tokEnd };
     }
@@ -99414,7 +99418,6 @@ const scanEventModelingStructure = (
     }
     inDataBlock = { openLine: entry.rawLine, openCol: entry.colOffset + bracePos + 1 };
     pendingDataBlock = undefined;
-    validStatementLines.add(entry.rawLine);
     return true;
   };
 
@@ -99517,8 +99520,11 @@ const scanEventModelingStructure = (
             line: rawLine,
             col: targetFw.issues[0].column,
             fwIssues: targetFw.issues,
-            fwTotal: targetFw.issues.length,
-            candidateLine: replaceEmEntrySpan(entry, targetStart, targetEnd, targetFw.asciiToken),
+            fwTotal: targetFw.totalIssues,
+            candidateLine:
+              targetFw.asciiToken !== undefined
+                ? replaceEmEntrySpan(entry, targetStart, targetEnd, targetFw.asciiToken)
+                : undefined,
           });
           return { ok: false, endPos: targetEnd, nextPhase: undefined };
         }
@@ -99818,7 +99824,6 @@ const scanEventModelingStructure = (
     while (cur < code.length) {
       cur = skipWardleyHorizontalWs(code, cur);
       if (cur >= code.length) {
-        validStatementLines.add(rawLine);
         return true;
       }
 
@@ -99918,8 +99923,11 @@ const scanEventModelingStructure = (
             line: rawLine,
             col: fw.issues[0].column,
             fwIssues: fw.issues,
-            fwTotal: fw.issues.length,
-            candidateLine: replaceEmEntrySpan(entry, cur, tokEnd, fw.asciiToken),
+            fwTotal: fw.totalIssues,
+            candidateLine:
+              fw.asciiToken !== undefined
+                ? replaceEmEntrySpan(entry, cur, tokEnd, fw.asciiToken)
+                : undefined,
           });
           return false;
         }
@@ -100134,7 +100142,6 @@ const scanEventModelingStructure = (
           if (frameCont !== 'EXPECT_INLINE_DATA') {
             frameContPos = undefined;
           }
-          validStatementLines.add(rawLine);
           cur = tailRes.endPos;
           continue;
         }
@@ -100188,8 +100195,11 @@ const scanEventModelingStructure = (
             line: rawLine,
             col: fw.issues[0].column,
             fwIssues: fw.issues,
-            fwTotal: fw.issues.length,
-            candidateLine: replaceEmEntrySpan(entry, cur, tokEnd, fw.asciiToken),
+            fwTotal: fw.totalIssues,
+            candidateLine:
+              fw.asciiToken !== undefined
+                ? replaceEmEntrySpan(entry, cur, tokEnd, fw.asciiToken)
+                : undefined,
           });
           return false;
         }
@@ -100226,7 +100236,6 @@ const scanEventModelingStructure = (
           return false;
         }
         if (afterWord >= code.length || isWardleyHorizontalWs(nextCh.charCodeAt(0))) {
-          validStatementLines.add(rawLine);
           return true;
         }
         if (nextCh === ':') {
@@ -100281,7 +100290,6 @@ const scanEventModelingStructure = (
           return false;
         }
         if (delimCh === ':') {
-          validStatementLines.add(rawLine);
           return true;
         }
         if (delimCh === '：') {
@@ -100347,7 +100355,6 @@ const scanEventModelingStructure = (
           return false;
         }
         if (delimCh === ':') {
-          validStatementLines.add(rawLine);
           return true;
         }
         if (code.charAt(afterJsWs) === '{') {
@@ -100355,12 +100362,10 @@ const scanEventModelingStructure = (
           const closeBrace = code.indexOf('}', braceIdx + 1);
           if (closeBrace !== -1) {
             cur = closeBrace + 1;
-            validStatementLines.add(rawLine);
             continue;
           }
           if (getLastCloseBraceRawLine() > rawLine) {
             inAccDescr = { line: rawLine, col: colOffset + braceIdx + 1 };
-            validStatementLines.add(rawLine);
             return true;
           }
           const fwClose = code.indexOf('｝', braceIdx + 1);
@@ -100456,7 +100461,6 @@ const scanEventModelingStructure = (
             return false;
           }
           awaitingAccDescrBrace = { line: rawLine, col: colOffset + cur + 1 };
-          validStatementLines.add(rawLine);
           return true;
         }
       }
@@ -100516,8 +100520,11 @@ const scanEventModelingStructure = (
               line: rawLine,
               col: fidFw.issues[0].column,
               fwIssues: fidFw.issues,
-              fwTotal: fidFw.issues.length,
-              candidateLine: replaceEmEntrySpan(entry, afterKwWs, fidEnd, fidFw.asciiToken),
+              fwTotal: fidFw.totalIssues,
+              candidateLine:
+                fidFw.asciiToken !== undefined
+                  ? replaceEmEntrySpan(entry, afterKwWs, fidEnd, fidFw.asciiToken)
+                  : undefined,
             });
             return false;
           }
@@ -100599,8 +100606,11 @@ const scanEventModelingStructure = (
               line: rawLine,
               col: typeFw.issues[0].column,
               fwIssues: typeFw.issues,
-              fwTotal: typeFw.issues.length,
-              candidateLine: replaceEmEntrySpan(entry, typeStart, typeEnd, typeFw.asciiToken),
+              fwTotal: typeFw.totalIssues,
+              candidateLine:
+                typeFw.asciiToken !== undefined
+                  ? replaceEmEntrySpan(entry, typeStart, typeEnd, typeFw.asciiToken)
+                  : undefined,
             });
             return false;
           }
@@ -100664,7 +100674,6 @@ const scanEventModelingStructure = (
           if (frameCont !== 'EXPECT_INLINE_DATA') {
             frameContPos = undefined;
           }
-          validStatementLines.add(rawLine);
           cur = tailRes.endPos;
           continue;
         }
@@ -100687,7 +100696,6 @@ const scanEventModelingStructure = (
           if (!idRes.ok) {
             return false;
           }
-          validStatementLines.add(rawLine);
           cur = idRes.endPos;
           continue;
         }
@@ -100716,7 +100724,6 @@ const scanEventModelingStructure = (
             stmtCol: colOffset + cur + 1,
             seenDataType: false,
           };
-          validStatementLines.add(rawLine);
           cur = idRes.endPos;
           continue;
         }
@@ -100754,8 +100761,11 @@ const scanEventModelingStructure = (
               line: rawLine,
               col: fidFw.issues[0].column,
               fwIssues: fidFw.issues,
-              fwTotal: fidFw.issues.length,
-              candidateLine: replaceEmEntrySpan(entry, fidStart, fidEnd, fidFw.asciiToken),
+              fwTotal: fidFw.totalIssues,
+              candidateLine:
+                fidFw.asciiToken !== undefined
+                  ? replaceEmEntrySpan(entry, fidStart, fidEnd, fidFw.asciiToken)
+                  : undefined,
             });
             return false;
           }
@@ -100775,7 +100785,6 @@ const scanEventModelingStructure = (
             stmtCol: colOffset + cur + 1,
             seenDataType: false,
           };
-          validStatementLines.add(rawLine);
           cur = fidEnd;
           continue;
         }
@@ -100790,7 +100799,6 @@ const scanEventModelingStructure = (
             sectionCol: colOffset + cur + 1,
             sectionStmtCount: 0,
           };
-          validStatementLines.add(rawLine);
           cur = wordEnd;
           continue;
         }
@@ -100819,29 +100827,35 @@ const scanEventModelingStructure = (
       return false;
     }
 
-    validStatementLines.add(rawLine);
     return true;
   };
 
-  // 2. Walk post-directive lines mirroring `preserveCommentsWhenParsing = true` + `event-modeling.langium`
-  for (const entry of postDirLines) {
+  // 2. Walk lines mirroring `preserveCommentsWhenParsing = true` + `event-modeling.langium`
+  const totalLineCount =
+    postDirLines !== undefined ? postDirLines.length : rawLines.length - safeStart;
+  for (let lineOffset = 0; lineOffset < totalLineCount; lineOffset++) {
     if (firstError !== undefined) {
       break;
     }
+    const entry: EventModelingPostDirLine =
+      postDirLines !== undefined
+        ? postDirLines[lineOffset]
+        : {
+            text: rawLines[safeStart + lineOffset] ?? '',
+            rawLine: safeStart + lineOffset + 1,
+            colOffset: 0,
+            rawPrefix: '',
+            hadMidLineDirective: false,
+          };
     const rawLine = entry.rawLine;
-    const ctx = lineContexts[rawLine - 1];
 
     // 2a. Inside multi-line `EM_DATA_BLOCK` (`data` / `note` `{ ... }`)
     // Comments, CJK, and nested `{ ... }` are literal data; ONLY col-1 `}` followed by EOL/ws closes!
     if (inDataBlock !== undefined) {
-      if (ctx) {
-        ctx.inDataBlock = true;
-      }
       if (entry.colOffset === 0 && entry.text.length > 0 && entry.text.charCodeAt(0) === 0x7d) {
         if (entry.text.length === 1) {
           inDataBlock = undefined;
           prevClosedDataBlockEol = true;
-          validStatementLines.add(rawLine);
           continue;
         }
         const secondCode = entry.text.charCodeAt(1);
@@ -100859,7 +100873,6 @@ const scanEventModelingStructure = (
           inBlockComment = remStripped.inBlockComment;
           const remWs = skipWardleyHorizontalWs(remStripped.code, 0);
           if (remWs >= remStripped.code.length) {
-            validStatementLines.add(rawLine);
             continue;
           }
           const remAllowMeta =
@@ -100924,9 +100937,6 @@ const scanEventModelingStructure = (
     // 2b. Inside multi-line `EM_ACC_DESCR` (`accDescr { ... }`)
     // `preserveCommentsWhenParsing = true` -> VERY FIRST `}` closes (even on a `%%` line)!
     if (inAccDescr !== undefined) {
-      if (ctx) {
-        ctx.inAccDescr = true;
-      }
       const closeBrace = entry.text.indexOf('}');
       if (closeBrace !== -1) {
         inAccDescr = undefined;
@@ -100955,8 +100965,6 @@ const scanEventModelingStructure = (
             remStripped.hadComment,
             remAllowMeta
           );
-        } else {
-          validStatementLines.add(rawLine);
         }
       }
       continue;
@@ -100969,17 +100977,11 @@ const scanEventModelingStructure = (
         wsIdx++;
       }
       if (wsIdx >= entry.text.length) {
-        if (ctx && !entry.directiveOnly) {
-          ctx.isBlank = true;
-        }
         continue;
       }
       const pendingAcc = awaitingAccDescrBrace;
       awaitingAccDescrBrace = undefined;
       if (entry.text.charAt(wsIdx) === '{') {
-        if (ctx) {
-          ctx.inAccDescr = true;
-        }
         const closeBrace = entry.text.indexOf('}', wsIdx + 1);
         if (closeBrace !== -1) {
           const remainderRaw = entry.text.slice(closeBrace + 1);
@@ -101007,14 +101009,11 @@ const scanEventModelingStructure = (
               remStripped.hadComment,
               remAllowMeta
             );
-          } else {
-            validStatementLines.add(rawLine);
           }
           continue;
         }
         if (getLastCloseBraceRawLine() > rawLine) {
           inAccDescr = { line: rawLine, col: entry.colOffset + wsIdx + 1 };
-          validStatementLines.add(rawLine);
           continue;
         }
         recordError({
@@ -101073,13 +101072,6 @@ const scanEventModelingStructure = (
     const code = stripped.code;
     const p = skipWardleyHorizontalWs(code, 0);
     if (p >= code.length) {
-      if (ctx) {
-        if (stripped.hadComment) {
-          ctx.isComment = true;
-        } else if (!entry.directiveOnly) {
-          ctx.isBlank = true;
-        }
-      }
       continue;
     }
 
@@ -101106,7 +101098,6 @@ const scanEventModelingStructure = (
         }
         const afterKw = afterLead.slice(kwLen);
         if (afterKw.length === 0 || skipWardleyHorizontalWs(afterKw, 0) >= afterKw.length) {
-          validStatementLines.add(rawLine);
           continue;
         }
         const firstAfter = afterKw.charAt(0);
@@ -101227,7 +101218,7 @@ const scanEventModelingStructure = (
               line: rawLine,
               col: fw.issues[0].column,
               fwIssues: fw.issues,
-              fwTotal: fw.issues.length,
+              fwTotal: fw.totalIssues,
               candidateLine:
                 !entry.hadMidLineDirective && afterRest !== undefined
                   ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}${trailComment}`
@@ -101267,7 +101258,7 @@ const scanEventModelingStructure = (
           line: rawLine,
           col: fw.issues[0].column,
           fwIssues: fw.issues,
-          fwTotal: fw.issues.length,
+          fwTotal: fw.totalIssues,
           candidateLine:
             !entry.hadMidLineDirective && afterRest !== undefined
               ? `${entry.rawPrefix}${code.slice(0, p)}eventmodeling${afterRest}`
@@ -101387,8 +101378,6 @@ const scanEventModelingStructure = (
     headerIdx,
     scanStartIdx: safeStart,
     valid: seenHeader && firstError === undefined,
-    lineContexts,
-    validStatementLines,
     seenFrameIds,
     duplicateFrameId,
     firstError,
