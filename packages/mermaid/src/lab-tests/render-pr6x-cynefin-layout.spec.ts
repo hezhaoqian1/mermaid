@@ -638,7 +638,9 @@ describe('PR #R6X cynefin-beta end-to-end rendering', { timeout: 60_000 }, () =>
     // Zero leaked hidden probe group
     expect(svgEl!.querySelector('g[visibility="hidden"]')).toBeNull();
 
-    // Accessibility tags preserved
+    // Accessibility tags preserved once (delegated to mermaidAPI.addA11yInfo, zero duplicates)
+    expect(svgEl!.querySelectorAll('title')).toHaveLength(1);
+    expect(svgEl!.querySelectorAll('desc')).toHaveLength(1);
     expect(svgEl!.querySelector('title')?.textContent).toBe('赛尼芬工程决策图');
     expect(svgEl!.querySelector('desc')?.textContent).toContain('中文长条目折行');
 
@@ -728,5 +730,87 @@ ${items}
     expect(host.querySelectorAll('text.cynefinSubtitle')).toHaveLength(0);
     expect(host.querySelectorAll('path.cynefinArrowLine')).toHaveLength(0);
     expect(host.querySelector('g[visibility="hidden"]')).toBeNull();
+  });
+
+  it('audit R6Z-audit P1-2/P1-3/P2-2/P2-4: wraps long CJK arrow labels inside viewBox, widens wide-Latin multi-line badges, and handles punctuation & many parallel edges', async () => {
+    // P1-3: single wide char is never silently clamped down to safeMaxW
+    const hugeChar = wrapCynefinTextLines('W', 48, 80);
+    expect(hugeChar.maxLineWidth).toBeGreaterThan(48);
+
+    // P2-2: closing CJK punctuation after space-separated Latin word & consecutive opening brackets
+    const punctWrap = wrapCynefinTextLines('EnglishPrefix Word (note）tail', 155, 13);
+    for (const line of punctWrap.lines) {
+      expect(line.startsWith('）')).toBe(false);
+    }
+    const openWrap = wrapCynefinTextLines('核心交易系统架构（（全链路压测', 135, 13);
+    for (const line of openWrap.lines.slice(0, -1)) {
+      expect(line.endsWith('（')).toBe(false);
+    }
+
+    // P1-2 & P2-4: narrow Cynefin with 31-char CJK arrow label wraps cleanly without right-edge clip
+    const prevDesc = Object.getOwnPropertyDescriptor(SVGElement.prototype, 'getBBox');
+    Object.defineProperty(SVGElement.prototype, 'getBBox', {
+      configurable: true,
+      value(this: SVGElement) {
+        const text = this.textContent ?? '';
+        // Simulate wide uppercase 'W' rendering wider than analytical estimate in post-render <tspan> read
+        if (this.tagName.toLowerCase() === 'tspan' && text.includes('WWWWWW')) {
+          return { x: 0, y: 0, width: 215, height: 18 };
+        }
+        const fontSizeAttr = this.getAttribute('font-size');
+        const fontSize = fontSizeAttr ? Number.parseFloat(fontSizeAttr) || 13 : 13;
+        return {
+          x: 0,
+          y: 0,
+          width: Math.max(8, estimateCynefinTextWidth(text, fontSize)),
+          height: Math.ceil(fontSize * 1.4),
+        };
+      },
+    });
+    try {
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        cynefin: {
+          width: 360,
+          height: 360,
+          padding: 16,
+          showDomainDescriptions: false,
+        },
+      });
+      const diagram = `cynefin-beta
+  complex
+    "WWWWWWWWWWWWWWWW iiiiiiiiiiiiiiiiiiiiiiiiiiii"
+  complicated
+    "Standardised Checklist"
+  complex --> complicated : "跨区域多活数据一致性故障自愈降级与人工介入复盘标准化演练全流程"
+`;
+      const { svg } = await mermaidAPI.render('cynefin-r6zaudit-wrap', diagram);
+      expect(svg).not.toContain('NaN');
+      const host = document.createElement('div');
+      host.innerHTML = svg;
+      const svgEl = host.querySelector('svg')!;
+      const [, , vbW] = (svgEl.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+
+      // Arrow label wrapped into >= 2 <tspan> lines and pill stays strictly inside viewBox
+      const arrowLabel = svgEl.querySelector('text.cynefinArrowLabel')!;
+      expect(arrowLabel.querySelectorAll('tspan').length).toBeGreaterThanOrEqual(2);
+      const arrowBg = svgEl.querySelector('rect.cynefinArrowLabelBg')!;
+      const bgRight =
+        16 + Number(arrowBg.getAttribute('x')) + Number(arrowBg.getAttribute('width'));
+      expect(bgRight).toBeLessThanOrEqual(vbW);
+
+      // Post-render batched <tspan> getBBox() widened the wide-Latin badge rect >= 215 + 22 = 237px
+      const wideBadgeRect = [...svgEl.querySelectorAll('g.cynefin-items > g')]
+        .find((g) => (g.textContent ?? '').includes('WWWWWW'))!
+        .querySelector('rect.cynefinItem')!;
+      expect(Number(wideBadgeRect.getAttribute('width'))).toBeGreaterThanOrEqual(237);
+    } finally {
+      if (prevDesc) {
+        Object.defineProperty(SVGElement.prototype, 'getBBox', prevDesc);
+      } else {
+        Reflect.deleteProperty(SVGElement.prototype, 'getBBox');
+      }
+    }
   });
 });

@@ -122,17 +122,18 @@ export function computePlanarRadialTreeLayout(
     const curDepth = depthMap.get(cur) ?? 0;
     const validChildren: string[] = [];
     for (const child of childrenMap.get(cur) ?? []) {
-      if (!visited.has(child)) {
-        visited.add(child);
-        parentMap.set(child, cur);
-        const childDepth = curDepth + 1;
-        depthMap.set(child, childDepth);
-        if (childDepth > maxDepth) {
-          maxDepth = childDepth;
-        }
-        validChildren.push(child);
-        bfsOrder.push(child);
+      if (visited.has(child)) {
+        return null;
       }
+      visited.add(child);
+      parentMap.set(child, cur);
+      const childDepth = curDepth + 1;
+      depthMap.set(child, childDepth);
+      if (childDepth > maxDepth) {
+        maxDepth = childDepth;
+      }
+      validChildren.push(child);
+      bfsOrder.push(child);
     }
     treeChildren.set(cur, validChildren);
   }
@@ -622,11 +623,12 @@ export function computeBalancedTwoSidedTreeLayout(
     const cur = bfsOrder[bfsHead++];
     const validChildren: string[] = [];
     for (const child of childrenMap.get(cur) ?? []) {
-      if (!visited.has(child)) {
-        visited.add(child);
-        validChildren.push(child);
-        bfsOrder.push(child);
+      if (visited.has(child)) {
+        return null;
       }
+      visited.add(child);
+      validChildren.push(child);
+      bfsOrder.push(child);
     }
     treeChildren.set(cur, validChildren);
   }

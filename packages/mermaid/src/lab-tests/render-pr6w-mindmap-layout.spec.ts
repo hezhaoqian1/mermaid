@@ -166,23 +166,43 @@ describe('PR #R6W mindmap pure planar layout & overlap clearance', () => {
     expect(computePlanarRadialTreeLayout(disconnectedNodes, [], '0')).toBeNull();
     expect(computeBalancedTwoSidedTreeLayout(disconnectedNodes, [], '0')).toBeNull();
 
-    // Cyclic graph with NaN sizes terminates cleanly with finite coordinates
-    const cyclicNodes: Node[] = [
+    // Tree with NaN / negative / infinite sizes terminates cleanly with finite coordinates
+    const nanTreeNodes: Node[] = [
       { id: '0', label: 'Root', isGroup: false, width: Number.NaN, height: -10 } as Node,
       { id: '1', label: 'A', isGroup: false, width: 120, height: Number.POSITIVE_INFINITY } as Node,
     ];
+    const nanTreeEdges: Edge[] = [{ id: 'e0', start: '0', end: '1' } as Edge];
+    const nanRadial = computePlanarRadialTreeLayout(nanTreeNodes, nanTreeEdges, '0');
+    const nanBalanced = computeBalancedTwoSidedTreeLayout(nanTreeNodes, nanTreeEdges, '0');
+    expect(nanRadial).not.toBeNull();
+    expect(nanBalanced).not.toBeNull();
+    for (const n of nanBalanced!.nodes) {
+      expect(Number.isFinite(n.x)).toBe(true);
+      expect(Number.isFinite(n.y)).toBe(true);
+    }
+
+    // Non-tree cyclic graph & diamond DAG return null so cose-bilkent falls back without cross-edge cuts (P2-3)
     const cyclicEdges: Edge[] = [
       { id: 'e0', start: '0', end: '1' } as Edge,
       { id: 'e1', start: '1', end: '0' } as Edge,
     ];
-    const cycRadial = computePlanarRadialTreeLayout(cyclicNodes, cyclicEdges, '0');
-    const cycBalanced = computeBalancedTwoSidedTreeLayout(cyclicNodes, cyclicEdges, '0');
-    expect(cycRadial).not.toBeNull();
-    expect(cycBalanced).not.toBeNull();
-    for (const n of cycBalanced!.nodes) {
-      expect(Number.isFinite(n.x)).toBe(true);
-      expect(Number.isFinite(n.y)).toBe(true);
-    }
+    expect(computePlanarRadialTreeLayout(nanTreeNodes, cyclicEdges, '0')).toBeNull();
+    expect(computeBalancedTwoSidedTreeLayout(nanTreeNodes, cyclicEdges, '0')).toBeNull();
+
+    const dagNodes: Node[] = [
+      { id: 'A', label: 'A', isGroup: false, width: 40, height: 20 } as Node,
+      { id: 'B', label: 'B', isGroup: false, width: 40, height: 20 } as Node,
+      { id: 'C', label: 'C', isGroup: false, width: 40, height: 20 } as Node,
+      { id: 'D', label: 'D', isGroup: false, width: 40, height: 20 } as Node,
+    ];
+    const dagEdges: Edge[] = [
+      { id: 'e1', start: 'A', end: 'B' } as Edge,
+      { id: 'e2', start: 'A', end: 'C' } as Edge,
+      { id: 'e3', start: 'B', end: 'D' } as Edge,
+      { id: 'e4', start: 'C', end: 'D' } as Edge,
+    ];
+    expect(computePlanarRadialTreeLayout(dagNodes, dagEdges, 'A')).toBeNull();
+    expect(computeBalancedTwoSidedTreeLayout(dagNodes, dagEdges, 'A')).toBeNull();
   });
 
   it('separates deeply overlapping positioned nodes, detects edge-node cuts, and adapts cose options', () => {

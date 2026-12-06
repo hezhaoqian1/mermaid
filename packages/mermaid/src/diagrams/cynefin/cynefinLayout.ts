@@ -34,6 +34,8 @@ export interface CynefinTransitionPlacement {
   from: DomainName;
   to: DomainName;
   label?: string;
+  labelLines: string[];
+  labelLineHeight: number;
   x1: number;
   y1: number;
   cpx: number;
@@ -160,16 +162,28 @@ function charVisualUnits(ch: string): number {
   ) {
     return 1.0;
   }
-  if (
-    ch === ' ' ||
-    ch === 'i' ||
-    ch === 'l' ||
-    ch === 'I' ||
-    ch === '1' ||
-    ch === '/' ||
-    ch === '-'
-  ) {
+  if (ch === ' ' || ch === 'i' || ch === 'l' || ch === 'I' || ch === '1') {
+    return 0.28;
+  }
+  if (ch === '/' || ch === '-' || ch === '.' || ch === ',' || ch === ':' || ch === ';') {
     return 0.36;
+  }
+  if (ch === 'W' || ch === 'M') {
+    return 0.96;
+  }
+  if (ch === 'w' || ch === 'm') {
+    return 0.82;
+  }
+  if (
+    ch === 'G' ||
+    ch === 'O' ||
+    ch === 'Q' ||
+    ch === 'D' ||
+    ch === 'H' ||
+    ch === 'N' ||
+    ch === 'U'
+  ) {
+    return 0.74;
   }
   if (ch >= 'A' && ch <= 'Z') {
     return 0.66;
@@ -289,14 +303,16 @@ export function wrapCynefinTextLines(
         lastSpace > start
       ) {
         end = lastSpace;
-      } else if (
-        NO_LINE_START_PUNCTUATION.has(chars[end]) &&
-        lastSafeBreak > start &&
-        lastSafeBreak < end
-      ) {
-        end = lastSafeBreak;
-      } else if (NO_LINE_END_PUNCTUATION.has(chars[end - 1]) && end - 1 > start) {
-        end = end - 1;
+      } else if (NO_LINE_START_PUNCTUATION.has(chars[end])) {
+        if (lastSafeBreak > start && lastSafeBreak < end) {
+          end = lastSafeBreak;
+        } else if (lastSpace > start) {
+          end = lastSpace;
+        }
+      } else if (NO_LINE_END_PUNCTUATION.has(chars[end - 1])) {
+        while (end - 1 > start && NO_LINE_END_PUNCTUATION.has(chars[end - 1])) {
+          end--;
+        }
       }
     }
 
@@ -318,7 +334,7 @@ export function wrapCynefinTextLines(
 
   return {
     lines: lines.length > 0 ? lines : [text],
-    maxLineWidth: Math.ceil(Math.min(safeMaxW, maxLineW)),
+    maxLineWidth: Math.ceil(lines.length > 1 ? maxLineW * 1.04 : maxLineW),
   };
 }
 
@@ -855,32 +871,31 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
   obstacleGroups.push({ bounds: contentBoxes.confusion, rects: confObstacleRects });
 
   // 5. Route transition arrows cleanly through open corridors (zero header/badge piercing!)
-  const pairGroups = new Map<string, number[]>();
-  input.transitions.forEach((tr, idx) => {
+  const pairCounts = new Map<string, number>();
+  for (const tr of input.transitions) {
     if (tr.from === tr.to) {
-      return;
+      continue;
     }
-    const key = [tr.from, tr.to].sort().join('|');
-    const list = pairGroups.get(key) ?? [];
-    list.push(idx);
-    pairGroups.set(key, list);
-  });
+    const key = tr.from < tr.to ? `${tr.from}|${tr.to}` : `${tr.to}|${tr.from}`;
+    pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+  }
+  const pairCursor = new Map<string, number>();
 
   const placedArrowLabels: CynefinRect[] = [];
   const transitions: CynefinTransitionPlacement[] = [];
+  let maxArrowRight = width;
 
-  input.transitions.forEach((tr, idx) => {
+  for (const tr of input.transitions) {
     if (tr.from === tr.to) {
-      return;
+      continue;
     }
-    const pairKey = [tr.from, tr.to].sort().join('|');
-    const siblings = pairGroups.get(pairKey) ?? [idx];
-    const sibPos = siblings.indexOf(idx);
-    const isBidirectional = siblings.length > 1;
-    const horizLaneOffset = isBidirectional
-      ? (sibPos - (siblings.length - 1) / 2) * horizLaneStep
-      : 0;
-    const vertLaneOffset = isBidirectional ? (sibPos - (siblings.length - 1) / 2) * 28 : 0;
+    const pairKey = tr.from < tr.to ? `${tr.from}|${tr.to}` : `${tr.to}|${tr.from}`;
+    const siblingCount = pairCounts.get(pairKey) ?? 1;
+    const sibPos = pairCursor.get(pairKey) ?? 0;
+    pairCursor.set(pairKey, sibPos + 1);
+    const isBidirectional = siblingCount > 1;
+    const horizLaneOffset = isBidirectional ? (sibPos - (siblingCount - 1) / 2) * horizLaneStep : 0;
+    const vertLaneOffset = isBidirectional ? (sibPos - (siblingCount - 1) / 2) * 28 : 0;
 
     let x1 = 0;
     let y1 = 0;
@@ -898,7 +913,7 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
     const fromBox = contentBoxes[tr.from];
     const toBox = contentBoxes[tr.to];
     if (!fromH || !toH || !fromBox || !toBox) {
-      return;
+      continue;
     }
 
     const isHorizTop =
@@ -926,7 +941,7 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
         y1 = baseY;
         y2 = baseY;
         cpx = (x1 + x2) / 2;
-        const bowSign = isBidirectional ? (sibPos < siblings.length / 2 ? -1 : 1) : -1;
+        const bowSign = isBidirectional ? (sibPos < siblingCount / 2 ? -1 : 1) : -1;
         cpy = baseY + bowSign * (14 + Math.floor(sibPos / 2) * 8);
       } else {
         const baseY = Math.max(10, leftH.y - 10 - sibPos * 12);
@@ -950,7 +965,7 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
         y1 = baseY;
         y2 = baseY;
         cpx = (x1 + x2) / 2;
-        const bowSign = isBidirectional ? (sibPos < siblings.length / 2 ? -1 : 1) : 1;
+        const bowSign = isBidirectional ? (sibPos < siblingCount / 2 ? -1 : 1) : 1;
         cpy = baseY + bowSign * (14 + Math.floor(sibPos / 2) * 8);
       } else {
         const baseY = Math.max(hh + confusionRy + 14, leftH.y - 10 - sibPos * 12);
@@ -972,7 +987,7 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
       y1 = goingDown ? topBottom : botTop;
       y2 = goingDown ? botTop : topBottom;
       // Bow outward away from Confusion monotonically by lane order so bidirectional lanes never cross in an X
-      const bowOut = isBidirectional ? 6 + (siblings.length - 1 - sibPos) * 10 : 18;
+      const bowOut = isBidirectional ? 6 + (siblingCount - 1 - sibPos) * 10 : 18;
       cpx = Math.max(12, baseX - bowOut);
       cpy = (y1 + y2) / 2;
     } else if (isVertRight) {
@@ -1028,7 +1043,7 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
       const len = Math.hypot(cdx, cdy);
       if (len > 1) {
         const fanOffset = isBidirectional
-          ? (sibPos - (siblings.length - 1) / 2) * Math.min(28, Math.max(18, len * 0.24))
+          ? (sibPos - (siblingCount - 1) / 2) * Math.min(28, Math.max(18, len * 0.24))
           : Math.min(18, len * 0.14);
         cpx = mx + (-cdy / len) * fanOffset;
         cpy = my + (cdx / len) * fanOffset;
@@ -1138,11 +1153,18 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
         : 0.25 * y1 + 0.5 * cpy + 0.25 * y2;
 
     const rawLabel = tr.label?.trim();
-    const labelTextW = rawLabel
-      ? (getMeasured(`arrow:${rawLabel}`) ?? estimateCynefinTextWidth(rawLabel, subtitleFontSize))
-      : 0;
-    const labelW = rawLabel ? Math.ceil(labelTextW + 12) : 0;
-    const labelH = rawLabel ? Math.ceil(subLineH + 6) : 0;
+    const maxArrowLabelW = Math.max(110, Math.min(Math.floor(width * 0.42), width - 32));
+    const wrappedLabel = rawLabel
+      ? wrapCynefinTextLines(
+          rawLabel,
+          maxArrowLabelW,
+          subtitleFontSize,
+          getMeasured(`arrow:${rawLabel}`)
+        )
+      : null;
+    const labelLines = wrappedLabel ? wrappedLabel.lines : [];
+    const labelW = wrappedLabel ? Math.ceil(wrappedLabel.maxLineWidth + 12) : 0;
+    const labelH = wrappedLabel ? Math.ceil(labelLines.length * subLineH + 6) : 0;
 
     let labelX = Math.max(labelW / 2 + 6, Math.min(width - labelW / 2 - 6, midX));
     let labelY = Math.max(labelH / 2 + 4, Math.min(height - labelH / 2 - 4, midY));
@@ -1211,12 +1233,17 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
         width: labelW,
         height: labelH,
       });
+      if (labelX + labelW / 2 > maxArrowRight) {
+        maxArrowRight = labelX + labelW / 2;
+      }
     }
 
     transitions.push({
       from: tr.from,
       to: tr.to,
       label: rawLabel,
+      labelLines,
+      labelLineHeight: subLineH,
       x1: Math.round(x1 * 10) / 10,
       y1: Math.round(y1 * 10) / 10,
       cpx: Math.round(cpx * 10) / 10,
@@ -1236,9 +1263,9 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
       labelWidth: labelW,
       labelHeight: labelH,
     });
-  });
+  }
 
-  const totalWidth = width + padding * 2;
+  const totalWidth = Math.max(width + padding * 2, Math.ceil(padding + maxArrowRight + 6));
   const totalHeight = height + padding * 2 + titleHeight;
 
   return {
