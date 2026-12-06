@@ -1,4 +1,13 @@
 import type { BlockDB } from './blockDB.js';
+import {
+  computeBlockGridPlacements,
+  computeNaturalUnitColumnWidth,
+  computePerRowHeights,
+  computeSpannedChildWidth,
+  computeUnitColumnWidth,
+  distributeExtraHeightAcrossRows,
+  type BlockGridLayoutMeta,
+} from './blockLayout.js';
 import type { Block } from './blockTypes.js';
 import { registerDiagnosticLocation } from '../../errorDiagnostics.js';
 import { log } from '../../logger.js';
@@ -36,175 +45,117 @@ export function calculateBlockPosition(columns: number, position: number): Block
   return { px, py };
 }
 
-const getMaxChildSize = (block: Block) => {
-  let maxWidth = 0;
-  let maxHeight = 0;
-  // find max width of children
-  // log.debug('getMaxChildSize abc95 (start) parent:', block.id);
-  for (const child of block.children) {
-    const { width, height, x, y } = child.size ?? { width: 0, height: 0, x: 0, y: 0 };
-    log.debug(
-      'getMaxChildSize abc95 child:',
-      child.id,
-      'width:',
-      width,
-      'height:',
-      height,
-      'x:',
-      x,
-      'y:',
-      y,
-      child.type
-    );
-    if (child.type === 'space') {
-      continue;
-    }
-    const normalizedWidth = width / (child.widthInColumns ?? 1);
-    if (normalizedWidth > maxWidth) {
-      maxWidth = normalizedWidth;
-    }
-    if (height > maxHeight) {
-      maxHeight = height;
-    }
-  }
-  return { width: maxWidth, height: maxHeight };
-};
-
-function setBlockSizes(
+function measureNaturalBlockSizes(
   block: Block,
   db: BlockDB,
-  siblingWidth = 0,
-  siblingHeight = 0,
-  padding = 8
-) {
-  log.debug(
-    'setBlockSizes abc95 (start)',
-    block.id,
-    block?.size?.x,
-    'block width =',
-    block?.size,
-    'siblingWidth',
-    siblingWidth
-  );
-  if (!block?.size?.width) {
+  padding: number,
+  gridMetaMap: WeakMap<Block, BlockGridLayoutMeta>
+): void {
+  if (!block.size) {
     block.size = {
-      width: siblingWidth,
-      height: siblingHeight,
-      x: 0,
-      y: 0,
-    };
-  }
-  let maxWidth = 0;
-  let maxHeight = 0;
-
-  if (block.children?.length > 0) {
-    for (const child of block.children) {
-      setBlockSizes(child, db, 0, 0, padding);
-    }
-    // find max width of children
-    const childSize = getMaxChildSize(block);
-    maxWidth = childSize.width;
-    maxHeight = childSize.height;
-    log.debug('setBlockSizes abc95 maxWidth of', block.id, ':s children is ', maxWidth, maxHeight);
-
-    // set width of block to max width of children
-    for (const child of block.children) {
-      if (child.size) {
-        log.debug(
-          `abc95 Setting size of children of ${block.id} id=${child.id} ${maxWidth} ${maxHeight} ${JSON.stringify(child.size)}`
-        );
-        child.size.width =
-          maxWidth * (child.widthInColumns ?? 1) + padding * ((child.widthInColumns ?? 1) - 1);
-        child.size.height = maxHeight;
-        child.size.x = 0;
-        child.size.y = 0;
-
-        log.debug(
-          `abc95 updating size of ${block.id} children child:${child.id} maxWidth:${maxWidth} maxHeight:${maxHeight}`
-        );
-      }
-    }
-    for (const child of block.children) {
-      setBlockSizes(child, db, maxWidth, maxHeight, padding);
-    }
-
-    const columns = block.columns ?? -1;
-    let numItems = 0;
-    for (const child of block.children) {
-      numItems += child.widthInColumns ?? 1;
-    }
-
-    // The width and height in number blocks
-    let xSize = block.children.length;
-    if (columns > 0 && columns < numItems) {
-      xSize = columns;
-    }
-
-    const ySize = Math.ceil(numItems / xSize);
-
-    let width = xSize * (maxWidth + padding) + padding;
-    let height = ySize * (maxHeight + padding) + padding;
-    // If maxWidth
-    if (width < siblingWidth) {
-      log.debug(
-        `Detected to small sibling: abc95 ${block.id} siblingWidth ${siblingWidth} siblingHeight ${siblingHeight} width ${width}`
-      );
-      width = siblingWidth;
-      height = siblingHeight;
-      const childWidth = (siblingWidth - xSize * padding - padding) / xSize;
-      const childHeight = (siblingHeight - ySize * padding - padding) / ySize;
-      // cspell:ignore indata
-      log.debug('Size indata abc88', block.id, 'childWidth', childWidth, 'maxWidth', maxWidth);
-      log.debug('Size indata abc88', block.id, 'childHeight', childHeight, 'maxHeight', maxHeight);
-      log.debug('Size indata abc88 xSize', xSize, 'padding', padding);
-
-      // set width of block to max width of children
-      for (const child of block.children) {
-        if (child.size) {
-          child.size.width = childWidth;
-          child.size.height = childHeight;
-          child.size.x = 0;
-          child.size.y = 0;
-        }
-      }
-    }
-
-    log.debug(
-      `abc95 (finale calc) ${block.id} xSize ${xSize} ySize ${ySize} columns ${columns}${
-        block.children.length
-      } width=${Math.max(width, block.size?.width || 0)}`
-    );
-    if (width < (block?.size?.width || 0)) {
-      width = block?.size?.width || 0;
-
-      // Grow children to fit
-      const num = columns > 0 ? Math.min(block.children.length, columns) : block.children.length;
-      if (num > 0) {
-        const childWidth = (width - num * padding - padding) / num;
-        log.debug('abc95 (growing to fit) width', block.id, width, block.size?.width, childWidth);
-        for (const child of block.children) {
-          if (child.size) {
-            child.size.width = childWidth;
-          }
-        }
-      }
-    }
-    block.size = {
-      width,
-      height,
+      width: 0,
+      height: 0,
       x: 0,
       y: 0,
     };
   }
 
-  log.debug(
-    'setBlockSizes abc94 (done)',
-    block.id,
-    block?.size?.x,
-    block?.size?.width,
-    block?.size?.y,
-    block?.size?.height
+  if (!block.children || block.children.length === 0) {
+    return;
+  }
+
+  // Strictly O(N) bottom-up pass: visit every descendant once.
+  for (const child of block.children) {
+    measureNaturalBlockSizes(child, db, padding, gridMetaMap);
+  }
+
+  const columns = block.columns ?? -1;
+  let grid: Omit<BlockGridLayoutMeta, 'rowHeights'>;
+  try {
+    grid = computeBlockGridPlacements(block.children, columns);
+  } catch (err) {
+    const loc = db.getColumnLoc?.(block);
+    if (loc && err !== null && typeof err === 'object') {
+      registerDiagnosticLocation(err, loc);
+    }
+    throw err;
+  }
+
+  const unitColumnWidth = computeNaturalUnitColumnWidth(block.children, grid.placements, padding);
+  const rowHeights = computePerRowHeights(block.children, grid.placements, grid.rowCount);
+
+  let totalRowHeight = 0;
+  for (const h of rowHeights) {
+    totalRowHeight += h;
+  }
+
+  const naturalWidth =
+    grid.columnCount > 0
+      ? grid.columnCount * unitColumnWidth + (grid.columnCount + 1) * padding
+      : 0;
+  const naturalHeight = grid.rowCount > 0 ? totalRowHeight + (grid.rowCount + 1) * padding : 0;
+
+  gridMetaMap.set(block, {
+    ...grid,
+    rowHeights,
+  });
+
+  block.size = {
+    width: Math.max(naturalWidth, block.size.width || 0),
+    height: Math.max(naturalHeight, block.size.height || 0),
+    x: 0,
+    y: 0,
+  };
+}
+
+function applyAllocatedBlockSizes(
+  block: Block,
+  targetWidth: number,
+  targetHeight: number,
+  padding: number,
+  gridMetaMap: WeakMap<Block, BlockGridLayoutMeta>
+): void {
+  if (!block.size) {
+    block.size = { width: 0, height: 0, x: 0, y: 0 };
+  }
+
+  const finalWidth = Math.max(block.size.width || 0, targetWidth);
+  const finalHeight = Math.max(block.size.height || 0, targetHeight);
+  block.size.width = finalWidth;
+  block.size.height = finalHeight;
+  block.size.x = 0;
+  block.size.y = 0;
+
+  const meta = gridMetaMap.get(block);
+  if (!meta || !block.children || block.children.length === 0) {
+    return;
+  }
+
+  const unitColumnWidth = computeUnitColumnWidth(finalWidth, meta.columnCount, padding);
+  const allocatedRowHeights = distributeExtraHeightAcrossRows(
+    meta.rowHeights,
+    finalHeight,
+    padding
   );
+
+  // Strictly O(N) top-down pass: assign exact spanned width & row height to each child once.
+  for (const placement of meta.placements) {
+    const child = block.children[placement.index];
+    if (!child) {
+      continue;
+    }
+    const childTargetWidth = computeSpannedChildWidth(unitColumnWidth, placement.span, padding);
+    const childTargetHeight = allocatedRowHeights[placement.py] ?? 0;
+    applyAllocatedBlockSizes(child, childTargetWidth, childTargetHeight, padding, gridMetaMap);
+  }
+}
+
+function setBlockSizes(block: Block, db: BlockDB, padding = 8) {
+  const gridMetaMap = new WeakMap<Block, BlockGridLayoutMeta>();
+  measureNaturalBlockSizes(block, db, padding, gridMetaMap);
+  if (block.size) {
+    applyAllocatedBlockSizes(block, block.size.width, block.size.height, padding, gridMetaMap);
+  }
 }
 
 function layoutBlocks(block: Block, db: BlockDB, padding = 8) {
@@ -264,7 +215,9 @@ function layoutBlocks(block: Block, db: BlockDB, padding = 8) {
     // let first = true;
     let columnPos = 0;
     log.debug('abc91 block?.size?.x', block.id, block?.size?.x);
-    let startingPosX = block?.size?.x ? block?.size?.x + (-block?.size?.width / 2 || 0) : -padding;
+    const getRowStartX = () =>
+      block.id !== 'root' && block.size ? block.size.x - block.size.width / 2 : -padding;
+    let startingPosX = getRowStartX();
     let rowPos = 0;
     for (const child of block.children) {
       const parent = block;
@@ -286,7 +239,7 @@ function layoutBlocks(block: Block, db: BlockDB, padding = 8) {
       }
       if (py != rowPos) {
         rowPos = py;
-        startingPosX = block?.size?.x ? block?.size?.x + (-block?.size?.width / 2 || 0) : -padding;
+        startingPosX = getRowStartX();
         log.debug('New row in layout for block', block.id, ' and child ', child.id, rowPos);
       }
       log.debug(
@@ -375,7 +328,7 @@ export function layout(db: BlockDB) {
   }
 
   const padding = getConfig()?.block?.padding ?? 8;
-  setBlockSizes(root, db, 0, 0, padding);
+  setBlockSizes(root, db, padding);
   layoutBlocks(root, db, padding);
   // Position blocks relative to parents
   // positionBlock(root, root, db);

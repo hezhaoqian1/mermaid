@@ -11,6 +11,7 @@ import type { D3Selection } from '../../types.js';
 import type { ShapeID } from '../../rendering-util/rendering-elements/shapes.js';
 import { getStylesFromArray } from '../../utils.js';
 import type { BlockDB } from './blockDB.js';
+import { computeBlockEdgeMidpoint } from './blockLayout.js';
 import type { Block } from './blockTypes.js';
 
 function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
@@ -250,11 +251,13 @@ export async function insertEdges(
       if (startBlock?.size && endBlock?.size) {
         const start = startBlock.size;
         const end = endBlock.size;
-        const points = [
+        const midpoint = computeBlockEdgeMidpoint(
           { x: start.x, y: start.y },
-          { x: start.x + (end.x - start.x) / 2, y: start.y + (end.y - start.y) / 2 },
           { x: end.x, y: end.y },
-        ];
+          startBlock.intersect,
+          endBlock.intersect
+        );
+        const points = [{ x: start.x, y: start.y }, midpoint, { x: end.x, y: end.y }];
         const prefixedEdgeId = id ? `${id}-${edge.id}` : edge.id;
 
         const thicknessClass =
@@ -283,7 +286,7 @@ export async function insertEdges(
           await insertEdgeLabel(elem, {
             ...edge,
             label: edge.label,
-            labelStyle: 'stroke: #333; stroke-width: 1.5px;fill:none;',
+            labelStyle: '',
             arrowTypeEnd: edge.arrowTypeEnd,
             arrowTypeStart: edge.arrowTypeStart,
             points,
