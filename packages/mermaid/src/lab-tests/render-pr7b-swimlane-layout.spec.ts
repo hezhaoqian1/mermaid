@@ -659,4 +659,79 @@ describe('PR #R7B — swimlane-beta LR/TD CJK title bands, SVG edge-label mask &
       restore();
     }
   });
+
+  it('renders RL swimlane title band as a right-side vertical strip aligned with groupTitleRect in both HTML and pure-SVG modes', async () => {
+    const restore = installSvgMetricsMock();
+    try {
+      // Unit check: RL with stale TB swimlaneTitleBandHeight and pure SVG (htmlLabels: false)
+      setConfig({ htmlLabels: false, flowchart: { htmlLabels: false } });
+      const rootSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      document.body.appendChild(rootSvg);
+      const parent = select(rootSvg);
+
+      const rlLane = {
+        id: 'lane-rl-svg',
+        label: '产品运营与企业级客诉工单受理中心',
+        direction: 'RL',
+        x: 300,
+        y: 130,
+        width: 600, // spans [0, 600]
+        height: 260,
+        padding: 10,
+        swimlaneTitleBandHeight: 96, // stale TB height must be ignored in RL
+        groupTitleRect: { left: 564, right: 600, top: 0, bottom: 260 },
+      };
+      await swimlane(parent, rlLane);
+      expect(rootSvg.querySelector('foreignObject')).toBeNull();
+      expect(rlLane.width).toBe(600);
+      const titleRect = rootSvg.querySelector('rect.swimlane-title')!;
+      const bodyRect = rootSvg.querySelector('rect.swimlane-body')!;
+      // Right-side vertical title strip [564, 600] and body [0, 564]
+      expect(Number(titleRect.getAttribute('x'))).toBe(564);
+      expect(Number(titleRect.getAttribute('width'))).toBe(36);
+      expect(Number(titleRect.getAttribute('height'))).toBe(260);
+      expect(Number(bodyRect.getAttribute('x'))).toBe(0);
+      expect(Number(bodyRect.getAttribute('width'))).toBe(564);
+      const transform = rootSvg.querySelector('g.swimlane-label')!.getAttribute('transform')!;
+      expect(transform).toContain('translate(582, 130) rotate(90)');
+      expect(transform).toContain(', -6)');
+
+      // E2E check: swimlane-beta RL with 2-line ultra-long CJK titles produces right-side vertical strips
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        htmlLabels: true,
+        flowchart: { htmlLabels: true },
+      });
+      const rlSource = `swimlane-beta RL
+  subgraph s1["企业级多活容灾切换指挥与全链路压测自动化编排泳道"]
+    N1["发起切换"]
+  end
+  subgraph s2["数据库主从强一致切流与跨城同步校验执行泳道"]
+    N2["切主校验"]
+  end
+  N1 --> N2`;
+      const { svg: rlSvg } = await mermaidAPI.render('sw-r7b-rl-e2e', rlSource);
+      expect(rlSvg).not.toContain('NaN');
+      const host = document.createElement('div');
+      host.innerHTML = rlSvg;
+      const lanes = [...host.querySelectorAll('g.swimlane')];
+      expect(lanes.length).toBe(2);
+      for (const lane of lanes) {
+        const tRect = lane.querySelector('rect.swimlane-title')!;
+        const bRect = lane.querySelector('rect.swimlane-body')!;
+        const tx = Number(tRect.getAttribute('x'));
+        const tw = Number(tRect.getAttribute('width'));
+        const th = Number(tRect.getAttribute('height'));
+        const bx = Number(bRect.getAttribute('x'));
+        const bw = Number(bRect.getAttribute('width'));
+        // Vertical strip on the right of the body, widened cleanly past 36px for 2-line CJK title
+        expect(th).toBeGreaterThan(tw);
+        expect(tx).toBeCloseTo(bx + bw, 2);
+        expect(tw).toBeGreaterThan(36);
+      }
+    } finally {
+      restore();
+    }
+  });
 });

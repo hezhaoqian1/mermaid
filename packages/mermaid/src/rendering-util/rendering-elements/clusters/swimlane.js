@@ -41,18 +41,21 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
 
   const useHtmlLabels = getEffectiveHtmlLabels(siteConfig);
 
-  // Determine if this is a left-to-right layout (title on left, rotated)
-  const isLR = node.direction === 'LR';
+  // Determine if this is a horizontal-flow layout (LR: title on left; RL: title on right, rotated)
+  const dir = typeof node.direction === 'string' ? node.direction.toUpperCase() : '';
+  const isLR = dir === 'LR';
+  const isRL = dir === 'RL';
+  const isHorizontal = isLR || isRL;
 
   // Create the label and insert it after the rects
   const labelEl = shapeSvg.insert('g').attr('class', 'cluster-label ' + labelClass);
 
   const padding = node.padding ?? 0;
 
-  // Wrap along the title's rendered axis (vertical lane height in LR, horizontal lane width in TB/TD)
-  // with enough inset so characters never touch lane dividers and TB lanes do not widen past `node.width`.
-  const titleAxisLength = isLR ? node.height : node.width;
-  const wrapPad = isLR ? 16 : Math.max(16, padding);
+  // Wrap along the title's rendered axis (vertical lane height in LR/RL, horizontal lane width in TB/BT)
+  // with enough inset so characters never touch lane dividers and TB/BT lanes do not widen past `node.width`.
+  const titleAxisLength = isHorizontal ? node.height : node.width;
+  const wrapPad = isHorizontal ? 16 : Math.max(16, padding);
   const titleWrapWidth =
     Number.isFinite(titleAxisLength) && titleAxisLength > wrapPad + 40
       ? titleAxisLength - wrapPad
@@ -76,10 +79,11 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
     dv.attr('height', bbox.height);
   }
 
-  // In LR mode, `bbox.width` lies along the vertical axis after -90° rotation, so never widen
+  // In LR/RL mode, `bbox.width` lies along the vertical axis after ±90° rotation, so never widen
   // horizontal `width` with it.
-  const width = !isLR && node.width <= bbox.width + padding ? bbox.width + padding : node.width;
-  if (!isLR && node.width <= bbox.width + padding) {
+  const width =
+    !isHorizontal && node.width <= bbox.width + padding ? bbox.width + padding : node.width;
+  if (!isHorizontal && node.width <= bbox.width + padding) {
     node.diff = (width - node.width) / 2 - padding;
   } else {
     node.diff = -padding;
@@ -95,13 +99,13 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
   const contentTop =
     node.swimlaneContentTop !== undefined ? node.swimlaneContentTop : laneTop + height / 3;
 
-  // Title band sizing - for LR, the title is on the left; for TB, on top.
+  // Title band sizing - for LR, title is on the left; for RL, on the right; for TB/BT, on top.
   //
   // NOTE: For single-line TB headers we keep 0 vertical padding for fixture parity;
-  // multi-line TB headers and LR headers use 4px breathing room.
-  const titlePaddingY = isLR ? 4 : bbox.height > 25 ? 4 : 0;
+  // multi-line TB/BT headers and LR/RL headers use 4px breathing room.
+  const titlePaddingY = isHorizontal ? 4 : bbox.height > 25 ? 4 : 0;
   const layoutTitleBandHeight =
-    !isLR &&
+    !isHorizontal &&
     typeof node.swimlaneTitleBandHeight === 'number' &&
     Number.isFinite(node.swimlaneTitleBandHeight)
       ? node.swimlaneTitleBandHeight
@@ -113,9 +117,9 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
   let titleRect;
   let bodyRect;
 
-  if (isLR) {
-    // LR layout: title band is a vertical strip on the left
-    // For rotated text, title width is based on label height (rotated) and layout-reserved band
+  if (isHorizontal) {
+    // LR/RL layout: title band is a vertical strip on the left (LR) or right (RL),
+    // matching lrTransform's mirrored groupTitleRect.
     const reservedBandWidth =
       node.groupTitleRect &&
       Number.isFinite(node.groupTitleRect.right) &&
@@ -127,8 +131,9 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
       bbox.height + 2 * titlePaddingY,
       reservedBandWidth
     );
-    const bodyX = laneLeft + titleWidth;
     const bodyWidth = Math.max(0, width - titleWidth);
+    const titleX = isRL ? laneLeft + bodyWidth : laneLeft;
+    const bodyX = isRL ? laneLeft : laneLeft + titleWidth;
 
     if (node.look === 'handDrawn') {
       // @ts-ignore TODO: Fix rough typings
@@ -147,7 +152,7 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
         seed: handDrawnSeed,
       });
 
-      const roughTitle = rc.rectangle(laneLeft, laneTop, titleWidth, height, titleOptions);
+      const roughTitle = rc.rectangle(titleX, laneTop, titleWidth, height, titleOptions);
       // Same classes as the classic look, so CSS can tell the two halves apart.
       titleRect = shapeSvg.insert(() => roughTitle, ':first-child').attr('class', titleClass);
       const roughBody = rc.rectangle(bodyX, laneTop, bodyWidth, height, bodyOptions);
@@ -162,7 +167,7 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
       titleRect
         .attr('class', titleClass)
         .attr('style', nodeStyles)
-        .attr('x', laneLeft)
+        .attr('x', titleX)
         .attr('y', laneTop)
         .attr('width', titleWidth)
         .attr('height', height)
@@ -180,13 +185,13 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
         .attr('stroke', laneStroke);
     }
 
-    // Position the label: center it within the title band and rotate -90 degrees
-    // After rotation, the label reads bottom-to-top
-    const labelCenterX = laneLeft + titleWidth / 2;
+    // Position the label: center it within the vertical title band and rotate (-90° on left, +90° on right)
+    const labelCenterX = titleX + titleWidth / 2;
     const labelCenterY = node.y;
+    const labelRotate = isRL ? 90 : -90;
     labelEl.attr(
       'transform',
-      `translate(${labelCenterX}, ${labelCenterY}) rotate(-90) translate(${-bbox.width / 2 - viewportOffsetX}, ${-bbox.height / 2 - viewportOffsetY})`
+      `translate(${labelCenterX}, ${labelCenterY}) rotate(${labelRotate}) translate(${-bbox.width / 2 - viewportOffsetX}, ${-bbox.height / 2 - viewportOffsetY})`
     );
   } else {
     // TB layout (default): title band is a horizontal strip on top
