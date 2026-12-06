@@ -191,12 +191,16 @@ export function computePlanarRadialTreeLayout(
     for (const child of kids) {
       totalW += weight.get(child) ?? 1;
     }
-    const span = endAngle - startAngle;
-    let cursor = startAngle;
+    const rawSpan = endAngle - startAngle;
+    // Cap non-root descendant wedges to <= PI centered on the parent's outward angle so a
+    // 1-branch subtree never wraps 360 degrees behind a wide root and slices edges through root.
+    const parentAngle = angleMap.get(id) ?? 0;
+    const effectiveSpan = id !== rootId && rawSpan > Math.PI ? Math.PI : rawSpan;
+    let cursor = id !== rootId && rawSpan > Math.PI ? parentAngle - effectiveSpan / 2 : startAngle;
     // Push in reverse order so DFS pop order matches monotonically increasing angle.
     const childEntries: { id: string; startAngle: number; endAngle: number }[] = [];
     for (const child of kids) {
-      const childSpan = span * ((weight.get(child) ?? 1) / totalW);
+      const childSpan = effectiveSpan * ((weight.get(child) ?? 1) / totalW);
       const cStart = cursor;
       const cEnd = cursor + childSpan;
       cursor = cEnd;

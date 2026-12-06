@@ -80,7 +80,7 @@ export async function executeCoseBilkentLayout(
       const cuts = countEdgeNodeIntersections(positionedNodes, positionedEdges);
       if (cuts > 0) {
         for (const node of positionedNodes) {
-          const seed = radialSeed.positions.get(node.id);
+          const seed = radialSeed.positions.get(String(node.id));
           if (seed) {
             node.x = seed.x;
             node.y = seed.y;
@@ -88,6 +88,19 @@ export async function executeCoseBilkentLayout(
         }
         resolveMindmapNodeOverlaps(positionedNodes);
         positionedEdges = refreshPositionedEdges(positionedNodes, positionedEdges, radialSeed);
+        // If even the radial fallback still has an edge-node cut (e.g. extreme aspect ratio),
+        // fall back to the channel-routed two-sided tidy tree which guarantees 0 overlaps & 0 cuts.
+        if (countEdgeNodeIntersections(positionedNodes, positionedEdges) > 0) {
+          const balancedFallback = computeBalancedTwoSidedTreeLayout(
+            data.nodes,
+            data.edges,
+            explicitRootId
+          );
+          if (balancedFallback) {
+            positionedNodes = balancedFallback.nodes;
+            positionedEdges = balancedFallback.edges;
+          }
+        }
       }
     }
 
