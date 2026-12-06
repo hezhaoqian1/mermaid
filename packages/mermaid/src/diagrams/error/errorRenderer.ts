@@ -1,4 +1,5 @@
 import type { Diagram } from '../../Diagram.js';
+import { getConfig } from '../../diagram-api/diagramAPI.js';
 import type { SVG, SVGGroup } from '../../diagram-api/types.js';
 import { getVisualColumnWidth } from '../../errorDiagnostics.js';
 import type { MermaidErrorDiagnostic } from '../../errorDiagnostics.js';
@@ -88,11 +89,11 @@ const condenseJisonExpectingSummary = (summary: string): string => {
 
 const extractConciseErrorSummary = (message: string): string => {
   const cleaned = sanitizeSvgText(message).trim();
-  if (!cleaned.includes('\n')) {
+  if (!/[\n\r]/.test(cleaned)) {
     return condenseJisonExpectingSummary(cleaned);
   }
   const lines = cleaned
-    .split('\n')
+    .split(/\r\n|\r|\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   const last = lines.at(-1) ?? '';
@@ -438,11 +439,23 @@ const wrapSuggestionLines = (suggestion: string): string[] => {
   return lines;
 };
 
+const isDarkTheme = (): boolean => {
+  const config = getConfig();
+  return Boolean(
+    config.darkMode ||
+      config.themeVariables?.darkMode ||
+      (typeof config.theme === 'string' && config.theme.toLowerCase().includes('dark'))
+  );
+};
+
 const drawDiagnosticDetails = (
   g: SVGGroup,
   diagnostic: MermaidErrorDiagnostic,
   fallbackMessage: string
 ): number => {
+  const dark = isDarkTheme();
+  const hintColor = dark ? '#93c5fd' : '#1d4ed8';
+  const tryLabelColor = dark ? '#4ade80' : '#15803d';
   const summarySource = extractConciseErrorSummary(diagnostic.message || fallbackMessage);
   const summaryPrefix = `Line ${diagnostic.line}, Col ${diagnostic.column}`;
   const summaryText = summarySource ? `${summaryPrefix}: ${summarySource}` : summaryPrefix;
@@ -491,6 +504,8 @@ const drawDiagnosticDetails = (
       .attr('xml:space', 'preserve')
       .style('text-anchor', 'start')
       .style('white-space', 'pre')
+      .style('fill', '#0f172a')
+      .style('stroke', 'none')
       .text(`${linePrefix}${snippet}`);
 
     g.append('text')
@@ -504,6 +519,7 @@ const drawDiagnosticDetails = (
       .style('text-anchor', 'start')
       .style('white-space', 'pre')
       .style('fill', '#b91c1c')
+      .style('stroke', 'none')
       .text(`${gutterPrefix}${pointerPad}^`);
 
     curY += 156;
@@ -521,7 +537,8 @@ const drawDiagnosticDetails = (
         .attr('xml:space', 'preserve')
         .style('text-anchor', 'start')
         .style('white-space', 'pre')
-        .style('fill', '#1d4ed8')
+        .style('fill', hintColor)
+        .style('stroke', 'none')
         .text(line.text);
       if (line.monospace) {
         textEl.attr('font-family', MONOSPACE_FONT_FAMILY);
@@ -541,7 +558,8 @@ const drawDiagnosticDetails = (
         .attr('font-size', '42px')
         .attr('font-weight', '600')
         .style('text-anchor', 'start')
-        .style('fill', '#15803d')
+        .style('fill', tryLabelColor)
+        .style('stroke', 'none')
         .text('Try:');
       curY += 24;
 
@@ -567,6 +585,7 @@ const drawDiagnosticDetails = (
           .style('text-anchor', 'start')
           .style('white-space', 'pre')
           .style('fill', '#166534')
+          .style('stroke', 'none')
           .text(line);
       }
 

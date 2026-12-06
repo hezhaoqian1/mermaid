@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import { mermaidAPI } from '../mermaidAPI.js';
+import { detectIcon, getNodeIcon } from '../diagrams/treeView/icons.js';
 import {
   computeTreeViewLayout,
   estimateTreeViewTextWidth,
   parseTreeViewFontSizePx,
   TREEVIEW_ICON_SIZE,
+  treeViewLabelKey,
   wrapTreeViewDescription,
 } from '../diagrams/treeView/treeViewLayout.js';
 import type { Node, NodeType } from '../diagrams/treeView/types.js';
@@ -537,6 +539,87 @@ describe('PR #R6Y treeView-beta end-to-end rendering', { timeout: 60_000 }, () =
       expect(Math.max(...rightEdges) - Math.min(...rightEdges)).toBe(0);
       expect(rightEdges[0]).toBeGreaterThanOrEqual(renderedDescRight + 5);
       expect(vbX + vbW).toBeGreaterThanOrEqual(rightEdges[0] + 1);
+    } finally {
+      if (prevGetBBoxDesc) {
+        Object.defineProperty(SVGElement.prototype, 'getBBox', prevGetBBoxDesc);
+      } else {
+        Reflect.deleteProperty(SVGElement.prototype, 'getBBox');
+      }
+    }
+  });
+
+  it('audit repro P1-1 & P1-3: falls back to estimated label width when hidden getBBox returns 0 and guards Object.prototype filenames', async () => {
+    // P1-3: Prototype keys like "constructor" / "model.constructor" must never return Function objects or throw.
+    expect(detectIcon('constructor', { filenameIcons: {} })).toBeUndefined();
+    expect(detectIcon('toString', { filenameIcons: {} })).toBeUndefined();
+    expect(detectIcon('model.constructor', { extensionIcons: {} })).toBeUndefined();
+    const protoNode = makeNode(99, 'constructor', 'file', { level: 1 });
+    expect(
+      getNodeIcon(protoNode, {
+        showIcons: true,
+        defaultIconPack: '',
+        filenameIcons: {},
+        extensionIcons: {},
+      })
+    ).toBe('mermaid-treeview:file');
+
+    // P1-1 unit: zero measured width on non-empty labels must fall back to analytical width.
+    const child = makeNode(2, 'errorDiagnostics.ts', 'file', {
+      level: 1,
+      description: 'Structured parser diagnostics',
+    });
+    const root = makeNode(1, 'packages/', 'directory', { level: 0, children: [child] });
+    const zeroMap = new Map<string, number>([
+      [treeViewLabelKey(root), 0],
+      [treeViewLabelKey(child), 0],
+    ]);
+    const layout = computeTreeViewLayout({
+      root,
+      config: { rowIndent: 10, paddingX: 5, paddingY: 5, lineThickness: 1, showIcons: false },
+      fontSizePx: 16,
+      measuredLabelWidths: zeroMap,
+    });
+    expect(layout.descriptionX).toBeGreaterThan(layout.rows[1].labelX + 100);
+    expect(layout.viewBoxWidth).toBeGreaterThan(350);
+
+    // P1-1 + P1-3 E2E under hidden-tab zero-size getBBox().
+    const prevGetBBoxDesc = Object.getOwnPropertyDescriptor(SVGElement.prototype, 'getBBox');
+    Object.defineProperty(SVGElement.prototype, 'getBBox', {
+      configurable: true,
+      value() {
+        return { x: 0, y: 0, width: 0, height: 0 } as DOMRect;
+      },
+    });
+    try {
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        treeView: { showIcons: true, filenameIcons: {}, extensionIcons: {} },
+      });
+      const { svg } = await mermaidAPI.render(
+        'treeview-r6y-hidden-zero-bbox',
+        `treeView-beta
+    "packages/"
+        "constructor" ## Prototype-safe filename
+        "errorDiagnostics.ts" ## Structured parser diagnostics
+`
+      );
+      const host = document.createElement('div');
+      host.innerHTML = svg;
+      const svgEl = host.querySelector('svg')!;
+      const [, , vbW] = (svgEl.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+      expect(vbW).toBeGreaterThan(350);
+      const labelEl = [...svgEl.querySelectorAll('text.treeView-node-label')].find(
+        (el) => el.textContent === 'errorDiagnostics.ts'
+      );
+      const descEl = [...svgEl.querySelectorAll('text.treeView-node-description')].find((el) =>
+        el.textContent?.includes('Structured parser')
+      );
+      expect(labelEl).toBeDefined();
+      expect(descEl).toBeDefined();
+      expect(Number(descEl!.getAttribute('x'))).toBeGreaterThan(
+        Number(labelEl!.getAttribute('x')) + 100
+      );
     } finally {
       if (prevGetBBoxDesc) {
         Object.defineProperty(SVGElement.prototype, 'getBBox', prevGetBBoxDesc);

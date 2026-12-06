@@ -128,7 +128,7 @@ const measureTreeViewTexts = (
 
   const probeGroup = svg.append('g').attr('visibility', 'hidden');
   try {
-    const labelProbeNodes: { key: string; node: SVGTextElement | null }[] = [];
+    const labelProbeNodes: { key: string; text: string; node: SVGTextElement | null }[] = [];
     for (const [key, entry] of uniqueLabels) {
       const el = probeGroup
         .append('text')
@@ -141,7 +141,7 @@ const measureTreeViewTexts = (
       if (entry.isDir) {
         el.attr('font-weight', 'bold');
       }
-      labelProbeNodes.push({ key, node: el.node() });
+      labelProbeNodes.push({ key, text: entry.text, node: el.node() });
     }
 
     const descriptionProbeNodes: { text: string; node: SVGTextElement | null }[] = [];
@@ -156,11 +156,17 @@ const measureTreeViewTexts = (
     }
 
     // Batched read pass (zero interleaved writes)
-    for (const { key, node } of labelProbeNodes) {
+    for (const { key, text, node } of labelProbeNodes) {
       if (node && typeof node.getBBox === 'function') {
         try {
           const bbox = node.getBBox();
-          if (Number.isFinite(bbox.width) && bbox.width >= 0) {
+          // Ignore `0` width returned by hidden/detached containers (`display: none`)
+          // for non-empty labels so layout falls back to `estimateTreeViewTextWidth`.
+          if (
+            Number.isFinite(bbox.width) &&
+            bbox.width >= 0 &&
+            (bbox.width > 0 || text.length === 0)
+          ) {
             labelWidths.set(key, bbox.width);
           }
           if (

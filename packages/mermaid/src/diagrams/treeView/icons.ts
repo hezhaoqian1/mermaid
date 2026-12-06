@@ -41,15 +41,26 @@ interface IconDetectionConfig {
  * Returns `undefined` when nothing matches.
  */
 export function detectIcon(name: string, config?: IconDetectionConfig): string | undefined {
-  const filenameIcon = config?.filenameIcons?.[name];
-  if (filenameIcon) {
-    return filenameIcon;
+  const filenameIcons = config?.filenameIcons;
+  if (filenameIcons && Object.hasOwn(filenameIcons, name)) {
+    const filenameIcon = filenameIcons[name];
+    if (typeof filenameIcon === 'string' && filenameIcon.length > 0) {
+      return filenameIcon;
+    }
   }
   const dotIdx = name.lastIndexOf('.');
   if (dotIdx > 0) {
     const ext = name.substring(dotIdx).toLowerCase();
     const extensionIcons = config?.extensionIcons;
-    return extensionIcons?.[ext] ?? extensionIcons?.[ext.slice(1)];
+    if (extensionIcons) {
+      if (Object.hasOwn(extensionIcons, ext) && typeof extensionIcons[ext] === 'string') {
+        return extensionIcons[ext];
+      }
+      const bareExt = ext.slice(1);
+      if (Object.hasOwn(extensionIcons, bareExt) && typeof extensionIcons[bareExt] === 'string') {
+        return extensionIcons[bareExt];
+      }
+    }
   }
   return undefined;
 }
@@ -59,7 +70,7 @@ function qualifyIcon(icon: string, defaultIconPack: string): string {
   if (icon.includes(':')) {
     return icon;
   }
-  if (icon in treeViewIcons.icons || !defaultIconPack) {
+  if (Object.hasOwn(treeViewIcons.icons, icon) || !defaultIconPack) {
     return `${treeViewIcons.prefix}:${icon}`;
   }
   return `${defaultIconPack}:${icon}`;

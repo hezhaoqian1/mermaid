@@ -61,7 +61,7 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
     typeof config.boundaryAmplitude === 'number' &&
     Number.isFinite(config.boundaryAmplitude) &&
     config.boundaryAmplitude >= 0
-      ? config.boundaryAmplitude
+      ? Math.min(120, config.boundaryAmplitude)
       : 12;
 
   const domainBg: Record<DomainName, string> = {
@@ -357,6 +357,15 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   if (computed.transitions.length > 0) {
     const defs = svg.select('defs').empty() ? svg.append('defs') : svg.select('defs');
     const markerId = `cynefin-arrow-${id}`;
+    // Remove any stale marker with the same ID when `draw()` re-renders into a reused `<svg>`.
+    const defsNode = defs.node() as Element | null;
+    if (defsNode) {
+      for (const child of [...defsNode.children]) {
+        if (child.tagName.toLowerCase() === 'marker' && child.getAttribute('id') === markerId) {
+          child.remove();
+        }
+      }
+    }
 
     defs
       .append('marker')

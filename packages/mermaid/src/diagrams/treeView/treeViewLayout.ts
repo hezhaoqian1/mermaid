@@ -480,7 +480,10 @@ export function computeTreeViewLayout(input: TreeViewLayoutInput): TreeViewCompu
     const showIcon = input.iconPresenceByNodeId?.get(node.id) ?? false;
     const measuredW = input.measuredLabelWidths?.get(treeViewLabelKey(node));
     const labelWidth =
-      typeof measuredW === 'number' && Number.isFinite(measuredW) && measuredW >= 0
+      typeof measuredW === 'number' &&
+      Number.isFinite(measuredW) &&
+      measuredW >= 0 &&
+      (measuredW > 0 || node.name.length === 0)
         ? Math.ceil(measuredW)
         : estimateTreeViewTextWidth(node.name, fontSizePx, node.nodeType === 'directory');
     const labelX = indent + sanitizedConfig.paddingX + (showIcon ? iconOffset : 0);

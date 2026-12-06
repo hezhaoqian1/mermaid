@@ -138,8 +138,8 @@ export function sanitizeCynefinFontSizes(
   subtitleFontSize: number;
   titleFontSize: number;
 } {
-  const domainFontSize = safePositive(rawDomainFontSize, 16, 10);
-  const itemFontSize = safePositive(rawItemFontSize, 13, 9);
+  const domainFontSize = Math.min(72, safePositive(rawDomainFontSize, 16, 10));
+  const itemFontSize = Math.min(64, safePositive(rawItemFontSize, 13, 9));
   return {
     domainFontSize,
     itemFontSize,
@@ -371,7 +371,8 @@ function curveHitsObstacles(
   confCy: number,
   confRx: number,
   confRy: number,
-  checkConfusion: boolean
+  checkConfusion: boolean,
+  coarseBoundsOnly = false
 ): number {
   const isCubic = cp2x !== undefined && cp2y !== undefined;
   const minX = isCubic ? Math.min(x1, cp1x, cp2x, x2) : Math.min(x1, cp1x, x2);
@@ -411,6 +412,10 @@ function curveHitsObstacles(
         py < grp.bounds.y - 2 ||
         py > grp.bounds.y + grp.bounds.height + 2
       ) {
+        continue;
+      }
+      if (coarseBoundsOnly || grp.rects.length > 100) {
+        hits++;
         continue;
       }
       for (const obs of grp.rects) {
@@ -1102,7 +1107,8 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
           confusionCy,
           confusionRx,
           confusionRy,
-          true
+          true,
+          input.transitions.length > 60
         );
         if (hits < bestHits) {
           bestHits = hits;
@@ -1173,6 +1179,10 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
         let penalty = 0;
         for (const grp of obstacleGroups) {
           if (!rectsIntersectPad(candidateRect, grp.bounds, 2)) {
+            continue;
+          }
+          if (input.transitions.length > 60 || grp.rects.length > 100) {
+            penalty += rectOverlapArea(candidateRect, grp.bounds, 2);
             continue;
           }
           for (const obs of grp.rects) {

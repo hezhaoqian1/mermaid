@@ -4,6 +4,7 @@ import { mermaidAPI } from '../mermaidAPI.js';
 import {
   computeCynefinLayout,
   estimateCynefinTextWidth,
+  sanitizeCynefinFontSizes,
   wrapCynefinTextLines,
   type CynefinRect,
 } from '../diagrams/cynefin/cynefinLayout.js';
@@ -522,6 +523,42 @@ describe('PR #R6X cynefin-beta pure layout helpers', () => {
       expect(Number.isFinite(badge.width)).toBe(true);
       expect(Number.isFinite(badge.height)).toBe(true);
     }
+  });
+
+  it('audit repro P2-2 & P2-4: clamps oversized font sizes and keeps high-item + high-transition layouts bounded', () => {
+    const clamped = sanitizeCynefinFontSizes(1_000_000, 1_000_000);
+    expect(clamped.domainFontSize).toBe(72);
+    expect(clamped.itemFontSize).toBe(64);
+
+    const domains = makeDomains({
+      complex: Array.from({ length: 120 }, (_, i) => `Complex item ${i}`),
+      complicated: Array.from({ length: 120 }, (_, i) => `Complicated item ${i}`),
+      clear: Array.from({ length: 120 }, (_, i) => `Clear item ${i}`),
+      chaotic: Array.from({ length: 120 }, (_, i) => `Chaotic item ${i}`),
+      confusion: ['Triage A', 'Triage B'],
+    });
+    const transitions: CynefinTransition[] = Array.from({ length: 80 }, (_, i) => ({
+      from: i % 2 === 0 ? 'complex' : 'chaotic',
+      to: i % 2 === 0 ? 'clear' : 'complicated',
+      label: `Edge ${i}`,
+    }));
+
+    const t0 = performance.now();
+    const layout = computeCynefinLayout({
+      domains,
+      transitions,
+      baseWidth: 800,
+      baseHeight: 600,
+      padding: 24,
+      showDomainDescriptions: true,
+      domainFontSize: 1_000_000,
+      itemFontSize: 1_000_000,
+      maxConfusionItems: 3,
+    });
+    const elapsed = performance.now() - t0;
+    expect(layout.transitions).toHaveLength(80);
+    expect(layout.totalWidth).toBeLessThan(10_000);
+    expect(elapsed).toBeLessThan(200);
   });
 });
 
