@@ -50,17 +50,28 @@ export async function measureGroupLabel(
   if (node.label) {
     // `roundedWithTitle` composite states always paint via `createLabel` (`markdown: false`,
     // `width: Infinity`) even though `state/dataFetcher.ts` tags nodes with `labelType: 'markdown'`.
-    // Match the paint configuration 1:1 on a temporary clone so `node.labelBBox` is exact
-    // without mutating `node.width` or `node.labelType`.
+    // `usecaseSystemBoundary` always paints via `createText` with its default `width: 200` and
+    // `markdown: true` (`clusters.js:786`), whereas `usecaseDb.ts` sets `wrappingWidth: 120`
+    // and ELK passes `unwrapGroupLabels: true`. Match the paint configuration 1:1 on a temporary
+    // clone so `node.labelBBox` is exact across both Dagre and ELK without mutating `node`.
     const isRoundedHeader = node.shape === 'roundedWithTitle';
-    const effectiveWidth = isRoundedHeader ? Number.POSITIVE_INFINITY : measureWidth;
+    const isUsecaseBoundary = node.shape === 'usecaseSystemBoundary';
+    const effectiveWidth = isRoundedHeader
+      ? Number.POSITIVE_INFINITY
+      : isUsecaseBoundary
+        ? 200
+        : measureWidth;
     const measureNode =
-      effectiveWidth === undefined && !isRoundedHeader
+      effectiveWidth === undefined && !isRoundedHeader && !isUsecaseBoundary
         ? node
         : {
             ...node,
             ...(effectiveWidth === undefined ? {} : { width: effectiveWidth }),
-            ...(isRoundedHeader ? { labelType: 'text' as const } : {}),
+            ...(isRoundedHeader
+              ? { labelType: 'text' as const }
+              : isUsecaseBoundary
+                ? { labelType: 'markdown' as const }
+                : {}),
           };
     const { shapeSvg, bbox } = await labelHelper(nodesGroup, measureNode);
     node.labelBBox = { width: bbox.width, height: bbox.height };

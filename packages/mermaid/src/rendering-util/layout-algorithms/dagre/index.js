@@ -463,9 +463,10 @@ const ARROWHEAD_TITLE_CLEARANCE = 7;
 
 /**
  * Shared eligibility predicate for clusters that paint a top header/overlay title via
- * `rect`, `squareRect`, `flowGroup`, or `roundedWithTitle` (stateDiagram-v2 composite states).
- * Other cluster shapes (`usecaseSystemBoundary`, `kanbanSection`, `swimlane`, `divider`,
- * `noteGroup`) manage their own frame geometry and must not receive top-title spacers.
+ * `rect`, `squareRect`, `flowGroup`, `roundedWithTitle` (stateDiagram-v2 composite states),
+ * or `usecaseSystemBoundary` (use-case `rect` and `package` tab frames).
+ * Other cluster shapes (`kanbanSection`, `swimlane`, `divider`, `noteGroup`) manage their
+ * own frame geometry and must not receive top-title spacers.
  */
 const isTopOverlayTitleCluster = (node) => {
   if (!node) {
@@ -476,7 +477,8 @@ const isTopOverlayTitleCluster = (node) => {
     node.shape !== 'rect' &&
     node.shape !== 'squareRect' &&
     node.shape !== 'flowGroup' &&
-    node.shape !== 'roundedWithTitle'
+    node.shape !== 'roundedWithTitle' &&
+    node.shape !== 'usecaseSystemBoundary'
   ) {
     return false;
   }
@@ -644,13 +646,24 @@ const prepareVerticalClusterTitleSpacers = (graph, subGraphTitleMargins, isRever
       : false;
 
     const isRoundedHeader = node.shape === 'roundedWithTitle';
+    const isUsecasePackage =
+      node.shape === 'usecaseSystemBoundary' && node.boundaryType === 'package';
+    const usesOwnTopChrome = isRoundedHeader || isUsecasePackage;
     const padding = Number.isFinite(node.padding) ? node.padding : 8;
-    const effectiveTitlePadX = isRoundedHeader ? Math.max(padding, 16) : padding;
-    const headerTopMargin = isRoundedHeader ? 8 : subGraphTitleTopMargin;
-    const defaultTopClearance = ranksep / 2 + (isRoundedHeader ? 0 : subGraphTitleTotalMargin);
-    const titleGap = isRoundedHeader
-      ? 12
-      : Math.max(DEFAULT_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
+    const effectiveTitlePadX = isUsecasePackage
+      ? 20
+      : isRoundedHeader
+        ? Math.max(padding, 16)
+        : padding;
+    const headerTopMargin = isUsecasePackage ? 10 : isRoundedHeader ? 8 : subGraphTitleTopMargin;
+    const defaultTopClearance = ranksep / 2 + (usesOwnTopChrome ? 0 : subGraphTitleTotalMargin);
+    const titleGap = isUsecasePackage
+      ? hasTopEntryBoundaryEdge
+        ? 22
+        : 16
+      : isRoundedHeader
+        ? 12
+        : Math.max(DEFAULT_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
     const requiredTopClearance = labelBBox.height + headerTopMargin + titleGap;
     const maxChildWidth = maxDescendantWidthByCluster.get(clusterId) ?? 0;
 
@@ -688,7 +701,7 @@ const prepareVerticalClusterTitleSpacers = (graph, subGraphTitleMargins, isRever
     const dummyWidth = Math.max(0, labelBBox.width + effectiveTitlePadX + 16 - borderSidePadding);
     const dummyHeight = Math.max(
       0,
-      requiredTopClearance - (ranksep + (isRoundedHeader ? 0 : subGraphTitleTotalMargin))
+      requiredTopClearance - (ranksep + (usesOwnTopChrome ? 0 : subGraphTitleTotalMargin))
     );
 
     graph.setNode(dummyId, {
@@ -952,19 +965,32 @@ const adjustHorizontalClusterTitleBounds = (graph, subGraphTitleMargins) => {
         (labelBBox.height > 0 || labelBBox.width > 0)
       ) {
         const isRoundedHeader = node.shape === 'roundedWithTitle';
-        const headerTopMargin = isRoundedHeader ? 8 : subGraphTitleTopMargin;
-        const titleGap = isRoundedHeader
-          ? 12
-          : Math.max(DEFAULT_LR_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
+        const isUsecasePackage =
+          node.shape === 'usecaseSystemBoundary' && node.boundaryType === 'package';
+        const usesOwnTopChrome = isRoundedHeader || isUsecasePackage;
+        const headerTopMargin = isUsecasePackage
+          ? 10
+          : isRoundedHeader
+            ? 8
+            : subGraphTitleTopMargin;
+        const titleGap = isUsecasePackage
+          ? 16
+          : isRoundedHeader
+            ? 12
+            : Math.max(DEFAULT_LR_TITLE_CLEARANCE_GAP, subGraphTitleBottomMargin);
         const requiredTopGap = labelBBox.height + headerTopMargin + titleGap;
         const currentTopGap =
-          minChildTop - clusterTop + (isRoundedHeader ? 0 : subGraphTitleTotalMargin);
+          minChildTop - clusterTop + (usesOwnTopChrome ? 0 : subGraphTitleTotalMargin);
         if (requiredTopGap > currentTopGap) {
           clusterTop -= requiredTopGap - currentTopGap;
         }
 
         const padding = Number.isFinite(node.padding) ? node.padding : 8;
-        const effectiveTitlePadX = isRoundedHeader ? Math.max(padding, 16) : padding;
+        const effectiveTitlePadX = isUsecasePackage
+          ? 20
+          : isRoundedHeader
+            ? Math.max(padding, 16)
+            : padding;
         const minTitleWidth = labelBBox.width + effectiveTitlePadX + 8;
         const currentWidth = clusterRight - clusterLeft;
         if (currentWidth < minTitleWidth) {
@@ -1027,6 +1053,155 @@ const adjustHorizontalClusterTitleBounds = (graph, subGraphTitleMargins) => {
   }
 };
 
+const interpolateEdgeXAtY = (points, targetY, fallbackX) => {
+  if (!Array.isArray(points) || points.length < 2) {
+    return fallbackX;
+  }
+  for (let i = 0; i < points.length - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    if (
+      !Number.isFinite(p1?.x) ||
+      !Number.isFinite(p1?.y) ||
+      !Number.isFinite(p2?.x) ||
+      !Number.isFinite(p2?.y)
+    ) {
+      continue;
+    }
+    const minY = Math.min(p1.y, p2.y);
+    const maxY = Math.max(p1.y, p2.y);
+    if (targetY >= minY - 1e-3 && targetY <= maxY + 1e-3) {
+      const dy = p2.y - p1.y;
+      if (Math.abs(dy) < 1e-3) {
+        return (p1.x + p2.x) / 2;
+      }
+      const t = Math.min(1, Math.max(0, (targetY - p1.y) / dy));
+      return p1.x + t * (p2.x - p1.x);
+    }
+  }
+  return fallbackX;
+};
+
+/**
+ * Repositions edge labels that land on top of a `usecaseSystemBoundary` `package` tab
+ * (after vertical title-spacer `minlen` bumping pushes an entry edge's midpoint onto the
+ * tab rank). Runs in pure Dagre coordinates with zero DOM access and is an O(1) no-op
+ * when no `usecaseSystemBoundary` package clusters exist.
+ */
+export const clearUsecasePackageTabEdgeLabels = (graph, subGraphTitleMargins = {}) => {
+  const { subGraphTitleTotalMargin = 0 } = subGraphTitleMargins ?? {};
+  const packageTabs = [];
+  for (const v of graph.nodes()) {
+    const n = graph.node(v);
+    if (
+      n?.isGroup &&
+      n.shape === 'usecaseSystemBoundary' &&
+      n.boundaryType === 'package' &&
+      graph.children(v).length > 0 &&
+      Number.isFinite(n.x) &&
+      Number.isFinite(n.y) &&
+      Number.isFinite(n.width) &&
+      Number.isFinite(n.height) &&
+      n.labelBBox &&
+      Number.isFinite(n.labelBBox.width) &&
+      Number.isFinite(n.labelBBox.height)
+    ) {
+      const tabHeight = n.labelBBox.height + 10;
+      const nodePadding = Number.isFinite(n.padding) ? Math.max(0, n.padding) : 20;
+      const effectiveWidth = Math.max(n.width, n.labelBBox.width + 20);
+      const effectiveHeight = Math.max(
+        n.height + subGraphTitleTotalMargin,
+        tabHeight + nodePadding * 2
+      );
+      const tabLeft = n.x - effectiveWidth / 2;
+      const tabTop = n.y - effectiveHeight / 2;
+      const tabWidth = Math.min(effectiveWidth, Math.max(80, n.labelBBox.width + 20));
+      packageTabs.push({
+        left: tabLeft,
+        right: tabLeft + tabWidth,
+        top: tabTop,
+        bottom: tabTop + tabHeight,
+      });
+    }
+  }
+  if (packageTabs.length === 0) {
+    return;
+  }
+
+  const edgeOffsetY = subGraphTitleTotalMargin / 2;
+  const tabPad = 8;
+  for (const e of graph.edges()) {
+    const edge = graph.edge(e);
+    if (
+      !edge?.label ||
+      edge.toCluster ||
+      edge.fromCluster ||
+      !Number.isFinite(edge.x) ||
+      !Number.isFinite(edge.y) ||
+      !Number.isFinite(edge.width) ||
+      !Number.isFinite(edge.height) ||
+      edge.width <= 0 ||
+      edge.height <= 0
+    ) {
+      continue;
+    }
+    const halfW = edge.width / 2;
+    const halfH = edge.height / 2;
+    const drawnY = edge.y + edgeOffsetY;
+    const startNode = graph.node(e.v);
+    const endNode = graph.node(e.w);
+    const hasFiniteEndpoints =
+      startNode && endNode && Number.isFinite(startNode.y) && Number.isFinite(endNode.y);
+    const startHalfH = Number.isFinite(startNode?.height) ? startNode.height / 2 : 0;
+    const endHalfH = Number.isFinite(endNode?.height) ? endNode.height / 2 : 0;
+    for (const tab of packageTabs) {
+      const horizOverlap = edge.x + halfW > tab.left - 2 && edge.x - halfW < tab.right + 2;
+      const vertOverlap = drawnY + halfH > tab.top - tabPad && drawnY - halfH < tab.bottom + tabPad;
+      if (!horizOverlap || !vertOverlap) {
+        continue;
+      }
+      const upperLimit = hasFiniteEndpoints
+        ? Math.min(
+            startNode.y < endNode.y
+              ? startNode.y + startHalfH + edgeOffsetY
+              : endNode.y + endHalfH + edgeOffsetY,
+            tab.top
+          )
+        : Number.NEGATIVE_INFINITY;
+      const lowerLimit = hasFiniteEndpoints
+        ? Math.max(
+            startNode.y < endNode.y
+              ? endNode.y - endHalfH + edgeOffsetY
+              : startNode.y - startHalfH + edgeOffsetY,
+            tab.bottom
+          )
+        : Number.POSITIVE_INFINITY;
+      const aboveSpace = tab.top - upperLimit;
+      const belowSpace = lowerLimit - tab.bottom;
+      let nextDrawnY = drawnY;
+      if (aboveSpace >= edge.height + 12) {
+        nextDrawnY = Number.isFinite(upperLimit)
+          ? (upperLimit + tab.top) / 2
+          : tab.top - halfH - tabPad;
+      } else if (belowSpace >= edge.height + 16) {
+        nextDrawnY = tab.bottom + halfH + 10;
+      } else {
+        nextDrawnY =
+          aboveSpace >= belowSpace ? tab.top - halfH - tabPad : tab.bottom + halfH + tabPad;
+      }
+      const nextPreOffsetY = nextDrawnY - edgeOffsetY;
+      if (Number.isFinite(nextPreOffsetY)) {
+        edge.y = nextPreOffsetY;
+        const nextX = interpolateEdgeXAtY(edge.points, nextPreOffsetY, edge.x);
+        if (Number.isFinite(nextX)) {
+          edge.x = nextX;
+        }
+      }
+      break;
+    }
+  }
+};
+
 const runDagreGraphLayout = (graph, subGraphTitleMargins = {}) => {
   // perf: skip eager graphlibJson.write() serialization (the arg runs every render even when the log is a no-op)
   // log.info('Graph before layout:', JSON.stringify(graphlibJson.write(graph)));
@@ -1068,7 +1243,9 @@ const runDagreGraphLayout = (graph, subGraphTitleMargins = {}) => {
     }
   }
 
-  if (!isVertical) {
+  if (isVertical) {
+    clearUsecasePackageTabEdgeLabels(graph, subGraphTitleMargins);
+  } else {
     adjustHorizontalClusterTitleBounds(graph, subGraphTitleMargins);
   }
 

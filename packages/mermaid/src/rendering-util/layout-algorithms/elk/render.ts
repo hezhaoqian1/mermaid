@@ -65,6 +65,7 @@ interface NodeWithVertex {
   padding?: number;
   parentId?: string;
   shape?: string;
+  boundaryType?: string;
   width?: number;
   x?: number;
   y?: number;
@@ -334,8 +335,22 @@ export function dir2ElkDirection(dir: unknown): 'RIGHT' | 'LEFT' | 'DOWN' | 'UP'
   }
 }
 
+const USECASE_PACKAGE_TAB_EXTRA_TOP = 14;
+
+function isUsecasePackageBoundary(node: { shape?: string; boundaryType?: string }): boolean {
+  return node.shape === 'usecaseSystemBoundary' && node.boundaryType === 'package';
+}
+
+function defaultSubgraphPadding(node: { shape?: string; boundaryType?: string }): string {
+  const top = isUsecasePackageBoundary(node)
+    ? SUBGRAPH_PADDING + USECASE_PACKAGE_TAB_EXTRA_TOP
+    : SUBGRAPH_PADDING;
+  return `[top=${top},left=${SUBGRAPH_PADDING},bottom=${SUBGRAPH_PADDING},right=${SUBGRAPH_PADDING}]`;
+}
+
 interface GroupTitleNode {
   shape?: string;
+  boundaryType?: string;
   labelData?: LabelData;
   labels?: { width?: number }[];
   padding?: number;
@@ -352,7 +367,9 @@ function groupTitleWidth(node: GroupTitleNode): number {
     return 0;
   }
   // Match the frame painter's label width plus total horizontal padding.
-  return (node.labelData?.width ?? node.labels?.[0]?.width ?? 0) + (node.padding ?? 0);
+  // `usecaseSystemBoundary` `package` tabs use a fixed 20px horizontal padding (`clusters.js:734`).
+  const horizontalPadding = isUsecasePackageBoundary(node) ? 20 : (node.padding ?? 0);
+  return (node.labelData?.width ?? node.labels?.[0]?.width ?? 0) + horizontalPadding;
 }
 
 /**
@@ -373,6 +390,7 @@ export function buildSubgraphLayoutOptions(
   node: {
     dir?: string;
     shape?: string;
+    boundaryType?: string;
     padding?: number;
     labelData?: LabelData;
     metadata?: { algorithm?: unknown } & Record<string, unknown>;
@@ -428,7 +446,9 @@ export function buildSubgraphLayoutOptions(
     // than left to ELK's default of 12. The top gets the same value as the
     // rest: ELK reserves the subgraph's own title strip on top of whatever is
     // given here, so adding the label height again double-counts it.
-    'elk.padding': `[top=${SUBGRAPH_PADDING},left=${SUBGRAPH_PADDING},bottom=${SUBGRAPH_PADDING},right=${SUBGRAPH_PADDING}]`,
+    // `usecaseSystemBoundary` with `boundaryType: 'package'` carves an extra 10px tab
+    // strip + bottom border below its label (`clusters.js:735`), so add 14px top room.
+    'elk.padding': defaultSubgraphPadding(node),
     'nodeLabels.placement': '[H_CENTER V_TOP, INSIDE]',
 
     'elk.layered.mergeEdges': elkConfig?.mergeEdges,
@@ -462,10 +482,11 @@ export function buildSubgraphLayoutOptions(
   // Apply per-group algorithm from metadata (e.g. @{algorithm: elk.box}).
   // SEPARATE_CHILDREN is required so the subgraph's algorithm actually
   // runs instead of being swallowed by the root INCLUDE_CHILDREN policy.
+  const packageTabExtra = isUsecasePackageBoundary(node) ? USECASE_PACKAGE_TAB_EXTRA_TOP : 0;
   const algo = resolveContainerAlgorithm(node.metadata?.algorithm, log);
   if (algo) {
     // These algorithms also need a minimum height for their title strip.
-    const padTop = labelH + CONTAINER_PADDING;
+    const padTop = labelH + CONTAINER_PADDING + packageTabExtra;
     layoutOptions['nodeSize.constraints'] = '[MINIMUM_SIZE, NODE_LABELS]';
     // The minimum has to clear the whole reserved strip — the label plus the
     // padding above and below it — not just the label height, or a container
@@ -482,7 +503,7 @@ export function buildSubgraphLayoutOptions(
 
     // Tighter spacing for rectpacking — uses smaller padding for nested containers.
     if (algo === 'elk.rectpacking') {
-      const rectPadTop = labelH + RECTPACKING_CONTAINER_PADDING;
+      const rectPadTop = labelH + RECTPACKING_CONTAINER_PADDING + packageTabExtra;
       Object.assign(layoutOptions, RECTPACKING_OPTIONS, {
         'elk.padding': `[top=${rectPadTop},left=${RECTPACKING_CONTAINER_PADDING},bottom=${RECTPACKING_CONTAINER_PADDING},right=${RECTPACKING_CONTAINER_PADDING}]`,
         'nodeSize.minimum': `(${minWidth}, ${rectPadTop + RECTPACKING_CONTAINER_PADDING})`,
@@ -1417,6 +1438,9 @@ function setIncludeChildrenPolicy(
     log.debug('Dropping explicit algorithm for node', node.id, 'due to cross-boundary edges');
     clearContainerAlgorithmOptions(node.layoutOptions);
     Object.assign(node.layoutOptions, groupTitleSizeOptions(node));
+    if (isUsecasePackageBoundary(node)) {
+      node.layoutOptions['elk.padding'] = defaultSubgraphPadding(node);
+    }
   }
 
   node.layoutOptions['elk.hierarchyHandling'] = 'INCLUDE_CHILDREN';
