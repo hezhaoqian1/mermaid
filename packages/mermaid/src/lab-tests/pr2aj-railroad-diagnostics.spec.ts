@@ -1837,4 +1837,136 @@ describe('PR #2AJ Railroad Family (`railroad-beta`, `ebnf`, `abnf`, `peg`) Diagn
       await applySuggestionAndParse(gluedAbnfHeader, diagGlued.line, diagGlued.suggestion);
     });
   });
+
+  describe('7. Round-2 Audit Regressions (Findings #8 & #9c: Unclosed Directives & Multi-Line EBNF ?)', () => {
+    it('matches live removeDirectives parity on unclosed %%{init: vs unnamed %%{ { across IR, EBNF, and PEG (Finding #8)', async () => {
+      // Named unclosed `%%{init: {` is stripped to EOF by Mermaid's live `directiveRegex` (`(?:}%{2})?`),
+      // so canonical `railroad-beta` parses cleanly as a 0-rule diagram and alias `railroad-ebnf` safely round-trips.
+      await assertParsesCleanly(
+        ['railroad-beta', '  %%{init: {', '  a = bad ;'].join('\n'),
+        'rr-finding-8-named-unclosed-init-live-parity'
+      );
+      const ebnfNamedInit = ['railroad-ebnf', '  %%{init: {', '  a = 123 ;'].join('\n');
+      const errNamedInit = await parseAndDiagnose(ebnfNamedInit);
+      const diagNamedInit = assertValidDiagnostic(
+        errNamedInit.diagnostic,
+        ebnfNamedInit,
+        'rr-finding-8-ebnf-named-unclosed-init'
+      );
+      expect(diagNamedInit.code).toBe('RAILROAD_HEADER_SYNTAX');
+      await applySuggestionAndParse(ebnfNamedInit, diagNamedInit.line, diagNamedInit.suggestion);
+
+      // Unnamed unclosed `%%{ {` is NOT matched by `directiveRegex`, so Langium treats it as a
+      // single-line `%%` comment and parses lines 3..N normally (must NOT swallow to EOF).
+      const unclosedDirectiveIr = ['railroad-beta', '  %%{ {', '  a = bad ;'].join('\n');
+      const errIr = await parseAndDiagnose(unclosedDirectiveIr);
+      const diagIr = assertValidDiagnostic(
+        errIr.diagnostic,
+        unclosedDirectiveIr,
+        'rr-finding-8-unclosed-directive-ir'
+      );
+      expect(diagIr.code).toBe('RAILROAD_IR_CONSTRUCTOR_SYNTAX');
+      expect(diagIr.line).toBe(3);
+
+      const unclosedDirectiveEbnf = ['railroad-ebnf', '  %%{ {', '  a = 123 ;'].join('\n');
+      const errEbnf = await parseAndDiagnose(unclosedDirectiveEbnf);
+      const diagEbnf = assertValidDiagnostic(
+        errEbnf.diagnostic,
+        unclosedDirectiveEbnf,
+        'rr-finding-8-unclosed-directive-ebnf-no-try-fail'
+      );
+      expect(diagEbnf.code).toBe('RAILROAD_HEADER_SYNTAX');
+      expect(diagEbnf.line).toBe(1);
+      expect(diagEbnf.suggestion).toBeUndefined();
+
+      const unclosedDirectivePeg = [
+        'railroad-peg-beta',
+        '  a <- "x" ;',
+        '  %%{ {',
+        '  b <- [a-z] ;',
+      ].join('\n');
+      const errPeg = await parseAndDiagnose(unclosedDirectivePeg);
+      const diagPeg = assertValidDiagnostic(
+        errPeg.diagnostic,
+        unclosedDirectivePeg,
+        'rr-finding-8-unclosed-directive-peg'
+      );
+      expect(diagPeg.code).toBe('RAILROAD_PEG_CHARCLASS_UNSUPPORTED');
+      expect(diagPeg.line).toBe(4);
+    });
+
+    it('tracks EBNF multi-line ? special sequence spanning newlines with 0% TRY_FAIL, zero-FP chained ?, and O(N) 450KB performance (Finding #9c)', async () => {
+      const multiLineQuestion = ['railroad-ebnf-beta', '  a = ( "x"? )', '  "y"? ;'].join('\n');
+      const errMultiQuestion = await parseAndDiagnose(multiLineQuestion);
+      const diagMultiQuestion = assertValidDiagnostic(
+        errMultiQuestion.diagnostic,
+        multiLineQuestion,
+        'rr-finding-9c-ebnf-multiline-question'
+      );
+      expect(['RAILROAD_UNCLOSED_DELIMITER', 'RAILROAD_UNEXPECTED_STATEMENT']).toContain(
+        diagMultiQuestion.code
+      );
+      if (diagMultiQuestion.suggestion !== undefined) {
+        await applySuggestionAndParse(
+          multiLineQuestion,
+          diagMultiQuestion.line,
+          diagMultiQuestion.suggestion
+        );
+      }
+
+      const aliasMultiLineQuestion = ['railroad-ebnf', '  a = ( "x"? )', '  "y"? ;'].join('\n');
+      const errAliasQuestion = await parseAndDiagnose(aliasMultiLineQuestion);
+      const diagAliasQuestion = assertValidDiagnostic(
+        errAliasQuestion.diagnostic,
+        aliasMultiLineQuestion,
+        'rr-finding-9c-ebnf-alias-multiline-question-no-try-fail'
+      );
+      expect(diagAliasQuestion.code).toBe('RAILROAD_HEADER_SYNTAX');
+      expect(diagAliasQuestion.line).toBe(1);
+      expect(diagAliasQuestion.suggestion).toBeUndefined();
+
+      await assertParsesCleanly(
+        ['railroad-ebnf-beta', '  a = "x"?? ;', '  b = "y"? ? ;'].join('\n'),
+        'rr-finding-9c-valid-chained-question'
+      );
+
+      const questionProbes: readonly { name: string; input: string }[] = [
+        {
+          name: '450kb-single-line-repeated-question',
+          input: `railroad-ebnf-beta\n  a = ( "x"${' ?'.repeat(225_000)} ;`,
+        },
+        {
+          name: '450kb-multiline-question-pairs',
+          input: `railroad-ebnf-beta\n  a = (\n${'  "x"?\n'.repeat(65_000)}  "y" ;`,
+        },
+        {
+          name: '450kb-multiline-unmatched-question-lookahead',
+          input: `railroad-ebnf-beta\n  a = ( "x"?\n${'  "y"\n'.repeat(75_000)}  ;`,
+        },
+      ];
+
+      for (const probe of questionProbes) {
+        expect(probe.input.length, `${probe.name} should be >= 450KB`).toBeGreaterThanOrEqual(
+          450_000
+        );
+        expect(probe.input.length, `${probe.name} must stay under 500KB guard`).toBeLessThan(
+          500_000
+        );
+
+        const t0 = performance.now();
+        const diag = buildErrorDiagnostic(
+          new Error('Parsing failed: Unexpected token ;'),
+          probe.input,
+          { diagramType: 'railroadEbnf' }
+        );
+        const elapsedMs = performance.now() - t0;
+
+        expect(elapsedMs, `${probe.name} took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(500);
+        expect(diag.code, probe.name).toBe('RAILROAD_UNCLOSED_DELIMITER');
+        expect(diag.line, probe.name).toBe(2);
+        expect((diag.hint ?? '').length, `${probe.name} bounded hint`).toBeLessThanOrEqual(400);
+        expect(diag.suggestion, probe.name).toBeUndefined();
+      }
+    });
+  });
 });

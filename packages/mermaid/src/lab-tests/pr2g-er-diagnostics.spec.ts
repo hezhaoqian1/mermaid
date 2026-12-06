@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle backticked classdef erdiagram fullwidth intid jison lookback relspec unprefixed unquoted varchar
+// cspell:ignore accdescr acctitle backtick backticked classdef erd erdiagram fullwidth intid jison lookback paren relspec unprefixed unquoted varchar
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import type {
@@ -2501,6 +2501,736 @@ describe('PR #2G-1 erDiagram Diagnostics Infrastructure & Crow-Foot-Safe Block S
           `Unbounded suggestion length for ${probe.name}`
         ).toBeLessThanOrEqual(160);
       }
+    });
+  });
+
+  describe('11. PR #2G-4a ER Infrastructure Hardening (Scanner, Headers, Inline Comments, Quotes, Extra Closers & Paren Blocks)', () => {
+    async function assertErParsesCleanly(input: string, label: string): Promise<void> {
+      try {
+        const res = await mermaidAPI.parse(input);
+        expect(Boolean(res), `${label}: expected truthy parse result`).toBe(true);
+        if (typeof res === 'object' && res !== null) {
+          expect(res.diagramType, `${label}: expected er diagramType`).toBe('er');
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`${label} unexpectedly failed mermaidAPI.parse():\n${msg}`);
+      }
+    }
+
+    async function applyErSuggestionAndParse(
+      input: string,
+      lineNumber: number,
+      suggestion: string | undefined
+    ): Promise<void> {
+      expect(suggestion, `Expected copy-pastable Try: suggestion for:\n${input}`).toBeDefined();
+      const lines = input.replace(/\r\n?/g, '\n').split('\n');
+      lines[lineNumber - 1] = suggestion!;
+      const patched = lines.join('\n');
+      await assertErParsesCleanly(patched, `Fixed ER diagram:\n${patched}`);
+    }
+
+    it('upgrades scanErDiagramStructure with backtick, quote, and extra-closer tracking while preserving empty-input lock', () => {
+      const emptyStructure = scanErDiagramStructure([]);
+      expect(emptyStructure).toEqual({
+        unclosedBlocks: [],
+        lineContexts: [],
+      });
+      expect(Object.keys(emptyStructure).sort()).toEqual(['lineContexts', 'unclosedBlocks']);
+
+      const backtickLines = ['erDiagram', '  CUSTOMER {', '    string `user_name', '  }'];
+      const backtickStructure = scanErDiagramStructure(backtickLines);
+      expect(backtickStructure.unclosedBacktickInEntity).toBeDefined();
+      expect(backtickStructure.unclosedBacktickInEntity).toMatchObject({
+        line: 3,
+        col: 12,
+        entityLine: 2,
+      });
+      expect(backtickStructure.unclosedBlocks).toHaveLength(1);
+      expect(backtickStructure.unclosedBlocks[0]).toMatchObject({
+        kind: 'entity',
+        line: 2,
+        col: 3,
+        name: 'CUSTOMER',
+      });
+      expect(backtickStructure.extraCloseBraces).toBeUndefined();
+
+      const eofQuoteBlock = ['erDiagram', '  CUSTOMER {', '    int id PK "primary key', '  }'];
+      const eofQuoteBlockStructure = scanErDiagramStructure(eofQuoteBlock);
+      expect(eofQuoteBlockStructure.unclosedOrSwallowedQuote).toBeDefined();
+      expect(eofQuoteBlockStructure.unclosedOrSwallowedQuote).toMatchObject({
+        openLine: 3,
+        openCol: 15,
+        inEntityBlock: true,
+      });
+      expect(eofQuoteBlockStructure.unclosedOrSwallowedQuote?.closedOnLine).toBeUndefined();
+
+      const eofQuoteTop = ['erDiagram', '  CUSTOMER ||--o{ ORDER : "places'];
+      const eofQuoteTopStructure = scanErDiagramStructure(eofQuoteTop);
+      expect(eofQuoteTopStructure.unclosedOrSwallowedQuote).toBeDefined();
+      expect(eofQuoteTopStructure.unclosedOrSwallowedQuote).toMatchObject({
+        openLine: 2,
+        openCol: 27,
+        inEntityBlock: false,
+      });
+      expect(eofQuoteTopStructure.unclosedOrSwallowedQuote?.closedOnLine).toBeUndefined();
+
+      const swallowedQuoteBlock = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    int id PK "unclosed comment',
+        '    string name "second comment"',
+        '  }',
+      ];
+      const swallowedStructure = scanErDiagramStructure(swallowedQuoteBlock);
+      expect(swallowedStructure.unclosedOrSwallowedQuote).toBeDefined();
+      expect(swallowedStructure.unclosedOrSwallowedQuote).toMatchObject({
+        openLine: 3,
+        openCol: 15,
+        closedOnLine: 4,
+        inEntityBlock: true,
+      });
+
+      const strayClosers = [
+        'erDiagram',
+        '  CUSTOMER }o--|| ORDER : places',
+        '  ORDER }|--|| ITEM : contains',
+        '  CUSTOMER {',
+        '    int id PK',
+        '  }',
+        '  }',
+        '  end',
+      ];
+      const strayStructure = scanErDiagramStructure(strayClosers);
+      expect(strayStructure.unclosedBlocks).toEqual([]);
+      expect(strayStructure.extraCloseBraces).toEqual([{ line: 7, col: 3 }]);
+      expect(strayStructure.extraEnds).toEqual([{ line: 8, col: 3 }]);
+
+      const cleanStructure = scanErDiagramStructure([
+        'erDiagram',
+        '  CUSTOMER }o--|| ORDER : places',
+        '  subgraph Core',
+        '    ORDER {',
+        '      int id PK',
+        '    }',
+        '  end',
+      ]);
+      expect(cleanStructure.unclosedBlocks).toEqual([]);
+      expect(cleanStructure.unclosedBacktickInEntity).toBeUndefined();
+      expect(cleanStructure.unclosedOrSwallowedQuote).toBeUndefined();
+      expect(cleanStructure.extraCloseBraces).toBeUndefined();
+      expect(cleanStructure.extraEnds).toBeUndefined();
+    });
+
+    it('diagnoses ER_HEADER_SYNTAX, case-mismatch normalization, and fullwidth ER headers with live 0% TRY_FAIL and zero English-word FPs', async () => {
+      const erBody = '  CUSTOMER ||--o{ ORDER : places';
+
+      const aliasHeaders: readonly string[] = [
+        'er-diagram',
+        'er_diagram',
+        'erd',
+        'er diagram',
+        'entity-relationship',
+        'entity relationship diagram',
+        'erDiagram_v2',
+        'erdiagram_v2',
+      ];
+      for (const header of aliasHeaders) {
+        const input = `${header}\n${erBody}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `er-header-alias-${header}`);
+        expect(diag.code, header).toBe('ER_HEADER_SYNTAX');
+        expect(diag.line, header).toBe(1);
+        expect(diag.suggestion, header).toBe('erDiagram');
+        await applyErSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const parsedPathBrokenHeaders: readonly string[] = [
+        'erDiagram:',
+        'erDiagram;',
+        'erDiagram_v2',
+        'erDiagram_beta',
+        'erDiagram %% note',
+      ];
+      for (const header of parsedPathBrokenHeaders) {
+        const input = `${header}\n${erBody}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `er-header-parsed-${header}`);
+        expect(diag.code, header).toBe('ER_HEADER_SYNTAX');
+        expect(diag.line, header).toBe(1);
+        expect(diag.suggestion, header).toBe('erDiagram');
+        await applyErSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const braceHeaderInput = `erDiagram{\n${erBody}`;
+      const braceErr = await captureParseError(braceHeaderInput);
+      const braceDiag = assertValidDiagnostic(
+        braceErr.diagnostic,
+        braceHeaderInput,
+        'er-header-brace'
+      );
+      expect(braceDiag.code).toBe('ER_HEADER_SYNTAX');
+      expect(braceDiag.line).toBe(1);
+      if (braceDiag.suggestion !== undefined) {
+        await applyErSuggestionAndParse(braceHeaderInput, braceDiag.line, braceDiag.suggestion);
+      }
+
+      const caseFixHeaders: readonly string[] = ['erdiagram:', 'erdiagram;', 'erdiagram %% note'];
+      for (const header of caseFixHeaders) {
+        const input = `${header}\n${erBody}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `er-case-fix-${header}`);
+        expect(diag.code, header).toBe('HEADER_CASE_MISMATCH');
+        expect(diag.line, header).toBe(1);
+        expect(diag.column, header).toBe(1);
+        expect(diag.suggestion, header).toBe('erDiagram');
+        await applyErSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const inlineDirectionCase = `erdiagram LR\n${erBody}`;
+      const dirErr = await captureParseError(inlineDirectionCase);
+      const dirDiag = assertValidDiagnostic(
+        dirErr.diagnostic,
+        inlineDirectionCase,
+        'er-case-inline-direction-lr'
+      );
+      expect(dirDiag.code).toBe('HEADER_CASE_MISMATCH');
+      expect(dirDiag.line).toBe(1);
+      expect(dirDiag.column).toBe(1);
+      expect(dirDiag.suggestion).toBeUndefined();
+      expect(dirDiag.hint ?? '').toContain('direction LR');
+
+      const fullwidthHeaders: readonly string[] = ['ｅｒDiagram', 'er－diagram', 'ｅｒｄ'];
+      for (const header of fullwidthHeaders) {
+        const input = `${header}\n${erBody}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `er-fw-header-${header}`);
+        expect(diag.code, header).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line, header).toBe(1);
+        expect(diag.suggestion, header).toBe('erDiagram');
+        await applyErSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const excludedEnglishWords: readonly string[] = [
+        'err',
+        'error',
+        'era',
+        'herd',
+        'nerd',
+        'order',
+        'entity',
+      ];
+      for (const word of excludedEnglishWords) {
+        const input = `${word}\n  hello world`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `er-excluded-word-${word}`);
+        expect(diag.code, word).toBe('UNKNOWN_DIAGRAM');
+        expect(diag.suggestion, word).toBeUndefined();
+      }
+    });
+
+    it('diagnoses ER_INLINE_COMMENT inside entity blocks, at top level, and on bare %% lines with zero-FP valid percent contexts', async () => {
+      const entityInline = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    int id PK %% primary key',
+        '  }',
+      ].join('\n');
+      const errEntity = await captureParseError(entityInline);
+      const diagEntity = assertValidDiagnostic(
+        errEntity.diagnostic,
+        entityInline,
+        'er-inline-comment-entity'
+      );
+      expect(diagEntity.code).toBe('ER_INLINE_COMMENT');
+      expect(diagEntity.line).toBe(3);
+      expect(diagEntity.column).toBe(15);
+      expect(diagEntity.suggestion?.trim()).toBe('int id PK');
+      await applyErSuggestionAndParse(entityInline, diagEntity.line, diagEntity.suggestion);
+
+      const relationshipInline = ['erDiagram', '  CUSTOMER ||--o{ ORDER : places %% note'].join(
+        '\n'
+      );
+      const errRelationship = await captureParseError(relationshipInline);
+      const diagRelationship = assertValidDiagnostic(
+        errRelationship.diagnostic,
+        relationshipInline,
+        'er-inline-comment-relationship'
+      );
+      expect(diagRelationship.code).toBe('ER_INLINE_COMMENT');
+      expect(diagRelationship.line).toBe(2);
+      expect(diagRelationship.column).toBe(34);
+      expect(diagRelationship.suggestion?.trim()).toBe('CUSTOMER ||--o{ ORDER : places');
+      await applyErSuggestionAndParse(
+        relationshipInline,
+        diagRelationship.line,
+        diagRelationship.suggestion
+      );
+
+      const entityHeaderInline = [
+        'erDiagram',
+        '  CUSTOMER { %% entity',
+        '    int id PK',
+        '  }',
+      ].join('\n');
+      const errHeader = await captureParseError(entityHeaderInline);
+      const diagHeader = assertValidDiagnostic(
+        errHeader.diagnostic,
+        entityHeaderInline,
+        'er-inline-comment-entity-header'
+      );
+      expect(diagHeader.code).toBe('ER_INLINE_COMMENT');
+      expect(diagHeader.line).toBe(2);
+      expect(diagHeader.column).toBe(14);
+      expect(diagHeader.suggestion?.trim()).toBe('CUSTOMER {');
+      await applyErSuggestionAndParse(entityHeaderInline, diagHeader.line, diagHeader.suggestion);
+
+      const bareInBlock = ['erDiagram', '  CUSTOMER {', '    %%', '    int id PK', '  }'].join(
+        '\n'
+      );
+      const errBareBlock = await captureParseError(bareInBlock);
+      const diagBareBlock = assertValidDiagnostic(
+        errBareBlock.diagnostic,
+        bareInBlock,
+        'er-bare-percent-block'
+      );
+      expect(diagBareBlock.code).toBe('ER_INLINE_COMMENT');
+      expect(diagBareBlock.line).toBe(3);
+      expect(diagBareBlock.column).toBe(5);
+      expect(diagBareBlock.suggestion).toBeUndefined();
+
+      const bareTopLevel = ['erDiagram', '  %%', '  CUSTOMER ||--o{ ORDER : places'].join('\n');
+      const errBareTop = await captureParseError(bareTopLevel);
+      const diagBareTop = assertValidDiagnostic(
+        errBareTop.diagnostic,
+        bareTopLevel,
+        'er-bare-percent-top'
+      );
+      expect(diagBareTop.code).toBe('ER_INLINE_COMMENT');
+      expect(diagBareTop.line).toBe(2);
+      expect(diagBareTop.column).toBe(3);
+      expect(diagBareTop.suggestion).toBeUndefined();
+
+      const validPercentDiagram = [
+        "%%{init: {'theme': 'forest'}}%%",
+        'erDiagram',
+        '  %% valid comment',
+        '  accTitle: Title %% valid',
+        '  direction LR %% valid',
+        '  CUSTOMER {',
+        '    %% valid entity comment',
+        '    int id PK "quoted %% ok"',
+        '  }',
+        '  CUSTOMER ||--o{ ORDER : "quoted %% ok"',
+      ].join('\n');
+      await assertErParsesCleanly(validPercentDiagram, 'er-inline-comment-zero-fp');
+    });
+
+    it('diagnoses ER_UNCLOSED_QUOTE for double quotes, backtick swallowing }, top-level roles, and cross-line swallowed quotes', async () => {
+      const blockUnclosedQuote = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    int id PK "primary key',
+        '  }',
+      ].join('\n');
+      const errBlockQuote = await captureParseError(blockUnclosedQuote);
+      const diagBlockQuote = assertValidDiagnostic(
+        errBlockQuote.diagnostic,
+        blockUnclosedQuote,
+        'er-unclosed-quote-block'
+      );
+      expect(diagBlockQuote.code).toBe('ER_UNCLOSED_QUOTE');
+      expect(diagBlockQuote.line).toBe(3);
+      expect(diagBlockQuote.column).toBe(15);
+      expect(diagBlockQuote.suggestion?.trim()).toBe('int id PK "primary key"');
+      await applyErSuggestionAndParse(
+        blockUnclosedQuote,
+        diagBlockQuote.line,
+        diagBlockQuote.suggestion
+      );
+
+      const blockUnclosedBacktick = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    string `user_name',
+        '  }',
+      ].join('\n');
+      const errBacktick = await captureParseError(blockUnclosedBacktick);
+      const diagBacktick = assertValidDiagnostic(
+        errBacktick.diagnostic,
+        blockUnclosedBacktick,
+        'er-unclosed-backtick-swallows-brace'
+      );
+      expect(diagBacktick.code).toBe('ER_UNCLOSED_QUOTE');
+      expect(diagBacktick.code).not.toBe('ER_UNCLOSED_BLOCK');
+      expect(diagBacktick.line).toBe(3);
+      expect(diagBacktick.column).toBe(12);
+      if (diagBacktick.suggestion !== undefined) {
+        await applyErSuggestionAndParse(
+          blockUnclosedBacktick,
+          diagBacktick.line,
+          diagBacktick.suggestion
+        );
+      }
+
+      const topUnclosedRole = ['erDiagram', '  CUSTOMER ||--o{ ORDER : "places'].join('\n');
+      const errTopQuote = await captureParseError(topUnclosedRole);
+      const diagTopQuote = assertValidDiagnostic(
+        errTopQuote.diagnostic,
+        topUnclosedRole,
+        'er-unclosed-quote-top-role'
+      );
+      expect(diagTopQuote.code).toBe('ER_UNCLOSED_QUOTE');
+      expect(diagTopQuote.line).toBe(2);
+      expect(diagTopQuote.column).toBe(27);
+      expect(diagTopQuote.suggestion?.trim()).toBe('CUSTOMER ||--o{ ORDER : "places"');
+      await applyErSuggestionAndParse(topUnclosedRole, diagTopQuote.line, diagTopQuote.suggestion);
+
+      const crossLineBlockQuote = [
+        'erDiagram',
+        '  CUSTOMER {',
+        '    int id PK "primary key',
+        '    string name "customer name"',
+        '  }',
+      ].join('\n');
+      const errCrossBlock = await captureParseError(crossLineBlockQuote);
+      const diagCrossBlock = assertValidDiagnostic(
+        errCrossBlock.diagnostic,
+        crossLineBlockQuote,
+        'er-cross-line-swallowed-quote-block'
+      );
+      expect(diagCrossBlock.code).toBe('ER_UNCLOSED_QUOTE');
+      expect(diagCrossBlock.line).toBe(3);
+      expect(diagCrossBlock.column).toBe(15);
+      expect(diagCrossBlock.suggestion).toBeUndefined();
+
+      const crossLineTopQuote = [
+        'erDiagram',
+        '  CUSTOMER ||--o{ ORDER : "places',
+        '  ORDER ||--o{ ITEM : "contains"',
+      ].join('\n');
+      const errCrossTop = await captureParseError(crossLineTopQuote);
+      const diagCrossTop = assertValidDiagnostic(
+        errCrossTop.diagnostic,
+        crossLineTopQuote,
+        'er-cross-line-swallowed-quote-top'
+      );
+      expect(diagCrossTop.code).toBe('ER_UNCLOSED_QUOTE');
+      expect(diagCrossTop.line).toBe(2);
+      expect(diagCrossTop.column).toBe(27);
+      expect(diagCrossTop.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses ER_EXTRA_CLOSING_TOKEN on stray } and top-level end without breaking crow-foot or valid subgraphs', async () => {
+      const strayCloseBrace = ['erDiagram', '  CUSTOMER {', '    int id PK', '  }', '  }'].join(
+        '\n'
+      );
+      const errBrace = await captureParseError(strayCloseBrace);
+      const diagBrace = assertValidDiagnostic(
+        errBrace.diagnostic,
+        strayCloseBrace,
+        'er-extra-closing-brace'
+      );
+      expect(diagBrace.code).toBe('ER_EXTRA_CLOSING_TOKEN');
+      expect(diagBrace.line).toBe(5);
+      expect(diagBrace.column).toBe(3);
+      expect(diagBrace.suggestion).toBeUndefined();
+
+      const strayBraceWithFrontmatter = [
+        '---',
+        'title: Stray Brace Shift',
+        '---',
+        'erDiagram',
+        '  CUSTOMER {',
+        '    int id PK',
+        '  }',
+        '  }',
+      ].join('\n');
+      const errBraceFrontmatter = await captureParseError(strayBraceWithFrontmatter);
+      const diagBraceFrontmatter = assertValidDiagnostic(
+        errBraceFrontmatter.diagnostic,
+        strayBraceWithFrontmatter,
+        'er-extra-closing-brace-frontmatter'
+      );
+      expect(diagBraceFrontmatter.code).toBe('ER_EXTRA_CLOSING_TOKEN');
+      expect(diagBraceFrontmatter.line).toBe(8);
+      expect(diagBraceFrontmatter.column).toBe(3);
+      expect(diagBraceFrontmatter.suggestion).toBeUndefined();
+
+      const strayEnd = ['erDiagram', '  CUSTOMER ||--o{ ORDER : places', '  end'].join('\n');
+      const errEnd = await captureParseError(strayEnd);
+      const diagEnd = assertValidDiagnostic(errEnd.diagnostic, strayEnd, 'er-extra-closing-end');
+      expect(diagEnd.code).toBe('ER_EXTRA_CLOSING_TOKEN');
+      expect(diagEnd.line).toBe(3);
+      expect(diagEnd.column).toBe(3);
+      expect(diagEnd.suggestion).toBeUndefined();
+
+      const strayEndWithTrailingBlanks = [
+        'erDiagram',
+        '  CUSTOMER ||--o{ ORDER : places',
+        '  end',
+        '',
+        '',
+      ].join('\n');
+      const errEndBlanks = await captureParseError(strayEndWithTrailingBlanks);
+      const diagEndBlanks = assertValidDiagnostic(
+        errEndBlanks.diagnostic,
+        strayEndWithTrailingBlanks,
+        'er-extra-closing-end-trailing-blanks'
+      );
+      expect(diagEndBlanks.code).toBe('ER_EXTRA_CLOSING_TOKEN');
+      expect(diagEndBlanks.line).toBe(3);
+      expect(diagEndBlanks.column).toBe(3);
+      expect(diagEndBlanks.suggestion).toBeUndefined();
+
+      const validClosersAndCrowFoot = [
+        'erDiagram',
+        '  CUSTOMER }o--|| ORDER : places',
+        '  ORDER }|--|| ITEM : contains',
+        '  subgraph G',
+        '    ITEM {',
+        '      int id PK',
+        '    }',
+        '  end',
+      ].join('\n');
+      await assertErParsesCleanly(validClosersAndCrowFoot, 'er-extra-closing-token-zero-fp');
+    });
+
+    it('diagnoses ER_ENTITY_PAREN_BLOCK on single-line/multi-line entity ( and SQL CREATE TABLE ( while preserving parameterized types', async () => {
+      const singleLineParen = ['erDiagram', '  CUSTOMER ( int id PK )'].join('\n');
+      const errSingle = await captureParseError(singleLineParen);
+      const diagSingle = assertValidDiagnostic(
+        errSingle.diagnostic,
+        singleLineParen,
+        'er-entity-paren-single-line'
+      );
+      expect(diagSingle.code).toBe('ER_ENTITY_PAREN_BLOCK');
+      expect(diagSingle.line).toBe(2);
+      expect(diagSingle.suggestion?.trim()).toBe('CUSTOMER { int id PK }');
+      await applyErSuggestionAndParse(singleLineParen, diagSingle.line, diagSingle.suggestion);
+
+      const multiLineParen = ['erDiagram', '  CUSTOMER (', '    int id PK', '  )'].join('\n');
+      const errMulti = await captureParseError(multiLineParen);
+      const diagMulti = assertValidDiagnostic(
+        errMulti.diagnostic,
+        multiLineParen,
+        'er-entity-paren-multi-line'
+      );
+      expect(diagMulti.code).toBe('ER_ENTITY_PAREN_BLOCK');
+      expect(diagMulti.line).toBe(2);
+      expect(diagMulti.suggestion).toBeUndefined();
+
+      const sqlCreateTable = ['erDiagram', '  CREATE TABLE Users (', '    int id PK', '  )'].join(
+        '\n'
+      );
+      const errCreate = await captureParseError(sqlCreateTable);
+      const diagCreate = assertValidDiagnostic(
+        errCreate.diagnostic,
+        sqlCreateTable,
+        'er-sql-create-table-paren'
+      );
+      expect(diagCreate.code).toBe('ER_ENTITY_PAREN_BLOCK');
+      expect(diagCreate.line).toBe(2);
+      expect(diagCreate.suggestion).toBeUndefined();
+
+      const validParameterizedTypes = [
+        'erDiagram',
+        '  PRODUCT {',
+        '    VARCHAR(255) name',
+        '    DECIMAL(10,2) price',
+        '  }',
+      ].join('\n');
+      await assertErParsesCleanly(validParameterizedTypes, 'er-paren-block-zero-fp-sql-types');
+    });
+
+    it('processes 450KB ER inputs in linear time (<500ms) and preserves stranded-line ER_UNCLOSED_BLOCK yield', async () => {
+      const manyAttributes = Array.from(
+        { length: 10_000 },
+        (_, idx) => `    string attr_${String(idx).padStart(5, '0')} "description text here"`
+      );
+      const raw10kAttrs = [
+        'erDiagram',
+        '  CUSTOMER {',
+        ...manyAttributes,
+        '    string last_field "unclosed quote',
+        '  }',
+      ].join('\n');
+      const raw450kQuote = [
+        'erDiagram',
+        '  CUSTOMER {',
+        `    int id PK "${'a'.repeat(450_000)}`,
+        '  }',
+      ].join('\n');
+      const raw450kStrayBrace = [
+        'erDiagram',
+        '  CUSTOMER {',
+        `    int id PK "${'a'.repeat(450_000)}"`,
+        '  }',
+        '  }',
+      ].join('\n');
+      const raw450kInlineComment = [
+        'erDiagram',
+        '  CUSTOMER {',
+        `    int id PK %% ${'x'.repeat(450_000)}`,
+        '  }',
+      ].join('\n');
+
+      const probes: readonly {
+        name: string;
+        raw: string;
+        errorMessage: string;
+        expectedCode: string;
+        expectedLine: number;
+        expectedColumn?: number;
+        expectUndefinedSuggestion?: boolean;
+      }[] = [
+        {
+          name: '450kb-10k-attributes-unclosed-quote',
+          raw: raw10kAttrs,
+          errorMessage: "Parse error on line 10003:\nExpecting 'BLOCK_STOP', got '\"'",
+          expectedCode: 'ER_UNCLOSED_QUOTE',
+          expectedLine: 10_003,
+        },
+        {
+          name: '450kb-long-line-unclosed-quote',
+          raw: raw450kQuote,
+          errorMessage: "Parse error on line 3:\nExpecting 'BLOCK_STOP', got '\"'",
+          expectedCode: 'ER_UNCLOSED_QUOTE',
+          expectedLine: 3,
+          expectedColumn: 15,
+          expectUndefinedSuggestion: true,
+        },
+        {
+          name: '450kb-long-line-stray-brace',
+          raw: raw450kStrayBrace,
+          errorMessage: "Parse error on line 5:\nExpecting 'EOF', got '}'",
+          expectedCode: 'ER_EXTRA_CLOSING_TOKEN',
+          expectedLine: 5,
+          expectedColumn: 3,
+          expectUndefinedSuggestion: true,
+        },
+        {
+          name: '450kb-long-line-inline-comment',
+          raw: raw450kInlineComment,
+          errorMessage: "Parse error on line 3:\nExpecting 'BLOCK_STOP', got '%'",
+          expectedCode: 'ER_INLINE_COMMENT',
+          expectedLine: 3,
+          expectedColumn: 15,
+        },
+      ];
+
+      for (const probe of probes) {
+        expect(probe.raw.length, `${probe.name} should be >= 450KB`).toBeGreaterThanOrEqual(
+          450_000
+        );
+        expect(probe.raw.length, `${probe.name} must stay under 500KB guard`).toBeLessThan(500_000);
+
+        const started = performance.now();
+        const diag = buildErrorDiagnostic(new Error(probe.errorMessage), probe.raw, {
+          diagramType: 'er',
+        });
+        const elapsedMs = performance.now() - started;
+
+        expect(elapsedMs, `${probe.name} took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(500);
+        expect(diag.code, probe.name).toBe(probe.expectedCode);
+        expect(diag.line, probe.name).toBe(probe.expectedLine);
+        if (probe.expectedColumn !== undefined) {
+          expect(diag.column, probe.name).toBe(probe.expectedColumn);
+        }
+        if (probe.expectUndefinedSuggestion) {
+          expect(diag.suggestion, probe.name).toBeUndefined();
+        }
+        expect((diag.hint ?? '').length, `${probe.name} bounded hint`).toBeLessThanOrEqual(500);
+        expect(
+          (diag.suggestion ?? '').length,
+          `${probe.name} bounded suggestion`
+        ).toBeLessThanOrEqual(160);
+      }
+
+      const strandedYieldCases: readonly { label: string; tail: readonly string[] }[] = [
+        { label: 'stranded-order-block', tail: ['  ORDER {', '    int oid PK', '  }'] },
+        { label: 'stranded-direction-lr', tail: ['  direction LR'] },
+        { label: 'stranded-relationship', tail: ['  CUSTOMER ||--o{ ORDER : has'] },
+      ];
+      for (const tc of strandedYieldCases) {
+        const input = ['erDiagram', '  CUSTOMER {', '    int id PK', ...tc.tail].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `er-2g4a-${tc.label}`);
+        expect(diag.code, tc.label).toBe('ER_UNCLOSED_BLOCK');
+        expect(diag.line, tc.label).toBe(2);
+        expect(diag.column, tc.label).toBe(3);
+        expect(diag.suggestion, tc.label).toBe('}');
+      }
+    });
+
+    it('handles multi-line/unclosed %%{init: on ER header (Finding #6) and suppresses Try: when PK/FK/UK prefix-steals an attribute name (Finding #7)', async () => {
+      const multiLineHeaderDirective = [
+        'erDiagram %%{init: {',
+        '  "theme": "dark" }}%% USER --> ORDER : places',
+      ].join('\n');
+      const errMultiDirective = await captureParseError(multiLineHeaderDirective);
+      const diagMultiDirective = assertValidDiagnostic(
+        errMultiDirective.diagnostic,
+        multiLineHeaderDirective,
+        'er-finding-6-multiline-header-directive'
+      );
+      expect(diagMultiDirective.code).toBe('ER_INVALID_ARROW');
+      expect(diagMultiDirective.code).not.toBe('ER_HEADER_SYNTAX');
+      expect(diagMultiDirective.line).toBe(2);
+      expect(diagMultiDirective.suggestion).not.toBe('erDiagram');
+
+      // Named unclosed `%%{init:` is stripped through EOF by Mermaid's live `directiveRegex` (`(?:}%{2})?`),
+      // leaving a valid 0-entity ER diagram; unnamed unclosed `%%{ {` is NOT stripped and must NOT be
+      // misclassified as an inline `%%` comment `ER_HEADER_SYNTAX` with `Try: erDiagram`.
+      await assertErParsesCleanly(
+        ['erDiagram %%{init: {"theme": "dark"}', '  USER ||--o{ ORDER : places'].join('\n'),
+        'er-finding-6-named-unclosed-directive-live-parity'
+      );
+      const unclosedHeaderDirective = [
+        'erDiagram %%{ {"theme": "dark"}',
+        '  USER ||--o{ ORDER : places',
+      ].join('\n');
+      const errUnclosedDirective = await captureParseError(unclosedHeaderDirective);
+      const diagUnclosedDirective = assertValidDiagnostic(
+        errUnclosedDirective.diagnostic,
+        unclosedHeaderDirective,
+        'er-finding-6-unclosed-header-directive'
+      );
+      expect(diagUnclosedDirective.code).not.toBe('ER_HEADER_SYNTAX');
+      expect(diagUnclosedDirective.suggestion).not.toBe('erDiagram');
+
+      const parenPkSteal = ['erDiagram', '  USER (int pk-id)'].join('\n');
+      const errParenPk = await captureParseError(parenPkSteal);
+      const diagParenPk = assertValidDiagnostic(
+        errParenPk.diagnostic,
+        parenPkSteal,
+        'er-finding-7-paren-pk-prefix-steal'
+      );
+      expect(diagParenPk.code).toBe('ER_ENTITY_PAREN_BLOCK');
+      expect(diagParenPk.line).toBe(2);
+      expect(diagParenPk.suggestion).toBeUndefined();
+
+      const inlineFkSteal = ['erDiagram', '  USER {', '    int fk.code %% note', '  }'].join('\n');
+      const errInlineFk = await captureParseError(inlineFkSteal);
+      const diagInlineFk = assertValidDiagnostic(
+        errInlineFk.diagnostic,
+        inlineFkSteal,
+        'er-finding-7-inline-fk-prefix-steal'
+      );
+      expect(diagInlineFk.code).toBe('ER_INLINE_COMMENT');
+      expect(diagInlineFk.line).toBe(3);
+      expect(diagInlineFk.suggestion).toBeUndefined();
+
+      const quotePkSteal = ['erDiagram', '  USER {', '    int pk-id "primary', '  }'].join('\n');
+      const errQuotePk = await captureParseError(quotePkSteal);
+      const diagQuotePk = assertValidDiagnostic(
+        errQuotePk.diagnostic,
+        quotePkSteal,
+        'er-finding-7-unclosed-quote-pk-prefix-steal'
+      );
+      expect(diagQuotePk.code).toBe('ER_UNCLOSED_QUOTE');
+      expect(diagQuotePk.line).toBe(3);
+      expect(diagQuotePk.suggestion).toBeUndefined();
     });
   });
 });

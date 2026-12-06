@@ -1,4 +1,4 @@
-// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erdiagram eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zeroormore
+// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erd erdiagram erdiagrams erds eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zeroormore
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -96,6 +96,8 @@ export interface ErDiagramLineContext {
   inSubgraph: boolean;
   /** Whether the line starts inside an `accDescr { ... }` multi-line block */
   inAccDescr: boolean;
+  /** Whether the line starts inside an open multi-line `%%{ ... }%%` directive */
+  inDirective?: boolean;
 }
 
 export interface ErDiagramStructure {
@@ -109,6 +111,23 @@ export interface ErDiagramStructure {
     entityName?: string;
     rawLine: string;
   };
+  /** Unclosed backtick token inside an entity block (`<block_bq>` swallows `}` to EOF) */
+  unclosedBacktickInEntity?: {
+    line: number;
+    col: number;
+    entityLine: number;
+  };
+  /** First unclosed `"` at EOF or first cross-line swallowed `"` (`closedOnLine > openLine`) */
+  unclosedOrSwallowedQuote?: {
+    openLine: number;
+    openCol: number;
+    closedOnLine?: number;
+    inEntityBlock: boolean;
+  };
+  /** Stray closing `}` at top level (ignoring crow's-foot `}o` / `}|`), capped at 50 */
+  extraCloseBraces?: { line: number; col: number }[];
+  /** Stray standalone `end` at top level when no `subgraph` is open, capped at 50 */
+  extraEnds?: { line: number; col: number }[];
   /** Context at the start of each raw line, indexed by 0-based raw line index */
   lineContexts: ErDiagramLineContext[];
 }
@@ -3138,6 +3157,56 @@ const normalizeSequenceHeaderRest = (headerRest: string | undefined): string | u
 
 const CLASS_HEADER_ALIAS_TOKEN_RE = /^(?:class[_-](?:diagram|chart)s?(?:-v2)?|classchart)$/i;
 
+const ER_HEADER_ALIAS_TOKEN_RE =
+  /^(?:er[_-]?(?:diagrams?|charts?|beta)|erdiagrams|erds?|erd[_-]?diagram|erdiagram[_-](?:v\d+|beta)|entity[_-]?relation(?:ship)?(?:[_-]?diagrams?)?)$/i;
+
+const normalizeErHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (
+    trimmed.startsWith('%%{') &&
+    trimmed.lastIndexOf('%%{') < trimmed.lastIndexOf('}%%') &&
+    stripInlineDirectivesLinear(trimmed).trim().length === 0
+  ) {
+    return ` ${trimmed}`;
+  }
+  // Inline `%% ...` comments throw on the `erDiagram` header line — strip them to emit clean `erDiagram`
+  if (trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) {
+    return '';
+  }
+  if (/^[:;：；]+(?:[\t ]*%%(?!{).*)?$/.test(trimmed)) {
+    return '';
+  }
+  return undefined;
+};
+
+const extractErInlineDirection = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const match =
+    /^(?:[:;：；][\t ]*)?(?:direction[\t ]+)?(td|tb|bt|rl|lr)(?:[\t ]*[:;：；])?(?:[\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    );
+  if (!match) {
+    return undefined;
+  }
+  const dir = match[1].toUpperCase();
+  return dir === 'TD' ? 'TB' : dir;
+};
+
 const normalizeClassHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
     return undefined;
@@ -3686,6 +3755,21 @@ const detectUnknownDiagramHeader = (
           ).suggestion,
         };
       }
+      if (usecasePrefixLower === 'erdiagram' || ER_HEADER_ALIAS_TOKEN_RE.test(usecasePrefixLower)) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const inlineDir = extractErInlineDirection(combinedRest);
+        const normalizedRest = normalizeErHeaderRest(combinedRest);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint:
+            inlineDir !== undefined
+              ? `Full-width characters detected in ER diagram header '${displayToken}'. Use ASCII 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : `Full-width characters detected in ER diagram header '${displayToken}'. Use ASCII 'erDiagram'.`,
+          suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+        };
+      }
     }
   }
 
@@ -4190,6 +4274,48 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced ER headers (`er diagram`, `er chart`, `er model`, `entity relationship [diagram]`, `entity relation diagram`)
+  if (lowerToken === 'er' && headerRest !== undefined) {
+    const spacedEr = /^[\t ]+(?:diagrams?|charts?|models?|beta)(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedEr) {
+      const afterEr = headerRest.slice(spacedEr[0].length);
+      const inlineDir = extractErInlineDirection(afterEr);
+      const normalizedRest = normalizeErHeaderRest(afterEr);
+      return {
+        code: 'ER_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint:
+          inlineDir !== undefined
+            ? `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEr[0], 32)}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEr[0], 32)}'. Start the diagram with 'erDiagram' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+      };
+    }
+  }
+  if (lowerToken === 'entity' && headerRest !== undefined) {
+    const spacedEntity = /^[\t ]+relation(?:ship)?(?:[\t ]+diagrams?)?(?=$|[\s:;：；]|%%)/i.exec(
+      headerRest
+    );
+    if (spacedEntity) {
+      const afterEntity = headerRest.slice(spacedEntity[0].length);
+      const inlineDir = extractErInlineDirection(afterEntity);
+      const normalizedRest = normalizeErHeaderRest(afterEntity);
+      return {
+        code: 'ER_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint:
+          inlineDir !== undefined
+            ? `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEntity[0], 32)}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEntity[0], 32)}'. Start the diagram with 'erDiagram' on its own line.`,
+        suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+      };
+    }
+  }
+
   // Catch spaced Kanban headers (`Kanban board`, `Kanban diagram`, `Kanban chart`, `Kanban beta`) BEFORE case/fuzzy
   if (lowerToken === 'kanban' && headerRest !== undefined) {
     const spacedKanban = /^[\t ]+(?:board|diagram|chart|beta|v\d+)(?=$|[\s:;：；]|%%)/i.exec(
@@ -4430,39 +4556,41 @@ const detectUnknownDiagramHeader = (
                                     : canonical === 'classDiagram' ||
                                         canonical === 'classDiagram-v2'
                                       ? normalizeClassHeaderRest(headerRest)
-                                      : canonical === 'kanban'
-                                        ? normalizeKanbanHeaderRest(headerRest)
-                                        : canonical === 'packet' || canonical === 'packet-beta'
-                                          ? normalizePacketHeaderRest(headerRest)
-                                          : canonical === 'radar-beta'
-                                            ? normalizeRadarHeaderRest(headerRest)
-                                            : canonical === 'treemap' ||
-                                                canonical === 'treemap-beta'
-                                              ? normalizeTreemapHeaderRest(headerRest)
-                                              : canonical === 'venn-beta'
-                                                ? normalizeVennHeaderRest(headerRest)
-                                                : canonical === 'usecase-beta'
-                                                  ? normalizeUsecaseHeaderRest(headerRest)
-                                                  : canonical === 'treeView-beta'
-                                                    ? normalizeTreeViewHeaderRest(headerRest)
-                                                    : canonical === 'wardley-beta'
-                                                      ? normalizeWardleyHeaderRest(headerRest)
-                                                      : canonical === 'agentflow-beta'
-                                                        ? normalizeAgentflowHeaderRest(headerRest)
-                                                        : canonical === 'cynefin-beta'
-                                                          ? normalizeCynefinHeaderRest(headerRest)
-                                                          : canonical === 'info'
-                                                            ? normalizeInfoHeaderRest(headerRest)
-                                                            : canonical === 'eventmodeling'
-                                                              ? normalizeEventModelingHeaderRest(
-                                                                  headerRest
-                                                                )
-                                                              : rrCaseMode !== undefined
-                                                                ? normalizeRailroadHeaderRest(
-                                                                    headerRest,
-                                                                    rrCaseMode
+                                      : canonical === 'erDiagram'
+                                        ? normalizeErHeaderRest(headerRest)
+                                        : canonical === 'kanban'
+                                          ? normalizeKanbanHeaderRest(headerRest)
+                                          : canonical === 'packet' || canonical === 'packet-beta'
+                                            ? normalizePacketHeaderRest(headerRest)
+                                            : canonical === 'radar-beta'
+                                              ? normalizeRadarHeaderRest(headerRest)
+                                              : canonical === 'treemap' ||
+                                                  canonical === 'treemap-beta'
+                                                ? normalizeTreemapHeaderRest(headerRest)
+                                                : canonical === 'venn-beta'
+                                                  ? normalizeVennHeaderRest(headerRest)
+                                                  : canonical === 'usecase-beta'
+                                                    ? normalizeUsecaseHeaderRest(headerRest)
+                                                    : canonical === 'treeView-beta'
+                                                      ? normalizeTreeViewHeaderRest(headerRest)
+                                                      : canonical === 'wardley-beta'
+                                                        ? normalizeWardleyHeaderRest(headerRest)
+                                                        : canonical === 'agentflow-beta'
+                                                          ? normalizeAgentflowHeaderRest(headerRest)
+                                                          : canonical === 'cynefin-beta'
+                                                            ? normalizeCynefinHeaderRest(headerRest)
+                                                            : canonical === 'info'
+                                                              ? normalizeInfoHeaderRest(headerRest)
+                                                              : canonical === 'eventmodeling'
+                                                                ? normalizeEventModelingHeaderRest(
+                                                                    headerRest
                                                                   )
-                                                                : headerRest;
+                                                                : rrCaseMode !== undefined
+                                                                  ? normalizeRailroadHeaderRest(
+                                                                      headerRest,
+                                                                      rrCaseMode
+                                                                    )
+                                                                  : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -4553,6 +4681,19 @@ const detectUnknownDiagramHeader = (
             headerLineNumber,
             candidate
           ).suggestion,
+        };
+      }
+      if (canonical === 'erDiagram') {
+        const inlineDir = extractErInlineDirection(headerRest);
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint:
+            inlineDir !== undefined
+              ? `Diagram headers are case-sensitive. Use 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : "Diagram headers are case-sensitive. Did you mean 'erDiagram'?",
+          suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
         };
       }
       if (rrCaseMode !== undefined) {
@@ -5093,6 +5234,23 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit ER diagram aliases checked BEFORE fuzzy Levenshtein (`er-diagram`, `er_diagram`,
+  // `erd`, `erds`, `erd-diagram`, `erDiagram-v2`, `entity-relationship`, etc.; excludes `erdiagram`)
+  if (lowerToken !== 'erdiagram' && ER_HEADER_ALIAS_TOKEN_RE.test(lowerToken)) {
+    const inlineDir = extractErInlineDirection(headerRest);
+    const normalizedRest = normalizeErHeaderRest(headerRest);
+    return {
+      code: 'ER_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint:
+        inlineDir !== undefined
+          ? `Invalid ER diagram header '${displayToken}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+          : `Invalid ER diagram header '${displayToken}'. Start the diagram with 'erDiagram' on its own line.`,
+      suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -5221,42 +5379,51 @@ const detectUnknownDiagramHeader = (
                                     : bestKeyword === 'classDiagram' ||
                                         bestKeyword === 'classDiagram-v2'
                                       ? normalizeClassHeaderRest(headerRest)
-                                      : bestKeyword === 'kanban'
-                                        ? normalizeKanbanHeaderRest(headerRest)
-                                        : bestKeyword === 'packet' || bestKeyword === 'packet-beta'
-                                          ? normalizePacketHeaderRest(headerRest)
-                                          : bestKeyword === 'radar-beta'
-                                            ? normalizeRadarHeaderRest(headerRest)
-                                            : bestKeyword === 'treemap' ||
-                                                bestKeyword === 'treemap-beta'
-                                              ? normalizeTreemapHeaderRest(headerRest)
-                                              : bestKeyword === 'venn-beta'
-                                                ? normalizeVennHeaderRest(headerRest)
-                                                : bestKeyword === 'usecase-beta'
-                                                  ? normalizeUsecaseHeaderRest(headerRest)
-                                                  : bestKeyword === 'treeView-beta'
-                                                    ? normalizeTreeViewHeaderRest(headerRest)
-                                                    : bestKeyword === 'ishikawa' ||
-                                                        bestKeyword === 'ishikawa-beta'
-                                                      ? normalizeIshikawaHeaderRest(headerRest)
-                                                      : bestKeyword === 'wardley-beta'
-                                                        ? normalizeWardleyHeaderRest(headerRest)
-                                                        : bestKeyword === 'agentflow-beta'
-                                                          ? normalizeAgentflowHeaderRest(headerRest)
-                                                          : bestKeyword === 'cynefin-beta'
-                                                            ? normalizeCynefinHeaderRest(headerRest)
-                                                            : bestKeyword === 'info'
-                                                              ? normalizeInfoHeaderRest(headerRest)
-                                                              : bestKeyword === 'eventmodeling'
-                                                                ? normalizeEventModelingHeaderRest(
+                                      : bestKeyword === 'erDiagram'
+                                        ? normalizeErHeaderRest(headerRest)
+                                        : bestKeyword === 'kanban'
+                                          ? normalizeKanbanHeaderRest(headerRest)
+                                          : bestKeyword === 'packet' ||
+                                              bestKeyword === 'packet-beta'
+                                            ? normalizePacketHeaderRest(headerRest)
+                                            : bestKeyword === 'radar-beta'
+                                              ? normalizeRadarHeaderRest(headerRest)
+                                              : bestKeyword === 'treemap' ||
+                                                  bestKeyword === 'treemap-beta'
+                                                ? normalizeTreemapHeaderRest(headerRest)
+                                                : bestKeyword === 'venn-beta'
+                                                  ? normalizeVennHeaderRest(headerRest)
+                                                  : bestKeyword === 'usecase-beta'
+                                                    ? normalizeUsecaseHeaderRest(headerRest)
+                                                    : bestKeyword === 'treeView-beta'
+                                                      ? normalizeTreeViewHeaderRest(headerRest)
+                                                      : bestKeyword === 'ishikawa' ||
+                                                          bestKeyword === 'ishikawa-beta'
+                                                        ? normalizeIshikawaHeaderRest(headerRest)
+                                                        : bestKeyword === 'wardley-beta'
+                                                          ? normalizeWardleyHeaderRest(headerRest)
+                                                          : bestKeyword === 'agentflow-beta'
+                                                            ? normalizeAgentflowHeaderRest(
+                                                                headerRest
+                                                              )
+                                                            : bestKeyword === 'cynefin-beta'
+                                                              ? normalizeCynefinHeaderRest(
+                                                                  headerRest
+                                                                )
+                                                              : bestKeyword === 'info'
+                                                                ? normalizeInfoHeaderRest(
                                                                     headerRest
                                                                   )
-                                                                : rrTypoMode !== undefined
-                                                                  ? normalizeRailroadHeaderRest(
-                                                                      headerRest,
-                                                                      rrTypoMode
+                                                                : bestKeyword === 'eventmodeling'
+                                                                  ? normalizeEventModelingHeaderRest(
+                                                                      headerRest
                                                                     )
-                                                                  : headerRest;
+                                                                  : rrTypoMode !== undefined
+                                                                    ? normalizeRailroadHeaderRest(
+                                                                        headerRest,
+                                                                        rrTypoMode
+                                                                      )
+                                                                    : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -7412,6 +7579,14 @@ const scanLineForFullwidth = (
     isState && Boolean(options.stateStructure?.hasUnclosedComposite);
 
   const inErEntityAtStart = isEr && Boolean(erLineContext?.inEntityBlock);
+  if (isEr && !inErEntityAtStart) {
+    const erHeaderProbe = line.includes('%%{')
+      ? stripInlineDirectivesLinear(line).trimStart()
+      : line.trimStart();
+    if (/^erdiagram[\t ]*[：；]/i.test(erHeaderProbe)) {
+      return undefined;
+    }
+  }
   const erInlineSpan =
     isEr && !inErEntityAtStart && line.includes('{') ? findInlineEntityBlockSpan(line) : undefined;
   const isErStyleLine = isEr && !inErEntityAtStart && ER_STYLE_LINE_RE.test(line);
@@ -16336,7 +16511,124 @@ interface ErSubgraphEvent {
 
 interface ErEndEvent {
   kind: 'end';
+  col: number;
 }
+
+interface ErExtraCloseBraceEvent {
+  kind: 'extra-close-brace';
+  col: number;
+}
+
+interface ErQuoteTracker {
+  activeQuote?: {
+    openLine: number;
+    openCol: number;
+    inEntityBlock: boolean;
+  };
+  firstCrossLineQuote?: {
+    openLine: number;
+    openCol: number;
+    closedOnLine: number;
+    inEntityBlock: boolean;
+  };
+}
+
+const hasSuspiciousTrailingAfterQuote = (
+  line: string,
+  afterQuotePos: number,
+  inEntityBlock: boolean
+): boolean => {
+  let scan = afterQuotePos;
+  while (scan < line.length && isErHorizontalSpace(line[scan])) {
+    scan++;
+  }
+  if (scan >= line.length) {
+    return false;
+  }
+  if (line[scan] === '%' && line[scan + 1] === '%') {
+    return false;
+  }
+  if (inEntityBlock && line[scan] === '}') {
+    let afterBrace = scan + 1;
+    while (afterBrace < line.length && isErHorizontalSpace(line[afterBrace])) {
+      afterBrace++;
+    }
+    if (afterBrace >= line.length || (line[afterBrace] === '%' && line[afterBrace + 1] === '%')) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const recordErQuoteChar = (
+  tracker: ErQuoteTracker,
+  lineNum: number,
+  col: number,
+  inEntityBlock: boolean,
+  suspiciousTrailing: boolean
+): void => {
+  if (tracker.activeQuote !== undefined) {
+    if (
+      lineNum > tracker.activeQuote.openLine &&
+      suspiciousTrailing &&
+      tracker.firstCrossLineQuote === undefined
+    ) {
+      tracker.firstCrossLineQuote = {
+        openLine: tracker.activeQuote.openLine,
+        openCol: tracker.activeQuote.openCol,
+        closedOnLine: lineNum,
+        inEntityBlock: tracker.activeQuote.inEntityBlock,
+      };
+    }
+    tracker.activeQuote = undefined;
+  } else {
+    tracker.activeQuote = {
+      openLine: lineNum,
+      openCol: col,
+      inEntityBlock,
+    };
+  }
+};
+
+const lineHasErRelationDelimiter = (line: string): boolean => {
+  let inDoubleQuote = false;
+  for (let idx = 0; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd !== -1) {
+          idx = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    const next = line[idx + 1];
+    if (
+      ((ch === '-' || ch === '.') && (next === '-' || next === '.')) ||
+      (ch === '|' && (next === '|' || next === '{' || next === 'o' || next === 'O')) ||
+      ((ch === 'o' || ch === 'O') && (next === '|' || next === '{')) ||
+      (ch === '}' && (next === '|' || next === 'o' || next === 'O')) ||
+      (ch === '-' && next === '>') ||
+      (ch === '<' && next === '-') ||
+      (ch === '=' && next === '>')
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const isErHorizontalSpace = (ch: string | undefined): boolean =>
   ch === ' ' || ch === '\t' || ch === '\r';
@@ -16696,8 +16988,10 @@ const extractErSubgraphName = (line: string, afterKeywordIdx: number): string | 
 
 const advanceErInitialUntilEvent = (
   line: string,
-  state: ErInitialScanState
-): ErOpenEntityEvent | ErSubgraphEvent | ErEndEvent | undefined => {
+  state: ErInitialScanState,
+  quoteTracker?: ErQuoteTracker,
+  lineNumber?: number
+): ErOpenEntityEvent | ErSubgraphEvent | ErEndEvent | ErExtraCloseBraceEvent | undefined => {
   while (state.pos < line.length) {
     if (state.inDirective) {
       const directiveEnd = line.indexOf('}%%', state.pos);
@@ -16761,8 +17055,33 @@ const advanceErInitialUntilEvent = (
     if (ch === '"') {
       const close = line.indexOf('"', pos + 1);
       if (close === -1) {
+        if (quoteTracker !== undefined && lineNumber !== undefined) {
+          recordErQuoteChar(
+            quoteTracker,
+            lineNumber,
+            pos + 1,
+            false,
+            hasSuspiciousTrailingAfterQuote(line, pos + 1, false)
+          );
+        }
         state.pos = line.length;
         return undefined;
+      }
+      if (quoteTracker !== undefined && lineNumber !== undefined) {
+        recordErQuoteChar(
+          quoteTracker,
+          lineNumber,
+          pos + 1,
+          false,
+          hasSuspiciousTrailingAfterQuote(line, pos + 1, false)
+        );
+        recordErQuoteChar(
+          quoteTracker,
+          lineNumber,
+          close + 1,
+          false,
+          hasSuspiciousTrailingAfterQuote(line, close + 1, false)
+        );
       }
       state.lastEntityToken =
         close > pos + 1 ? { name: line.slice(pos + 1, close), col: pos + 1 } : undefined;
@@ -16777,7 +17096,15 @@ const advanceErInitialUntilEvent = (
       const isRightZero =
         (next === 'o' || next === 'O') &&
         (pos + 2 >= line.length || !isAsciiWordCharCode(line.charCodeAt(pos + 2)));
-      state.pos += isRightZero || next === '|' ? 2 : 1;
+      if (isRightZero || next === '|') {
+        state.pos += 2;
+        continue;
+      }
+      const prev = pos > 0 ? line[pos - 1] : undefined;
+      state.pos += 1;
+      if (prev !== '-' && prev !== '.' && !lineHasErRelationDelimiter(line)) {
+        return { kind: 'extra-close-brace', col: pos + 1 };
+      }
       continue;
     }
     if (ch === '|') {
@@ -16838,7 +17165,32 @@ const advanceErInitialUntilEvent = (
         if (aliasChar === '"') {
           const closeQuote = line.indexOf('"', scan + 1);
           if (closeQuote === -1) {
+            if (quoteTracker !== undefined && lineNumber !== undefined) {
+              recordErQuoteChar(
+                quoteTracker,
+                lineNumber,
+                scan + 1,
+                false,
+                hasSuspiciousTrailingAfterQuote(line, scan + 1, false)
+              );
+            }
             break;
+          }
+          if (quoteTracker !== undefined && lineNumber !== undefined) {
+            recordErQuoteChar(
+              quoteTracker,
+              lineNumber,
+              scan + 1,
+              false,
+              hasSuspiciousTrailingAfterQuote(line, scan + 1, false)
+            );
+            recordErQuoteChar(
+              quoteTracker,
+              lineNumber,
+              closeQuote + 1,
+              false,
+              hasSuspiciousTrailingAfterQuote(line, closeQuote + 1, false)
+            );
           }
           scan = closeQuote + 1;
           continue;
@@ -16918,6 +17270,33 @@ const advanceErInitialUntilEvent = (
       const afterSubgraph = line[pos + 8];
       if (afterSubgraph === undefined || isErHorizontalSpace(afterSubgraph)) {
         const name = extractErSubgraphName(line, pos + 8);
+        if (quoteTracker !== undefined && lineNumber !== undefined) {
+          let quoteScan = pos + 8;
+          while (quoteScan < line.length) {
+            const subChar = line[quoteScan];
+            if (subChar === '%' && line[quoteScan + 1] === '%') {
+              if (line[quoteScan + 2] === '{') {
+                const directiveEnd = line.indexOf('}%%', quoteScan + 3);
+                if (directiveEnd === -1) {
+                  break;
+                }
+                quoteScan = directiveEnd + 3;
+                continue;
+              }
+              break;
+            }
+            if (subChar === '"') {
+              recordErQuoteChar(
+                quoteTracker,
+                lineNumber,
+                quoteScan + 1,
+                false,
+                hasSuspiciousTrailingAfterQuote(line, quoteScan + 1, false)
+              );
+            }
+            quoteScan++;
+          }
+        }
         state.lastEntityToken = undefined;
         consumeRestOfLineForDirective(line, pos + 8, state);
         return {
@@ -16930,11 +17309,11 @@ const advanceErInitialUntilEvent = (
 
     if (
       matchesLowercaseWordAt(line, pos, 'end') &&
-      (pos + 3 >= line.length || !isAsciiWordCharCode(line.charCodeAt(pos + 3)))
+      (pos + 3 >= line.length || !isErUnicodeTextCharCode(line.charCodeAt(pos + 3)))
     ) {
       state.lastEntityToken = undefined;
       state.pos = pos + 3;
-      return { kind: 'end' };
+      return { kind: 'end', col: pos + 1 };
     }
 
     if (matchesLowercaseWordAt(line, pos, 'erdiagram')) {
@@ -16973,7 +17352,8 @@ const advanceErInitialUntilEvent = (
 /**
  * Performs a single-pass O(N) structural scan of a Mermaid ER diagram (`erDiagram`) to track
  * `ENTITY { ... }` attribute blocks, `subgraph ... end` blocks, `accDescr { ... }` blocks,
- * per-line structural contexts, and any illegal nested `{` inside an open entity block.
+ * per-line structural contexts, unclosed backticks/quotes, stray closing tokens, and any
+ * illegal nested `{` inside an open entity block.
  *
  * Strictly distinguishes crow's-foot relationship braces (`o{`, `|{`, `}o`, `}|`) from entity
  * block delimiters while ignoring `%%` comments, `%%{...}%%` directives, `"..."` strings
@@ -16995,6 +17375,10 @@ export function scanErDiagramStructure(
   const subgraphStack: ErDiagramBlockEntry[] = [];
   let activeEntityBlock: ErBlockStackFrame | undefined;
   let nestedBraceInEntity: ErDiagramStructure['nestedBraceInEntity'];
+  let activeBacktick: ErDiagramStructure['unclosedBacktickInEntity'];
+  const quoteTracker: ErQuoteTracker = {};
+  const extraCloseBraces: { line: number; col: number }[] = [];
+  const extraEnds: { line: number; col: number }[] = [];
   let inAccDescr = false;
   let inDirective = false;
 
@@ -17004,6 +17388,7 @@ export function scanErDiagramStructure(
       inEntityBlock: !inAccDescr && activeEntityBlock !== undefined,
       inSubgraph: !inAccDescr && subgraphStack.length > 0,
       inAccDescr,
+      ...(inDirective ? { inDirective: true } : {}),
     });
 
     if (!inDirective && isCommentRawLine(line)) {
@@ -17011,7 +17396,6 @@ export function scanErDiagramStructure(
     }
 
     let inDoubleQuote = false;
-    let inBacktick = false;
     const lineState: ErInitialScanState = {
       pos: 0,
       inDirective,
@@ -17034,17 +17418,25 @@ export function scanErDiagramStructure(
 
         const ch = line[lineState.pos];
 
-        if (inDoubleQuote) {
-          if (ch === '"') {
-            inDoubleQuote = false;
+        // `<block_bq>` persists across lines and swallows `}`, `"`, `{`, and `%%` until `` ` ``
+        if (activeBacktick !== undefined) {
+          if (ch === '`') {
+            activeBacktick = undefined;
           }
           lineState.pos++;
           continue;
         }
 
-        if (inBacktick) {
-          if (ch === '`') {
-            inBacktick = false;
+        if (inDoubleQuote) {
+          if (ch === '"') {
+            inDoubleQuote = false;
+            recordErQuoteChar(
+              quoteTracker,
+              i + 1,
+              lineState.pos + 1,
+              true,
+              hasSuspiciousTrailingAfterQuote(line, lineState.pos + 1, true)
+            );
           }
           lineState.pos++;
           continue;
@@ -17067,12 +17459,23 @@ export function scanErDiagramStructure(
 
         if (ch === '"') {
           inDoubleQuote = true;
+          recordErQuoteChar(
+            quoteTracker,
+            i + 1,
+            lineState.pos + 1,
+            true,
+            hasSuspiciousTrailingAfterQuote(line, lineState.pos + 1, true)
+          );
           lineState.pos++;
           continue;
         }
 
         if (ch === '`') {
-          inBacktick = true;
+          activeBacktick = {
+            line: i + 1,
+            col: lineState.pos + 1,
+            entityLine: activeEntityBlock.entry.line,
+          };
           lineState.pos++;
           continue;
         }
@@ -17097,6 +17500,7 @@ export function scanErDiagramStructure(
             activeEntityBlock.extraBraceDepth--;
           } else {
             activeEntityBlock = undefined;
+            activeBacktick = undefined;
             lineState.lastEntityToken = undefined;
           }
           lineState.pos++;
@@ -17107,7 +17511,7 @@ export function scanErDiagramStructure(
         continue;
       }
 
-      const event = advanceErInitialUntilEvent(line, lineState);
+      const event = advanceErInitialUntilEvent(line, lineState, quoteTracker, i + 1);
       if (!event) {
         break;
       }
@@ -17123,7 +17527,7 @@ export function scanErDiagramStructure(
           extraBraceDepth: 0,
         };
         inDoubleQuote = false;
-        inBacktick = false;
+        activeBacktick = undefined;
       } else if (event.kind === 'subgraph') {
         subgraphStack.push({
           kind: 'subgraph',
@@ -17132,8 +17536,17 @@ export function scanErDiagramStructure(
           ...(event.name !== undefined ? { name: event.name } : {}),
           rawLine: line,
         });
+      } else if (event.kind === 'extra-close-brace') {
+        if (extraCloseBraces.length < 50) {
+          extraCloseBraces.push({ line: i + 1, col: event.col });
+        }
       } else if (subgraphStack.length > 0) {
         subgraphStack.pop();
+      } else if (extraEnds.length < 50 && skipErSpacesAndDirectives(line, 0) === event.col - 1) {
+        const afterEnd = skipErSpacesAndDirectives(line, event.col - 1 + 3);
+        if (afterEnd >= line.length || line[afterEnd] === ';' || line.startsWith('%%', afterEnd)) {
+          extraEnds.push({ line: i + 1, col: event.col });
+        }
       }
     }
 
@@ -17145,9 +17558,29 @@ export function scanErDiagramStructure(
     ? [...subgraphStack, activeEntityBlock.entry]
     : [...subgraphStack];
 
+  let unclosedOrSwallowedQuote: ErDiagramStructure['unclosedOrSwallowedQuote'];
+  if (quoteTracker.firstCrossLineQuote !== undefined) {
+    unclosedOrSwallowedQuote = {
+      openLine: quoteTracker.firstCrossLineQuote.openLine,
+      openCol: quoteTracker.firstCrossLineQuote.openCol,
+      closedOnLine: quoteTracker.firstCrossLineQuote.closedOnLine,
+      inEntityBlock: quoteTracker.firstCrossLineQuote.inEntityBlock,
+    };
+  } else if (quoteTracker.activeQuote !== undefined) {
+    unclosedOrSwallowedQuote = {
+      openLine: quoteTracker.activeQuote.openLine,
+      openCol: quoteTracker.activeQuote.openCol,
+      inEntityBlock: quoteTracker.activeQuote.inEntityBlock,
+    };
+  }
+
   return {
     unclosedBlocks,
     ...(nestedBraceInEntity ? { nestedBraceInEntity } : {}),
+    ...(activeBacktick ? { unclosedBacktickInEntity: activeBacktick } : {}),
+    ...(unclosedOrSwallowedQuote ? { unclosedOrSwallowedQuote } : {}),
+    ...(extraCloseBraces.length > 0 ? { extraCloseBraces } : {}),
+    ...(extraEnds.length > 0 ? { extraEnds } : {}),
     lineContexts,
   };
 }
@@ -18670,22 +19103,186 @@ const lineHasErStyleSeparator = (line: string): boolean => {
   return false;
 };
 
+const isStrandedErTopLevelLine = (
+  line: string,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): boolean =>
+  !slice.isInline &&
+  structure.unclosedBlocks.some((b) => b.kind === 'entity') &&
+  (ER_NON_RELATION_LINE_RE.test(line) ||
+    lineOpensErEntityBlock(line) ||
+    lineHasErStyleSeparator(line) ||
+    parseErRelationshipLine(line) !== undefined ||
+    findErInvalidArrowMatch(line) !== undefined);
+
+const isValidErPlainAttributeWord = (text: string): boolean => {
+  // `erDiagram.jison` runs without `%options flex` (first-rule-wins), so rule 35
+  // `\b((?:PK)|(?:FK)|(?:UK))\b` steals prefixes of `pk-id`, `pk.code`, `fk[0]`, `uk(1)`.
+  if (text.length === 0 || /^(?:pk|fk|uk)\b/i.test(text)) {
+    return false;
+  }
+  const firstCode = text.charCodeAt(0);
+  const validStart =
+    firstCode === 0x2a ||
+    (firstCode >= 0x41 && firstCode <= 0x5a) ||
+    (firstCode >= 0x61 && firstCode <= 0x7a) ||
+    firstCode === 0x5f ||
+    firstCode >= 0xc0;
+  if (!validStart) {
+    return false;
+  }
+  for (let idx = 1; idx < text.length; idx++) {
+    const code = text.charCodeAt(idx);
+    const validChar =
+      isAsciiWordCharCode(code) ||
+      code >= 0xc0 ||
+      code === 0x2d || // '-'
+      code === 0x5b || // '['
+      code === 0x5d || // ']'
+      code === 0x28 || // '('
+      code === 0x29 || // ')'
+      code === 0x2e || // '.'
+      code === 0x2c || // ','
+      code === 0x2a; // '*'
+    if (!validChar) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isValidErAttributeWord = (token: string): boolean => {
+  if (token.length === 0) {
+    return false;
+  }
+  if (token.startsWith('`')) {
+    return token.length >= 3 && token.endsWith('`') && token.indexOf('`', 1) === token.length - 1;
+  }
+  if (/^(?:pk|fk|uk)\b/i.test(token)) {
+    return false;
+  }
+  const firstTilde = token.indexOf('~');
+  const lastTilde = firstTilde !== -1 ? token.lastIndexOf('~') : -1;
+  if (firstTilde !== -1 && lastTilde > firstTilde) {
+    for (let idx = 0; idx < token.length; idx++) {
+      const ch = token[idx];
+      if (
+        ch === '"' ||
+        ch === '`' ||
+        ch === '{' ||
+        ch === '}' ||
+        (ch === '%' && token[idx + 1] === '%')
+      ) {
+        return false;
+      }
+      if (
+        (idx < firstTilde || idx > lastTilde) &&
+        (isErHorizontalSpace(ch) || ch === ';' || ch === ':' || ch === "'")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return isValidErPlainAttributeWord(token);
+};
+
+const isCleanErAttributeLine = (text: string): boolean => {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  for (let idx = 0; idx < trimmed.length; idx++) {
+    const ch = trimmed[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '{' || ch === '}' || (ch === '%' && trimmed[idx + 1] === '%')) {
+      return false;
+    }
+  }
+  if (inDoubleQuote || inBacktick || hasErAttributePrefixSyntaxError(trimmed)) {
+    return false;
+  }
+
+  const tokens = tokenizeErAttributeBody(trimmed);
+  if (tokens.length < 2) {
+    return false;
+  }
+
+  let idx = 0;
+  let attrCount = 0;
+  while (idx < tokens.length) {
+    const typeToken = tokens[idx];
+    if (typeToken.kind !== 'word' || !isValidErAttributeWord(typeToken.text)) {
+      return false;
+    }
+    idx++;
+    if (idx < tokens.length && tokens[idx].kind === 'question') {
+      idx++;
+    }
+    if (idx >= tokens.length) {
+      return false;
+    }
+    const nameToken = tokens[idx];
+    if (nameToken.kind !== 'word' || !isValidErAttributeWord(nameToken.text)) {
+      return false;
+    }
+    idx++;
+    if (idx < tokens.length && tokens[idx].kind === 'key') {
+      idx++;
+      while (idx < tokens.length && tokens[idx].kind === 'comma') {
+        idx++;
+        if (idx >= tokens.length || tokens[idx].kind !== 'key') {
+          return false;
+        }
+        idx++;
+      }
+      if (idx < tokens.length && tokens[idx].kind === 'key') {
+        return false;
+      }
+    }
+    if (idx < tokens.length && tokens[idx].kind === 'comment') {
+      const commentText = tokens[idx].text;
+      if (commentText.length < 2 || !commentText.endsWith('"')) {
+        return false;
+      }
+      idx++;
+    }
+    attrCount++;
+  }
+  return attrCount > 0;
+};
+
 const findErInvalidAttributeSyntax = (
   line: string,
   lineNumber: number,
   slice: ErAttrBodySlice,
   structure: ErDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
-  // Stranded top-level guard: when an entity block is unclosed, yield top-level lines to Priority 6
-  if (
-    !slice.isInline &&
-    structure.unclosedBlocks.some((b) => b.kind === 'entity') &&
-    (ER_NON_RELATION_LINE_RE.test(line) ||
-      lineOpensErEntityBlock(line) ||
-      lineHasErStyleSeparator(line) ||
-      parseErRelationshipLine(line) !== undefined ||
-      findErInvalidArrowMatch(line) !== undefined)
-  ) {
+  // Stranded top-level guard: when an entity block is unclosed, yield top-level lines to Priority 3
+  if (isStrandedErTopLevelLine(line, slice, structure)) {
     return undefined;
   }
 
@@ -18837,6 +19434,9 @@ const findErInvalidAttributeSyntax = (
   // Normalize any remaining adjacent space-separated `PK|FK|UK` keys in composed fixes
   if (canEmitSuggestion) {
     working = normalizeErAdjacentKeysInBody(working).fixedBody;
+    if (!isCleanErAttributeLine(working)) {
+      canEmitSuggestion = false;
+    }
   }
 
   let hint: string;
@@ -19410,6 +20010,891 @@ const buildErUnclosedBlockDiagnostic = (
   };
 };
 
+const consumeErOptionalEntityAlias = (line: string, pos: number): number => {
+  if (line[pos] !== '[') {
+    return pos;
+  }
+  const innerStart = skipErSpacesAndDirectives(line, pos + 1);
+  const aliasEntity = consumeErEntityName(line, innerStart);
+  if (!aliasEntity) {
+    return -1;
+  }
+  const closePos = skipErSpacesAndDirectives(line, aliasEntity.end);
+  if (line[closePos] !== ']') {
+    return -1;
+  }
+  return closePos + 1;
+};
+
+const isCleanErTopLevelStatement = (
+  stmt: string,
+  structure: ErDiagramStructure,
+  lineNumber: number
+): boolean => {
+  const trimmed = stmt.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+
+  // 1. Valid `end` (only when inside an open subgraph)
+  if (/^end$/i.test(trimmed)) {
+    return Boolean(structure.lineContexts[lineNumber - 1]?.inSubgraph);
+  }
+
+  // 2. Valid `subgraph <entityName>` or `subgraph <entityName> [<entityName>+]`
+  if (matchesLowercaseWordAt(trimmed, 0, 'subgraph') && isErHorizontalSpace(trimmed[8])) {
+    let scan = skipErSpacesAndDirectives(trimmed, 8);
+    const subId = consumeErEntityName(trimmed, scan);
+    if (!subId) {
+      return false;
+    }
+    scan = skipErSpacesAndDirectives(trimmed, subId.end);
+    if (scan >= trimmed.length) {
+      return true;
+    }
+    if (trimmed[scan] !== '[') {
+      return false;
+    }
+    scan = skipErSpacesAndDirectives(trimmed, scan + 1);
+    let titleTokens = 0;
+    while (scan < trimmed.length && trimmed[scan] !== ']') {
+      const word = consumeErEntityName(trimmed, scan);
+      if (!word) {
+        return false;
+      }
+      titleTokens++;
+      scan = skipErSpacesAndDirectives(trimmed, word.end);
+    }
+    if (titleTokens === 0 || trimmed[scan] !== ']') {
+      return false;
+    }
+    return skipErSpacesAndDirectives(trimmed, scan + 1) >= trimmed.length;
+  }
+
+  // 3. Valid ER relationship with valid `: role`
+  const parsedRelation = parseErRelationshipLine(trimmed);
+  if (parsedRelation !== undefined) {
+    if (!parsedRelation.rest.startsWith(':')) {
+      return false;
+    }
+    const roleText = parsedRelation.rest.slice(1).trim();
+    if (roleText.length === 0) {
+      return false;
+    }
+    if (roleText.startsWith('"')) {
+      return (
+        roleText.length >= 2 &&
+        roleText.endsWith('"') &&
+        roleText.indexOf('"', 1) === roleText.length - 1
+      );
+    }
+    return isErSimpleUnquotedRole(roleText);
+  }
+
+  // 4. Standalone entity, entity block opener `{`, or closed inline entity block `{ ... }`
+  const firstPos = skipErSpacesAndDirectives(trimmed, 0);
+  const entity = consumeErEntityName(trimmed, firstPos);
+  if (!entity) {
+    return false;
+  }
+  let scan = consumeErOptionalEntityAlias(trimmed, entity.end);
+  if (scan === -1) {
+    return false;
+  }
+  scan = consumeErStyleClassList(trimmed, scan);
+  if (scan === -1) {
+    return false;
+  }
+  scan = skipErSpacesAndDirectives(trimmed, scan);
+  if (scan >= trimmed.length) {
+    return true;
+  }
+  if (trimmed[scan] === '{') {
+    const afterOpen = skipErSpacesAndDirectives(trimmed, scan + 1);
+    if (afterOpen >= trimmed.length) {
+      return true;
+    }
+    if (trimmed[afterOpen] === '}') {
+      return skipErSpacesAndDirectives(trimmed, afterOpen + 1) >= trimmed.length;
+    }
+    const inlineSpan = findInlineEntityBlockSpan(trimmed);
+    if (
+      inlineSpan !== undefined &&
+      inlineSpan.openIdx === scan &&
+      inlineSpan.closeIdx < trimmed.length &&
+      skipErSpacesAndDirectives(trimmed, inlineSpan.closeIdx + 1) >= trimmed.length
+    ) {
+      return isCleanErAttributeLine(trimmed.slice(inlineSpan.openIdx + 1, inlineSpan.closeIdx));
+    }
+  }
+
+  return false;
+};
+
+const findErHeaderSyntaxError = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  mappedLine: number
+): DiagnosticMistakeMatch | undefined => {
+  const headerLine = rawLines[headerIdx] ?? '';
+  const headerLineNumber = headerIdx + 1;
+  const erStart = skipErSpacesAndDirectives(headerLine, 0);
+  if (erStart >= headerLine.length || !matchesLowercaseWordAt(headerLine, erStart, 'erdiagram')) {
+    return undefined;
+  }
+
+  const directivePrefix = headerLine.slice(0, erStart).trimStart();
+  const canSuggestLength = headerLine.length <= MAX_SUGGESTION_LENGTH;
+  const afterKwIdx = erStart + 9;
+
+  // `erDiagram.jison` rules 19-22 (`.*direction\s+(TB|BT|RL|LR)[^\n]*`) hijack line 1 before `'ER_DIAGRAM'`
+  if (mappedLine <= headerLineNumber + 1) {
+    let dirScan = afterKwIdx;
+    while (dirScan < headerLine.length) {
+      if (
+        headerLine[dirScan] === '%' &&
+        headerLine[dirScan + 1] === '%' &&
+        headerLine[dirScan + 2] === '{'
+      ) {
+        const directiveEnd = headerLine.indexOf('}%%', dirScan + 3);
+        if (directiveEnd === -1) {
+          break;
+        }
+        dirScan = directiveEnd + 3;
+        continue;
+      }
+      if (
+        (dirScan === afterKwIdx || !isAsciiWordCharCode(headerLine.charCodeAt(dirScan - 1))) &&
+        matchesErDirectionKeywordAt(headerLine, dirScan)
+      ) {
+        let codePos = dirScan + 9;
+        while (codePos < headerLine.length && isErHorizontalSpace(headerLine[codePos])) {
+          codePos++;
+        }
+        const dirCode = headerLine.slice(codePos, codePos + 2).toUpperCase();
+        return {
+          code: 'ER_HEADER_SYNTAX',
+          line: headerLineNumber,
+          column: dirScan + 1,
+          hint: `ER diagram direction ('direction ${dirCode}') cannot appear on the 'erDiagram' header line. Place 'direction ${dirCode}' on its own line below 'erDiagram'.`,
+        };
+      }
+      dirScan++;
+    }
+  }
+
+  // Glued suffix after `erDiagram` (`erDiagram_v2`, `erDiagram_beta`, `erDiagramFoo`, `erDiagram：`, `erDiagram；`)
+  if (
+    afterKwIdx < headerLine.length &&
+    isErUnicodeTextCharCode(headerLine.charCodeAt(afterKwIdx))
+  ) {
+    let tokenEnd = afterKwIdx + 1;
+    while (
+      tokenEnd < headerLine.length &&
+      isErUnicodeTextCharCode(headerLine.charCodeAt(tokenEnd))
+    ) {
+      tokenEnd++;
+    }
+    const badToken = headerLine.slice(erStart, tokenEnd);
+    const suffixOnly = badToken.slice(9);
+    const restAfterToken = headerLine.slice(tokenEnd);
+    const inlineDir = extractErInlineDirection(restAfterToken);
+    const normalizedRest = canSuggestLength ? normalizeErHeaderRest(restAfterToken) : undefined;
+    if (/^[：；]+$/.test(suffixOnly)) {
+      if (mappedLine > headerLineNumber + 1) {
+        return undefined;
+      }
+      return {
+        code: 'ER_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column: afterKwIdx + 1,
+        hint:
+          inlineDir !== undefined
+            ? `The 'erDiagram' header cannot be followed by '${suffixOnly[0]}'. Write 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `The 'erDiagram' header cannot be followed by '${suffixOnly[0]}'. Write 'erDiagram' on its own line.`,
+        suggestion:
+          normalizedRest !== undefined ? `${directivePrefix}erDiagram${normalizedRest}` : undefined,
+      };
+    }
+    if (mappedLine !== headerLineNumber) {
+      return undefined;
+    }
+    return {
+      code: 'ER_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: erStart + 1,
+      hint:
+        inlineDir !== undefined
+          ? `Invalid ER diagram header '${truncateHintExcerpt(badToken, 32)}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+          : `Invalid ER diagram header '${truncateHintExcerpt(badToken, 32)}'. Start the diagram with 'erDiagram' on its own line.`,
+      suggestion:
+        normalizedRest !== undefined ? `${directivePrefix}erDiagram${normalizedRest}` : undefined,
+    };
+  }
+
+  const restIdx = skipErSpacesAndDirectives(headerLine, afterKwIdx);
+  if (restIdx >= headerLine.length || mappedLine > headerLineNumber + 1) {
+    return undefined;
+  }
+
+  const restChar = headerLine[restIdx];
+  const cleanPrefix = headerLine.slice(0, restIdx).trim();
+
+  if (restChar === ':' || restChar === ';' || restChar === '：' || restChar === '；') {
+    const rawRest = headerLine.slice(restIdx);
+    const inlineDir = extractErInlineDirection(rawRest);
+    const normalizedRest = canSuggestLength ? normalizeErHeaderRest(rawRest) : undefined;
+    return {
+      code: 'ER_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: restIdx + 1,
+      hint:
+        inlineDir !== undefined
+          ? `The 'erDiagram' header cannot be followed by '${restChar}'. Write 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+          : `The 'erDiagram' header cannot be followed by '${restChar}'. Write 'erDiagram' on its own line.`,
+      suggestion:
+        normalizedRest !== undefined && cleanPrefix.length > 0
+          ? `${cleanPrefix}${normalizedRest}`
+          : undefined,
+    };
+  }
+
+  if (restChar === '{') {
+    return {
+      code: 'ER_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: restIdx + 1,
+      hint: "The 'erDiagram' header cannot be followed by '{'. Write 'erDiagram' on its own line without outer braces.",
+    };
+  }
+
+  if (headerLine.startsWith('%%', restIdx) && !headerLine.startsWith('%%{', restIdx)) {
+    return {
+      code: 'ER_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: restIdx + 1,
+      hint: "Inline '%%' comments are not allowed on the 'erDiagram' header line. Move comments to their own line.",
+      suggestion: canSuggestLength && cleanPrefix.length > 0 ? cleanPrefix : undefined,
+    };
+  }
+
+  return undefined;
+};
+
+const buildErUnclosedBacktickDiagnostic = (
+  structure: ErDiagramStructure,
+  rawLines: readonly string[]
+): DiagnosticMistakeMatch | undefined => {
+  const backtickInfo = structure.unclosedBacktickInEntity;
+  if (backtickInfo === undefined) {
+    return undefined;
+  }
+
+  const line = rawLines[backtickInfo.line - 1] ?? '';
+  let suggestion: string | undefined;
+  const noUnclosedSubgraph = structure.unclosedBlocks.every((block) => block.kind === 'entity');
+
+  if (
+    noUnclosedSubgraph &&
+    structure.extraCloseBraces === undefined &&
+    structure.extraEnds === undefined &&
+    line.length <= MAX_SUGGESTION_LENGTH
+  ) {
+    const openIdx = backtickInfo.col - 1;
+    const inlineOpenIdx =
+      backtickInfo.line === backtickInfo.entityLine
+        ? findInlineEntityBlockSpan(line)?.openIdx
+        : undefined;
+    const candidateBodyStart =
+      backtickInfo.line === backtickInfo.entityLine
+        ? inlineOpenIdx !== undefined
+          ? inlineOpenIdx + 1
+          : -1
+        : 0;
+    const sameLineCloseBrace = line.indexOf('}', openIdx + 1);
+    if (sameLineCloseBrace !== -1) {
+      let insertPos = sameLineCloseBrace;
+      while (insertPos > openIdx + 1 && isErHorizontalSpace(line[insertPos - 1])) {
+        insertPos--;
+      }
+      const trailingAfterBrace = line.slice(sameLineCloseBrace + 1).trim();
+      if (
+        trailingAfterBrace.length === 0 &&
+        candidateBodyStart !== -1 &&
+        candidateBodyStart <= openIdx
+      ) {
+        const candidateBody = `${line.slice(candidateBodyStart, insertPos)}\``;
+        if (isCleanErAttributeLine(candidateBody)) {
+          suggestion = `${line.slice(0, insertPos).trimStart()}\`${line.slice(insertPos).trimEnd()}`;
+        }
+      }
+    } else if (candidateBodyStart !== -1 && candidateBodyStart <= openIdx) {
+      // Multi-line: only suggest closing `` ` `` if a later non-comment line actually provides `}`
+      let hasLaterCloseBrace = false;
+      for (let row = backtickInfo.line; row < rawLines.length; row++) {
+        const laterLine = rawLines[row] ?? '';
+        if (!isCommentRawLine(laterLine) && laterLine.includes('}')) {
+          hasLaterCloseBrace = true;
+          break;
+        }
+      }
+      if (hasLaterCloseBrace) {
+        const candidateBody = `${line.slice(candidateBodyStart).trimEnd()}\``;
+        if (isCleanErAttributeLine(candidateBody)) {
+          suggestion = `${line.trim()}\``;
+        }
+      }
+    }
+  }
+
+  return {
+    code: 'ER_UNCLOSED_QUOTE',
+    line: backtickInfo.line,
+    column: backtickInfo.col,
+    hint: "Unclosed backtick '`' in entity attribute. Close the backtick-quoted token with '`' before ending the line.",
+    suggestion,
+  };
+};
+
+const findErInlineComment = (
+  line: string,
+  lineNumber: number,
+  inEntityBlock: boolean,
+  inlineSpan: InlineEntityBlockSpan | undefined,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const trimmed = line.trim();
+  if (trimmed === '%%') {
+    return {
+      code: 'ER_INLINE_COMMENT',
+      line: lineNumber,
+      column: line.indexOf('%%') + 1,
+      hint: "A bare '%%' line is not stripped by Mermaid's comment preprocessor and causes a syntax error. Remove it or add comment text after '%% '.",
+    };
+  }
+
+  if (!line.includes('%%')) {
+    return undefined;
+  }
+
+  // Top-level directives that legitimately consume trailing `%%` text via `[^\n]*`
+  if (!inEntityBlock && inlineSpan === undefined) {
+    const firstPos = skipErSpacesAndDirectives(line, 0);
+    if (
+      firstPos >= line.length ||
+      matchErAccDirectiveAt(line, firstPos) !== undefined ||
+      matchesErDirectionKeywordAt(line, firstPos)
+    ) {
+      return undefined;
+    }
+  }
+
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let commentIdx = -1;
+  const scanStart = inlineSpan !== undefined ? inlineSpan.openIdx + 1 : 0;
+
+  for (let idx = scanStart; idx < line.length; idx++) {
+    const ch = line[idx];
+    const inBlockAtPos = inEntityBlock || (inlineSpan !== undefined && idx < inlineSpan.closeIdx);
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (inBlockAtPos && ch === '`') {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd === -1) {
+          return undefined;
+        }
+        idx = directiveEnd + 2;
+        continue;
+      }
+      commentIdx = idx;
+      break;
+    }
+  }
+
+  if (commentIdx <= 0) {
+    return undefined;
+  }
+
+  const beforeComment = line.slice(0, commentIdx).trimEnd();
+  const trimmedBefore = beforeComment.trim();
+  if (trimmedBefore.length === 0) {
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  if (
+    line.length <= MAX_SUGGESTION_LENGTH &&
+    structure.unclosedBlocks.length === 0 &&
+    structure.extraCloseBraces === undefined &&
+    structure.extraEnds === undefined
+  ) {
+    if (inEntityBlock) {
+      if (trimmedBefore === '}') {
+        suggestion = '}';
+      } else if (trimmedBefore.endsWith('}')) {
+        const attrPart = trimmedBefore.slice(0, -1).trim();
+        if (isCleanErAttributeLine(attrPart)) {
+          suggestion = trimmedBefore;
+        }
+      } else if (isCleanErAttributeLine(trimmedBefore)) {
+        suggestion = trimmedBefore;
+      }
+    } else if (
+      (inlineSpan === undefined || commentIdx > inlineSpan.closeIdx) &&
+      isCleanErTopLevelStatement(trimmedBefore, structure, lineNumber)
+    ) {
+      suggestion = trimmedBefore;
+    }
+  }
+
+  return {
+    code: 'ER_INLINE_COMMENT',
+    line: lineNumber,
+    column: commentIdx + 1,
+    hint:
+      inEntityBlock || inlineSpan !== undefined
+        ? "Inline '%%' comments are not supported in ER diagrams. Move '%%' comments to their own line, or use a '\"...\"' attribute comment inside entity blocks."
+        : "Inline '%%' comments are not supported in ER diagrams. Move '%%' comments to their own line.",
+    suggestion,
+  };
+};
+
+const findErUnclosedQuoteInEntity = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let openQuoteIdx = -1;
+  let openBacktickIdx = -1;
+
+  for (let idx = slice.bodyStart; idx < slice.bodyEnd; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+        openQuoteIdx = -1;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+        openBacktickIdx = -1;
+      }
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd === -1 || directiveEnd + 3 > slice.bodyEnd) {
+          break;
+        }
+        idx = directiveEnd + 2;
+        continue;
+      }
+      break;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      openQuoteIdx = idx;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      openBacktickIdx = idx;
+      continue;
+    }
+  }
+
+  if (inDoubleQuote && openQuoteIdx !== -1) {
+    const swallowed = structure.unclosedOrSwallowedQuote;
+    const isCrossLineSwallowed =
+      swallowed !== undefined &&
+      swallowed.openLine === lineNumber &&
+      swallowed.closedOnLine !== undefined;
+
+    let suggestion: string | undefined;
+    if (
+      !isCrossLineSwallowed &&
+      line.length <= MAX_SUGGESTION_LENGTH &&
+      structure.extraCloseBraces === undefined &&
+      structure.extraEnds === undefined
+    ) {
+      const noUnclosedSubgraph = structure.unclosedBlocks.every((block) => block.kind === 'entity');
+      const closeBraceInQuote =
+        slice.bodyEnd === line.length ? line.indexOf('}', openQuoteIdx + 1) : -1;
+      if (
+        closeBraceInQuote !== -1 &&
+        noUnclosedSubgraph &&
+        line.slice(closeBraceInQuote + 1).trim().length === 0
+      ) {
+        let insertPos = closeBraceInQuote;
+        while (insertPos > openQuoteIdx + 1 && isErHorizontalSpace(line[insertPos - 1])) {
+          insertPos--;
+        }
+        const candidateBody = `${line.slice(slice.bodyStart, insertPos)}"`;
+        if (isCleanErAttributeLine(candidateBody)) {
+          suggestion = `${line.slice(0, insertPos).trimStart()}"${line.slice(insertPos).trimEnd()}`;
+        }
+      } else if (structure.unclosedBlocks.length === 0) {
+        const candidateBody = `${line.slice(slice.bodyStart, slice.bodyEnd).trimEnd()}"`;
+        if (isCleanErAttributeLine(candidateBody)) {
+          suggestion = buildErAttributeSuggestion(line, slice, candidateBody);
+        }
+      }
+    }
+
+    return {
+      code: 'ER_UNCLOSED_QUOTE',
+      line: lineNumber,
+      column: openQuoteIdx + 1,
+      hint: isCrossLineSwallowed
+        ? `Unclosed double quote '"' in entity attribute comment (swallows subsequent lines until line ${swallowed.closedOnLine}). Add a closing '"' on line ${lineNumber}.`
+        : "Unclosed double quote '\"' in entity attribute comment. Add a closing '\"' at the end of the comment.",
+      suggestion,
+    };
+  }
+
+  if (inBacktick && openBacktickIdx !== -1) {
+    let suggestion: string | undefined;
+    if (
+      slice.isInline &&
+      slice.bodyEnd === line.length &&
+      line.length <= MAX_SUGGESTION_LENGTH &&
+      structure.unclosedBlocks.every((block) => block.kind === 'entity')
+    ) {
+      const closeBraceInBacktick = line.indexOf('}', openBacktickIdx + 1);
+      if (closeBraceInBacktick !== -1 && line.slice(closeBraceInBacktick + 1).trim().length === 0) {
+        let insertPos = closeBraceInBacktick;
+        while (insertPos > openBacktickIdx + 1 && isErHorizontalSpace(line[insertPos - 1])) {
+          insertPos--;
+        }
+        const candidateBody = `${line.slice(slice.bodyStart, insertPos)}\``;
+        if (isCleanErAttributeLine(candidateBody)) {
+          suggestion = `${line.slice(0, insertPos).trimStart()}\`${line.slice(insertPos).trimEnd()}`;
+        }
+      }
+    }
+    return {
+      code: 'ER_UNCLOSED_QUOTE',
+      line: lineNumber,
+      column: openBacktickIdx + 1,
+      hint: "Unclosed backtick '`' in entity attribute. Close the backtick-quoted token with '`' before ending the line.",
+      suggestion,
+    };
+  }
+
+  return undefined;
+};
+
+const findErUnclosedQuoteTopLevel = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!line.includes('"')) {
+    return undefined;
+  }
+
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  if (firstPos >= line.length) {
+    return undefined;
+  }
+  if (
+    matchErAccDirectiveAt(line, firstPos) !== undefined ||
+    matchesErDirectionKeywordAt(line, firstPos) ||
+    (matchesLowercaseWordAt(line, firstPos, 'classdef') &&
+      isErHorizontalSpace(line[firstPos + 8])) ||
+    (matchesLowercaseWordAt(line, firstPos, 'style') && isErHorizontalSpace(line[firstPos + 5])) ||
+    (matchesLowercaseWordAt(line, firstPos, 'class') && isErHorizontalSpace(line[firstPos + 5]))
+  ) {
+    return undefined;
+  }
+
+  let inDoubleQuote = false;
+  let openQuoteIdx = -1;
+  for (let idx = firstPos; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+        openQuoteIdx = -1;
+      }
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd === -1) {
+          break;
+        }
+        idx = directiveEnd + 2;
+        continue;
+      }
+      break;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      openQuoteIdx = idx;
+    }
+  }
+
+  if (!inDoubleQuote || openQuoteIdx === -1) {
+    return undefined;
+  }
+
+  const swallowed = structure.unclosedOrSwallowedQuote;
+  const isCrossLineSwallowed =
+    swallowed !== undefined &&
+    swallowed.openLine === lineNumber &&
+    swallowed.closedOnLine !== undefined;
+
+  let suggestion: string | undefined;
+  if (
+    !isCrossLineSwallowed &&
+    line.length <= MAX_SUGGESTION_LENGTH &&
+    structure.unclosedBlocks.length === 0 &&
+    structure.extraCloseBraces === undefined &&
+    structure.extraEnds === undefined
+  ) {
+    const candidate = `${line.trim()}"`;
+    const inner = line.slice(openQuoteIdx + 1).trimEnd();
+    const isSafeQuotedEntityContent =
+      inner.length > 0 &&
+      !inner.includes('%') &&
+      !inner.includes('\\') &&
+      !inner.includes('{') &&
+      !inner.includes('}') &&
+      !inner.includes('[') &&
+      !inner.includes(']');
+
+    const parsedRelation = parseErRelationshipLine(candidate);
+    if (parsedRelation?.rest.startsWith(':')) {
+      const roleText = parsedRelation.rest.slice(1).trim();
+      if (
+        roleText.length >= 2 &&
+        roleText.startsWith('"') &&
+        roleText.endsWith('"') &&
+        roleText.indexOf('"', 1) === roleText.length - 1
+      ) {
+        suggestion = candidate;
+      }
+    } else if (firstPos === openQuoteIdx && isSafeQuotedEntityContent) {
+      suggestion = candidate;
+    } else if (
+      matchesLowercaseWordAt(line, firstPos, 'subgraph') &&
+      isErHorizontalSpace(line[firstPos + 8]) &&
+      skipErSpacesAndDirectives(line, firstPos + 8) === openQuoteIdx &&
+      isSafeQuotedEntityContent
+    ) {
+      suggestion = candidate;
+    }
+  }
+
+  return {
+    code: 'ER_UNCLOSED_QUOTE',
+    line: lineNumber,
+    column: openQuoteIdx + 1,
+    hint: isCrossLineSwallowed
+      ? `Unclosed double quote '"' (swallows subsequent lines until line ${swallowed.closedOnLine}). Add a closing '"' on line ${lineNumber}.`
+      : "Unclosed double quote '\"'. Add a matching closing '\"'.",
+    suggestion,
+  };
+};
+
+const findErExtraClosingToken = (
+  lineNumber: number,
+  structure: ErDiagramStructure,
+  bracesOnly = false
+): DiagnosticMistakeMatch | undefined => {
+  if (structure.extraCloseBraces !== undefined) {
+    const braceEntry = structure.extraCloseBraces.find((entry) => entry.line === lineNumber);
+    if (braceEntry !== undefined) {
+      return {
+        code: 'ER_EXTRA_CLOSING_TOKEN',
+        line: lineNumber,
+        column: braceEntry.col,
+        hint: "Unexpected closing '}' with no matching open entity block.",
+      };
+    }
+  }
+  if (!bracesOnly && structure.extraEnds !== undefined) {
+    const endEntry = structure.extraEnds.find((entry) => entry.line === lineNumber);
+    if (endEntry !== undefined) {
+      return {
+        code: 'ER_EXTRA_CLOSING_TOKEN',
+        line: lineNumber,
+        column: endEntry.col,
+        hint: "Unexpected 'end' keyword with no matching open 'subgraph' block.",
+      };
+    }
+  }
+  return undefined;
+};
+
+const ER_SQL_TABLE_PREFIX_RE =
+  /^(?:create[\t ]+table(?:[\t ]+if[\t ]+not[\t ]+exists)?|table|entity)[\t ]+/i;
+
+const findErEntityParenBlock = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (
+    !line.includes('(') ||
+    isCommentRawLine(line) ||
+    ER_NON_RELATION_LINE_RE.test(line) ||
+    lineHasErRelationDelimiter(line)
+  ) {
+    return undefined;
+  }
+
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  if (firstPos >= line.length) {
+    return undefined;
+  }
+
+  const sqlMatch = ER_SQL_TABLE_PREFIX_RE.exec(line.slice(firstPos));
+  const isSqlKeyword = sqlMatch !== null;
+  const isCreateTable = isSqlKeyword && /^create/i.test(sqlMatch[0]);
+  const entityScanStart = isSqlKeyword
+    ? skipErSpacesAndDirectives(line, firstPos + sqlMatch[0].length)
+    : firstPos;
+
+  const entityName = consumeErEntityName(line, entityScanStart);
+  if (!entityName) {
+    return undefined;
+  }
+
+  let afterHeader = entityName.end;
+  if (!isSqlKeyword) {
+    const afterAlias = consumeErOptionalEntityAlias(line, afterHeader);
+    if (afterAlias === -1) {
+      return undefined;
+    }
+    const afterClasses = consumeErStyleClassList(line, afterAlias);
+    if (afterClasses === -1) {
+      return undefined;
+    }
+    afterHeader = afterClasses;
+  }
+
+  const openParenIdx = skipErSpacesAndDirectives(line, afterHeader);
+  if (line[openParenIdx] !== '(') {
+    return undefined;
+  }
+
+  let parenDepth = 1;
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let closeParenIdx = -1;
+  for (let idx = openParenIdx + 1; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth--;
+      if (parenDepth === 0) {
+        closeParenIdx = idx;
+        break;
+      }
+    }
+  }
+
+  if (closeParenIdx !== -1) {
+    let afterClose = skipErSpacesAndDirectives(line, closeParenIdx + 1);
+    if (line[afterClose] === ';') {
+      afterClose = skipErSpacesAndDirectives(line, afterClose + 1);
+    }
+    if (afterClose < line.length) {
+      return undefined;
+    }
+  }
+
+  const entityHeaderText = line.slice(entityName.start, afterHeader).trim();
+  const excerptHeader = truncateHintExcerpt(entityHeaderText, 32);
+
+  let suggestion: string | undefined;
+  if (
+    closeParenIdx !== -1 &&
+    structure.unclosedBlocks.length === 0 &&
+    structure.extraCloseBraces === undefined &&
+    structure.extraEnds === undefined &&
+    line.length <= MAX_SUGGESTION_LENGTH
+  ) {
+    const inner = line.slice(openParenIdx + 1, closeParenIdx).trim();
+    if (inner.length === 0) {
+      suggestion = `${entityHeaderText} {}`;
+    } else if (isCleanErAttributeLine(inner)) {
+      suggestion = `${entityHeaderText} { ${inner} }`;
+    }
+  }
+
+  let hint: string;
+  if (isCreateTable) {
+    hint = `ER diagrams use '{ ... }' entity blocks instead of SQL 'CREATE TABLE ... (...)' syntax (e.g. '${excerptHeader} { ... }').`;
+  } else if (isSqlKeyword) {
+    const keywordLabel = truncateHintExcerpt(sqlMatch[0].trim(), 24);
+    hint = `ER diagrams declare entities directly with '{ ... }' blocks without '${keywordLabel}' or '( ... )' (e.g. '${excerptHeader} { ... }').`;
+  } else {
+    hint =
+      "ER entity attribute blocks use curly braces '{ ... }' instead of parentheses '( ... )'.";
+  }
+
+  return {
+    code: 'ER_ENTITY_PAREN_BLOCK',
+    line: lineNumber,
+    column: isSqlKeyword ? firstPos + 1 : openParenIdx + 1,
+    hint,
+    suggestion,
+  };
+};
+
 const detectErSyntaxMistakes = (
   rawLines: readonly string[],
   mappedLine: number,
@@ -19417,7 +20902,21 @@ const detectErSyntaxMistakes = (
   isEofError: boolean,
   structure: ErDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
-  // Priority 1: Unclosed entity/subgraph at EOF, or nested `{` inside an unclosed entity block
+  // Priority 0: Malformed `erDiagram` header line (`erDiagram:`, `erDiagram;`, `erDiagram{`, `erDiagram_v2`, `erDiagram %%`, `erDiagram direction LR`)
+  const headerError = findErHeaderSyntaxError(rawLines, bodyStartIdx, mappedLine);
+  if (headerError) {
+    return headerError;
+  }
+
+  // Priority 1a: Unclosed backtick inside an entity block at EOF (`<block_bq>` swallows `}` to EOF)
+  if (isEofError && structure.unclosedBacktickInEntity !== undefined) {
+    const unclosedBacktick = buildErUnclosedBacktickDiagnostic(structure, rawLines);
+    if (unclosedBacktick) {
+      return unclosedBacktick;
+    }
+  }
+
+  // Priority 1b/1c: Unclosed entity/subgraph at EOF, or nested `{` inside an unclosed entity block
   if (isEofError) {
     const unclosedAtEof = buildErUnclosedBlockDiagnostic(structure, rawLines, mappedLine, false);
     if (unclosedAtEof) {
@@ -19439,11 +20938,30 @@ const detectErSyntaxMistakes = (
   }
 
   const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
-  const candidateIndices = targetIdx - 1 >= bodyStartIdx ? [targetIdx, targetIdx - 1] : [targetIdx];
+  const candidateIndices: number[] = [];
+  // When a multi-line `%%{init: ... }%%` directive starts on `targetIdx` and closes on a later
+  // line with trailing ER syntax (e.g. `"theme": "dark" }}%% USER --> ORDER : places`), Mermaid's
+  // `removeDirectives` collapses both lines into `cleanedLine = targetIdx + 1`; include the closing
+  // directive line first so top-level ER detectors pinpoint the real syntax error on that line.
+  if (structure.lineContexts[targetIdx + 1]?.inDirective) {
+    for (let scan = targetIdx + 1; scan < rawLines.length; scan++) {
+      if (!structure.lineContexts[scan]?.inDirective) {
+        break;
+      }
+      if ((rawLines[scan] ?? '').includes('}%%')) {
+        candidateIndices.push(scan);
+        break;
+      }
+    }
+  }
+  candidateIndices.push(targetIdx);
+  if (targetIdx - 1 >= bodyStartIdx) {
+    candidateIndices.push(targetIdx - 1);
+  }
 
   for (const idx of candidateIndices) {
     const line = rawLines[idx] ?? '';
-    if (isCommentRawLine(line)) {
+    if (isCommentRawLine(line) && line.trim() !== '%%') {
       continue;
     }
     const context = structure.lineContexts[idx];
@@ -19456,37 +20974,151 @@ const detectErSyntaxMistakes = (
     const inlineSpan =
       !inEntityBlock && line.includes('{') ? findInlineEntityBlockSpan(line) : undefined;
     const attrSlice = extractErAttributeBodySlice(line, inEntityBlock, inlineSpan);
+    const isStranded =
+      attrSlice !== undefined && isStrandedErTopLevelLine(line, attrSlice, structure);
 
-    // Priority 2: Space-separated attribute keys (`PK FK` missing comma)
-    if (attrSlice) {
-      const spaceSeparatedKeys = findErAttrSpaceSeparatedKeys(line, lineNumber, attrSlice);
-      if (spaceSeparatedKeys) {
-        return spaceSeparatedKeys;
+    // Priority 2 (Branch A — Inside Entity Block, `!isStranded`)
+    if ((inEntityBlock || inlineSpan !== undefined) && !isStranded) {
+      // 2a: Bare `%%` or inline `%% ...` comment inside entity block (including `} %% note`)
+      const inlineComment = findErInlineComment(
+        line,
+        lineNumber,
+        inEntityBlock,
+        inlineSpan,
+        structure
+      );
+      if (inlineComment) {
+        return inlineComment;
       }
 
-      // Priority 3: Invalid attribute syntax (`:`, `;`, `<T>`, space in `(...)`, UML visibility)
-      const invalidAttr = findErInvalidAttributeSyntax(line, lineNumber, attrSlice, structure);
-      if (invalidAttr) {
-        return invalidAttr;
+      if (attrSlice !== undefined) {
+        // 2b: Unclosed `"` or `` ` `` inside entity attribute
+        const unclosedQuote = findErUnclosedQuoteInEntity(line, lineNumber, attrSlice, structure);
+        if (unclosedQuote) {
+          return unclosedQuote;
+        }
+
+        // 2c: Space-separated attribute keys (`PK FK` missing comma)
+        const spaceSeparatedKeys = findErAttrSpaceSeparatedKeys(line, lineNumber, attrSlice);
+        if (spaceSeparatedKeys) {
+          return spaceSeparatedKeys;
+        }
+
+        // 2i: Invalid attribute syntax (`:`, `;`, `<T>`, space in `(...)`, UML visibility)
+        const invalidAttr = findErInvalidAttributeSyntax(line, lineNumber, attrSlice, structure);
+        if (invalidAttr) {
+          return invalidAttr;
+        }
+      }
+
+      if (!inEntityBlock && inlineSpan !== undefined) {
+        // Stray extra `}` after a closed inline entity block (`USER { int id } }`)
+        const extraInlineBrace = findErExtraClosingToken(lineNumber, structure, true);
+        if (extraInlineBrace) {
+          return extraInlineBrace;
+        }
       }
     }
 
+    // Priority 2 (Branch B — Top-Level, `!inEntityBlock && !inlineSpan`)
     if (!inEntityBlock && !inlineSpan) {
-      // Priority 4: Flowchart/UML/ratio/full-width arrow used in ER relationship
-      const invalidArrow = findErInvalidArrow(line, lineNumber, idx !== targetIdx);
-      if (invalidArrow) {
-        return invalidArrow;
+      let topLevelLine = line;
+      let multiLineDirPrefix: string | undefined;
+      if (context?.inDirective) {
+        const dirClose = line.indexOf('}%%');
+        if (dirClose === -1) {
+          continue;
+        }
+        multiLineDirPrefix = line.slice(0, dirClose + 3);
+        topLevelLine = ' '.repeat(multiLineDirPrefix.length) + line.slice(dirClose + 3);
       }
 
-      // Priority 5: Valid ER relationship missing `: <label>` role
-      const missingRole = findErMissingRoleLabel(line, lineNumber);
+      // 2l: Bare `%%` or inline `%% ...` comment at top level
+      const inlineComment = findErInlineComment(
+        topLevelLine,
+        lineNumber,
+        false,
+        undefined,
+        structure
+      );
+      if (inlineComment) {
+        return multiLineDirPrefix !== undefined
+          ? {
+              ...inlineComment,
+              suggestion:
+                inlineComment.suggestion !== undefined
+                  ? `${multiLineDirPrefix} ${inlineComment.suggestion.trimStart()}`
+                  : undefined,
+            }
+          : inlineComment;
+      }
+
+      // 2m: Unclosed `"` at top level
+      const unclosedQuote = findErUnclosedQuoteTopLevel(topLevelLine, lineNumber, structure);
+      if (unclosedQuote) {
+        return multiLineDirPrefix !== undefined
+          ? { ...unclosedQuote, suggestion: undefined }
+          : unclosedQuote;
+      }
+
+      // 2n: Stray `}` or `end` at top level
+      const extraClosing = findErExtraClosingToken(lineNumber, structure);
+      if (extraClosing) {
+        return extraClosing;
+      }
+
+      // 2o: Parenthesized entity block / SQL `CREATE TABLE ... (...)`
+      const parenBlock = findErEntityParenBlock(topLevelLine, lineNumber, structure);
+      if (parenBlock) {
+        return multiLineDirPrefix !== undefined
+          ? { ...parenBlock, suggestion: undefined }
+          : parenBlock;
+      }
+
+      // 2v: Flowchart/UML/ratio/full-width arrow used in ER relationship
+      const invalidArrow = findErInvalidArrow(topLevelLine, lineNumber, idx !== targetIdx);
+      if (invalidArrow) {
+        return multiLineDirPrefix !== undefined
+          ? {
+              ...invalidArrow,
+              suggestion:
+                invalidArrow.suggestion !== undefined
+                  ? `${multiLineDirPrefix} ${invalidArrow.suggestion.trimStart()}`
+                  : undefined,
+            }
+          : invalidArrow;
+      }
+
+      // 2y: Valid ER relationship missing `: <label>` role
+      const missingRole = findErMissingRoleLabel(topLevelLine, lineNumber);
       if (missingRole) {
-        return missingRole;
+        return multiLineDirPrefix !== undefined
+          ? {
+              ...missingRole,
+              suggestion:
+                missingRole.suggestion !== undefined
+                  ? `${multiLineDirPrefix} ${missingRole.suggestion.trimStart()}`
+                  : undefined,
+            }
+          : missingRole;
       }
     }
   }
 
-  // Priority 6: Unclosed block structural fallback when no line-local detector matched
+  // Priority 3: Cross-line swallowed/unclosed quote fallback, then unclosed block fallback
+  if (structure.unclosedOrSwallowedQuote !== undefined) {
+    const swallowed = structure.unclosedOrSwallowedQuote;
+    return {
+      code: 'ER_UNCLOSED_QUOTE',
+      line: swallowed.openLine,
+      column: swallowed.openCol,
+      hint:
+        swallowed.closedOnLine !== undefined
+          ? `Unclosed double quote '"' opened on line ${swallowed.openLine} (swallows subsequent lines until line ${swallowed.closedOnLine}). Add a closing '"' on line ${swallowed.openLine}.`
+          : `Unclosed double quote '"' opened on line ${swallowed.openLine}. Add a matching closing '"'.`,
+    };
+  }
+
   return buildErUnclosedBlockDiagnostic(structure, rawLines, mappedLine, false);
 };
 
@@ -103163,9 +104795,7 @@ const scanRailroadStructure = (
   let firstError: RailroadError | undefined;
 
   const recordError = (err: RailroadError): void => {
-    if (firstError === undefined) {
-      firstError = err;
-    }
+    firstError ??= err;
   };
   const hasError = (): boolean => firstError !== undefined;
 
@@ -103203,6 +104833,7 @@ const scanRailroadStructure = (
       });
     };
 
+    const lastDirectiveClose = sliceText.lastIndexOf('}%%');
     let pos = 0;
     while (pos < sliceLen) {
       const code = sliceText.charCodeAt(pos);
@@ -103231,7 +104862,10 @@ const scanRailroadStructure = (
           if (lineHadNonDirectiveNonWs) {
             lineHadMidLineDirective = true;
           }
-          const closeIdx = sliceText.indexOf('}%%', k);
+          // Matches live `directiveRegex` (`(?:}%{2})?` optional close): a named `%%{init:`
+          // directive without `}%%` is stripped through EOF by Mermaid's `removeDirectives`,
+          // whereas unnamed `%%{ {` is NOT matched and falls through to `%%` EOL comment.
+          const closeIdx = k <= lastDirectiveClose ? sliceText.indexOf('}%%', k) : -1;
           const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
           let crossedNewline = false;
           for (let j = pos; j < dirEnd; j++) {
@@ -103468,7 +105102,41 @@ const scanRailroadStructure = (
     return true;
   };
 
-  const processLine = (entry: RailroadPostDirLine): void => {
+  // Strictly O(N) total across the document: checks whether a subsequent line closes
+  // Langium's `EBNF_SPECIAL_SEQUENCE: /\?(?=[^?;]*[^?\s;][^?;]*\?)[^?;]*\?/` before `;`.
+  const hasEbnfCrossLineSpecialSeqClose = (
+    startLineIdx: number,
+    initialHasNonWs: boolean
+  ): boolean => {
+    const totalCount = postDirLines !== undefined ? postDirLines.length : rawLines.length;
+    let seenNonWs = initialHasNonWs;
+    for (let nextIdx = startLineIdx; nextIdx < totalCount; nextIdx++) {
+      const nextCode =
+        postDirLines !== undefined ? postDirLines[nextIdx].text : (rawLines[nextIdx] ?? '');
+      const nextColOffset = postDirLines !== undefined ? postDirLines[nextIdx].colOffset : 0;
+      if (nextColOffset === 0) {
+        const trimLeft = nextCode.trimStart();
+        if (trimLeft.startsWith('%%') && !trimLeft.startsWith('%%{') && trimLeft.length > 2) {
+          continue;
+        }
+      }
+      for (let k = 0; k < nextCode.length; k++) {
+        const sc = nextCode.charCodeAt(k);
+        if (sc === 0x3b) {
+          return false;
+        }
+        if (sc === 0x3f) {
+          return seenNonWs;
+        }
+        if (!isJsWhitespaceCode(sc)) {
+          seenNonWs = true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const processLine = (entry: RailroadPostDirLine, lineIndex: number): void => {
     const code = entry.text;
     const rawLine = entry.rawLine;
     const colOffset = entry.colOffset;
@@ -103607,6 +105275,8 @@ const scanRailroadStructure = (
       }
       inSpecialSeq = undefined;
       ebnfPhase = 'AFTER_TERM';
+      hasExprTokenBeforeLastId = true;
+      lastRhsIdStartIdx = -1;
       cur = j;
       markExprTokenEnd(entry, cur);
     }
@@ -104811,6 +106481,12 @@ const scanRailroadStructure = (
             inSpecialSeq = { line: rawLine, col: colOffset + cur + 1, hasNonWs };
             break;
           }
+          // Even in `AFTER_TERM` (postfix `?` position), Langium's `EBNF_SPECIAL_SEQUENCE`
+          // matches across newlines whenever another `?` appears before `;` with non-ws between.
+          if (!hitSemi && hasEbnfCrossLineSpecialSeqClose(lineIndex + 1, hasNonWs)) {
+            inSpecialSeq = { line: rawLine, col: colOffset + cur + 1, hasNonWs };
+            break;
+          }
           // Postfix `?` operator
           cur++;
           markExprTokenEnd(entry, cur);
@@ -105861,24 +107537,27 @@ const scanRailroadStructure = (
 
   // Drive line loop with immediate fail-fast and zero eager array allocation on non-directive inputs
   if (postDirLines !== undefined) {
-    for (const postDirLine of postDirLines) {
+    for (const [idx, postDirLine] of postDirLines.entries()) {
       if (hasError()) {
         break;
       }
-      processLine(postDirLine);
+      processLine(postDirLine, idx);
     }
   } else {
     for (let i = safeStart; i < rawLines.length; i++) {
       if (hasError()) {
         break;
       }
-      processLine({
-        rawLine: i + 1,
-        colOffset: 0,
-        rawPrefix: '',
-        hadMidLineDirective: false,
-        text: rawLines[i] ?? '',
-      });
+      processLine(
+        {
+          rawLine: i + 1,
+          colOffset: 0,
+          rawPrefix: '',
+          hadMidLineDirective: false,
+          text: rawLines[i] ?? '',
+        },
+        i
+      );
     }
   }
 
@@ -106582,6 +108261,7 @@ export function buildErrorDiagnostic(
   const isRailroad = railroadMode !== undefined;
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
+  const erJisonHash = isEr ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
   const ganttJisonHash = isGantt ? extractJisonHash(error) : undefined;
   const mindmapJisonHash = isMindmap ? extractJisonHash(error) : undefined;
@@ -106600,6 +108280,8 @@ export function buildErrorDiagnostic(
   const rawSequenceToken = sequenceJisonHash?.token;
   const rawSequenceTextHasNewline =
     typeof sequenceJisonHash?.text === 'string' && /[\n\r]/.test(sequenceJisonHash.text);
+  const rawErTextHasNewline =
+    typeof erJisonHash?.text === 'string' && /[\n\r]/.test(erJisonHash.text);
   const rawStateToken = stateJisonHash?.token;
   const rawStateTextHasNewline =
     typeof stateJisonHash?.text === 'string' && /[\n\r]/.test(stateJisonHash.text);
@@ -106676,7 +108358,7 @@ export function buildErrorDiagnostic(
       (agentflowJisonHash.expected.length === 1 && agentflowJisonHash.expected[0] === "'EOF'"));
   const advanceLookahead =
     isClass ||
-    isEr ||
+    (isEr && !(erJisonHash?.token === 'END' && rawErTextHasNewline)) ||
     (isSequence && isSequenceStatementBoundary && !rawSequenceTextHasNewline) ||
     (isState &&
       isStateStatementBoundary &&
@@ -106780,6 +108462,38 @@ export function buildErrorDiagnostic(
           effectiveParsedColumn = colIdx !== -1 ? colIdx + 1 : 1;
         } else {
           effectiveParsedColumn = 1;
+        }
+      }
+    }
+  }
+  // In `erDiagram.jison` (line 57), `"end"\b\s*` swallows trailing newlines, leaving `hash.loc`
+  // on the prior statement line while `hash.line + 1` overshoots past the swallowed newlines.
+  // Subtract the trailing newlines inside `hash.text` to land on the exact `end` line.
+  if (
+    isEr &&
+    erJisonHash?.token === 'END' &&
+    rawErTextHasNewline &&
+    typeof erJisonHash.line === 'number' &&
+    Number.isFinite(erJisonHash.line) &&
+    typeof erJisonHash.text === 'string'
+  ) {
+    const trimmedTok = erJisonHash.text.trim();
+    if (trimmedTok.length > 0 && !trimmedTok.includes('\n') && !trimmedTok.includes('\r')) {
+      const tokEndInText = erJisonHash.text.lastIndexOf(trimmedTok) + trimmedTok.length;
+      const trailingNlCount = (erJisonHash.text.slice(tokEndInText).match(/\r?\n|\r/g) ?? [])
+        .length;
+      const startCleanedLine = Math.max(1, Math.floor(erJisonHash.line) + 1 - trailingNlCount);
+      if (startCleanedLine > parsedPos.cleanedLine) {
+        effectiveCleanedLine = startCleanedLine;
+        if (effectiveCleanedText !== undefined) {
+          const cleanedLines = normalizeNewlines(effectiveCleanedText).split('\n');
+          const tokLineText = cleanedLines[startCleanedLine - 1] ?? '';
+          const colIdx = tokLineText.indexOf(trimmedTok);
+          effectiveParsedColumn = colIdx !== -1 ? colIdx + 1 : 1;
+        } else {
+          const rawTokenLineText = rawLines[startCleanedLine - 1 + frontmatterLineOffset] ?? '';
+          const colIdx = rawTokenLineText.indexOf(trimmedTok);
+          effectiveParsedColumn = colIdx !== -1 ? colIdx + 1 : 1;
         }
       }
     }
