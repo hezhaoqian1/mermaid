@@ -92,4 +92,41 @@ describe('errorRenderer', () => {
     expect(texts.slice(2)).toEqual(['m'.repeat(75), 'one two three four five']);
     expect(svg.node()?.getAttribute('viewBox')).toBe('0 0 2412 612');
   });
+
+  jsdomIt(
+    'condenses verbose Jison Expecting token walls while preserving got token and uses CJK-aligned monospace fallback',
+    ({ svg }) => {
+      const longJisonMsg =
+        "Parse error on line 2:\n...CUSTOMER[\"Primary\"] ||--o{ ORDER\nExpecting 'EOF', 'NEWLINE', 'STYLE_SEPARATOR', 'BLOCK_START', 'title', 'acc_title', 'END', 'SUBGRAPH', got 'ONLY_ONE'";
+      const diag = {
+        db: {
+          getErrorMessage: () => longJisonMsg,
+          getErrorDiagnostic: () => ({
+            code: 'ER_ALIAS_IN_RELATIONSHIP',
+            line: 2,
+            column: 11,
+            visualColumn: 11,
+            sourceLine: '  CUSTOMER["Primary"] ||--o{ ORDER : places',
+            pointer: '          ^',
+            message: longJisonMsg,
+            hint: 'Entity aliases cannot be used inside ER relationship lines.',
+            suggestion: 'CUSTOMER ||--o{ ORDER : places',
+            formatted: '',
+          }),
+        },
+      };
+      draw('', 'svg', '12.3.0', diag as unknown as Diagram);
+
+      const texts = errorTexts();
+      const headline = texts[2];
+      expect(headline).toBe(
+        "Line 2, Col 11: Expecting 'EOF', 'NEWLINE', 'STYLE_SEPARATOR', ..., got 'ONLY_ONE'"
+      );
+      expect(headline).not.toContain('SUBGRAPH');
+
+      const monoNodes = [...svg.node()!.querySelectorAll('text[font-family]')];
+      expect(monoNodes.length).toBeGreaterThanOrEqual(2);
+      expect(monoNodes[0].getAttribute('font-family')).toContain('NSimSun');
+    }
+  );
 });

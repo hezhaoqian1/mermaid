@@ -9,6 +9,7 @@ import { configureSvgSize } from '../../setupGraphViewbox.js';
 const MAX_LINES = 4;
 const MAX_LINE_LENGTH = 75;
 const DIAGNOSTIC_MAX_VISUAL_WIDTH = 74;
+const DIAGNOSTIC_PROSE_MAX_VISUAL_WIDTH = 92;
 const DIAGNOSTIC_SNIPPET_MAX_WIDTH = 66;
 const DIAGNOSTIC_SUGGESTION_MAX_WIDTH = 68;
 const DIAGNOSTIC_MAX_SECTION_LINES = 4;
@@ -16,7 +17,8 @@ const DIAGNOSTIC_MAX_HINT_LINES = 8;
 const DIAGNOSTIC_MAX_SUGGESTION_LINES = 2;
 const DIAGNOSTIC_X = 140;
 const DIAGNOSTIC_LINE_STEP = 60;
-const MONOSPACE_FONT_FAMILY = "Consolas, 'Courier New', monospace";
+const MONOSPACE_FONT_FAMILY =
+  "Consolas, 'NSimSun', 'SimSun', 'MS Gothic', 'Courier New', monospace";
 
 const isXmlControlCode = (code: number): boolean =>
   (code >= 0x00 && code <= 0x08) ||
@@ -42,10 +44,52 @@ const sanitizeSvgText = (text: string): string => {
   return lastClean === 0 ? text : out + text.slice(lastClean);
 };
 
+const condenseJisonExpectingSummary = (summary: string): string => {
+  const prefixMatch = /^expecting\s+/i.exec(summary);
+  if (!prefixMatch) {
+    return summary;
+  }
+  const gotIdx = summary.lastIndexOf(', got ');
+  if (gotIdx === -1) {
+    return summary;
+  }
+  const expectingPart = summary.slice(prefixMatch[0].length, gotIdx);
+  const gotPart = summary.slice(gotIdx + ', got '.length).trim();
+  const tokens: string[] = [];
+  let idx = 0;
+  while (idx < expectingPart.length) {
+    if (expectingPart[idx] !== "'") {
+      return summary;
+    }
+    let end = idx + 1;
+    while (end < expectingPart.length) {
+      if (
+        expectingPart[end] === "'" &&
+        (end + 1 >= expectingPart.length || expectingPart.startsWith(', ', end + 1))
+      ) {
+        break;
+      }
+      end++;
+    }
+    if (end >= expectingPart.length) {
+      return summary;
+    }
+    tokens.push(expectingPart.slice(idx, end + 1));
+    idx = end + 1;
+    if (expectingPart.startsWith(', ', idx)) {
+      idx += 2;
+    }
+  }
+  if (tokens.length > 4) {
+    return `Expecting ${tokens.slice(0, 3).join(', ')}, ..., got ${gotPart}`;
+  }
+  return summary;
+};
+
 const extractConciseErrorSummary = (message: string): string => {
   const cleaned = sanitizeSvgText(message).trim();
   if (!cleaned.includes('\n')) {
-    return cleaned;
+    return condenseJisonExpectingSummary(cleaned);
   }
   const lines = cleaned
     .split('\n')
@@ -53,9 +97,9 @@ const extractConciseErrorSummary = (message: string): string => {
     .filter((line) => line.length > 0);
   const last = lines.at(-1) ?? '';
   if (/^(?:expecting|unexpected)\b/i.test(last)) {
-    return last;
+    return condenseJisonExpectingSummary(last);
   }
-  return lines[0] ?? cleaned;
+  return condenseJisonExpectingSummary(lines[0] ?? cleaned);
 };
 
 const isAsciiSpaceOrControl = (code: number): boolean =>
@@ -337,7 +381,10 @@ const wrapMultiLineHint = (hint: string): RenderedHintLine[] => {
     }
     const indent = ' '.repeat(Math.min(rawIndent.length, 8));
     const monospace = rawIndent.length > 0;
-    const availableWidth = Math.max(20, DIAGNOSTIC_MAX_VISUAL_WIDTH - indent.length);
+    const lineMaxWidth = monospace
+      ? DIAGNOSTIC_MAX_VISUAL_WIDTH
+      : DIAGNOSTIC_PROSE_MAX_VISUAL_WIDTH;
+    const availableWidth = Math.max(20, lineMaxWidth - indent.length);
     const remaining = DIAGNOSTIC_MAX_HINT_LINES - result.length;
     const wrapped = wrapDiagnosticText(body, availableWidth, remaining);
     for (const part of wrapped) {
@@ -399,7 +446,7 @@ const drawDiagnosticDetails = (
   const summarySource = extractConciseErrorSummary(diagnostic.message || fallbackMessage);
   const summaryPrefix = `Line ${diagnostic.line}, Col ${diagnostic.column}`;
   const summaryText = summarySource ? `${summaryPrefix}: ${summarySource}` : summaryPrefix;
-  const summaryLines = wrapDiagnosticText(summaryText);
+  const summaryLines = wrapDiagnosticText(summaryText, DIAGNOSTIC_PROSE_MAX_VISUAL_WIDTH, 2);
 
   let curY = 580;
   for (const line of summaryLines) {

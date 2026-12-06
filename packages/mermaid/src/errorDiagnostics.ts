@@ -20564,7 +20564,7 @@ const findErInlineComment = (
     column: commentIdx + 1,
     hint:
       inEntityBlock || inlineSpan !== undefined
-        ? "Inline '%%' comments are not supported in ER diagrams. Move '%%' comments to their own line, or use a '\"...\"' attribute comment inside entity blocks."
+        ? "Inline '%%' comments are not supported in ER diagrams. Move '%%' comments to their own line, or use a \"...\" attribute comment inside entity blocks."
         : "Inline '%%' comments are not supported in ER diagrams. Move '%%' comments to their own line.",
     suggestion,
   };
@@ -21604,7 +21604,7 @@ const findErSingleQuotedStringInEntity = (
     code: 'ER_SINGLE_QUOTED_STRING',
     line: lineNumber,
     column: slice.bodyStart + openIdx + 1,
-    hint: 'ER attribute comments must use double quotes \'"..."\' instead of single quotes "\'...\'" (e.g. \'int id PK "primary key"\').',
+    hint: 'ER attribute comments must use double quotes ("...") instead of single quotes (\'...\') (e.g. int id PK "primary key").',
     suggestion,
   };
 };
@@ -22944,7 +22944,7 @@ const findErSingleQuotedStringTopLevel = (
     code: 'ER_SINGLE_QUOTED_STRING',
     line: lineNumber,
     column: spans[0].start + 1,
-    hint: 'ER entity names, aliases, and subgraph titles must use double quotes \'"..."\' instead of single quotes "\'...\'" (e.g. \'"My Entity"\').',
+    hint: 'ER entity names, aliases, and subgraph titles must use double quotes ("...") instead of single quotes (\'...\') (e.g. "My Entity").',
     suggestion,
   };
 };
@@ -23511,7 +23511,7 @@ const findErInvalidRoleLabel = (
       code: 'ER_INVALID_ROLE_LABEL',
       line: lineNumber,
       column: roleStartIdx + 1,
-      hint: 'ER relationship role labels must use double quotes \'"..."\' instead of single quotes "\'...\'" (e.g. \': "places"\').',
+      hint: 'ER relationship role labels must use double quotes ("...") instead of single quotes (\'...\') (e.g. : "places").',
       suggestion: buildSuggestion(fixedRole),
     };
   }
