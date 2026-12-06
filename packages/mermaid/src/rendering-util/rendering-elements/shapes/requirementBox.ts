@@ -1,16 +1,28 @@
-import { getNodeClasses, updateNodeBounds } from './util.js';
-import intersect from '../intersect/index.js';
-import type { Node } from '../../types.js';
-import { styles2String, userNodeOverrides } from './handDrawnShapeStyles.js';
-import rough from 'roughjs';
-import type { D3Selection } from '../../../types.js';
-import { calculateTextWidth, decodeEntities } from '../../../utils.js';
-import { getConfig, sanitizeText } from '../../../diagram-api/diagramAPI.js';
-import { createText } from '../../createText.js';
 import { select } from 'd3';
-import type { Requirement, Element } from '../../../diagrams/requirement/types.js';
+import rough from 'roughjs';
+import { getEffectiveHtmlLabels } from '../../../config.js';
+import { getConfig, sanitizeText } from '../../../diagram-api/diagramAPI.js';
+import {
+  computeRequirementBoxLayout,
+  DEFAULT_REQUIREMENT_MAX_CONTENT_WIDTH,
+  estimateRequirementTextSize,
+  type RequirementRowMetrics,
+} from '../../../diagrams/requirement/requirementLayout.js';
+import type { Element, Requirement } from '../../../diagrams/requirement/types.js';
+import type { D3Selection } from '../../../types.js';
+import { decodeEntities } from '../../../utils.js';
+import { createText } from '../../createText.js';
+import type { Node } from '../../types.js';
+import intersect from '../intersect/index.js';
+import { styles2String, userNodeOverrides } from './handDrawnShapeStyles.js';
+import { getNodeClasses, updateNodeBounds } from './util.js';
 
 type TextAlignment = 'center' | 'start';
+
+interface RenderedRequirementRow {
+  el: D3Selection<SVGGElement>;
+  metrics: RequirementRowMetrics;
+}
 
 export async function requirementBox<T extends SVGGraphicsElement>(
   parent: D3Selection<T>,
@@ -20,14 +32,12 @@ export async function requirementBox<T extends SVGGraphicsElement>(
   node.labelStyle = labelStyles;
   const requirementNode = node as unknown as Requirement;
   const elementNode = node as unknown as Element;
-  const padding = 20;
-  const gap = 20;
   const isRequirementNode = 'verifyMethod' in node;
   const classes = getNodeClasses(node);
   const config = getConfig();
   const { themeVariables } = config;
   const { borderColorArray, requirementEdgeLabelBackground } = themeVariables;
-  const bodyTextAlignment: TextAlignment = config.layout === 'elk' ? 'start' : 'center';
+  const maxContentWidth = DEFAULT_REQUIREMENT_MAX_CONTENT_WIDTH;
 
   // Add outer g element
   const shapeSvg = parent
@@ -35,84 +45,69 @@ export async function requirementBox<T extends SVGGraphicsElement>(
     .attr('class', classes)
     .attr('id', node.domId ?? node.id);
 
-  let typeHeight;
-  if (isRequirementNode) {
-    typeHeight = await addText(
-      shapeSvg,
-      `&lt;&lt;${requirementNode.type}&gt;&gt;`,
-      0,
-      node.labelStyle
-    );
-  } else {
-    typeHeight = await addText(shapeSvg, '&lt;&lt;Element&gt;&gt;', 0, node.labelStyle);
-  }
-
-  let accumulativeHeight = typeHeight;
-  const nameHeight = await addText(
+  const headerRows: RenderedRequirementRow[] = [];
+  const stereotypeText = isRequirementNode
+    ? `&lt;&lt;${requirementNode.type}&gt;&gt;`
+    : '&lt;&lt;Element&gt;&gt;';
+  const stereotypeRow = await addText(
     shapeSvg,
-    requirementNode.name,
-    accumulativeHeight,
-    node.labelStyle + '; font-weight: bold;'
+    stereotypeText,
+    node.labelStyle,
+    'center',
+    maxContentWidth
   );
-  accumulativeHeight += nameHeight + gap;
-
-  // Requirement
-  if (isRequirementNode) {
-    const idHeight = await addText(
-      shapeSvg,
-      `${requirementNode.requirementId ? `ID: ${requirementNode.requirementId}` : ''}`,
-      accumulativeHeight,
-      node.labelStyle,
-      bodyTextAlignment
-    );
-
-    accumulativeHeight += idHeight;
-    const textHeight = await addText(
-      shapeSvg,
-      `${requirementNode.text ? `Text: ${requirementNode.text}` : ''}`,
-      accumulativeHeight,
-      node.labelStyle,
-      bodyTextAlignment
-    );
-    accumulativeHeight += textHeight;
-    const riskHeight = await addText(
-      shapeSvg,
-      `${requirementNode.risk ? `Risk: ${requirementNode.risk}` : ''}`,
-      accumulativeHeight,
-      node.labelStyle,
-      bodyTextAlignment
-    );
-    accumulativeHeight += riskHeight;
-    await addText(
-      shapeSvg,
-      `${requirementNode.verifyMethod ? `Verification: ${requirementNode.verifyMethod}` : ''}`,
-      accumulativeHeight,
-      node.labelStyle,
-      bodyTextAlignment
-    );
-  } else {
-    // Element
-    const typeHeight = await addText(
-      shapeSvg,
-      `${elementNode.type ? `Type: ${elementNode.type}` : ''}`,
-      accumulativeHeight,
-      node.labelStyle,
-      bodyTextAlignment
-    );
-    accumulativeHeight += typeHeight;
-    await addText(
-      shapeSvg,
-      `${elementNode.docRef ? `Doc Ref: ${elementNode.docRef}` : ''}`,
-      accumulativeHeight,
-      node.labelStyle,
-      bodyTextAlignment
-    );
+  if (stereotypeRow) {
+    headerRows.push(stereotypeRow);
   }
 
-  const totalWidth = (shapeSvg.node()?.getBBox().width ?? 200) + padding;
-  const totalHeight = (shapeSvg.node()?.getBBox().height ?? 200) + padding;
-  const x = -totalWidth / 2;
-  const y = -totalHeight / 2;
+  const nameStyle = node.labelStyle
+    ? `${node.labelStyle}; font-weight: bold;`
+    : 'font-weight: bold;';
+  const nameRow = await addText(
+    shapeSvg,
+    requirementNode.name ?? '',
+    nameStyle,
+    'center',
+    maxContentWidth
+  );
+  if (nameRow) {
+    headerRows.push(nameRow);
+  }
+
+  const bodyRows: RenderedRequirementRow[] = [];
+  const rawBodyFields: string[] = isRequirementNode
+    ? [
+        requirementNode.requirementId ? `ID: ${requirementNode.requirementId}` : '',
+        requirementNode.text ? `Text: ${requirementNode.text}` : '',
+        requirementNode.risk ? `Risk: ${requirementNode.risk}` : '',
+        requirementNode.verifyMethod ? `Verification: ${requirementNode.verifyMethod}` : '',
+      ]
+    : [
+        elementNode.type ? `Type: ${elementNode.type}` : '',
+        elementNode.docRef ? `Doc Ref: ${elementNode.docRef}` : '',
+      ];
+
+  for (const fieldText of rawBodyFields) {
+    if (!fieldText) {
+      continue;
+    }
+    const row = await addText(shapeSvg, fieldText, node.labelStyle, 'start', maxContentWidth);
+    if (row) {
+      bodyRows.push(row);
+    }
+  }
+
+  const layout = computeRequirementBoxLayout(
+    headerRows.map((row) => row.metrics),
+    bodyRows.map((row) => row.metrics),
+    {
+      horizontalPadding: 18,
+      verticalPadding: 14,
+      headerRowGap: 4,
+      headerBodyGap: 20,
+      bodyRowGap: 6,
+    }
+  );
 
   // Setup roughjs
   // @ts-ignore TODO: Fix rough typings
@@ -125,7 +120,13 @@ export async function requirementBox<T extends SVGGraphicsElement>(
   }
 
   // Create and center rectangle
-  const roughRect = rc.rectangle(x, y, totalWidth, totalHeight, options);
+  const roughRect = rc.rectangle(
+    layout.boxX,
+    layout.boxY,
+    layout.totalWidth,
+    layout.totalHeight,
+    options
+  );
 
   const rect = shapeSvg.insert(() => roughRect, ':first-child');
   rect.attr('class', 'basic label-container outer-path').attr('style', nodeStyles);
@@ -135,56 +136,47 @@ export async function requirementBox<T extends SVGGraphicsElement>(
     shapeSvg.attr('data-color-id', `color-${colorIndex % borderColorArray.length}`);
   }
 
-  // Re-translate labels now that rect is centered
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  shapeSvg.selectAll('.label').each((_: any, i: number, nodes: any) => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const text = select<any, unknown>(nodes[i]);
+  for (const [i, headerRow] of headerRows.entries()) {
+    const placement = layout.headerPlacements[i];
+    headerRow.el.attr('transform', `translate(${placement.translateX}, ${placement.translateY})`);
+  }
 
-    const transform = text.attr('transform');
-    let translateX = 0;
-    let translateY = 0;
-    if (transform) {
-      const regex = RegExp(/translate\(([^,]+),([^)]+)\)/);
-      const translate = regex.exec(transform);
-      if (translate) {
-        translateX = parseFloat(translate[1]);
-        translateY = parseFloat(translate[2]);
-      }
-    }
+  for (const [i, bodyRow] of bodyRows.entries()) {
+    const placement = layout.bodyPlacements[i];
+    bodyRow.el.attr('transform', `translate(${placement.translateX}, ${placement.translateY})`);
+  }
 
-    const newTranslateY = translateY - totalHeight / 2;
-    let newTranslateX = x + padding / 2;
-
-    // Keep type and name labels centered.
-    if (i === 0 || i === 1) {
-      newTranslateX = translateX;
-    }
-    // Set the updated transform attribute
-    text.attr('transform', `translate(${newTranslateX}, ${newTranslateY + padding})`);
-  });
-
-  // Insert divider line if there is body text
-  if (accumulativeHeight > typeHeight + nameHeight + gap) {
-    const lineY = y + typeHeight + nameHeight + gap;
+  // Insert divider line cleanly centered in the gap between header and body rows
+  if (layout.dividerY !== null) {
+    const lineY = layout.dividerY;
     let roughLine: SVGGElement;
     if (node.look === 'neo') {
       const thickness = 0.001;
       const polygonPoints: [number, number][] = [
-        [x, lineY],
-        [x + totalWidth, lineY],
-        [x + totalWidth, lineY + thickness],
-        [x, lineY + thickness],
+        [layout.boxX, lineY],
+        [layout.boxX + layout.totalWidth, lineY],
+        [layout.boxX + layout.totalWidth, lineY + thickness],
+        [layout.boxX, lineY + thickness],
       ];
       roughLine = rc.polygon(polygonPoints, options);
     } else {
-      roughLine = rc.line(x, lineY, x + totalWidth, lineY, options);
+      roughLine = rc.line(layout.boxX, lineY, layout.boxX + layout.totalWidth, lineY, options);
     }
     const dividerLine = shapeSvg.insert(() => roughLine);
     dividerLine.attr('class', 'divider');
   }
 
-  updateNodeBounds(node, rect);
+  updateNodeBounds(
+    node,
+    rect,
+    node.look !== 'handDrawn' ? { width: layout.totalWidth, height: layout.totalHeight } : undefined
+  );
+  if (!Number.isFinite(node.width) || (node.width ?? 0) <= 0) {
+    node.width = layout.totalWidth;
+  }
+  if (!Number.isFinite(node.height) || (node.height ?? 0) <= 0) {
+    node.height = layout.totalHeight;
+  }
 
   node.intersect = function (point) {
     return intersect.rect(node, point);
@@ -204,60 +196,125 @@ export async function requirementBox<T extends SVGGraphicsElement>(
 async function addText<T extends SVGGraphicsElement>(
   parentGroup: D3Selection<T>,
   inputText: string,
-  yOffset: number,
   style = '',
-  alignment: TextAlignment = 'center'
-) {
+  alignment: TextAlignment = 'center',
+  maxContentWidth = DEFAULT_REQUIREMENT_MAX_CONTENT_WIDTH
+): Promise<RenderedRequirementRow | null> {
   if (inputText === '') {
-    return 0;
+    return null;
   }
   const textEl = parentGroup.insert('g').attr('class', 'label').attr('style', style);
   const config = getConfig();
-  const useHtmlLabels = config.htmlLabels ?? true;
+  const useHtmlLabels = getEffectiveHtmlLabels(config);
+  const fontSize =
+    typeof config.requirement?.fontSize === 'number' && config.requirement.fontSize > 0
+      ? config.requirement.fontSize
+      : typeof config.fontSize === 'number' && config.fontSize > 0
+        ? config.fontSize
+        : 16;
+
+  const decodedText = decodeEntities(inputText);
+  // Passing maxContentWidth directly avoids spawning a temporary SVG per field for
+  // calculateTextWidth while preserving single-line rendering for all short fields.
+  const wrapWidth = maxContentWidth;
 
   const text = await createText(
     textEl,
-    sanitizeText(decodeEntities(inputText)),
+    sanitizeText(decodedText),
     {
-      width: calculateTextWidth(inputText, config) + 50, // Add room for error when splitting text into multiple lines
+      width: wrapWidth,
       classes: 'markdown-node-label',
       useHtmlLabels,
       style,
     },
     config
   );
-  let bbox;
+
+  let width = 0;
+  let height = 0;
+  let localX = 0;
+  let localY = 0;
 
   if (!useHtmlLabels) {
-    const textChild = text.children[0];
-    for (const child of textChild.children) {
-      if (style) {
-        child.setAttribute('style', style);
+    const textElSvg =
+      text.tagName.toLowerCase() === 'text' ? text : (text.querySelector('text') ?? text);
+    const anchor = alignment === 'start' ? 'start' : 'middle';
+    textElSvg.setAttribute('text-anchor', anchor);
+
+    // Normalize CSS `color:` to SVG `fill:` when style does not already declare fill.
+    let svgStyle = style;
+    if (
+      svgStyle &&
+      /(?:^|;)\s*color\s*:/i.test(svgStyle) &&
+      !/(?:^|;)\s*fill\s*:/i.test(svgStyle)
+    ) {
+      svgStyle = svgStyle.replace(/(^|;\s*)color(\s*:)/gi, '$1fill$2');
+    }
+
+    const textSpans = [...textElSvg.querySelectorAll('tspan')];
+    for (const span of textSpans) {
+      span.setAttribute('text-anchor', anchor);
+      if (svgStyle) {
+        span.setAttribute('style', svgStyle);
       }
     }
-    if (alignment === 'start') {
-      textChild.setAttribute('text-anchor', 'start');
-      for (const child of textChild.children) {
-        child.setAttribute('text-anchor', 'start');
+
+    try {
+      const rawBox = (textElSvg as SVGGraphicsElement).getBBox();
+      if (
+        Number.isFinite(rawBox.width) &&
+        Number.isFinite(rawBox.height) &&
+        rawBox.width > 0 &&
+        rawBox.height > 0
+      ) {
+        width = Math.ceil(rawBox.width);
+        height = Math.ceil(rawBox.height);
+        localX = Number.isFinite(rawBox.x) ? rawBox.x : 0;
+        localY = Number.isFinite(rawBox.y) ? rawBox.y : 0;
       }
+    } catch {
+      // Fallback handled below when running in jsdom
     }
-    // Get the bounding box after the style update
-    bbox = text.getBBox();
-    // Add extra height so it is similar to the html labels
-    bbox.height += 6;
+    if (width <= 0 || height <= 0) {
+      const estimated = estimateRequirementTextSize(decodedText, fontSize, wrapWidth);
+      width = estimated.width;
+      height = estimated.height;
+      localX = alignment === 'start' ? 0 : -width / 2;
+      localY = 0;
+    }
   } else {
     const div = text.children[0];
     const dv = select(text);
 
-    if (alignment === 'start') {
+    if (div && alignment === 'start') {
       select(div).style('text-align', 'left');
     }
-    bbox = div.getBoundingClientRect();
-    dv.attr('width', bbox.width);
-    dv.attr('height', bbox.height);
+    const rawRect = div?.getBoundingClientRect();
+    if (
+      rawRect &&
+      Number.isFinite(rawRect.width) &&
+      Number.isFinite(rawRect.height) &&
+      rawRect.width > 0 &&
+      rawRect.height > 0
+    ) {
+      width = Math.ceil(rawRect.width);
+      height = Math.ceil(rawRect.height);
+    } else {
+      const estimated = estimateRequirementTextSize(decodedText, fontSize, wrapWidth);
+      width = estimated.width;
+      height = estimated.height;
+    }
+    dv.attr('width', width);
+    dv.attr('height', height);
   }
 
-  // Center text and offset by yOffset
-  textEl.attr('transform', `translate(${-bbox.width / 2},${-bbox.height / 2 + yOffset})`);
-  return bbox.height;
+  return {
+    el: textEl,
+    metrics: {
+      width,
+      height,
+      localX,
+      localY,
+    },
+  };
 }
