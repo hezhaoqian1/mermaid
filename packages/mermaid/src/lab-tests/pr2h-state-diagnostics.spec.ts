@@ -10,6 +10,7 @@ import type {
 } from '../errorDiagnostics.js';
 import {
   buildErrorDiagnostic,
+  getVisualColumnWidth,
   isStateDiagram,
   scanStateDiagramStructure,
 } from '../errorDiagnostics.js';
@@ -106,6 +107,31 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
   let renderCounter = 0;
 
   const nextId = (prefix: string): string => `${prefix}-${++renderCounter}`;
+
+  async function assertStateParsesCleanly(input: string, label: string): Promise<void> {
+    try {
+      const res = await mermaidAPI.parse(input);
+      expect(Boolean(res), `${label}: expected truthy parse result`).toBe(true);
+      if (typeof res === 'object' && res !== null) {
+        expect(res.diagramType, `${label}: expected stateDiagram diagramType`).toBe('stateDiagram');
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`${label} unexpectedly failed mermaidAPI.parse():\n${msg}`);
+    }
+  }
+
+  async function applyStateSuggestionAndParse(
+    input: string,
+    lineNumber: number,
+    suggestion: string | undefined
+  ): Promise<void> {
+    expect(suggestion, `Expected copy-pastable Try: suggestion for:\n${input}`).toBeDefined();
+    const lines = input.replace(/\r\n?/g, '\n').split('\n');
+    lines[lineNumber - 1] = suggestion!;
+    const patched = lines.join('\n');
+    await assertStateParsesCleanly(patched, `Fixed state diagram:\n${patched}`);
+  }
 
   beforeAll(() => {
     addDiagrams();
@@ -1611,33 +1637,6 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
   });
 
   describe('9. PR #2H-4a State Diagram Infrastructure Hardening (Headers, Aliases, Scanner & Lexical Lookback)', () => {
-    async function assertStateParsesCleanly(input: string, label: string): Promise<void> {
-      try {
-        const res = await mermaidAPI.parse(input);
-        expect(Boolean(res), `${label}: expected truthy parse result`).toBe(true);
-        if (typeof res === 'object' && res !== null) {
-          expect(res.diagramType, `${label}: expected stateDiagram diagramType`).toBe(
-            'stateDiagram'
-          );
-        }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        throw new Error(`${label} unexpectedly failed mermaidAPI.parse():\n${msg}`);
-      }
-    }
-
-    async function applyStateSuggestionAndParse(
-      input: string,
-      lineNumber: number,
-      suggestion: string | undefined
-    ): Promise<void> {
-      expect(suggestion, `Expected copy-pastable Try: suggestion for:\n${input}`).toBeDefined();
-      const lines = input.replace(/\r\n?/g, '\n').split('\n');
-      lines[lineNumber - 1] = suggestion!;
-      const patched = lines.join('\n');
-      await assertStateParsesCleanly(patched, `Fixed state diagram:\n${patched}`);
-    }
-
     it('normalizes trailing header syntax via normalizeStateHeaderRest with zero TRY_FAIL across case mismatch and typo headers', async () => {
       const body = '  [*] --> Active';
 
@@ -1941,6 +1940,949 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
       const redosMs = performance.now() - redosStart;
       expect(redosMs, `P1 ReDoS error message took ${redosMs.toFixed(1)}ms`).toBeLessThan(250);
       expect(redosDiag.line).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  describe('10. PR #2H-4b State Diagram Deep Hardening (10 New Codes, 3 Upgrades, Flagship 149-152 & 50KB Stress)', () => {
+    it('diagnoses STATE_INCOMPLETE_TRANSITION, STATE_LABEL_SYNTAX, and STATE_CONCURRENCY_SYNTAX with exact Try: assertions', async () => {
+      const incompleteCases: readonly { label: string; line: string }[] = [
+        { label: 'missing-lhs-done', line: '  --> Done' },
+        { label: 'missing-lhs-b', line: '  --> B' },
+        { label: 'missing-rhs-start', line: '  [*] -->' },
+        { label: 'missing-rhs-before-label', line: '  Idle --> : label' },
+      ];
+      for (const tc of incompleteCases) {
+        const input = ['stateDiagram-v2', tc.line].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-incomplete-${tc.label}`);
+        expect(diag.code, tc.label).toBe('STATE_INCOMPLETE_TRANSITION');
+        expect(diag.line, tc.label).toBe(2);
+        expect(diag.suggestion, tc.label).toBeUndefined();
+      }
+
+      const labelCases: readonly {
+        label: string;
+        line: string;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'empty-transition-label',
+          line: '  A --> B :',
+          expectedCode: 'STATE_LABEL_SYNTAX',
+          expectedTry: 'A --> B',
+        },
+        {
+          label: 'semicolon-transition-label',
+          line: '  A --> B :;',
+          expectedCode: 'STATE_LABEL_SYNTAX',
+          expectedTry: 'A --> B',
+        },
+        {
+          label: 'trailing-colon-label',
+          line: '  A --> B : status:',
+          expectedCode: 'STATE_LABEL_SYNTAX',
+          expectedTry: 'A --> B : status',
+        },
+        {
+          label: 'empty-state-description',
+          line: '  Idle :',
+          expectedCode: 'STATE_LABEL_SYNTAX',
+          expectedTry: 'Idle',
+        },
+        {
+          label: 'internal-double-colon-label',
+          line: '  A --> B : a :: b',
+          expectedCode: 'STATE_LABEL_SYNTAX',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of labelCases) {
+        const input = ['stateDiagram-v2', tc.line].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-label-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(2);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      const compositeConcurrencyCases: readonly { label: string; divider: string }[] = [
+        { label: 'triple-dash-in-composite', divider: '    ---' },
+        { label: 'five-dash-in-composite', divider: '    -----' },
+      ];
+      for (const tc of compositeConcurrencyCases) {
+        const input = [
+          'stateDiagram-v2',
+          '  state Active {',
+          '    [*] --> A',
+          tc.divider,
+          '    [*] --> B',
+          '  }',
+        ].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-concurrency-${tc.label}`);
+        expect(diag.code, tc.label).toBe('STATE_CONCURRENCY_SYNTAX');
+        expect(diag.line, tc.label).toBe(4);
+        expect(diag.suggestion?.trim(), tc.label).toBe('--');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      for (const rootDivider of ['  ---', '  ----']) {
+        const input = ['stateDiagram-v2', '  [*] --> A', rootDivider, '  [*] --> B'].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(
+          err.diagnostic,
+          input,
+          `state-concurrency-root-${rootDivider}`
+        );
+        expect(diag.code, rootDivider).toBe('STATE_CONCURRENCY_SYNTAX');
+        expect(diag.line, rootDivider).toBe(3);
+        expect(diag.suggestion, rootDivider).toBeUndefined();
+      }
+    });
+
+    it('diagnoses STATE_ANONYMOUS_COMPOSITE, STATE_STEREOTYPE_SYNTAX, and STATE_UNCLOSED_ACCDESCR with exact Try: assertions', async () => {
+      const anonymousComposite = [
+        'stateDiagram-v2',
+        '  state {',
+        '    [*] --> Running',
+        '  }',
+      ].join('\n');
+      const errAnonymous = await captureParseError(anonymousComposite);
+      const diagAnonymous = assertValidDiagnostic(
+        errAnonymous.diagnostic,
+        anonymousComposite,
+        'state-anonymous-composite'
+      );
+      expect(diagAnonymous.code).toBe('STATE_ANONYMOUS_COMPOSITE');
+      expect(diagAnonymous.line).toBe(2);
+      expect(diagAnonymous.suggestion?.trim()).toBe('state CompositeState {');
+      await applyStateSuggestionAndParse(
+        anonymousComposite,
+        diagAnonymous.line,
+        diagAnonymous.suggestion
+      );
+
+      const anonymousNoTryCases: readonly {
+        label: string;
+        lines: readonly string[];
+        expectedLine: number;
+      }[] = [
+        {
+          label: 'unclosed-anonymous-state-eof',
+          lines: ['stateDiagram-v2', '  state {'],
+          expectedLine: 2,
+        },
+        {
+          label: 'nested-anonymous-missing-outer-brace',
+          lines: [
+            'stateDiagram-v2',
+            '  state Active {',
+            '    state {',
+            '      [*] --> Inner',
+            '  }',
+          ],
+          expectedLine: 3,
+        },
+        {
+          label: 'anonymous-brace-swallowed-in-label',
+          lines: ['stateDiagram-v2', '  state {', '    [*] --> A : label }', ''],
+          expectedLine: 2,
+        },
+      ];
+      for (const tc of anonymousNoTryCases) {
+        const input = tc.lines.join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-anonymous-${tc.label}`);
+        expect(diag.code, tc.label).toBe('STATE_ANONYMOUS_COMPOSITE');
+        expect(diag.line, tc.label).toBe(tc.expectedLine);
+        expect(diag.suggestion, tc.label).toBeUndefined();
+      }
+
+      const stereotypeCases: readonly {
+        label: string;
+        lines: readonly string[];
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'choice-with-composite-brace',
+          lines: ['stateDiagram-v2', '  state if_state <<choice>> {', '    [*] --> A', '  }'],
+          expectedCode: 'STATE_STEREOTYPE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'fork-with-description',
+          lines: ['stateDiagram-v2', '  state fork_state <<fork>> : split'],
+          expectedCode: 'STATE_STEREOTYPE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'join-with-transition',
+          lines: ['stateDiagram-v2', '  state join_state <<join>> --> Target'],
+          expectedCode: 'STATE_STEREOTYPE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'choice-with-inline-class',
+          lines: ['stateDiagram-v2', '  state if_state <<choice>>:::active'],
+          expectedCode: 'STATE_STEREOTYPE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'bracket-choice-with-composite-brace',
+          lines: ['stateDiagram-v2', '  state if_state [[choice]] {', '    [*] --> A', '  }'],
+          expectedCode: 'STATE_STEREOTYPE_SYNTAX',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of stereotypeCases) {
+        const input = tc.lines.join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-stereo-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(2);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      // `stateDiagram.jison:93-95` lets `<acc_descr_multiline>[^}]*` consume to EOF at root
+      // without throwing, so verify root EOF recovery through `buildErrorDiagnostic` directly
+      // and verify live `mermaidAPI.parse()` rejection inside a composite state below.
+      const unclosedAccDescrRoot = ['stateDiagram-v2', '  accDescr {', '    Overview text'].join(
+        '\n'
+      );
+      const diagAccRoot = assertValidDiagnostic(
+        buildErrorDiagnostic(
+          new Error("Parse error on line 3:\n...Overview text\nExpecting 'NL', got '1'"),
+          unclosedAccDescrRoot,
+          { diagramType: 'stateDiagram' }
+        ),
+        unclosedAccDescrRoot,
+        'state-unclosed-accdescr-root'
+      );
+      expect(diagAccRoot.code).toBe('STATE_UNCLOSED_ACCDESCR');
+      expect(diagAccRoot.line).toBe(2);
+      expect(diagAccRoot.suggestion).toBe('}');
+      await assertStateParsesCleanly(
+        `${unclosedAccDescrRoot}\n${diagAccRoot.suggestion!}`,
+        'state-unclosed-accdescr-root-fixed'
+      );
+
+      const unclosedAccDescrComposite = [
+        'stateDiagram-v2',
+        '  state Active {',
+        '    accDescr {',
+        '      Nested description',
+        '    }',
+        '  }',
+      ].join('\n');
+      const errAccComposite = await captureParseError(unclosedAccDescrComposite);
+      const diagAccComposite = assertValidDiagnostic(
+        errAccComposite.diagnostic,
+        unclosedAccDescrComposite,
+        'state-unclosed-accdescr-composite'
+      );
+      expect(diagAccComposite.code).toBe('STATE_UNCLOSED_ACCDESCR');
+      expect(diagAccComposite.line).toBe(3);
+      expect(diagAccComposite.suggestion).toBeUndefined();
+    });
+
+    it('diagnoses STATE_STYLE_SYNTAX, STATE_CLICK_SYNTAX, STATE_DIRECTION_SYNTAX, and STATE_SCALE_SYNTAX with exact Try: assertions', async () => {
+      const styleCases: readonly {
+        label: string;
+        lines: readonly string[];
+        expectedLine: number;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'cjk-class-shorthand',
+          lines: [
+            'stateDiagram-v2',
+            '  classDef active fill:#f9f',
+            '  [*] --> 待支付',
+            '  class 待支付 active',
+          ],
+          expectedLine: 4,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: '待支付:::active',
+        },
+        {
+          label: 'edge-state-class-shorthand',
+          lines: [
+            'stateDiagram-v2',
+            '  classDef active fill:#f9f',
+            '  [*] --> Active',
+            '  class [*] active',
+          ],
+          expectedLine: 4,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: '[*]:::active',
+        },
+        {
+          label: 'cjk-class-with-inline-shorthand-no-try',
+          lines: [
+            'stateDiagram-v2',
+            '  classDef active fill:#f9f',
+            '  [*] --> 待支付',
+            '  class 待支付:::foo active',
+          ],
+          expectedLine: 4,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'cjk-class-with-edge-class-name-no-try',
+          lines: [
+            'stateDiagram-v2',
+            '  classDef active fill:#f9f',
+            '  [*] --> 待支付',
+            '  class 待支付 [*]',
+          ],
+          expectedLine: 4,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'quoted-class-id',
+          lines: ['stateDiagram-v2', '  classDef active fill:#f9f', '  class "My State" active'],
+          expectedLine: 3,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'classdef-colon-separator',
+          lines: ['stateDiagram-v2', '  classDef myClass:fill:#f9f'],
+          expectedLine: 2,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: 'classDef myClass fill:#f9f',
+        },
+        {
+          label: 'style-colon-separator',
+          lines: ['stateDiagram-v2', '  style Active:fill:#f9f'],
+          expectedLine: 2,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: 'style Active fill:#f9f',
+        },
+        {
+          label: 'broken-triple-colon',
+          lines: ['stateDiagram-v2', '  Active:::'],
+          expectedLine: 2,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'chained-triple-colon',
+          lines: ['stateDiagram-v2', '  Idle:::a:::b'],
+          expectedLine: 2,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of styleCases) {
+        const input = tc.lines.join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-style-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(tc.expectedLine);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      const clickCases: readonly {
+        label: string;
+        line: string;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'missing-href',
+          line: '  click S "https://example.com"',
+          expectedCode: 'STATE_CLICK_SYNTAX',
+          expectedTry: 'click S href "https://example.com"',
+        },
+        {
+          label: 'unquoted-url',
+          line: '  click S https://example.com',
+          expectedCode: 'STATE_CLICK_SYNTAX',
+          expectedTry: 'click S href "https://example.com"',
+        },
+        {
+          label: 'href-with-tooltip',
+          line: '  click S href "https://example.com" "Tooltip"',
+          expectedCode: 'STATE_CLICK_SYNTAX',
+          expectedTry: 'click S "https://example.com" "Tooltip"',
+        },
+        {
+          label: 'single-quoted-url',
+          line: "  click S href 'https://example.com'",
+          expectedCode: 'STATE_CLICK_SYNTAX',
+          expectedTry: 'click S href "https://example.com"',
+        },
+        {
+          label: 'call-callback',
+          line: '  click S call handleClick()',
+          expectedCode: 'STATE_CLICK_SYNTAX',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of clickCases) {
+        const input = ['stateDiagram-v2', tc.line].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-click-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(2);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      // Live composite `click` failure (`"/my-docs"` throws in `<struct>` at `-`
+      // before `STATE_HYPHEN_IN_ID`)
+      const compositeClickRaw = [
+        'stateDiagram-v2',
+        '  state Active {',
+        '    click S href "/my-docs"',
+        '  }',
+      ].join('\n');
+      const errCompositeClick = await captureParseError(compositeClickRaw);
+      const diagCompositeClick = assertValidDiagnostic(
+        errCompositeClick.diagnostic,
+        compositeClickRaw,
+        'state-click-in-composite-live'
+      );
+      expect(diagCompositeClick.code).toBe('STATE_CLICK_SYNTAX');
+      expect(diagCompositeClick.line).toBe(3);
+      expect(diagCompositeClick.suggestion).toBeUndefined();
+
+      const directionCases: readonly {
+        label: string;
+        line: string;
+        expectedTrimmedTry: string;
+      }[] = [
+        { label: 'left-right', line: '  direction left-right', expectedTrimmedTry: 'direction LR' },
+        { label: 'top-down', line: '  direction top-down', expectedTrimmedTry: 'direction TB' },
+      ];
+      for (const tc of directionCases) {
+        const input = ['stateDiagram-v2', tc.line, '  [*] --> Active'].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-dir-${tc.label}`);
+        expect(diag.code, tc.label).toBe('STATE_DIRECTION_SYNTAX');
+        expect(diag.line, tc.label).toBe(2);
+        expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTrimmedTry);
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const scaleCases: readonly { label: string; line: string }[] = [
+        { label: 'missing-width', line: '  scale 350' },
+        { label: 'px-unit', line: '  scale 350px width' },
+        { label: 'height-unit', line: '  scale 350 height' },
+        { label: 'swapped-width-order', line: '  scale width 350' },
+      ];
+      for (const tc of scaleCases) {
+        const input = ['stateDiagram-v2', tc.line, '  [*] --> Active'].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-scale-${tc.label}`);
+        expect(diag.code, tc.label).toBe('STATE_SCALE_SYNTAX');
+        expect(diag.line, tc.label).toBe(2);
+        expect(diag.suggestion?.trim(), tc.label).toBe('scale 350 width');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+    });
+
+    it('upgrades STATE_INVALID_ARROW, STATE_NOTE_SYNTAX, and TRY_FAIL guards with exact code & Try: assertions', async () => {
+      const arrowCases: readonly {
+        label: string;
+        line: string;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'inline-double-dash-label',
+          line: '  A -- yes --> B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'A --> B : yes',
+        },
+        {
+          label: 'flowchart-pipe-label',
+          line: '  A ->|yes| B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'A --> B : yes',
+        },
+        {
+          label: 'bidirectional-single-dash',
+          line: '  A <-> B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'A --> B',
+        },
+        {
+          label: 'triple-dash-link',
+          line: '  A --- B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'A --> B',
+        },
+        {
+          label: 'uml-reverse-inheritance',
+          line: '  A <|-- B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'B --> A',
+        },
+        {
+          label: 'uml-forward-inheritance',
+          line: '  A --|> B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'A --> B',
+        },
+        {
+          label: 'uml-composition',
+          line: '  A *-- B',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'A --> B',
+        },
+        {
+          label: 'direction-as-source-arrow',
+          line: '  direction -> Active',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: 'direction --> Active',
+        },
+        {
+          label: 'empty-colon-tail',
+          line: '  A -> B :',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: undefined,
+        },
+        {
+          label: 'double-colon-tail',
+          line: '  A -> B : a :: b',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: undefined,
+        },
+        {
+          label: 'reserved-default-rhs',
+          line: '  A -> default',
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of arrowCases) {
+        const input = ['stateDiagram-v2', tc.line].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-arrow-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(2);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      const upgradedNoteCases: readonly {
+        label: string;
+        lines: readonly string[];
+        expectedLine: number;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'missing-of-inline',
+          lines: ['stateDiagram-v2', '  [*] --> Active', '  note right Active : Waiting'],
+          expectedLine: 3,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: 'note right of Active : Waiting',
+        },
+        {
+          label: 'missing-of-multi-line',
+          lines: [
+            'stateDiagram-v2',
+            '  [*] --> Active',
+            '  note right Active',
+            '    body',
+            '  end note',
+          ],
+          expectedLine: 3,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: 'note right of Active',
+        },
+        {
+          label: 'above-of',
+          lines: ['stateDiagram-v2', '  [*] --> Active', '  note above of Active : Tip'],
+          expectedLine: 3,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: 'note right of Active : Tip',
+        },
+        {
+          label: 'below-of',
+          lines: ['stateDiagram-v2', '  [*] --> Active', '  note below of Active : Tip'],
+          expectedLine: 3,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: 'note right of Active : Tip',
+        },
+        {
+          label: 'note-colon-floating',
+          lines: ['stateDiagram-v2', '  note : Floating text'],
+          expectedLine: 2,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'unclosed-floating-quote',
+          lines: ['stateDiagram-v2', '  note "Floating text'],
+          expectedLine: 2,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'stray-end-note',
+          lines: ['stateDiagram-v2', '  [*] --> Active', '  end note', '  Active --> Done'],
+          expectedLine: 3,
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of upgradedNoteCases) {
+        const input = tc.lines.join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-note-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(tc.expectedLine);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      const noteTryFailGuards: readonly {
+        label: string;
+        line: string;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'hyphen-empty-tail',
+          line: '  note right of my-state :',
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+          expectedTry: undefined,
+        },
+        {
+          label: 'hyphen-semicolon-tail',
+          line: '  note right of my-state : a; b',
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+          expectedTry: undefined,
+        },
+        {
+          label: 'colon-in-note-text',
+          line: '  note right of Active : a: b',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'missing-of-semicolon-tail',
+          line: '  note right Active : a; b',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'glued-of-empty-tail',
+          line: '  note right ofS :',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: undefined,
+        },
+        {
+          label: 'glued-of-state',
+          line: '  note right ofS : hi',
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedTry: 'note right of S : hi',
+        },
+      ];
+      for (const tc of noteTryFailGuards) {
+        const input = ['stateDiagram-v2', '  [*] --> Active', tc.line].join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-note-guard-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(3);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+
+      const hyphenAndGluedGuards: readonly {
+        label: string;
+        lines: readonly string[];
+        expectedLine: number;
+        expectedCode: string;
+        expectedTry: string | undefined;
+      }[] = [
+        {
+          label: 'hyphen-inline-class',
+          lines: ['stateDiagram-v2', '  my-a:::bad-class --> B'],
+          expectedLine: 2,
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+          expectedTry: 'my_a:::bad_class --> B',
+        },
+        {
+          label: 'hyphen-chained-transitions',
+          lines: ['stateDiagram-v2', '  my-a --> B --> C'],
+          expectedLine: 2,
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+          expectedTry: undefined,
+        },
+        {
+          label: 'classdef-hyphen-no-body',
+          lines: ['stateDiagram-v2', '  classDef my-class'],
+          expectedLine: 2,
+          expectedCode: 'STATE_HYPHEN_IN_ID',
+          expectedTry: undefined,
+        },
+        {
+          label: 'glued-composite-block',
+          lines: ['stateDiagram-v2', '  MyState{A-->B}'],
+          expectedLine: 2,
+          expectedCode: 'STATE_MISSING_STATE_KEYWORD',
+          expectedTry: 'state MyState { A-->B }',
+        },
+        {
+          label: 'glued-composite-with-colon-label',
+          lines: ['stateDiagram-v2', '  MyState{A --> B : foo}'],
+          expectedLine: 2,
+          expectedCode: 'STATE_MISSING_STATE_KEYWORD',
+          expectedTry: undefined,
+        },
+        {
+          label: 'missing-state-keyword-unclosed-eof',
+          lines: ['stateDiagram-v2', '  Active {', '    [*] --> Running'],
+          expectedLine: 2,
+          expectedCode: 'STATE_MISSING_STATE_KEYWORD',
+          expectedTry: undefined,
+        },
+      ];
+      for (const tc of hyphenAndGluedGuards) {
+        const input = tc.lines.join('\n');
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-try-guard-${tc.label}`);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(tc.expectedLine);
+        if (tc.expectedTry !== undefined) {
+          expect(diag.suggestion?.trim(), tc.label).toBe(tc.expectedTry);
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        } else {
+          expect(diag.suggestion, tc.label).toBeUndefined();
+        }
+      }
+    });
+
+    it('locks exact end-to-end contracts (code, line, col, visualColumn, <= 68-char Try:) for flagship fixtures 149-152', async () => {
+      interface FlagshipStateFixture {
+        id: string;
+        input: string;
+        expectedCode: string;
+        expectedLine: number;
+        expectedColumn: number;
+        expectedVisualColumn: number;
+        expectedTrimmedTry: string;
+      }
+
+      const flagshipFixtures: readonly FlagshipStateFixture[] = [
+        {
+          id: '149-state-frontmatter-note-missing-of',
+          input: [
+            '---',
+            'title: Checkout State',
+            '---',
+            '%% Payment note',
+            'stateDiagram-v2',
+            '  [*] --> Active',
+            '  note right Active : Waiting for payment',
+          ].join('\n'),
+          expectedCode: 'STATE_NOTE_SYNTAX',
+          expectedLine: 7,
+          expectedColumn: 14,
+          expectedVisualColumn: 14,
+          expectedTrimmedTry: 'note right of Active : Waiting for payment',
+        },
+        {
+          id: '150-state-click-missing-href',
+          input: [
+            'stateDiagram-v2',
+            '  [*] --> Docs',
+            '  click Docs "https://mermaid.js.org"',
+          ].join('\n'),
+          expectedCode: 'STATE_CLICK_SYNTAX',
+          expectedLine: 3,
+          expectedColumn: 14,
+          expectedVisualColumn: 14,
+          expectedTrimmedTry: 'click Docs href "https://mermaid.js.org"',
+        },
+        {
+          id: '151-state-inline-arrow-label',
+          input: ['stateDiagram-v2', '  Idle -- start --> Running'].join('\n'),
+          expectedCode: 'STATE_INVALID_ARROW',
+          expectedLine: 2,
+          expectedColumn: 8,
+          expectedVisualColumn: 8,
+          expectedTrimmedTry: 'Idle --> Running : start',
+        },
+        {
+          id: '152-state-cjk-class-inline-shorthand',
+          input: [
+            'stateDiagram-v2',
+            '  classDef active fill:#f9f',
+            '  [*] --> 待支付',
+            '  class 待支付 active',
+          ].join('\n'),
+          expectedCode: 'STATE_STYLE_SYNTAX',
+          expectedLine: 4,
+          expectedColumn: 9,
+          expectedVisualColumn: 9,
+          expectedTrimmedTry: '待支付:::active',
+        },
+      ];
+
+      expect(getVisualColumnWidth('待支付:::active')).toBe(15);
+
+      for (const fixture of flagshipFixtures) {
+        const err = await captureParseError(fixture.input);
+        const diag = assertValidDiagnostic(err.diagnostic, fixture.input, fixture.id);
+
+        expect(diag.code, fixture.id).toBe(fixture.expectedCode);
+        expect(diag.line, fixture.id).toBe(fixture.expectedLine);
+        expect(diag.column, fixture.id).toBe(fixture.expectedColumn);
+        expect(diag.visualColumn, fixture.id).toBe(fixture.expectedVisualColumn);
+        expect(diag.pointer.indexOf('^'), fixture.id).toBe(fixture.expectedVisualColumn - 1);
+        expect(diag.suggestion?.trim(), fixture.id).toBe(fixture.expectedTrimmedTry);
+        expect(diag.suggestion!.trim().length, fixture.id).toBeLessThanOrEqual(68);
+        expect(getVisualColumnWidth(diag.suggestion!.trim()), fixture.id).toBeLessThanOrEqual(68);
+        expect(diag.formatted, fixture.id).toContain('Try:');
+        await applyStateSuggestionAndParse(fixture.input, diag.line, diag.suggestion);
+      }
+    });
+
+    it('accepts valid new-grammar State constructs (click href & tooltip, scale, stereotypes, concurrency, CJK :::, accDescr, floating note) with zero FPs', async () => {
+      const validDiagrams: readonly { label: string; input: string }[] = [
+        {
+          label: 'valid-click-href-and-tooltip',
+          input: [
+            'stateDiagram-v2',
+            '  [*] --> Docs',
+            '  click Docs href "https://example.com"',
+            '  click Docs "https://example.com" "Tooltip"',
+          ].join('\n'),
+        },
+        {
+          label: 'valid-scale-direction-and-stereotypes',
+          input: [
+            'stateDiagram-v2',
+            '  direction LR',
+            '  scale 350 width',
+            '  state if_state <<choice>>',
+            '  state fork_state <<fork>>',
+            '  [*] --> if_state',
+            '  if_state --> fork_state',
+          ].join('\n'),
+        },
+        {
+          label: 'valid-concurrency-cjk-shorthand-accdescr-floating-note',
+          input: [
+            'stateDiagram-v2',
+            '  accDescr {',
+            '    Valid multi-line description',
+            '  }',
+            '  classDef active fill:#f9f',
+            '  [*]:::active --> 待支付',
+            '  待支付:::active --> Active',
+            '  state Active {',
+            '    [*] --> BranchA',
+            '    --',
+            '    [*] --> BranchB',
+            '  }',
+            '  note "Floating note" as N1',
+          ].join('\n'),
+        },
+      ];
+
+      for (const tc of validDiagrams) {
+        await assertStateParsesCleanly(tc.input, tc.label);
+      }
+    });
+
+    it('keeps 50KB+ PR #2H-4b detectors strictly O(N)/O(L) (< 250ms) with bounded hints and omitted oversized Try:', () => {
+      const probes: readonly {
+        name: string;
+        raw: string;
+        errorLine: number;
+        expectedCode: string;
+      }[] = [
+        {
+          name: '50kb-state-inline-arrow-label',
+          raw: `stateDiagram-v2\n  A -- ${'x'.repeat(50_000)} --> B`,
+          errorLine: 2,
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+        {
+          name: '50kb-state-click-missing-href',
+          raw: `stateDiagram-v2\n  click S "${'a'.repeat(50_000)}"`,
+          errorLine: 2,
+          expectedCode: 'STATE_CLICK_SYNTAX',
+        },
+        {
+          name: '50kb-state-classdef-colon',
+          raw: `stateDiagram-v2\n  classDef myClass:${'a:b,'.repeat(12_500)}`,
+          errorLine: 2,
+          expectedCode: 'STATE_STYLE_SYNTAX',
+        },
+        {
+          name: '50kb-state-concurrency-dashes',
+          raw: `stateDiagram-v2\n  ${'-'.repeat(50_000)}`,
+          errorLine: 2,
+          expectedCode: 'STATE_CONCURRENCY_SYNTAX',
+        },
+        {
+          name: '50kb-state-scale-missing-width',
+          raw: `stateDiagram-v2\n  scale ${'9'.repeat(50_000)}\n  [*] --> Active`,
+          errorLine: 2,
+          expectedCode: 'STATE_SCALE_SYNTAX',
+        },
+      ];
+
+      for (const probe of probes) {
+        expect(probe.raw.length, `${probe.name} should be >= 50KB`).toBeGreaterThanOrEqual(50_000);
+        const start = performance.now();
+        const diag = buildErrorDiagnostic(
+          new Error(`Parse error on line ${probe.errorLine}:`),
+          probe.raw,
+          { diagramType: 'stateDiagram' }
+        );
+        const elapsedMs = performance.now() - start;
+
+        expect(elapsedMs, `${probe.name} took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(250);
+        expect(diag.code, probe.name).toBe(probe.expectedCode);
+        expect(diag.line, probe.name).toBe(probe.errorLine);
+        expect((diag.hint ?? '').length, `${probe.name} bounded hint`).toBeLessThanOrEqual(500);
+        expect(diag.suggestion, `${probe.name} must omit oversized Try:`).toBeUndefined();
+      }
     });
   });
 });
