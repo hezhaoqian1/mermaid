@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import cytoscape from 'cytoscape';
+import { describe, expect, it, vi } from 'vitest';
 import { reset as resetConfig, setConfig } from '../config.js';
 import { addDetector } from '../diagram-api/detectType.js';
 import { Diagram } from '../Diagram.js';
@@ -440,6 +441,190 @@ describe('PR #R6S architecture end-to-end rendering', { timeout: 60_000 }, () =>
       const overlapX = Math.min(x1 + w1, x2 + w2) - Math.max(x1, x2);
       const overlapY = Math.min(y1 + h1, y2 + h2) - Math.max(y1, y2);
       expect(overlapX > 0 && overlapY > 0).toBe(false);
+    }
+  );
+
+  jsdomIt(
+    'audit repro: destroys Cytoscape cleanly across 50 repeated renders without #cy DOM pollution, window listener leaks, or unbounded heap growth',
+    async () => {
+      const sampleDiagram = `architecture-beta
+        group edge(cloud)[API Edge Gateway]
+        group core(server)[Order Processing Core]
+
+        service gw(server)[Ingress Router] in edge
+        service auth(server)[Auth Validator] in edge
+        service api(server)[Order Engine] in core
+        service db(database)[Primary Ledger] in core
+
+        gw:R -- L:auth
+        auth:R -- L:api
+        api:B -- T:db`;
+
+      // Simulate a real host page without `#cy` by removing `jsdomIt`'s `<body id="cy">`.
+      // Without `headless: true` + `cy.destroy()`, each render mounts a fresh `#cy` container and
+      // permanently leaks all 50 Cytoscape instances, window listeners, and animation timers.
+      const origBodyId = document.body.id;
+      document.body.removeAttribute('id');
+
+      const probeCy = cytoscape({ headless: true });
+      const cyProto = Object.getPrototypeOf(probeCy) as {
+        destroy: (this: unknown) => unknown;
+      };
+      probeCy.destroy();
+
+      // Use lightweight zero-retention wrappers instead of `vi.spyOn` so Vitest's
+      // `mock.contexts` / `mock.results` never pin destroyed Cytoscape instances in memory.
+      let destroyCalls = 0;
+      const origDestroy = cyProto.destroy;
+      cyProto.destroy = function wrappedDestroy(this: unknown) {
+        destroyCalls++;
+        return origDestroy.call(this);
+      };
+
+      let activeWindowListeners = 0;
+      const origAdd = window.addEventListener;
+      const origRemove = window.removeEventListener;
+      window.addEventListener = function wrappedAdd(
+        ...args: Parameters<typeof window.addEventListener>
+      ) {
+        activeWindowListeners++;
+        return origAdd.apply(window, args);
+      };
+      window.removeEventListener = function wrappedRemove(
+        ...args: Parameters<typeof window.removeEventListener>
+      ) {
+        activeWindowListeners--;
+        return origRemove.apply(window, args);
+      };
+
+      // Yield across event-loop turns before invoking GC so async frames, microtasks,
+      // and DOMPurify/jsdom temporaries unwind before measuring retained heap.
+      const flushAndGc = async (): Promise<void> => {
+        const gc = (globalThis as unknown as { gc?: () => void }).gc;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (typeof gc === 'function') {
+          gc();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (typeof gc === 'function') {
+          gc();
+        }
+      };
+
+      const svgEl = ensureNodeFromSelector('#svg');
+      try {
+        // Warm up JIT / parser / icon caches before taking heap baseline.
+        for (let i = 0; i < 3; i++) {
+          svgEl.innerHTML = '';
+          await renderArchitecture(sampleDiagram);
+        }
+        destroyCalls = 0;
+        activeWindowListeners = 0;
+        await flushAndGc();
+        const heapBeforeBytes = process.memoryUsage().heapUsed;
+
+        const iterations = 50;
+        for (let i = 0; i < iterations; i++) {
+          svgEl.innerHTML = '';
+          await renderArchitecture(sampleDiagram);
+        }
+
+        await flushAndGc();
+        const heapAfterBytes = process.memoryUsage().heapUsed;
+        const heapDeltaMb = (heapAfterBytes - heapBeforeBytes) / (1024 * 1024);
+
+        process.stdout.write(
+          `\n[arch-50x-leak] renders=${iterations} destroyCalls=${destroyCalls} ` +
+            `netWindowListeners=${activeWindowListeners} cyNodes=${document.querySelectorAll('#cy').length} ` +
+            `heapBefore=${(heapBeforeBytes / (1024 * 1024)).toFixed(2)}MB ` +
+            `heapAfter=${(heapAfterBytes / (1024 * 1024)).toFixed(2)}MB ` +
+            `heapDelta=${heapDeltaMb.toFixed(2)}MB\n`
+        );
+
+        // 1. Every render must call cy.destroy() cleanly (50/50).
+        expect(destroyCalls).toBe(iterations);
+        // 2. Zero `#cy` DOM elements may be created or left behind.
+        expect(document.querySelectorAll('#cy')).toHaveLength(0);
+        // 3. Zero leaked window listeners across all 50 renders.
+        expect(activeWindowListeners).toBe(0);
+        // 4. Bounded retained heap growth across 50 repeated renders.
+        const hasGc = typeof (globalThis as unknown as { gc?: () => void }).gc === 'function';
+        expect(heapDeltaMb).toBeLessThan(hasGc ? 15 : 60);
+      } finally {
+        cyProto.destroy = origDestroy;
+        window.addEventListener = origAdd;
+        window.removeEventListener = origRemove;
+        if (origBodyId) {
+          document.body.id = origBodyId;
+        }
+      }
+    }
+  );
+
+  jsdomIt(
+    'audit repro: preserves host #cy DOM untouched and destroys Cytoscape on layout error paths',
+    async () => {
+      const origBodyId = document.body.id;
+      document.body.removeAttribute('id');
+      const hostCy = document.createElement('div');
+      hostCy.id = 'cy';
+      hostCy.dataset.hostOwned = 'true';
+      hostCy.textContent = 'host-cy-content';
+      document.body.appendChild(hostCy);
+
+      const probeCy = cytoscape({ headless: true });
+      const cyProto = Object.getPrototypeOf(probeCy) as {
+        destroy: () => unknown;
+        layout: (opts: unknown) => { one: () => void; run: () => void };
+      };
+      probeCy.destroy();
+
+      const destroySpy = vi.spyOn(cyProto, 'destroy');
+      const simpleDiagram = `architecture-beta
+  service a(server)[Service A]
+  service b(database)[Service B]
+  a:R --> L:b
+`;
+
+      try {
+        await renderArchitecture(simpleDiagram);
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+        // Host page's `#cy` must never be hijacked, wiped, or polluted with Cytoscape canvases.
+        expect(document.querySelectorAll('#cy')).toHaveLength(1);
+        expect(hostCy.textContent).toBe('host-cy-content');
+        expect(hostCy.children).toHaveLength(0);
+
+        destroySpy.mockClear();
+        const origLayout = cyProto.layout;
+        const layoutSpy = vi.spyOn(cyProto, 'layout').mockImplementation(function (
+          this: unknown,
+          opts: unknown
+        ) {
+          if (opts && typeof opts === 'object' && (opts as { name?: string }).name === 'fcose') {
+            return {
+              one: () => undefined,
+              run: () => {
+                throw new RangeError('Invalid array length');
+              },
+            };
+          }
+          return origLayout.call(this, opts);
+        });
+        try {
+          await expect(renderArchitecture(simpleDiagram)).rejects.toThrow(
+            /Architecture layout failed:/
+          );
+          expect(destroySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          layoutSpy.mockRestore();
+        }
+      } finally {
+        destroySpy.mockRestore();
+        hostCy.remove();
+        if (origBodyId) {
+          document.body.id = origBodyId;
+        }
+      }
     }
   );
 });

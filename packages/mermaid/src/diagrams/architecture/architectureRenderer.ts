@@ -2,7 +2,6 @@ import type { LayoutOptions } from 'cytoscape';
 import cytoscape from 'cytoscape';
 import fcose from 'cytoscape-fcose';
 import { withSeededRandom } from './architectureSeed.js';
-import { select } from 'd3';
 import type { DrawDefinition, SVG } from '../../diagram-api/types.js';
 import type { Diagram } from '../../Diagram.js';
 import { log } from '../../logger.js';
@@ -14,6 +13,7 @@ import { architectureIcons } from './architectureIcons.js';
 import {
   computeArchitectureEdgeSpacing,
   computeArchitectureGroupBoxes,
+  computeArchitecturePortPoint,
   computeArchitectureSegmentWeights,
   resolveTopLevelGroupOverlaps,
   type ArchitectureGroupBox,
@@ -403,18 +403,20 @@ function getRelativeConstraints(
   return relativeConstraints;
 }
 
-function recomputeBentEdgeSegments(cy: cytoscape.Core): void {
+function recomputeBentEdgeSegments(cy: cytoscape.Core, iconSize: number): void {
   cy.startBatch();
   cy.edges().forEach((edge) => {
     if (!edge.data?.()) {
       return;
     }
-    const { x: sourceX, y: sourceY } = edge.source().position();
-    const { x: targetX, y: targetY } = edge.target().position();
-    if (sourceX !== targetX && sourceY !== targetY) {
-      const sourcePoint = edge.sourceEndpoint();
-      const targetPoint = edge.targetEndpoint();
-      const { sourceDir } = edgeData(edge);
+    const sourcePos = edge.source().position();
+    const targetPos = edge.target().position();
+    if (sourcePos.x !== targetPos.x && sourcePos.y !== targetPos.y) {
+      const { sourceDir, targetDir } = edgeData(edge);
+      // Compute port coordinates directly so headless Cytoscape (NullRenderer,
+      // which does not implement getSourceEndpoint/getTargetEndpoint) works identically.
+      const sourcePoint = computeArchitecturePortPoint(sourcePos, sourceDir, iconSize);
+      const targetPoint = computeArchitecturePortPoint(targetPos, targetDir, iconSize);
       const [pointX, pointY] = isArchitectureDirectionY(sourceDir)
         ? [sourcePoint.x, targetPoint.y]
         : [targetPoint.x, sourcePoint.y];
@@ -440,176 +442,184 @@ function layoutArchitecture(
   { spatialMaps, groupAlignments }: ArchitectureDataStructures,
   maxServiceLabelHeight = 0
 ): Promise<cytoscape.Core> {
-  return new Promise((resolve) => {
-    const renderEl = select('body').append('div').attr('id', 'cy').attr('style', 'display:none');
-    const cy = cytoscape({
-      container: document.getElementById('cy'),
-      style: [
-        {
-          selector: 'edge',
-          style: {
-            'curve-style': 'straight',
-            'source-endpoint': 'data(sourceEndpoint)',
-            'target-endpoint': 'data(targetEndpoint)',
-          },
-        },
-        {
-          selector: 'edge[label]',
-          style: {
-            label: 'data(label)',
-          },
-        },
-        {
-          selector: 'edge.segments',
-          style: {
-            'curve-style': 'segments',
-            'segment-weights': '0',
-            'segment-distances': [0.5],
-            // @ts-ignore Incorrect library types
-            'edge-distances': 'endpoints',
-            'source-endpoint': 'data(sourceEndpoint)',
-            'target-endpoint': 'data(targetEndpoint)',
-          },
-        },
-        {
-          selector: 'node',
-          style: {
-            // @ts-ignore Incorrect library types
-            'compound-sizing-wrt-labels': 'include',
-          },
-        },
-        {
-          selector: 'node[label]',
-          style: {
-            'text-valign': 'bottom',
-            'text-halign': 'center',
-            'font-size': `${db.getConfigField('fontSize')}px`,
-          },
-        },
-        {
-          selector: '.node-service',
-          style: {
-            label: 'data(label)',
-            width: 'data(width)',
-            height: 'data(height)',
-          },
-        },
-        {
-          selector: '.node-junction',
-          style: {
-            width: 'data(width)',
-            height: 'data(height)',
-          },
-        },
-        {
-          selector: '.node-group',
-          style: {
-            // @ts-ignore Incorrect library types
-            padding: `${db.getConfigField('padding')}px`,
-          },
-        },
-      ],
-      layout: {
-        name: 'grid',
-        boundingBox: {
-          x1: 0,
-          x2: 100,
-          y1: 0,
-          y2: 100,
-        },
-      },
-    });
-    // Remove element after layout
-    renderEl.remove();
-
-    addGroups(groups, cy);
-    addServices(services, cy, db);
-    addJunctions(junctions, cy, db);
-    addEdges(edges, cy);
-    const layoutHints = db.getLayoutHints();
-    // Use the spatial map to create alignment arrays for fcose, then merge in any
-    // user-declared `align row|column` hints.
-    const alignmentConstraint = getAlignments(db, spatialMaps, groupAlignments, layoutHints);
-
-    const iconSize = db.getConfigField('iconSize');
-    const padding = db.getConfigField('padding');
-    const edgeSpacing = computeArchitectureEdgeSpacing(
-      iconSize,
-      padding,
-      db.getConfigField('idealEdgeLengthMultiplier'),
-      maxServiceLabelHeight
-    );
-    const { sameGroupIdealLength, crossGroupIdealLength } = edgeSpacing;
-    const sameGroupElasticity = db.getConfigField('edgeElasticity');
-
-    // Create the relative constraints for fcose by using an inverse of the spatial map and performing BFS on it
-    const relativePlacementConstraint = getRelativeConstraints(
-      spatialMaps,
-      db,
-      layoutHints,
-      edgeSpacing
-    );
-    // Wrap each layout.run() with withSeededRandom so fcose's internal
-    // Math.random() calls produce reproducible results. See architectureSeed.ts.
-    const seed = db.getConfigField('seed');
-
-    const layout = cy.layout({
-      name: 'fcose',
-      quality: 'proof',
-      randomize: db.getConfigField('randomize'),
-      nodeSeparation: db.getConfigField('nodeSeparation'),
-      numIter: db.getConfigField('numIter'),
-      styleEnabled: false,
-      animate: false,
-      nodeDimensionsIncludeLabels: false,
-      // Adjust the edge parameters if it passes through the border of a group
-      // Hacky fix for: https://github.com/iVis-at-Bilkent/cytoscape.js-fcose/issues/67
-      idealEdgeLength(edge: EdgeSingular) {
-        const [nodeA, nodeB] = edge.connectedNodes();
-        const { parent: parentA } = nodeData(nodeA);
-        const { parent: parentB } = nodeData(nodeB);
-        return parentA === parentB ? sameGroupIdealLength : crossGroupIdealLength;
-      },
-      edgeElasticity(edge: EdgeSingular) {
-        const [nodeA, nodeB] = edge.connectedNodes();
-        const { parent: parentA } = nodeData(nodeA);
-        const { parent: parentB } = nodeData(nodeB);
-        return parentA === parentB ? sameGroupElasticity : 0.001;
-      },
-      alignmentConstraint,
-      relativePlacementConstraint,
-    } as LayoutOptions);
-
-    // Once the diagram has been generated and the service's position cords are set, adjust the XY edges to have a 90deg bend
-    layout.one('layoutstop', () => {
-      recomputeBentEdgeSegments(cy);
-      withSeededRandom(seed, () => layout.run());
-    });
+  return new Promise((resolve, reject) => {
+    let cy: cytoscape.Core | undefined;
     try {
-      withSeededRandom(seed, () => layout.run());
-    } catch (err) {
-      // fcose throws a raw `RangeError: Invalid array length` from inside
-      // FDLayout.calcGrid when the constraints it receives are unsatisfiable
-      // (e.g. an `align row|column` chain whose member order contradicts the
-      // edge directions, or two declared alignments that overlap on a node).
-      // Rethrow with actionable context so users don't have to chase the
-      // failure into fcose internals.
-      if (err instanceof RangeError && err.message.includes('Invalid array length')) {
-        throw new Error(
-          'Architecture layout failed: a declared `align row|column` directive ' +
-            'likely contradicts the edge directions, or two declared alignments ' +
-            'overlap on a shared node. Check that the order of members in each ' +
-            '`align` chain is consistent with the edges between them, and that ' +
-            'no node appears in two `align` directives along the same axis.'
-        );
-      }
-      throw err;
-    }
+      // Run Cytoscape in headless mode with styleEnabled so node sizes and compound
+      // group padding match identically without mutating document.body, colliding with
+      // a host `#cy` element, allocating Canvas2D, or leaking window event listeners.
+      cy = cytoscape({
+        headless: true,
+        styleEnabled: true,
+        style: [
+          {
+            selector: 'edge',
+            style: {
+              'curve-style': 'straight',
+              'source-endpoint': 'data(sourceEndpoint)',
+              'target-endpoint': 'data(targetEndpoint)',
+            },
+          },
+          {
+            selector: 'edge[label]',
+            style: {
+              label: 'data(label)',
+            },
+          },
+          {
+            selector: 'edge.segments',
+            style: {
+              'curve-style': 'segments',
+              'segment-weights': '0',
+              'segment-distances': [0.5],
+              // @ts-ignore Incorrect library types
+              'edge-distances': 'endpoints',
+              'source-endpoint': 'data(sourceEndpoint)',
+              'target-endpoint': 'data(targetEndpoint)',
+            },
+          },
+          {
+            selector: 'node',
+            style: {
+              // @ts-ignore Incorrect library types
+              'compound-sizing-wrt-labels': 'include',
+            },
+          },
+          {
+            selector: 'node[label]',
+            style: {
+              'text-valign': 'bottom',
+              'text-halign': 'center',
+              'font-size': `${db.getConfigField('fontSize')}px`,
+            },
+          },
+          {
+            selector: '.node-service',
+            style: {
+              label: 'data(label)',
+              width: 'data(width)',
+              height: 'data(height)',
+            },
+          },
+          {
+            selector: '.node-junction',
+            style: {
+              width: 'data(width)',
+              height: 'data(height)',
+            },
+          },
+          {
+            selector: '.node-group',
+            style: {
+              // @ts-ignore Incorrect library types
+              padding: `${db.getConfigField('padding')}px`,
+            },
+          },
+        ],
+        layout: {
+          name: 'grid',
+          boundingBox: {
+            x1: 0,
+            x2: 100,
+            y1: 0,
+            y2: 100,
+          },
+        },
+      });
 
-    cy.ready((e) => {
-      log.info('Ready', e);
-      resolve(cy);
-    });
+      addGroups(groups, cy);
+      addServices(services, cy, db);
+      addJunctions(junctions, cy, db);
+      addEdges(edges, cy);
+      const layoutHints = db.getLayoutHints();
+      // Use the spatial map to create alignment arrays for fcose, then merge in any
+      // user-declared `align row|column` hints.
+      const alignmentConstraint = getAlignments(db, spatialMaps, groupAlignments, layoutHints);
+
+      const iconSize = db.getConfigField('iconSize');
+      const padding = db.getConfigField('padding');
+      const edgeSpacing = computeArchitectureEdgeSpacing(
+        iconSize,
+        padding,
+        db.getConfigField('idealEdgeLengthMultiplier'),
+        maxServiceLabelHeight
+      );
+      const { sameGroupIdealLength, crossGroupIdealLength } = edgeSpacing;
+      const sameGroupElasticity = db.getConfigField('edgeElasticity');
+
+      // Create the relative constraints for fcose by using an inverse of the spatial map and performing BFS on it
+      const relativePlacementConstraint = getRelativeConstraints(
+        spatialMaps,
+        db,
+        layoutHints,
+        edgeSpacing
+      );
+      // Wrap each layout.run() with withSeededRandom so fcose's internal
+      // Math.random() calls produce reproducible results. See architectureSeed.ts.
+      const seed = db.getConfigField('seed');
+
+      const layout = cy.layout({
+        name: 'fcose',
+        quality: 'proof',
+        randomize: db.getConfigField('randomize'),
+        nodeSeparation: db.getConfigField('nodeSeparation'),
+        numIter: db.getConfigField('numIter'),
+        styleEnabled: false,
+        animate: false,
+        nodeDimensionsIncludeLabels: false,
+        // Adjust the edge parameters if it passes through the border of a group
+        // Hacky fix for: https://github.com/iVis-at-Bilkent/cytoscape.js-fcose/issues/67
+        idealEdgeLength(edge: EdgeSingular) {
+          const [nodeA, nodeB] = edge.connectedNodes();
+          const { parent: parentA } = nodeData(nodeA);
+          const { parent: parentB } = nodeData(nodeB);
+          return parentA === parentB ? sameGroupIdealLength : crossGroupIdealLength;
+        },
+        edgeElasticity(edge: EdgeSingular) {
+          const [nodeA, nodeB] = edge.connectedNodes();
+          const { parent: parentA } = nodeData(nodeA);
+          const { parent: parentB } = nodeData(nodeB);
+          return parentA === parentB ? sameGroupElasticity : 0.001;
+        },
+        alignmentConstraint,
+        relativePlacementConstraint,
+      } as LayoutOptions);
+
+      const activeCy = cy;
+      // Once the diagram has been generated and the service's position cords are set, adjust the XY edges to have a 90deg bend
+      layout.one('layoutstop', () => {
+        recomputeBentEdgeSegments(activeCy, iconSize);
+        withSeededRandom(seed, () => layout.run());
+      });
+      try {
+        withSeededRandom(seed, () => layout.run());
+      } catch (err) {
+        // fcose throws a raw `RangeError: Invalid array length` from inside
+        // FDLayout.calcGrid when the constraints it receives are unsatisfiable
+        // (e.g. an `align row|column` chain whose member order contradicts the
+        // edge directions, or two declared alignments that overlap on a node).
+        // Rethrow with actionable context so users don't have to chase the
+        // failure into fcose internals.
+        if (err instanceof RangeError && err.message.includes('Invalid array length')) {
+          throw new Error(
+            'Architecture layout failed: a declared `align row|column` directive ' +
+              'likely contradicts the edge directions, or two declared alignments ' +
+              'overlap on a shared node. Check that the order of members in each ' +
+              '`align` chain is consistent with the edges between them, and that ' +
+              'no node appears in two `align` directives along the same axis.'
+          );
+        }
+        throw err;
+      }
+
+      activeCy.ready((e) => {
+        log.info('Ready', e);
+        resolve(activeCy);
+      });
+    } catch (err) {
+      cy?.destroy?.();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }
 
@@ -702,115 +712,119 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
     maxServiceLabelHeight
   );
 
-  let groupBoxes: Map<string, ArchitectureGroupBox> | undefined;
-  if (groups.length > 0) {
-    const iconSize = db.getConfigField('iconSize');
-    const sidePadding = Math.max(20, Math.round(db.getConfigField('padding') * 0.6));
-    const contentWidthsByGroup = new Map<string, number>();
-    for (const group of groups) {
-      let minX = Number.POSITIVE_INFINITY;
-      let maxX = Number.NEGATIVE_INFINITY;
-      cy.getElementById(group.id)
-        .descendants()
-        .forEach((descendant) => {
-          if (nodeData(descendant).type === 'group') {
-            return;
-          }
-          const x = descendant.position().x;
-          if (Number.isFinite(x)) {
-            if (x < minX) {
-              minX = x;
+  try {
+    let groupBoxes: Map<string, ArchitectureGroupBox> | undefined;
+    if (groups.length > 0) {
+      const iconSize = db.getConfigField('iconSize');
+      const sidePadding = Math.max(20, Math.round(db.getConfigField('padding') * 0.6));
+      const contentWidthsByGroup = new Map<string, number>();
+      for (const group of groups) {
+        let minX = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        cy.getElementById(group.id)
+          .descendants()
+          .forEach((descendant) => {
+            if (nodeData(descendant).type === 'group') {
+              return;
             }
-            if (x + iconSize > maxX) {
-              maxX = x + iconSize;
+            const x = descendant.position().x;
+            if (Number.isFinite(x)) {
+              if (x < minX) {
+                minX = x;
+              }
+              if (x + iconSize > maxX) {
+                maxX = x + iconSize;
+              }
             }
-          }
-        });
-      if (Number.isFinite(minX) && Number.isFinite(maxX)) {
-        contentWidthsByGroup.set(group.id, maxX - minX + sidePadding * 2);
+          });
+        if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+          contentWidthsByGroup.set(group.id, maxX - minX + sidePadding * 2);
+        }
       }
-    }
 
-    const groupLabelMetrics = await measureArchitectureGroupLabels(
-      db,
-      groupElem,
-      groups,
-      contentWidthsByGroup
-    );
-    groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
-    const topLevelBoxes: ArchitectureGroupBox[] = [];
-    for (const group of groups) {
-      if (!group.in) {
-        const box = groupBoxes.get(group.id);
-        if (box) {
-          topLevelBoxes.push(box);
-        }
-      }
-    }
-    const groupShifts = resolveTopLevelGroupOverlaps(topLevelBoxes, 36);
-    if (groupShifts.size > 0) {
-      const emptyShiftedGroups: { groupId: string; dx: number; dy: number }[] = [];
-      cy.startBatch();
-      for (const [groupId, shift] of groupShifts.entries()) {
-        const groupNode = cy.getElementById(groupId);
-        let movedNonGroupNodes = 0;
-        groupNode.descendants().forEach((descendant) => {
-          const descendantData = nodeData(descendant);
-          if (descendantData.type === 'group') {
-            return;
-          }
-          const pos = descendant.position();
-          descendant.position({ x: pos.x + shift.dx, y: pos.y + shift.dy });
-          movedNonGroupNodes++;
-        });
-        if (movedNonGroupNodes === 0) {
-          emptyShiftedGroups.push({ groupId, dx: shift.dx, dy: shift.dy });
-        }
-      }
-      cy.endBatch();
+      const groupLabelMetrics = await measureArchitectureGroupLabels(
+        db,
+        groupElem,
+        groups,
+        contentWidthsByGroup
+      );
       groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
-
-      if (emptyShiftedGroups.length > 0) {
-        const childGroupsByParent = new Map<string, string[]>();
-        for (const group of groups) {
-          if (group.in) {
-            const siblings = childGroupsByParent.get(group.in) ?? [];
-            siblings.push(group.id);
-            childGroupsByParent.set(group.in, siblings);
+      const topLevelBoxes: ArchitectureGroupBox[] = [];
+      for (const group of groups) {
+        if (!group.in) {
+          const box = groupBoxes.get(group.id);
+          if (box) {
+            topLevelBoxes.push(box);
           }
         }
-        const shiftGroupSubtree = (
-          targetId: string,
-          dx: number,
-          dy: number,
-          visited: Set<string>
-        ) => {
-          if (visited.has(targetId)) {
-            return;
+      }
+      const groupShifts = resolveTopLevelGroupOverlaps(topLevelBoxes, 36);
+      if (groupShifts.size > 0) {
+        const emptyShiftedGroups: { groupId: string; dx: number; dy: number }[] = [];
+        cy.startBatch();
+        for (const [groupId, shift] of groupShifts.entries()) {
+          const groupNode = cy.getElementById(groupId);
+          let movedNonGroupNodes = 0;
+          groupNode.descendants().forEach((descendant) => {
+            const descendantData = nodeData(descendant);
+            if (descendantData.type === 'group') {
+              return;
+            }
+            const pos = descendant.position();
+            descendant.position({ x: pos.x + shift.dx, y: pos.y + shift.dy });
+            movedNonGroupNodes++;
+          });
+          if (movedNonGroupNodes === 0) {
+            emptyShiftedGroups.push({ groupId, dx: shift.dx, dy: shift.dy });
           }
-          visited.add(targetId);
-          const box = groupBoxes?.get(targetId);
-          if (box) {
-            groupBoxes?.set(targetId, {
-              ...box,
-              x: box.x + dx,
-              y: box.y + dy,
-            });
+        }
+        cy.endBatch();
+        groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
+
+        if (emptyShiftedGroups.length > 0) {
+          const childGroupsByParent = new Map<string, string[]>();
+          for (const group of groups) {
+            if (group.in) {
+              const siblings = childGroupsByParent.get(group.in) ?? [];
+              siblings.push(group.id);
+              childGroupsByParent.set(group.in, siblings);
+            }
           }
-          for (const childId of childGroupsByParent.get(targetId) ?? []) {
-            shiftGroupSubtree(childId, dx, dy, visited);
+          const shiftGroupSubtree = (
+            targetId: string,
+            dx: number,
+            dy: number,
+            visited: Set<string>
+          ) => {
+            if (visited.has(targetId)) {
+              return;
+            }
+            visited.add(targetId);
+            const box = groupBoxes?.get(targetId);
+            if (box) {
+              groupBoxes?.set(targetId, {
+                ...box,
+                x: box.x + dx,
+                y: box.y + dy,
+              });
+            }
+            for (const childId of childGroupsByParent.get(targetId) ?? []) {
+              shiftGroupSubtree(childId, dx, dy, visited);
+            }
+          };
+          for (const { groupId, dx, dy } of emptyShiftedGroups) {
+            shiftGroupSubtree(groupId, dx, dy, new Set<string>());
           }
-        };
-        for (const { groupId, dx, dy } of emptyShiftedGroups) {
-          shiftGroupSubtree(groupId, dx, dy, new Set<string>());
         }
       }
     }
-  }
 
-  await drawGroups(groupElem, cy, db, id, groupBoxes);
-  await drawEdges(edgesElem, cy, db, id, groupBoxes);
-  positionNodes(db, cy);
+    await drawGroups(groupElem, cy, db, id, groupBoxes);
+    await drawEdges(edgesElem, cy, db, id, groupBoxes);
+    positionNodes(db, cy);
+  } finally {
+    cy.destroy();
+  }
 
   setupGraphViewbox(undefined, svg, db.getConfigField('padding'), db.getConfigField('useMaxWidth'));
 };
