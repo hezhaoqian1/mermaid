@@ -240,17 +240,26 @@ export function computeBlockEdgeMidpoint(
  */
 export function computeBlockWrappingWidth(
   widthInColumns: number | undefined,
-  baseWrappingWidth = 260
+  baseWrappingWidth = 260,
+  maxColumns?: number
 ): number {
-  const safeSpan =
+  let safeSpan =
     typeof widthInColumns === 'number' && Number.isFinite(widthInColumns) && widthInColumns >= 1
       ? Math.floor(widthInColumns)
       : 1;
+  if (
+    typeof maxColumns === 'number' &&
+    Number.isInteger(maxColumns) &&
+    maxColumns >= 1 &&
+    safeSpan > maxColumns
+  ) {
+    safeSpan = maxColumns;
+  }
   const safeBase =
     typeof baseWrappingWidth === 'number' &&
     Number.isFinite(baseWrappingWidth) &&
     baseWrappingWidth > 0
-      ? Math.max(260, baseWrappingWidth)
+      ? baseWrappingWidth
       : 260;
   return safeBase * safeSpan;
 }

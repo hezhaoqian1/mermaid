@@ -66,7 +66,13 @@ export function estimateRequirementTextSize(
   let totalLines = 0;
   for (const rawLine of lines) {
     let lineWidth = 0;
-    const clean = rawLine.trim();
+    const clean = rawLine
+      .trim()
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&amp;/gi, '&');
     for (let i = 0; i < clean.length; i++) {
       const code = clean.charCodeAt(i);
       lineWidth += isWideCharacter(code) ? safeFont * 1.02 : safeFont * 0.56;

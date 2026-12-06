@@ -704,7 +704,39 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
 
   let groupBoxes: Map<string, ArchitectureGroupBox> | undefined;
   if (groups.length > 0) {
-    const groupLabelMetrics = await measureArchitectureGroupLabels(db, groupElem, groups);
+    const iconSize = db.getConfigField('iconSize');
+    const sidePadding = Math.max(20, Math.round(db.getConfigField('padding') * 0.6));
+    const contentWidthsByGroup = new Map<string, number>();
+    for (const group of groups) {
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      cy.getElementById(group.id)
+        .descendants()
+        .forEach((descendant) => {
+          if (nodeData(descendant).type === 'group') {
+            return;
+          }
+          const x = descendant.position().x;
+          if (Number.isFinite(x)) {
+            if (x < minX) {
+              minX = x;
+            }
+            if (x + iconSize > maxX) {
+              maxX = x + iconSize;
+            }
+          }
+        });
+      if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+        contentWidthsByGroup.set(group.id, maxX - minX + sidePadding * 2);
+      }
+    }
+
+    const groupLabelMetrics = await measureArchitectureGroupLabels(
+      db,
+      groupElem,
+      groups,
+      contentWidthsByGroup
+    );
     groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
     const topLevelBoxes: ArchitectureGroupBox[] = [];
     for (const group of groups) {
@@ -717,9 +749,11 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
     }
     const groupShifts = resolveTopLevelGroupOverlaps(topLevelBoxes, 36);
     if (groupShifts.size > 0) {
+      const emptyShiftedGroups: { groupId: string; dx: number; dy: number }[] = [];
       cy.startBatch();
       for (const [groupId, shift] of groupShifts.entries()) {
         const groupNode = cy.getElementById(groupId);
+        let movedNonGroupNodes = 0;
         groupNode.descendants().forEach((descendant) => {
           const descendantData = nodeData(descendant);
           if (descendantData.type === 'group') {
@@ -727,10 +761,50 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
           }
           const pos = descendant.position();
           descendant.position({ x: pos.x + shift.dx, y: pos.y + shift.dy });
+          movedNonGroupNodes++;
         });
+        if (movedNonGroupNodes === 0) {
+          emptyShiftedGroups.push({ groupId, dx: shift.dx, dy: shift.dy });
+        }
       }
       cy.endBatch();
       groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
+
+      if (emptyShiftedGroups.length > 0) {
+        const childGroupsByParent = new Map<string, string[]>();
+        for (const group of groups) {
+          if (group.in) {
+            const siblings = childGroupsByParent.get(group.in) ?? [];
+            siblings.push(group.id);
+            childGroupsByParent.set(group.in, siblings);
+          }
+        }
+        const shiftGroupSubtree = (
+          targetId: string,
+          dx: number,
+          dy: number,
+          visited: Set<string>
+        ) => {
+          if (visited.has(targetId)) {
+            return;
+          }
+          visited.add(targetId);
+          const box = groupBoxes?.get(targetId);
+          if (box) {
+            groupBoxes?.set(targetId, {
+              ...box,
+              x: box.x + dx,
+              y: box.y + dy,
+            });
+          }
+          for (const childId of childGroupsByParent.get(targetId) ?? []) {
+            shiftGroupSubtree(childId, dx, dy, visited);
+          }
+        };
+        for (const { groupId, dx, dy } of emptyShiftedGroups) {
+          shiftGroupSubtree(groupId, dx, dy, new Set<string>());
+        }
+      }
     }
   }
 

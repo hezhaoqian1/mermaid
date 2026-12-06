@@ -274,22 +274,11 @@ export function computeArchitectureGroupBoxes(
 
     visiting.delete(groupId);
 
-    if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
-      const emptyBox: ArchitectureGroupBox = {
-        id: groupId,
-        x: 0,
-        y: 0,
-        width: safeIconSize + safePadding * 2,
-        height: safeIconSize + safePadding * 2,
-        topPadding: safePadding,
-        bottomPadding: safePadding,
-      };
-      boxes.set(groupId, emptyBox);
-      return emptyBox;
-    }
-
     const sidePadding = Math.max(20, Math.round(safePadding * 0.6));
-    const contentWidth = maxX - minX + sidePadding * 2;
+    const hasContent = Number.isFinite(minX) && Number.isFinite(minY);
+    const contentWidth = hasContent
+      ? maxX - minX + sidePadding * 2
+      : safeIconSize + safePadding * 2;
     const iconAllowance = group.hasIcon ? 8 + groupIconSize + 8 : 10;
     const rightMargin = 12;
     const maxPreferredWidth = Math.max(contentWidth, safeIconSize * 4.75);
@@ -322,11 +311,29 @@ export function computeArchitectureGroupBoxes(
 
     const headerWidthNeeded = iconAllowance + measuredLabelWidth + rightMargin;
     const width = Math.max(contentWidth, headerWidthNeeded);
-    const extraWidth = Math.max(0, width - contentWidth);
-
     const titleBlockHeight = Math.max(group.hasIcon ? groupIconSize : 0, measuredLabelHeight);
     const topPadding = Math.max(safePadding, Math.ceil(titleBlockHeight + 20));
     const bottomPadding = Math.max(20, Math.round(safePadding * 0.55));
+
+    if (!hasContent) {
+      const emptyHeight = Math.max(
+        safeIconSize + safePadding * 2,
+        topPadding + Math.round(safeIconSize * 0.5) + bottomPadding
+      );
+      const emptyBox: ArchitectureGroupBox = {
+        id: groupId,
+        x: 0,
+        y: 0,
+        width,
+        height: emptyHeight,
+        topPadding,
+        bottomPadding,
+      };
+      boxes.set(groupId, emptyBox);
+      return emptyBox;
+    }
+
+    const extraWidth = Math.max(0, width - contentWidth);
 
     const x = minX - sidePadding - extraWidth / 2;
     const y = minY - topPadding;

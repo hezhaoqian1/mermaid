@@ -383,4 +383,63 @@ describe('PR #R6S architecture end-to-end rendering', { timeout: 60_000 }, () =>
       }
     }
   );
+
+  jsdomIt(
+    'audit repro: sizes empty groups to fit long titles and separates stacked empty groups without overlap',
+    async () => {
+      // 1. Pure unit check: empty group with long title must expand beyond hardcoded 160x160
+      const emptyBoxes = computeArchitectureGroupBoxes(
+        [
+          {
+            id: 'empty_long',
+            hasIcon: true,
+            title: 'Enterprise Multi-Region Serverless Event Processing Cluster',
+            labelWidth: 320,
+            labelHeight: 24,
+          },
+        ],
+        [],
+        80,
+        40,
+        16
+      );
+      const emptyLongBox = emptyBoxes.get('empty_long');
+      expect(emptyLongBox).toBeDefined();
+      // iconAllowance (8 + 30 + 8 = 46) + labelWidth (320) + rightMargin (12) = 378
+      expect(emptyLongBox!.width).toBeGreaterThanOrEqual(378);
+
+      // 2. End-to-end check: two empty groups must not stack at (0, 0) and must fit their titles
+      const svg = await renderArchitecture(
+        `architecture-beta
+        group g1(cloud)[Empty Production Gateway Cluster]
+        group g2(server)[Empty Staging Analytics Cluster]`
+      );
+
+      expect(svg.outerHTML).not.toContain('NaN');
+      expect(svg.outerHTML).not.toContain('Infinity');
+
+      const g1Rect = svg.querySelector('#svg-group-g1');
+      const g2Rect = svg.querySelector('#svg-group-g2');
+      expect(g1Rect).not.toBeNull();
+      expect(g2Rect).not.toBeNull();
+
+      const x1 = Number(g1Rect!.getAttribute('x'));
+      const y1 = Number(g1Rect!.getAttribute('y'));
+      const w1 = Number(g1Rect!.getAttribute('width'));
+      const h1 = Number(g1Rect!.getAttribute('height'));
+      const x2 = Number(g2Rect!.getAttribute('x'));
+      const y2 = Number(g2Rect!.getAttribute('y'));
+      const w2 = Number(g2Rect!.getAttribute('width'));
+      const h2 = Number(g2Rect!.getAttribute('height'));
+
+      // Both empty groups must expand wider than hardcoded 160px to fit their long titles
+      expect(w1).toBeGreaterThan(200);
+      expect(w2).toBeGreaterThan(200);
+
+      // Both empty groups must be strictly separated (zero overlap)
+      const overlapX = Math.min(x1 + w1, x2 + w2) - Math.max(x1, x2);
+      const overlapY = Math.min(y1 + h1, y2 + h2) - Math.max(y1, y2);
+      expect(overlapX > 0 && overlapY > 0).toBe(false);
+    }
+  );
 });

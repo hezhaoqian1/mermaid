@@ -319,11 +319,25 @@ A->B; flow`;
         isAnchor: false,
         hasSourceStrategy: false,
       }));
+      // Repro for audit Finding #3: right-edge Commodity node must still flip leftward inside
+      // viewBox even when total nodes + obstacles > 250 fast-path threshold.
+      clustered.push({
+        id: 'right-edge-commodity',
+        label: 'Commodity Grid Service',
+        x: 840,
+        y: 300,
+        isAnchor: false,
+        hasSourceStrategy: false,
+      });
       const start = performance.now();
       const placed = placeWardleyNodeLabels(clustered, 900, 600, 48, 48, 8, 10, [], []);
       const elapsed = performance.now() - start;
-      expect(placed.size).toBe(400);
+      expect(placed.size).toBe(401);
       expect(elapsed).toBeLessThan(150);
+      const rightEdgePlacement = placed.get('right-edge-commodity');
+      expect(rightEdgePlacement).toBeDefined();
+      expect(rightEdgePlacement!.textAnchor).toBe('end');
+      expect(rightEdgePlacement!.x).toBeLessThan(840);
     });
   });
 });

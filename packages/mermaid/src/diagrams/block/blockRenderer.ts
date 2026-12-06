@@ -69,7 +69,9 @@ export const draw = async function (
     Number.isFinite(renderedBounds.x) &&
     Number.isFinite(renderedBounds.y) &&
     Number.isFinite(renderedBounds.width) &&
-    Number.isFinite(renderedBounds.height)
+    Number.isFinite(renderedBounds.height) &&
+    renderedBounds.width > 0 &&
+    renderedBounds.height > 0
       ? renderedBounds
       : bounds;
   if (bounds2) {

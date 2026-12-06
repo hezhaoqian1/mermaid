@@ -740,59 +740,50 @@ export function placeWardleyNodeLabels(
       { x: node.x, y: node.y + offset + safeFont + stepY + 6, anchor: 'middle', preference: 46 },
     ];
 
-    const bestCandidate =
-      nodes.length + obstacleCircles.length > 250
-        ? candidates[0]
-        : (() => {
-            let chosen = candidates[0];
-            let bestScore = Number.POSITIVE_INFINITY;
-            for (const candidate of candidates) {
-              const rect = makeRect(
-                candidate.x,
-                candidate.y,
-                textWidth,
-                candidate.anchor,
-                'auto',
-                node.id
-              );
+    const denseFastPath = nodes.length + obstacleCircles.length > 250;
+    const candidatesToEvaluate = denseFastPath ? candidates.slice(0, 4) : candidates;
+    let bestCandidate = candidatesToEvaluate[0];
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const candidate of candidatesToEvaluate) {
+      const rect = makeRect(candidate.x, candidate.y, textWidth, candidate.anchor, 'auto', node.id);
 
-              // Boundary clipping penalty (heavy weight so labels stay strictly inside SVG viewport).
-              const overflowPx =
-                Math.max(0, leftBound - rect.x0) +
-                Math.max(0, rect.x1 - rightBound) +
-                Math.max(0, topBound - rect.y0) +
-                Math.max(0, rect.y1 - bottomBound);
-              let score = candidate.preference + overflowPx * 8000;
+      // Boundary clipping penalty (heavy weight so labels stay strictly inside SVG viewport).
+      const overflowPx =
+        Math.max(0, leftBound - rect.x0) +
+        Math.max(0, rect.x1 - rightBound) +
+        Math.max(0, topBound - rect.y0) +
+        Math.max(0, rect.y1 - bottomBound);
+      let score = candidate.preference + overflowPx * 8000;
 
-              // Obstacle circle penalty (other component circles, squares, and annotation badges).
-              for (const obstacle of obstacleCircles) {
-                if (obstacle.ownerId && obstacle.ownerId === node.id) {
-                  continue;
-                }
-                const area = rectsOverlapArea(rect, obstacle, 3);
-                if (area > 0) {
-                  score += 2500 + area * 12;
-                }
-              }
+      if (!denseFastPath) {
+        // Obstacle circle penalty (other component circles, squares, and annotation badges).
+        for (const obstacle of obstacleCircles) {
+          if (obstacle.ownerId && obstacle.ownerId === node.id) {
+            continue;
+          }
+          const area = rectsOverlapArea(rect, obstacle, 3);
+          if (area > 0) {
+            score += 2500 + area * 12;
+          }
+        }
 
-              // Overlap against already-placed labels, notes, and annotations box.
-              for (const prev of placedRects) {
-                const area = rectsOverlapArea(rect, prev, 3);
-                if (area > 0) {
-                  score += 1800 + area * 10;
-                }
-              }
+        // Overlap against already-placed labels, notes, and annotations box.
+        for (const prev of placedRects) {
+          const area = rectsOverlapArea(rect, prev, 3);
+          if (area > 0) {
+            score += 1800 + area * 10;
+          }
+        }
+      }
 
-              if (score < bestScore) {
-                bestScore = score;
-                chosen = candidate;
-                if (score === 0) {
-                  break;
-                }
-              }
-            }
-            return chosen;
-          })();
+      if (score < bestScore) {
+        bestScore = score;
+        bestCandidate = candidate;
+        if (score === 0) {
+          break;
+        }
+      }
+    }
     const bestRect = makeRect(
       bestCandidate.x,
       bestCandidate.y,

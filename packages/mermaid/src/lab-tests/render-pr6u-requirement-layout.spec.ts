@@ -40,6 +40,11 @@ describe('PR #R6U requirementDiagram pure layout helpers', () => {
     expect(computeRequirementWrapWidth(120, 360)).toBe(152);
     expect(computeRequirementWrapWidth(780, 360)).toBe(360);
     expect(computeRequirementWrapWidth(0)).toBe(DEFAULT_REQUIREMENT_MAX_CONTENT_WIDTH);
+
+    // Repro for audit Finding #7a: HTML entities like &lt;&lt;Requirement&gt;&gt; must decode before width estimation
+    const encodedStereotype = estimateRequirementTextSize('&lt;&lt;Requirement&gt;&gt;', 16, 360);
+    const plainStereotype = estimateRequirementTextSize('<<Requirement>>', 16, 360);
+    expect(encodedStereotype).toEqual(plainStereotype);
   });
 
   it('stacks multi-line header and body rows monotonically with a centered divider and zero overlap', () => {
@@ -294,5 +299,35 @@ describe('PR #R6U requirementDiagram end-to-end rendering', { timeout: 60_000 },
         }
       }
     }
+  });
+
+  it('audit repro: honors explicit requirement.rect_min_width config on compact cards', async () => {
+    mermaidAPI.initialize({
+      securityLevel: 'strict',
+      logLevel: 'fatal',
+      htmlLabels: false,
+      requirement: {
+        rect_min_width: 340,
+      },
+    });
+
+    const { svg } = await mermaidAPI.render(
+      'req-r6u-min-width',
+      `requirementDiagram
+        element "Short" {
+          type: "App"
+        }`
+    );
+
+    const host = document.createElement('div');
+    host.innerHTML = svg;
+    const rectPath = host.querySelector('g.node path');
+    expect(rectPath).not.toBeNull();
+    const d = rectPath!.getAttribute('d') ?? '';
+    const xs = [...d.matchAll(/[LM]\s*(-?\d+(?:\.\d+)?)\s+-?\d+/g)].map((m) => Number(m[1]));
+    expect(xs.length).toBeGreaterThanOrEqual(2);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    expect(maxX - minX).toBeGreaterThanOrEqual(338);
   });
 });

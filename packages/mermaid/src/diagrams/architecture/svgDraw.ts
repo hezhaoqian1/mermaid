@@ -109,7 +109,8 @@ function insertLabelBackground(
 export const measureArchitectureGroupLabels = async function (
   db: ArchitectureDB,
   groupsEl: D3Element,
-  groups: ArchitectureGroup[]
+  groups: ArchitectureGroup[],
+  contentWidthsByGroup?: Map<string, number>
 ): Promise<Map<string, { width: number; height: number }>> {
   const measured = new Map<string, { width: number; height: number }>();
   if (groups.length === 0) {
@@ -121,7 +122,7 @@ export const measureArchitectureGroupLabels = async function (
   const iconSize = db.getConfigField('iconSize');
   const fontSize = db.getConfigField('fontSize');
   const groupIconSize = padding * 0.75;
-  const maxPreferredWidth = Math.max(iconSize * 4.75, 240);
+  const basePreferredWidth = Math.max(iconSize * 4.75, 240);
 
   const probeContainer = groupsEl.append('g').attr('visibility', 'hidden');
   try {
@@ -137,6 +138,11 @@ export const measureArchitectureGroupLabels = async function (
         continue;
       }
       const iconAllowance = group.icon ? 8 + groupIconSize + 8 : 10;
+      const contentWidth = contentWidthsByGroup?.get(group.id) ?? 0;
+      const maxPreferredWidth = Math.max(
+        basePreferredWidth,
+        Number.isFinite(contentWidth) && contentWidth > 0 ? contentWidth : 0
+      );
       const maxTitleWidth = Math.max(48, maxPreferredWidth - iconAllowance - 12);
       const textProbe = probeContainer.append('g');
       await createText(

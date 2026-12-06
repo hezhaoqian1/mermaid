@@ -106,6 +106,7 @@ export async function requirementBox<T extends SVGGraphicsElement>(
       headerRowGap: 4,
       headerBodyGap: 20,
       bodyRowGap: 6,
+      minWidth: config.requirement?.rect_min_width,
     }
   );
 

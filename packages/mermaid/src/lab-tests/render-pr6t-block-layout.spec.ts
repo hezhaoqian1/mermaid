@@ -355,11 +355,15 @@ describe('PR #R6T block-beta pure layout helpers', () => {
     expect(Number.isFinite(cycleBounds!.width)).toBe(true);
     expect(Number.isFinite(cycleBounds!.height)).toBe(true);
 
-    // 4. Bounded wrapping width scales cleanly by span and sanitizes non-finite inputs
+    // 4. Bounded wrapping width respects explicit positive widths, clamps to parent columns, and sanitizes invalid inputs
     expect(computeBlockWrappingWidth(1, 260)).toBe(260);
     expect(computeBlockWrappingWidth(2, 260)).toBe(520);
-    expect(computeBlockWrappingWidth(1, 200)).toBe(260);
+    expect(computeBlockWrappingWidth(1, 180)).toBe(180);
     expect(computeBlockWrappingWidth(2, 300)).toBe(600);
+    expect(computeBlockWrappingWidth(3, 260, 1)).toBe(260);
+    expect(computeBlockWrappingWidth(3, 260, 2)).toBe(520);
+    expect(computeBlockWrappingWidth(3, 260, -1)).toBe(780);
+    expect(computeBlockWrappingWidth(1, 0)).toBe(260);
     expect(computeBlockWrappingWidth(Number.NaN, 260)).toBe(260);
 
     // 5. Non-finite/negative padding falls back cleanly to 8
@@ -562,6 +566,66 @@ describe('PR #R6T block-beta end-to-end rendering', { timeout: 60_000 }, () => {
         } else {
           Reflect.deleteProperty(win.HTMLElement.prototype, 'getBoundingClientRect');
         }
+        if (origGetBBoxDesc) {
+          Object.defineProperty(win.Element.prototype, 'getBBox', origGetBBoxDesc);
+        } else {
+          Reflect.deleteProperty(win.Element.prototype, 'getBBox');
+        }
+      }
+    }
+  );
+
+  jsdomIt(
+    'audit repro: falls back to layout bounds on 0x0 hidden-container getBBox and keeps space-only composites 0px-measured',
+    async () => {
+      const win = window as unknown as {
+        Element: { prototype: Element & { getBBox?: () => DOMRect } };
+      };
+      const origGetBBoxDesc = Object.getOwnPropertyDescriptor(win.Element.prototype, 'getBBox');
+      try {
+        // Simulate hidden container (`display: none`) where group `getBBox()` returns 0x0,
+        // while individual shape measurement returns non-zero rects.
+        win.Element.prototype.getBBox = function (this: Element) {
+          if (this.tagName.toLowerCase() === 'g' && this.classList.contains('block')) {
+            return { x: 0, y: 0, width: 0, height: 0 } as DOMRect;
+          }
+          return { x: 0, y: 0, width: 80, height: 32 } as DOMRect;
+        };
+
+        const diagram = await Diagram.fromText(
+          `block-beta
+          columns 2
+          a["Alpha"]
+          b["Beta"]
+          block:empty_row:2
+            columns 2
+            space
+            space
+          end`,
+          {}
+        );
+
+        await blockRenderer.draw('NOT_USED', 'svg', '1.0.0', diagram);
+        const svg = ensureNodeFromSelector('#svg');
+        const viewBox = svg.getAttribute('viewBox') ?? '';
+        const [, , vbWidth, vbHeight] = viewBox.split(/\s+/).map(Number);
+
+        // Finding #5: must NOT collapse to "-5 -5 10 10" when renderedBounds is 0x0
+        expect(vbWidth).toBeGreaterThan(100);
+        expect(vbHeight).toBeGreaterThan(40);
+
+        // Finding #6b: space blocks must measure 0x0 (never 16x16), so space-only composite does not overflow
+        const db = diagram.db as BlockDB;
+        const emptyRow = db.getBlock('empty_row');
+        expect(emptyRow).toBeDefined();
+        const spaceChildren = emptyRow!.children.filter((child) => child.type === 'space');
+        expect(spaceChildren).toHaveLength(2);
+        const totalSpaceWidth = spaceChildren.reduce(
+          (sum, child) => sum + (child.size?.width ?? 0),
+          0
+        );
+        expect(totalSpaceWidth).toBeLessThanOrEqual(emptyRow!.size!.width);
+      } finally {
         if (origGetBBoxDesc) {
           Object.defineProperty(win.Element.prototype, 'getBBox', origGetBBoxDesc);
         } else {

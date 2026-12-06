@@ -1,5 +1,5 @@
 import * as graphlib from 'dagre-d3-es/src/graphlib/index.js';
-import { getConfig } from '../../config.js';
+import { defaultConfig, getConfig } from '../../config.js';
 import {
   insertEdge,
   insertEdgeLabel,
@@ -14,7 +14,7 @@ import type { BlockDB } from './blockDB.js';
 import { computeBlockEdgeMidpoint, computeBlockWrappingWidth } from './blockLayout.js';
 import type { Block } from './blockTypes.js';
 
-function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
+function getNodeFromBlock(block: Block, db: BlockDB, positioned = false, parentColumns?: number) {
   const vertex = block;
 
   let classStr = 'default';
@@ -105,9 +105,19 @@ function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
   const config = getConfig();
   const bounds = vertex.size ?? { width: 0, height: 0, x: 0, y: 0 };
   const dbDiagramId = db.getDiagramId();
+  const configuredWrap = config.flowchart?.wrappingWidth;
+  const defaultFlowchartWrap = defaultConfig.flowchart?.wrappingWidth;
+  const effectiveBaseWrap =
+    typeof configuredWrap === 'number' &&
+    Number.isFinite(configuredWrap) &&
+    configuredWrap > 0 &&
+    configuredWrap !== defaultFlowchartWrap
+      ? configuredWrap
+      : 260;
   const wrappingWidth = computeBlockWrappingWidth(
     vertex.widthInColumns,
-    config.flowchart?.wrappingWidth ?? 260
+    effectiveBaseWrap,
+    parentColumns
   );
   // Add the node
   const node = {
@@ -143,12 +153,21 @@ function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
 async function calculateBlockSize(
   elem: d3.Selection<SVGGElement, unknown, HTMLElement, any>,
   block: any,
-  db: any
+  db: any,
+  parentColumns?: number
 ) {
-  const node = getNodeFromBlock(block, db, false);
   if (block.type === 'group') {
     return;
   }
+  if (block.type === 'space') {
+    const obj = db.getBlock(block.id);
+    if (obj) {
+      obj.size = { width: 0, height: 0, x: 0, y: 0 };
+      db.setBlock(obj);
+    }
+    return;
+  }
+  const node = getNodeFromBlock(block, db, false, parentColumns);
 
   // Add the element to the DOM to size it
   const config = getConfig();
@@ -176,8 +195,13 @@ async function calculateBlockSize(
 }
 type ActionFun = typeof calculateBlockSize;
 
-export async function insertBlockPositioned(elem: any, block: Block, db: any) {
-  const node = getNodeFromBlock(block, db, true);
+export async function insertBlockPositioned(
+  elem: any,
+  block: Block,
+  db: any,
+  parentColumns?: number
+) {
+  const node = getNodeFromBlock(block, db, true, parentColumns);
   // Add the element to the DOM to size it
   const obj = db.getBlock(node.id);
   if (obj.type !== 'space') {
@@ -212,7 +236,8 @@ export async function performOperations(
   blocks: Block[],
   db: BlockDB,
   operation: ActionFun,
-  visiting = new Set<Block>()
+  visiting = new Set<Block>(),
+  parentColumns?: number
 ) {
   for (const block of blocks) {
     if (visiting.has(block)) {
@@ -220,9 +245,9 @@ export async function performOperations(
     }
     visiting.add(block);
     try {
-      await operation(elem, block, db);
+      await operation(elem, block, db, parentColumns);
       if (block.children) {
-        await performOperations(elem, block.children, db, operation, visiting);
+        await performOperations(elem, block.children, db, operation, visiting, block.columns);
       }
     } finally {
       visiting.delete(block);
@@ -231,7 +256,8 @@ export async function performOperations(
 }
 
 export async function calculateBlockSizes(elem: any, blocks: Block[], db: BlockDB) {
-  await performOperations(elem, blocks, db, calculateBlockSize);
+  const rootColumns = db.getBlock('root')?.columns;
+  await performOperations(elem, blocks, db, calculateBlockSize, new Set<Block>(), rootColumns);
 }
 
 export async function insertBlocks(
@@ -239,7 +265,8 @@ export async function insertBlocks(
   blocks: Block[],
   db: BlockDB
 ) {
-  await performOperations(elem, blocks, db, insertBlockPositioned);
+  const rootColumns = db.getBlock('root')?.columns;
+  await performOperations(elem, blocks, db, insertBlockPositioned, new Set<Block>(), rootColumns);
 }
 
 export async function insertEdges(
