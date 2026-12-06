@@ -1,6 +1,10 @@
+import { select } from 'd3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SVG } from '../diagram-api/types.js';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
+import type { InternalHelpers } from '../internals.js';
 import { mermaidAPI } from '../mermaidAPI.js';
+import { render as renderCoseBilkent } from '../rendering-util/layout-algorithms/cose-bilkent/render.js';
 import {
   computeAdaptiveCoseOptions,
   computeBalancedTwoSidedTreeLayout,
@@ -13,7 +17,7 @@ import type {
   PositionedEdge,
   PositionedNode,
 } from '../rendering-util/layout-algorithms/cose-bilkent/types.js';
-import type { Edge, Node } from '../rendering-util/types.js';
+import type { Edge, LayoutData, Node } from '../rendering-util/types.js';
 
 function makeTreeData(
   branches: number,
@@ -503,5 +507,129 @@ describe('PR #R6W mindmap end-to-end rendering', { timeout: 60_000 }, () => {
     } finally {
       restore();
     }
+  });
+
+  it('uses prototype-safe Map for nodeDb and passes a Map clusterDb to insertEdge', async () => {
+    const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const rootG = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    svgEl.appendChild(rootG);
+    document.body.appendChild(svgEl);
+
+    const observedClusterDbs: unknown[] = [];
+    const insertedNodeIds: string[] = [];
+    const helpers = {
+      insertMarkers: vi.fn(),
+      insertCluster: vi.fn(() => Promise.resolve(undefined)),
+      insertNode: vi.fn((container: unknown, node: Node) => {
+        insertedNodeIds.push(node.id);
+        return Promise.resolve(
+          (container as ReturnType<typeof select>).append('g').attr('data-id', node.id)
+        );
+      }),
+      insertEdgeLabel: vi.fn(() => Promise.resolve(undefined)),
+      insertEdge: vi.fn((_elem: unknown, _edge: unknown, clusterDb: unknown) => {
+        observedClusterDbs.push(clusterDb);
+        return [];
+      }),
+      positionEdgeLabel: vi.fn(),
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), trace: vi.fn() },
+    } as unknown as InternalHelpers;
+
+    const rootNode = {
+      id: 'nodeA',
+      isGroup: false,
+      label: 'Node A',
+      width: 100,
+      height: 40,
+    } as Node;
+    // Include dangling edges targeting Object.prototype keys (`valueOf`, `constructor`) during Step 4
+    // (after layout spread) to prove `nodeDb.get(...)` is `undefined` rather than a prototype Function.
+    const baseEdges = [{ id: 'e1', start: 'nodeA', end: 'nodeB' } as Edge];
+    const step4Edges = [
+      ...baseEdges,
+      { id: 'e2', start: 'nodeA', end: 'valueOf' } as Edge,
+      { id: 'e3', start: 'nodeA', end: 'constructor' } as Edge,
+    ];
+    let edgeReadCount = 0;
+    const layoutData = {
+      rootNode,
+      nodes: [
+        rootNode,
+        { id: 'nodeB', isGroup: false, label: 'Node B', width: 100, height: 40 } as Node,
+        {
+          id: 'clusterA',
+          domId: 'pr6w-map-safety-clusterA',
+          isGroup: true,
+          label: 'Cluster',
+          width: 200,
+          height: 120,
+        } as Node,
+      ],
+      get edges(): Edge[] {
+        edgeReadCount++;
+        return edgeReadCount === 1 ? baseEdges : step4Edges;
+      },
+      markers: [],
+      type: 'mindmap',
+      diagramId: 'pr6w-map-safety',
+      config: {},
+      direction: 'TB',
+    } as unknown as LayoutData;
+
+    await renderCoseBilkent(layoutData, select(svgEl) as unknown as SVG, helpers, {
+      algorithm: 'cose-bilkent',
+    });
+
+    expect(insertedNodeIds).toEqual(['nodeA', 'nodeB']);
+    // Only e1 resolves both endpoints in nodeDb Map (e2/e3 prototype keys must be skipped).
+    expect(observedClusterDbs).toHaveLength(1);
+    const receivedClusterDb = observedClusterDbs[0];
+    expect(receivedClusterDb).toBeInstanceOf(Map);
+    const clusterEntry = (receivedClusterDb as Map<string, { id: string; node: Node }>).get(
+      'clusterA'
+    );
+    expect(clusterEntry).toBeDefined();
+    expect(clusterEntry?.id).toBe('pr6w-map-safety-clusterA');
+    expect(clusterEntry?.node.id).toBe('clusterA');
+    expect(Number.isFinite(clusterEntry?.node.x)).toBe(true);
+    expect(Number.isFinite(clusterEntry?.node.y)).toBe(true);
+
+    // Also verify literal `constructor` / `toString` node IDs on the >45-node O(N) balanced tree path
+    // (which bypasses upstream cose-base@1.0.3's plain-object idToNode map).
+    const protoRoot = {
+      id: 'constructor',
+      isGroup: false,
+      label: 'Constructor',
+      width: 100,
+      height: 40,
+    } as Node;
+    const largeNodes: Node[] = [
+      protoRoot,
+      { id: 'toString', isGroup: false, label: 'Stringify', width: 100, height: 40 } as Node,
+    ];
+    const largeEdges: Edge[] = [{ id: 'pe0', start: 'constructor', end: 'toString' } as Edge];
+    for (let i = 0; i < 45; i++) {
+      const id = `leaf_${i}`;
+      largeNodes.push({ id, isGroup: false, label: id, width: 80, height: 32 } as Node);
+      largeEdges.push({ id: `pe_${i + 1}`, start: 'constructor', end: id } as Edge);
+    }
+    observedClusterDbs.length = 0;
+    await renderCoseBilkent(
+      {
+        rootNode: protoRoot,
+        nodes: largeNodes,
+        edges: largeEdges,
+        markers: [],
+        type: 'mindmap',
+        diagramId: 'pr6w-map-proto-tree',
+        config: {},
+        direction: 'TB',
+      } as unknown as LayoutData,
+      select(svgEl) as unknown as SVG,
+      helpers,
+      { algorithm: 'cose-bilkent' }
+    );
+    expect(observedClusterDbs).toHaveLength(46);
+    expect(observedClusterDbs[0]).toBeInstanceOf(Map);
   });
 });

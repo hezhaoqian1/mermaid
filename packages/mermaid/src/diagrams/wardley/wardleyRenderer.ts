@@ -341,9 +341,12 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
         return;
       }
 
-      // Sort components by X coordinate (evolution) to draw links in order
+      // Sort components by X coordinate (evolution) to draw links in order (O(1) lookup via positions Map)
       const sortedComponents = pipeline.componentIds
-        .map((id) => ({ id, pos: positions.get(id), node: data.nodes.find((n) => n.id === id) }))
+        .map((id) => {
+          const pos = positions.get(id);
+          return { id, pos, node: pos?.node };
+        })
         .filter((c) => c.pos && c.node)
         .sort((a, b) => a.node!.x! - b.node!.x!);
 

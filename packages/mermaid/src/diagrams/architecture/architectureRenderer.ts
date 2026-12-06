@@ -790,30 +790,34 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
               childGroupsByParent.set(group.in, siblings);
             }
           }
-          const shiftGroupSubtree = (
-            targetId: string,
-            dx: number,
-            dy: number,
-            visited: Set<string>
-          ) => {
-            if (visited.has(targetId)) {
-              return;
-            }
-            visited.add(targetId);
-            const box = groupBoxes?.get(targetId);
-            if (box) {
-              groupBoxes?.set(targetId, {
-                ...box,
-                x: box.x + dx,
-                y: box.y + dy,
-              });
-            }
-            for (const childId of childGroupsByParent.get(targetId) ?? []) {
-              shiftGroupSubtree(childId, dx, dy, visited);
+          // Iterative DFS with explicit stack so deeply nested empty group chains never overflow the call stack.
+          const shiftGroupSubtree = (rootId: string, dx: number, dy: number) => {
+            const visited = new Set<string>();
+            const stack: string[] = [rootId];
+            while (stack.length > 0) {
+              const targetId = stack.pop()!;
+              if (visited.has(targetId)) {
+                continue;
+              }
+              visited.add(targetId);
+              const box = groupBoxes?.get(targetId);
+              if (box) {
+                groupBoxes?.set(targetId, {
+                  ...box,
+                  x: box.x + dx,
+                  y: box.y + dy,
+                });
+              }
+              const children = childGroupsByParent.get(targetId);
+              if (children) {
+                for (let i = children.length - 1; i >= 0; i--) {
+                  stack.push(children[i]);
+                }
+              }
             }
           };
           for (const { groupId, dx, dy } of emptyShiftedGroups) {
-            shiftGroupSubtree(groupId, dx, dy, new Set<string>());
+            shiftGroupSubtree(groupId, dx, dy);
           }
         }
       }

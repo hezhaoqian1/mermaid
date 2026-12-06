@@ -229,6 +229,38 @@ describe('PR #R6S architecture layout pure helpers', () => {
       expect(Number.isFinite(shift.dx)).toBe(true);
       expect(Number.isFinite(shift.dy)).toBe(true);
     }
+
+    // Large group sets (> 120) must use sweep-line pruning + pair budget to stay bounded.
+    const separated250: ArchitectureGroupBox[] = Array.from({ length: 250 }, (_, i) => ({
+      id: `sep-${i}`,
+      x: i * 200,
+      y: 0,
+      width: 100,
+      height: 80,
+      topPadding: 40,
+      bottomPadding: 20,
+    }));
+    const tSep = performance.now();
+    expect(resolveTopLevelGroupOverlaps(separated250, 24).size).toBe(0);
+    expect(performance.now() - tSep).toBeLessThan(50);
+
+    const stacked1500: ArchitectureGroupBox[] = Array.from({ length: 1500 }, (_, i) => ({
+      id: `stack-${i}`,
+      x: (i % 5) * 2,
+      y: (i % 3) * 2,
+      width: 100,
+      height: 80,
+      topPadding: 40,
+      bottomPadding: 20,
+    }));
+    const tStacked = performance.now();
+    const stackedShifts = resolveTopLevelGroupOverlaps(stacked1500, 24);
+    expect(performance.now() - tStacked).toBeLessThan(150);
+    expect(stackedShifts.size).toBeGreaterThan(0);
+    for (const shift of stackedShifts.values()) {
+      expect(Number.isFinite(shift.dx)).toBe(true);
+      expect(Number.isFinite(shift.dy)).toBe(true);
+    }
   });
 
   it('computes safe edge label widths, multi-line edge spacing, and singularity-free segment weights', () => {

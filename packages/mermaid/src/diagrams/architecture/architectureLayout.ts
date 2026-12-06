@@ -435,13 +435,36 @@ export function resolveTopLevelGroupOverlaps(
   }
 
   // Bounded relaxation passes with exact directional clearance (clears even fully contained boxes in 1 pass).
-  const maxPasses = 6;
+  // For large group counts (> 120), use X sweep-line pruning + pair budget to avoid O(G^2) hangs while
+  // keeping normal diagrams (<= 120 top-level groups) bit-for-bit identical.
+  const isLargeGroupSet = working.length > 120;
+  const maxPasses = isLargeGroupSet ? 2 : 6;
+  const maxPairChecks = 50_000;
+  let pairChecks = 0;
+
   for (let pass = 0; pass < maxPasses; pass++) {
+    if (isLargeGroupSet && pass > 0) {
+      working.sort((a, b) => a.x - b.x || a.y - b.y || a.id.localeCompare(b.id));
+    }
+    // Since boxes only ever shift right (pushX >= 0), passStartX is non-decreasing and
+    // working[k].x >= passStartX[k] >= passStartX[j] for every k >= j.
+    const passStartX = isLargeGroupSet ? working.map((item) => item.x) : undefined;
     let moved = false;
+    let budgetExceeded = false;
     for (let i = 0; i < working.length; i++) {
+      const a = working[i];
       for (let j = i + 1; j < working.length; j++) {
-        const a = working[i];
         const b = working[j];
+        if (passStartX) {
+          if (passStartX[j] >= a.x + a.width + safeGap) {
+            break;
+          }
+          pairChecks++;
+          if (pairChecks > maxPairChecks) {
+            budgetExceeded = true;
+            break;
+          }
+        }
 
         const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) + safeGap;
         const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) + safeGap;
@@ -480,8 +503,11 @@ export function resolveTopLevelGroupOverlaps(
           moved = true;
         }
       }
+      if (budgetExceeded) {
+        break;
+      }
     }
-    if (!moved) {
+    if (!moved || budgetExceeded) {
       break;
     }
   }

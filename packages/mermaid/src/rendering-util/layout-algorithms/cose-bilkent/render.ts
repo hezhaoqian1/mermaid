@@ -35,8 +35,8 @@ export const render = async (
   }: InternalHelpers,
   { algorithm: _algorithm }: RenderOptions
 ) => {
-  const nodeDb: Record<string, NodeWithPosition> = {};
-  const clusterDb: Record<string, any> = {};
+  const nodeDb = new Map<string, NodeWithPosition>();
+  const clusterDb = new Map<string, { id: string; node: NodeWithPosition }>();
 
   // Insert markers for edges
   const element = svg.select('g');
@@ -63,15 +63,16 @@ export const render = async (
       if (node.isGroup) {
         // Handle subgraphs/clusters
         const clusterNode: NodeWithPosition = { ...node };
-        clusterDb[node.id] = clusterNode;
-        nodeDb[node.id] = clusterNode;
+        const clusterAnchorId = typeof node.domId === 'string' ? node.domId : node.id;
+        clusterDb.set(node.id, { id: clusterAnchorId, node: clusterNode });
+        nodeDb.set(node.id, clusterNode);
 
         // Insert cluster to get dimensions
         await insertCluster(subGraphsEl, node);
       } else {
         // Handle regular nodes
         const nodeWithPosition: NodeWithPosition = { ...node };
-        nodeDb[node.id] = nodeWithPosition;
+        nodeDb.set(node.id, nodeWithPosition);
 
         // Insert node into DOM first (write-only phase)
         const nodeEl = (await insertNode(nodes, node, {
@@ -128,11 +129,11 @@ export const render = async (
   const updatedLayoutData = {
     ...data4Layout,
     nodes: data4Layout.nodes.map((node) => {
-      const nodeWithDimensions = nodeDb[node.id];
+      const nodeWithDimensions = nodeDb.get(node.id);
       return {
         ...node,
-        width: nodeWithDimensions.width,
-        height: nodeWithDimensions.height,
+        width: nodeWithDimensions?.width,
+        height: nodeWithDimensions?.height,
       };
     }),
   };
@@ -143,8 +144,14 @@ export const render = async (
   log.debug('Positioning nodes based on layout results');
 
   layoutResult.nodes.forEach((positionedNode) => {
-    const node = nodeDb[positionedNode.id];
-    if (node?.domId) {
+    const node = nodeDb.get(positionedNode.id);
+    if (!node) {
+      return;
+    }
+    if (node.isGroup) {
+      node.x = positionedNode.x;
+      node.y = positionedNode.y;
+    } else if (node.domId && typeof node.domId !== 'string') {
       // Position the node at the calculated coordinates
       // The positionedNode.x/y represents the center of the node, so use directly
       (node.domId as D3Selection<SVGAElement>).attr(
@@ -209,8 +216,8 @@ export const render = async (
       }
 
       // Get start and end nodes
-      const startNode = nodeDb[edge.start ?? ''];
-      const endNode = nodeDb[edge.end ?? ''];
+      const startNode = edge.start !== undefined ? nodeDb.get(edge.start) : undefined;
+      const endNode = edge.end !== undefined ? nodeDb.get(edge.end) : undefined;
 
       if (startNode && endNode) {
         // O(1) lookup for positioned edge data
