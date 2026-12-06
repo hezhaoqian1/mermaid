@@ -1,4 +1,4 @@
-// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr autoincrement automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erd erdiagram erdiagrams erds eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fulltext fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zerofill zeroormore
+// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr autoincrement automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erd erdiagram erdiagrams erds eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fsm fulltext fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statechart statecharts statediagram statediagrams statediagramv2 statemachine statemachines subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zerofill zeroormore
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -169,6 +169,12 @@ export interface StateDiagramStructure {
   unclosedNoteLine?: number;
   /** 1-based raw line of an unclosed `state "..."` multi-line string reaching EOF, if any */
   unclosedStateQuoteLine?: number;
+  /** 1-based raw line of an unclosed floating `note "..."` multi-line string reaching EOF, if any */
+  unclosedNoteQuoteLine?: number;
+  /** 1-based raw line of an unclosed `accDescr {` multi-line block reaching EOF, if any */
+  unclosedAccDescrLine?: number;
+  /** 1-based raw lines of standalone `end note` outside any open note block (capped at 50) */
+  strayEndNoteLines?: number[];
 }
 
 export interface GanttTaskEntry {
@@ -3207,6 +3213,95 @@ const extractErInlineDirection = (headerRest: string | undefined): string | unde
   return dir === 'TD' ? 'TB' : dir;
 };
 
+const STATE_EXCLUDED_HEADER_WORD_RE =
+  /^(?:statements?|status(?:es)?|static(?:ally|s)?|stations?|statues?|statutes?|statutory|stature|statesman|statesmen|statistics?|statistical|stated|stating|stateful|stateless|statehood|statewide)$/;
+
+const STATE_HEADER_ALIAS_TOKEN_RE =
+  /^(?:state[_-]diagrams?(?:[_-]?v[12]|[_-]?beta)?|statediagrams|statediagram(?:[_-]?v[12]|[_-]?beta)|state[_-]beta|state[_-]?charts?|state[_-]?machines?|fsm)$/;
+
+const resolveStateHeaderAlias = (
+  lowerToken: string
+): 'stateDiagram' | 'stateDiagram-v2' | undefined => {
+  if (
+    lowerToken === 'statediagram' ||
+    lowerToken === 'statediagram-v2' ||
+    STATE_EXCLUDED_HEADER_WORD_RE.test(lowerToken) ||
+    !STATE_HEADER_ALIAS_TOKEN_RE.test(lowerToken)
+  ) {
+    return undefined;
+  }
+  return lowerToken.endsWith('v1') ? 'stateDiagram' : 'stateDiagram-v2';
+};
+
+const extractStateInlineDirection = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const match =
+    /^(?:[:;：；][\t ]*)?direction[\t ]+(tb|bt|rl|lr)(?:[\t ]*[:;：；])?(?:[\t ]*%%(?!{).*)?$/i.exec(
+      trimmed
+    );
+  return match ? match[1].toUpperCase() : undefined;
+};
+
+const normalizeStateHeaderRest = (headerRest: string | undefined): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (
+    trimmed.startsWith('%%{') &&
+    trimmed.lastIndexOf('%%{') < trimmed.lastIndexOf('}%%') &&
+    stripInlineDirectivesLinear(trimmed).trim().length === 0
+  ) {
+    return ` ${trimmed}`;
+  }
+  if ((trimmed.startsWith('%%') && !trimmed.startsWith('%%{')) || trimmed.startsWith('#')) {
+    return ` ${trimmed}`;
+  }
+  const punctMatch = /^[:;：；]+(?:[\t ]*((?:%%(?!{)|#).*))?$/.exec(trimmed);
+  if (punctMatch) {
+    const comment = punctMatch[1]?.trim();
+    return comment ? ` ${comment}` : '';
+  }
+  return undefined;
+};
+
+function canSafelySuggestStateHeader(
+  rawLines: readonly string[],
+  headerIdx: number,
+  candidate: string | undefined
+): string | undefined {
+  if (
+    candidate === undefined ||
+    candidate.length === 0 ||
+    candidate.length > MAX_SUGGESTION_LENGTH
+  ) {
+    return undefined;
+  }
+  const structure = scanStateDiagramStructure(rawLines, headerIdx + 1);
+  if (
+    structure.unclosedBlocks.length > 0 ||
+    structure.unclosedStateQuoteLine !== undefined ||
+    structure.unclosedNoteQuoteLine !== undefined ||
+    structure.unclosedAccDescrLine !== undefined ||
+    structure.strayEndNoteLines !== undefined
+  ) {
+    return undefined;
+  }
+  return candidate;
+}
+
 const normalizeClassHeaderRest = (headerRest: string | undefined): string | undefined => {
   if (headerRest === undefined) {
     return undefined;
@@ -3774,6 +3869,33 @@ const detectUnknownDiagramHeader = (
           ),
         };
       }
+      if (!STATE_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower)) {
+        const fwStateCanonical =
+          usecasePrefixLower === 'statediagram'
+            ? 'stateDiagram'
+            : usecasePrefixLower === 'statediagram-v2'
+              ? 'stateDiagram-v2'
+              : resolveStateHeaderAlias(usecasePrefixLower);
+        if (fwStateCanonical !== undefined) {
+          const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+          const inlineDir = extractStateInlineDirection(combinedRest);
+          const normalizedRest = normalizeStateHeaderRest(combinedRest);
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: column + firstFwIdx,
+            hint:
+              inlineDir !== undefined
+                ? `Full-width characters detected in State diagram header '${displayToken}'. Use ASCII '${fwStateCanonical}' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+                : `Full-width characters detected in State diagram header '${displayToken}'. Use ASCII '${fwStateCanonical}'.`,
+            suggestion: canSafelySuggestStateHeader(
+              rawLines,
+              headerIdx,
+              normalizedRest !== undefined ? `${fwStateCanonical}${normalizedRest}` : undefined
+            ),
+          };
+        }
+      }
     }
   }
 
@@ -4328,6 +4450,35 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced State headers (`state diagram [v2|v1]`, `state chart`, `state machine`) BEFORE case/fuzzy
+  if (lowerToken === 'state' && headerRest !== undefined) {
+    const spacedState =
+      /^[\t ]+(?:diagrams?(?:[\t ]+(v[12]))?|charts?|machines?)(?=$|[\s:;：；]|%%)/i.exec(
+        headerRest
+      );
+    if (spacedState) {
+      const canonical = spacedState[1]?.toLowerCase() === 'v1' ? 'stateDiagram' : 'stateDiagram-v2';
+      const afterState = headerRest.slice(spacedState[0].length);
+      const inlineDir = extractStateInlineDirection(afterState);
+      const normalizedRest = normalizeStateHeaderRest(afterState);
+      const headerExcerpt = `${displayToken}${truncateHintExcerpt(spacedState[0], 32)}`;
+      return {
+        code: 'STATE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint:
+          inlineDir !== undefined
+            ? `Invalid State diagram header '${headerExcerpt}'. Start with '${canonical}' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `Invalid State diagram header '${headerExcerpt}'. Start the diagram with '${canonical}' on its own line.`,
+        suggestion: canSafelySuggestStateHeader(
+          rawLines,
+          headerIdx,
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined
+        ),
+      };
+    }
+  }
+
   // Catch spaced Kanban headers (`Kanban board`, `Kanban diagram`, `Kanban chart`, `Kanban beta`) BEFORE case/fuzzy
   if (lowerToken === 'kanban' && headerRest !== undefined) {
     const spacedKanban = /^[\t ]+(?:board|diagram|chart|beta|v\d+)(?=$|[\s:;：；]|%%)/i.exec(
@@ -4527,6 +4678,31 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Case-mismatched `statediagram(?:-v2)?%%comment` glued without whitespace
+  const gluedStateCommentMatch = /^(statediagram(?:-v2)?)(%%(?!{).*)$/i.exec(token);
+  if (gluedStateCommentMatch) {
+    const canonical = gluedStateCommentMatch[1].toLowerCase().endsWith('-v2')
+      ? 'stateDiagram-v2'
+      : 'stateDiagram';
+    const commentTail =
+      headerRest !== undefined ? `${gluedStateCommentMatch[2]}${headerRest}` : undefined;
+    const isDirectiveTail = commentTail?.startsWith('%%{') ?? false;
+    const normalizedRest = normalizeStateHeaderRest(commentTail);
+    return {
+      code: 'HEADER_CASE_MISMATCH',
+      line: headerLineNumber,
+      column,
+      hint: isDirectiveTail
+        ? `Diagram headers are case-sensitive and require whitespace before '%%{...}%%' directives. Did you mean '${canonical}'?`
+        : `Diagram headers are case-sensitive and require whitespace before '%%' comments. Did you mean '${canonical}'?`,
+      suggestion: canSafelySuggestStateHeader(
+        rawLines,
+        headerIdx,
+        normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined
+      ),
+    };
+  }
+
   for (const canonical of KNOWN_DIAGRAM_KEYWORDS) {
     if (canonical === 'ishikawa' || canonical === 'ishikawa-beta') {
       continue;
@@ -4570,39 +4746,48 @@ const detectUnknownDiagramHeader = (
                                       ? normalizeClassHeaderRest(headerRest)
                                       : canonical === 'erDiagram'
                                         ? normalizeErHeaderRest(headerRest)
-                                        : canonical === 'kanban'
-                                          ? normalizeKanbanHeaderRest(headerRest)
-                                          : canonical === 'packet' || canonical === 'packet-beta'
-                                            ? normalizePacketHeaderRest(headerRest)
-                                            : canonical === 'radar-beta'
-                                              ? normalizeRadarHeaderRest(headerRest)
-                                              : canonical === 'treemap' ||
-                                                  canonical === 'treemap-beta'
-                                                ? normalizeTreemapHeaderRest(headerRest)
-                                                : canonical === 'venn-beta'
-                                                  ? normalizeVennHeaderRest(headerRest)
-                                                  : canonical === 'usecase-beta'
-                                                    ? normalizeUsecaseHeaderRest(headerRest)
-                                                    : canonical === 'treeView-beta'
-                                                      ? normalizeTreeViewHeaderRest(headerRest)
-                                                      : canonical === 'wardley-beta'
-                                                        ? normalizeWardleyHeaderRest(headerRest)
-                                                        : canonical === 'agentflow-beta'
-                                                          ? normalizeAgentflowHeaderRest(headerRest)
-                                                          : canonical === 'cynefin-beta'
-                                                            ? normalizeCynefinHeaderRest(headerRest)
-                                                            : canonical === 'info'
-                                                              ? normalizeInfoHeaderRest(headerRest)
-                                                              : canonical === 'eventmodeling'
-                                                                ? normalizeEventModelingHeaderRest(
+                                        : canonical === 'stateDiagram' ||
+                                            canonical === 'stateDiagram-v2'
+                                          ? normalizeStateHeaderRest(headerRest)
+                                          : canonical === 'kanban'
+                                            ? normalizeKanbanHeaderRest(headerRest)
+                                            : canonical === 'packet' || canonical === 'packet-beta'
+                                              ? normalizePacketHeaderRest(headerRest)
+                                              : canonical === 'radar-beta'
+                                                ? normalizeRadarHeaderRest(headerRest)
+                                                : canonical === 'treemap' ||
+                                                    canonical === 'treemap-beta'
+                                                  ? normalizeTreemapHeaderRest(headerRest)
+                                                  : canonical === 'venn-beta'
+                                                    ? normalizeVennHeaderRest(headerRest)
+                                                    : canonical === 'usecase-beta'
+                                                      ? normalizeUsecaseHeaderRest(headerRest)
+                                                      : canonical === 'treeView-beta'
+                                                        ? normalizeTreeViewHeaderRest(headerRest)
+                                                        : canonical === 'wardley-beta'
+                                                          ? normalizeWardleyHeaderRest(headerRest)
+                                                          : canonical === 'agentflow-beta'
+                                                            ? normalizeAgentflowHeaderRest(
+                                                                headerRest
+                                                              )
+                                                            : canonical === 'cynefin-beta'
+                                                              ? normalizeCynefinHeaderRest(
+                                                                  headerRest
+                                                                )
+                                                              : canonical === 'info'
+                                                                ? normalizeInfoHeaderRest(
                                                                     headerRest
                                                                   )
-                                                                : rrCaseMode !== undefined
-                                                                  ? normalizeRailroadHeaderRest(
-                                                                      headerRest,
-                                                                      rrCaseMode
+                                                                : canonical === 'eventmodeling'
+                                                                  ? normalizeEventModelingHeaderRest(
+                                                                      headerRest
                                                                     )
-                                                                  : headerRest;
+                                                                  : rrCaseMode !== undefined
+                                                                    ? normalizeRailroadHeaderRest(
+                                                                        headerRest,
+                                                                        rrCaseMode
+                                                                      )
+                                                                    : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -4709,6 +4894,23 @@ const detectUnknownDiagramHeader = (
             rawLines,
             headerIdx,
             normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined
+          ),
+        };
+      }
+      if (canonical === 'stateDiagram' || canonical === 'stateDiagram-v2') {
+        const inlineDir = extractStateInlineDirection(headerRest);
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint:
+            inlineDir !== undefined
+              ? `Diagram headers are case-sensitive. Use '${canonical}' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
+          suggestion: canSafelySuggestStateHeader(
+            rawLines,
+            headerIdx,
+            normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined
           ),
         };
       }
@@ -5271,6 +5473,30 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Explicit State diagram aliases checked BEFORE fuzzy Levenshtein (`state-diagram`, `state_diagram`,
+  // `statechart`, `statemachine`, `fsm`, `statediagram-v1`, `state-beta`, etc.)
+  {
+    const stateAlias = resolveStateHeaderAlias(lowerToken);
+    if (stateAlias !== undefined) {
+      const inlineDir = extractStateInlineDirection(headerRest);
+      const normalizedRest = normalizeStateHeaderRest(headerRest);
+      return {
+        code: 'STATE_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint:
+          inlineDir !== undefined
+            ? `Invalid State diagram header '${displayToken}'. Start with '${stateAlias}' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+            : `Invalid State diagram header '${displayToken}'. Start the diagram with '${stateAlias}' on its own line.`,
+        suggestion: canSafelySuggestStateHeader(
+          rawLines,
+          headerIdx,
+          normalizedRest !== undefined ? `${stateAlias}${normalizedRest}` : undefined
+        ),
+      };
+    }
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -5339,6 +5565,12 @@ const detectUnknownDiagramHeader = (
       ) {
         continue;
       }
+      if (
+        (canonical === 'stateDiagram' || canonical === 'stateDiagram-v2') &&
+        STATE_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
+      ) {
+        continue;
+      }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
         continue;
       }
@@ -5401,49 +5633,52 @@ const detectUnknownDiagramHeader = (
                                       ? normalizeClassHeaderRest(headerRest)
                                       : bestKeyword === 'erDiagram'
                                         ? normalizeErHeaderRest(headerRest)
-                                        : bestKeyword === 'kanban'
-                                          ? normalizeKanbanHeaderRest(headerRest)
-                                          : bestKeyword === 'packet' ||
-                                              bestKeyword === 'packet-beta'
-                                            ? normalizePacketHeaderRest(headerRest)
-                                            : bestKeyword === 'radar-beta'
-                                              ? normalizeRadarHeaderRest(headerRest)
-                                              : bestKeyword === 'treemap' ||
-                                                  bestKeyword === 'treemap-beta'
-                                                ? normalizeTreemapHeaderRest(headerRest)
-                                                : bestKeyword === 'venn-beta'
-                                                  ? normalizeVennHeaderRest(headerRest)
-                                                  : bestKeyword === 'usecase-beta'
-                                                    ? normalizeUsecaseHeaderRest(headerRest)
-                                                    : bestKeyword === 'treeView-beta'
-                                                      ? normalizeTreeViewHeaderRest(headerRest)
-                                                      : bestKeyword === 'ishikawa' ||
-                                                          bestKeyword === 'ishikawa-beta'
-                                                        ? normalizeIshikawaHeaderRest(headerRest)
-                                                        : bestKeyword === 'wardley-beta'
-                                                          ? normalizeWardleyHeaderRest(headerRest)
-                                                          : bestKeyword === 'agentflow-beta'
-                                                            ? normalizeAgentflowHeaderRest(
-                                                                headerRest
-                                                              )
-                                                            : bestKeyword === 'cynefin-beta'
-                                                              ? normalizeCynefinHeaderRest(
+                                        : bestKeyword === 'stateDiagram' ||
+                                            bestKeyword === 'stateDiagram-v2'
+                                          ? normalizeStateHeaderRest(headerRest)
+                                          : bestKeyword === 'kanban'
+                                            ? normalizeKanbanHeaderRest(headerRest)
+                                            : bestKeyword === 'packet' ||
+                                                bestKeyword === 'packet-beta'
+                                              ? normalizePacketHeaderRest(headerRest)
+                                              : bestKeyword === 'radar-beta'
+                                                ? normalizeRadarHeaderRest(headerRest)
+                                                : bestKeyword === 'treemap' ||
+                                                    bestKeyword === 'treemap-beta'
+                                                  ? normalizeTreemapHeaderRest(headerRest)
+                                                  : bestKeyword === 'venn-beta'
+                                                    ? normalizeVennHeaderRest(headerRest)
+                                                    : bestKeyword === 'usecase-beta'
+                                                      ? normalizeUsecaseHeaderRest(headerRest)
+                                                      : bestKeyword === 'treeView-beta'
+                                                        ? normalizeTreeViewHeaderRest(headerRest)
+                                                        : bestKeyword === 'ishikawa' ||
+                                                            bestKeyword === 'ishikawa-beta'
+                                                          ? normalizeIshikawaHeaderRest(headerRest)
+                                                          : bestKeyword === 'wardley-beta'
+                                                            ? normalizeWardleyHeaderRest(headerRest)
+                                                            : bestKeyword === 'agentflow-beta'
+                                                              ? normalizeAgentflowHeaderRest(
                                                                   headerRest
                                                                 )
-                                                              : bestKeyword === 'info'
-                                                                ? normalizeInfoHeaderRest(
+                                                              : bestKeyword === 'cynefin-beta'
+                                                                ? normalizeCynefinHeaderRest(
                                                                     headerRest
                                                                   )
-                                                                : bestKeyword === 'eventmodeling'
-                                                                  ? normalizeEventModelingHeaderRest(
+                                                                : bestKeyword === 'info'
+                                                                  ? normalizeInfoHeaderRest(
                                                                       headerRest
                                                                     )
-                                                                  : rrTypoMode !== undefined
-                                                                    ? normalizeRailroadHeaderRest(
-                                                                        headerRest,
-                                                                        rrTypoMode
+                                                                  : bestKeyword === 'eventmodeling'
+                                                                    ? normalizeEventModelingHeaderRest(
+                                                                        headerRest
                                                                       )
-                                                                    : headerRest;
+                                                                    : rrTypoMode !== undefined
+                                                                      ? normalizeRailroadHeaderRest(
+                                                                          headerRest,
+                                                                          rrTypoMode
+                                                                        )
+                                                                      : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -5523,9 +5758,17 @@ const detectUnknownDiagramHeader = (
                                   ? `${bestKeyword}${normalizedRest}`
                                   : undefined
                               )
-                            : normalizedRest !== undefined
-                              ? `${bestKeyword}${normalizedRest}`
-                              : undefined;
+                            : bestKeyword === 'stateDiagram' || bestKeyword === 'stateDiagram-v2'
+                              ? canSafelySuggestStateHeader(
+                                  rawLines,
+                                  headerIdx,
+                                  normalizedRest !== undefined
+                                    ? `${bestKeyword}${normalizedRest}`
+                                    : undefined
+                                )
+                              : normalizedRest !== undefined
+                                ? `${bestKeyword}${normalizedRest}`
+                                : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -7238,7 +7481,8 @@ const scanGanttLineForFullwidth = (
 const scanLineForFullwidth = (
   line: string,
   lineNumber: number,
-  options: FullwidthScanOptions
+  options: FullwidthScanOptions,
+  isHeaderLine = false
 ): DiagnosticMistakeMatch | undefined => {
   if (options.isGantt && options.ganttStructure) {
     return scanGanttLineForFullwidth(line, lineNumber, options.ganttStructure);
@@ -7605,6 +7849,49 @@ const scanLineForFullwidth = (
   const stateAllowColon = isState && options.stateStructure?.unclosedNoteLine === lineNumber;
   const stateHasUnclosedComposite =
     isState && Boolean(options.stateStructure?.hasUnclosedComposite);
+
+  if (isState && isHeaderLine) {
+    const stateDirectiveState = { inDirective: false };
+    const stateHeaderStart = skipStateSpacesAndDirectives(line, 0, stateDirectiveState);
+    if (!stateDirectiveState.inDirective && stateHeaderStart < line.length) {
+      const stateHeaderRest = line.slice(stateHeaderStart);
+      if (/^statediagram(?:-v2)?[\t ]*[：；]/i.test(stateHeaderRest)) {
+        return undefined;
+      }
+      const fwDashMatch = /^(statediagram)([–—－])(v2)(?=[\s:;：；]|%%|$)/i.exec(stateHeaderRest);
+      if (fwDashMatch) {
+        const afterFw = stateHeaderRest.slice(fwDashMatch[0].length);
+        const inlineDir = extractStateInlineDirection(afterFw);
+        const normalizedRest = normalizeStateHeaderRest(afterFw);
+        const directivePrefix = line.slice(0, stateHeaderStart).trimStart();
+        const structureClean =
+          options.stateStructure === undefined ||
+          (options.stateStructure.unclosedBlocks.length === 0 &&
+            options.stateStructure.unclosedStateQuoteLine === undefined &&
+            options.stateStructure.unclosedNoteQuoteLine === undefined &&
+            options.stateStructure.unclosedAccDescrLine === undefined &&
+            options.stateStructure.strayEndNoteLines === undefined);
+        const candidate =
+          structureClean && normalizedRest !== undefined
+            ? `${directivePrefix}stateDiagram-v2${normalizedRest}`
+            : undefined;
+        const displayToken = truncateHintExcerpt(fwDashMatch[0], 40);
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: lineNumber,
+          column: stateHeaderStart + fwDashMatch[1].length + 1,
+          hint:
+            inlineDir !== undefined
+              ? `Full-width dash '${fwDashMatch[2]}' detected in State diagram header '${displayToken}'. Use ASCII 'stateDiagram-v2' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : `Full-width dash '${fwDashMatch[2]}' detected in State diagram header '${displayToken}'. Use ASCII 'stateDiagram-v2'.`,
+          suggestion:
+            candidate !== undefined && candidate.length <= MAX_SUGGESTION_LENGTH
+              ? candidate
+              : undefined,
+        };
+      }
+    }
+  }
 
   const inErEntityAtStart = isEr && Boolean(erLineContext?.inEntityBlock);
   if (isEr && !inErEntityAtStart) {
@@ -7999,7 +8286,7 @@ const detectFullwidthInNeighborhood = (
     if (options.isIshikawa && idx > bodyStartIdx) {
       continue;
     }
-    const hit = scanLineForFullwidth(rawLines[idx] ?? '', idx + 1, options);
+    const hit = scanLineForFullwidth(rawLines[idx] ?? '', idx + 1, options, idx === bodyStartIdx);
     if (hit) {
       return hit;
     }
@@ -8020,7 +8307,7 @@ const detectFullwidthInBody = (
       bodyStartIdx !== primaryIdx &&
       bodyStartIdx !== primaryIdx - 1
     ) {
-      return scanLineForFullwidth(rawLines[bodyStartIdx], bodyStartIdx + 1, options);
+      return scanLineForFullwidth(rawLines[bodyStartIdx], bodyStartIdx + 1, options, true);
     }
     return undefined;
   }
@@ -8028,7 +8315,7 @@ const detectFullwidthInBody = (
     if (idx === primaryIdx || idx === primaryIdx - 1) {
       continue;
     }
-    const hit = scanLineForFullwidth(rawLines[idx], idx + 1, options);
+    const hit = scanLineForFullwidth(rawLines[idx], idx + 1, options, idx === bodyStartIdx);
     if (hit) {
       return hit;
     }
@@ -28870,7 +29157,7 @@ const findLastStateStereotypeStart = (line: string): number => {
   }
   const searchSlice = commentEnd === line.length ? line : line.slice(0, commentEnd);
   let lastStart = -1;
-  const re = /(?:\[\[|<<)(?:fork|join|choice)(?:]]|>>)/gi;
+  const re = /\[\[(?:fork|join|choice)]]|<<(?:fork|join|choice)>>/gi;
   for (const match of searchSlice.matchAll(re)) {
     if (match.index !== undefined) {
       lastStart = match.index;
@@ -29064,10 +29351,13 @@ export function scanStateDiagramStructure(
   const compositeStack: StateDiagramBlockEntry[] = [];
   let activeNote: StateDiagramBlockEntry | undefined;
   let inAccDescr = false;
+  let accDescrLine: number | undefined;
   const directiveState = { inDirective: false };
   let inQuoteKind: 'state' | 'note' | undefined;
+  let noteQuoteLine: number | undefined;
   let stateStringOrigin: StateOrigin | undefined;
   let pendingComposite: StateDiagramBlockEntry | undefined;
+  const strayEndNoteLines: number[] = [];
 
   for (let i = safeStart; i < rawLines.length; i++) {
     const line = rawLines[i];
@@ -29119,6 +29409,7 @@ export function scanStateDiagramStructure(
         }
         if (ch === '}') {
           inAccDescr = false;
+          accDescrLine = undefined;
           pos++;
           break;
         }
@@ -29157,6 +29448,7 @@ export function scanStateDiagramStructure(
       pos = closeQuote + 1;
       sawNonWsToken = true;
       if (finishedKind === 'note') {
+        noteQuoteLine = undefined;
         consumeStateRemainderForDirective(line, pos, directiveState);
         continue;
       }
@@ -29325,9 +29617,30 @@ export function scanStateDiagramStructure(
           continue;
         }
         pendingComposite = undefined;
-        const semiIdx = line.indexOf(';', pos + 1);
-        if (semiIdx === -1) {
-          consumeStateRemainderForDirective(line, pos + 1, directiveState);
+        let semiIdx = -1;
+        let scanSemi = pos + 1;
+        while (scanSemi < line.length) {
+          const sc = line.charAt(scanSemi);
+          if (
+            sc === '%' &&
+            line.charAt(scanSemi + 1) === '%' &&
+            line.charAt(scanSemi + 2) === '{'
+          ) {
+            const dirEnd = line.indexOf('}%%', scanSemi + 3);
+            if (dirEnd === -1) {
+              directiveState.inDirective = true;
+              break;
+            }
+            scanSemi = dirEnd + 3;
+            continue;
+          }
+          if (sc === ';') {
+            semiIdx = scanSemi;
+            break;
+          }
+          scanSemi++;
+        }
+        if (directiveState.inDirective || semiIdx === -1) {
           break;
         }
         // Jump directly to `;` (not `semiIdx + 1`) so `;}` lexes as ID while `; }` pops `}`.
@@ -29367,6 +29680,7 @@ export function scanStateDiagramStructure(
         if (delim === '{') {
           pendingComposite = undefined;
           inAccDescr = true;
+          accDescrLine = i + 1;
           pos = afterAcc + 1;
           while (pos < line.length) {
             const c = line.charAt(pos);
@@ -29382,6 +29696,7 @@ export function scanStateDiagramStructure(
             }
             if (c === '}') {
               inAccDescr = false;
+              accDescrLine = undefined;
               pos++;
               break;
             }
@@ -29460,6 +29775,7 @@ export function scanStateDiagramStructure(
           const closeQuote = line.indexOf('"', afterNote + 1);
           if (closeQuote === -1) {
             inQuoteKind = 'note';
+            noteQuoteLine = i + 1;
           } else {
             consumeStateRemainderForDirective(line, closeQuote + 1, directiveState);
           }
@@ -29544,6 +29860,34 @@ export function scanStateDiagramStructure(
         break;
       }
 
+      if (
+        (pos === 0 ||
+          isStateHorizontalSpace(line.charAt(pos - 1)) ||
+          line.charAt(pos - 1) === ';' ||
+          line.charAt(pos - 1) === '}') &&
+        matchAsciiCaseInsensitiveAt(line, pos, 'end note') &&
+        (pos + 8 >= line.length ||
+          isStateHorizontalSpace(line.charAt(pos + 8)) ||
+          line.charAt(pos + 8) === ';' ||
+          line.charAt(pos + 8) === '#' ||
+          (line.charAt(pos + 8) === '%' && line.charAt(pos + 9) === '%'))
+      ) {
+        const afterEndNote = skipStateSpacesAndDirectives(line, pos + 8, directiveState);
+        if (
+          afterEndNote >= line.length ||
+          line.charAt(afterEndNote) === ';' ||
+          line.charAt(afterEndNote) === '#' ||
+          (line.charAt(afterEndNote) === '%' && line.charAt(afterEndNote + 1) === '%')
+        ) {
+          if (strayEndNoteLines.length < 50 && strayEndNoteLines.at(-1) !== i + 1) {
+            strayEndNoteLines.push(i + 1);
+          }
+          pendingComposite = undefined;
+          consumeStateRemainderForDirective(line, afterEndNote, directiveState);
+          break;
+        }
+      }
+
       // General `ID` run (`[^:\n\s\-\{]+`, stopping before `%%`, intentionally consuming `}` & `#`)
       pendingComposite = undefined;
       let idEnd = pos;
@@ -29567,15 +29911,21 @@ export function scanStateDiagramStructure(
   return {
     unclosedBlocks,
     lineContexts,
-    hasUnclosedComposite: compositeStack.length > 0,
+    ...(compositeStack.length > 0 ? { hasUnclosedComposite: true } : {}),
     ...(activeNote ? { unclosedNoteLine: activeNote.line } : {}),
     ...(unclosedStateQuoteLine !== undefined ? { unclosedStateQuoteLine } : {}),
+    ...(inQuoteKind === 'note' && noteQuoteLine !== undefined
+      ? { unclosedNoteQuoteLine: noteQuoteLine }
+      : {}),
+    ...(inAccDescr && accDescrLine !== undefined ? { unclosedAccDescrLine: accDescrLine } : {}),
+    ...(strayEndNoteLines.length > 0 ? { strayEndNoteLines } : {}),
   };
 }
 
-const STATE_MULTIWORD_ERROR_RE = /state name must be a single word\.\s*found:\s*"(.+)"\s*$/i;
+const STATE_MULTIWORD_ERROR_RE =
+  /^(?:error:\s*)?state name must be a single word\.\s*found:\s*"(.+)"\s*$/i;
 const STATE_GROUP_EXTRA_DESC_RE =
-  /group nodes can only have label\.\s*remove the additional description for node \[([^\]]+)]/i;
+  /^(?:error:\s*)?group nodes can only have label\.\s*remove the additional description for node \[([^\]]+)]/i;
 const STATE_REVERSED_ALIAS_IN_FOUND_RE = /^([^\s"{}]+)\s+as\s+"([^"]+)"(\s*{)?$/i;
 const STATE_RESERVED_IDS = new Set([
   'default',
@@ -30423,10 +30773,12 @@ const findStateArrowOrHyphenMistake = (
 };
 
 const STATE_HEADER_DIRECTION_RE = /^(statediagram(?:-v2)?)(\s+)(direction\s+(?:tb|bt|rl|lr))\b/i;
-const STATE_HEADER_BAD_VERSION_RE = /^(statediagram)(-v\d+)(?=[\s;]|%%|$)/i;
-const STATE_HEADER_GLUED_DIR_RE = /^(statediagram(?:-v2)?)(td|tb|bt|rl|lr)(?=[\s;]|%%|$)/i;
-const STATE_HEADER_SEMI_RE = /^(statediagram(?:-v2)?)(;)/i;
-const STATE_HEADER_GLUED_COMMENT_RE = /^(statediagram(?:-v2)?)(%%.+)$/i;
+const STATE_HEADER_BAD_VERSION_RE = /^(statediagram)(-v\d+|-beta|_v\d+|v\d+)(?=[\s:;{：；]|%%|$)/i;
+const STATE_HEADER_GLUED_DIR_RE = /^(statediagram(?:-v2)?)(td|tb|bt|rl|lr)(?=[\s:;：；]|%%|$)/i;
+const STATE_HEADER_TRAILING_PUNCT_RE = /^(statediagram(?:-v2)?)([\t ]*)([:：；]+)(.*)$/i;
+const STATE_HEADER_SEMI_RE = /^(statediagram(?:-v2)?)(;)(.*)$/i;
+const STATE_HEADER_BRACE_RE = /^(statediagram(?:-v2)?)([\t ]*)({)/i;
+const STATE_HEADER_GLUED_COMMENT_RE = /^(statediagram(?:-v2)?)(%%(?!{).*)$/i;
 
 const STATE_NOTE_EMPTY_INLINE_RE =
   /^(\s*note\s+(left\s+of|right\s+of)\s+)(\[\*]|[^\s:-]+)(\s*)(:{1,2}|:;)\s*$/i;
@@ -30477,6 +30829,9 @@ const findStateHeaderSyntax = (
   const tokenAllowed =
     rawStateToken === 'ID' ||
     rawStateToken === undefined ||
+    rawStateToken === 'STRUCT_START' ||
+    rawStateToken === 'INVALID' ||
+    rawStateToken === 'DESCR' ||
     (typeof rawStateToken === 'string' && rawStateToken.startsWith('direction_'));
   if (!tokenAllowed) {
     return undefined;
@@ -30488,12 +30843,13 @@ const findStateHeaderSyntax = (
   if (directiveState.inDirective || startPos >= line.length) {
     return undefined;
   }
+  const directivePrefix = startPos > 0 ? line.slice(0, startPos).trimStart() : '';
   const rest = line.slice(startPos);
 
   const dirMatch = STATE_HEADER_DIRECTION_RE.exec(rest);
   if (dirMatch) {
-    const dirPart = dirMatch[3].trim();
-    const parts = dirPart.split(/\s+/);
+    const dirPart = truncateHintExcerpt(dirMatch[3].trim(), 60);
+    const parts = dirMatch[3].trim().split(/\s+/);
     const dirCode = (parts[1] ?? 'LR').toUpperCase();
     return {
       code: 'STATE_HEADER_SYNTAX',
@@ -30504,47 +30860,114 @@ const findStateHeaderSyntax = (
     };
   }
 
-  const badVerMatch = STATE_HEADER_BAD_VERSION_RE.exec(rest);
-  if (badVerMatch && badVerMatch[2].toLowerCase() !== '-v2') {
-    return {
-      code: 'STATE_HEADER_SYNTAX',
-      line: bodyStartIdx + 1,
-      column: startPos + badVerMatch[1].length + 1,
-      hint: `Mermaid state diagrams only support 'stateDiagram' or 'stateDiagram-v2' (not '${badVerMatch[1]}${badVerMatch[2]}').`,
-      suggestion: 'stateDiagram-v2',
-    };
-  }
-
   const gluedDirMatch = STATE_HEADER_GLUED_DIR_RE.exec(rest);
   if (gluedDirMatch) {
+    const dirCode = gluedDirMatch[2].toUpperCase();
     return {
       code: 'STATE_HEADER_SYNTAX',
       line: bodyStartIdx + 1,
       column: startPos + gluedDirMatch[1].length + 1,
-      hint: `Do not attach '${gluedDirMatch[2]}' directly to '${gluedDirMatch[1]}'. Use 'stateDiagram-v2' on line 1 and 'direction ${gluedDirMatch[2].toUpperCase() === 'TD' ? 'TB' : gluedDirMatch[2].toUpperCase()}' on the next line.`,
-      suggestion: 'stateDiagram-v2',
+      hint: `Do not attach '${gluedDirMatch[2]}' directly to '${gluedDirMatch[1]}'. Use 'stateDiagram-v2' on line 1 and 'direction ${dirCode === 'TD' ? 'TB' : dirCode}' on the next line.`,
+      suggestion: canSafelySuggestStateHeader(
+        rawLines,
+        bodyStartIdx,
+        `${directivePrefix}stateDiagram-v2`
+      ),
+    };
+  }
+
+  const badVerMatch = STATE_HEADER_BAD_VERSION_RE.exec(rest);
+  if (badVerMatch && badVerMatch[2].toLowerCase() !== '-v2') {
+    const afterVer = rest.slice(badVerMatch[0].length);
+    const canonical = badVerMatch[2].toLowerCase().endsWith('v1')
+      ? 'stateDiagram'
+      : 'stateDiagram-v2';
+    const normalizedRest = normalizeStateHeaderRest(afterVer);
+    const badHeaderExcerpt = truncateHintExcerpt(`${badVerMatch[1]}${badVerMatch[2]}`, 60);
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + badVerMatch[1].length + 1,
+      hint: `Mermaid state diagrams only support 'stateDiagram' or 'stateDiagram-v2' (not '${badHeaderExcerpt}').`,
+      suggestion: canSafelySuggestStateHeader(
+        rawLines,
+        bodyStartIdx,
+        normalizedRest !== undefined ? `${directivePrefix}${canonical}${normalizedRest}` : undefined
+      ),
+    };
+  }
+
+  const punctMatch = STATE_HEADER_TRAILING_PUNCT_RE.exec(rest);
+  if (punctMatch) {
+    const canonicalHeader = punctMatch[1].toLowerCase().endsWith('-v2')
+      ? 'stateDiagram-v2'
+      : 'stateDiagram';
+    const afterPunct = punctMatch[4];
+    const inlineDir = extractStateInlineDirection(afterPunct);
+    const normalizedRest = normalizeStateHeaderRest(afterPunct);
+    const punctChar = punctMatch[3][0];
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + punctMatch[1].length + punctMatch[2].length + 1,
+      hint:
+        inlineDir !== undefined
+          ? `The '${canonicalHeader}' header cannot be followed by '${punctChar}'. Write '${canonicalHeader}' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+          : `The '${canonicalHeader}' header cannot be followed by '${punctChar}'. Write '${canonicalHeader}' on its own line.`,
+      suggestion: canSafelySuggestStateHeader(
+        rawLines,
+        bodyStartIdx,
+        normalizedRest !== undefined
+          ? `${directivePrefix}${canonicalHeader}${normalizedRest}`
+          : undefined
+      ),
     };
   }
 
   const semiMatch = STATE_HEADER_SEMI_RE.exec(rest);
   if (semiMatch) {
+    const canonical = semiMatch[1].toLowerCase().endsWith('-v2')
+      ? 'stateDiagram-v2'
+      : 'stateDiagram';
+    const normalizedRest = normalizeStateHeaderRest(semiMatch[3]);
     return {
       code: 'STATE_HEADER_SYNTAX',
       line: bodyStartIdx + 1,
       column: startPos + semiMatch[1].length + 1,
-      hint: `Remove the trailing ';' after '${semiMatch[1]}'.`,
-      suggestion: semiMatch[1],
+      hint: `Remove the trailing ';' after '${canonical}'.`,
+      suggestion: canSafelySuggestStateHeader(
+        rawLines,
+        bodyStartIdx,
+        normalizedRest !== undefined ? `${directivePrefix}${canonical}${normalizedRest}` : undefined
+      ),
+    };
+  }
+
+  const braceMatch = STATE_HEADER_BRACE_RE.exec(rest);
+  if (braceMatch) {
+    return {
+      code: 'STATE_HEADER_SYNTAX',
+      line: bodyStartIdx + 1,
+      column: startPos + braceMatch[1].length + braceMatch[2].length + 1,
+      hint: `The '${braceMatch[1]}' header cannot be followed by '{'. Write '${braceMatch[1]}' on its own line without outer braces.`,
     };
   }
 
   const gluedCommentMatch = STATE_HEADER_GLUED_COMMENT_RE.exec(rest);
   if (gluedCommentMatch) {
+    const canonical = gluedCommentMatch[1].toLowerCase().endsWith('-v2')
+      ? 'stateDiagram-v2'
+      : 'stateDiagram';
     return {
       code: 'STATE_HEADER_SYNTAX',
       line: bodyStartIdx + 1,
       column: startPos + gluedCommentMatch[1].length + 1,
-      hint: `Add a space between '${gluedCommentMatch[1]}' and '${gluedCommentMatch[2].slice(0, 2)}' comment.`,
-      suggestion: clampSuggestion(`${gluedCommentMatch[1]} ${gluedCommentMatch[2]}`),
+      hint: `Add a space between '${canonical}' and '${gluedCommentMatch[2].slice(0, 2)}' comment.`,
+      suggestion: canSafelySuggestStateHeader(
+        rawLines,
+        bodyStartIdx,
+        clampSuggestion(`${directivePrefix}${canonical} ${gluedCommentMatch[2]}`)
+      ),
     };
   }
 
@@ -31030,6 +31453,24 @@ const detectStateSyntaxMistakes = (
 
   const targetIdx = Math.max(bodyStartIdx, Math.min(mappedLine - 1, rawLines.length - 1));
   const candidateIndices = targetIdx > bodyStartIdx + 1 ? [targetIdx, targetIdx - 1] : [targetIdx];
+  if (isLexicalError && targetIdx > bodyStartIdx + 1) {
+    for (let back = targetIdx - 1; back > bodyStartIdx; back--) {
+      const backTrimmed = (rawLines[back] ?? '').trim();
+      if (
+        backTrimmed.length === 0 ||
+        (backTrimmed.startsWith('%%') &&
+          !backTrimmed.startsWith('%%{') &&
+          backTrimmed.length > 2) ||
+        backTrimmed.startsWith('#')
+      ) {
+        continue;
+      }
+      if (!candidateIndices.includes(back)) {
+        candidateIndices.push(back);
+      }
+      break;
+    }
+  }
 
   // Priority 3.1: Note syntax & unclosed multi-line notes
   const noteMistake = findStateNoteMistake(

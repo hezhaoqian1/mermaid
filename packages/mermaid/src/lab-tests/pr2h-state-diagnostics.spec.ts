@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle classdef fullwidth jison lookahead lookback multiword statediagram unquoted
+// cspell:ignore accdescr acctitle classdef fsm fullwidth jison lookahead lookback multiword redos statechart statecharts statediagram statediagrams statediagramv2 statediagrm statemachine unquoted
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import type {
@@ -1607,6 +1607,340 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
         expect(elapsedMs, `${probe.name} exceeded 250ms`).toBeLessThan(250);
         expect(diag.line).toBe(probe.errorLine);
       }
+    });
+  });
+
+  describe('9. PR #2H-4a State Diagram Infrastructure Hardening (Headers, Aliases, Scanner & Lexical Lookback)', () => {
+    async function assertStateParsesCleanly(input: string, label: string): Promise<void> {
+      try {
+        const res = await mermaidAPI.parse(input);
+        expect(Boolean(res), `${label}: expected truthy parse result`).toBe(true);
+        if (typeof res === 'object' && res !== null) {
+          expect(res.diagramType, `${label}: expected stateDiagram diagramType`).toBe(
+            'stateDiagram'
+          );
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`${label} unexpectedly failed mermaidAPI.parse():\n${msg}`);
+      }
+    }
+
+    async function applyStateSuggestionAndParse(
+      input: string,
+      lineNumber: number,
+      suggestion: string | undefined
+    ): Promise<void> {
+      expect(suggestion, `Expected copy-pastable Try: suggestion for:\n${input}`).toBeDefined();
+      const lines = input.replace(/\r\n?/g, '\n').split('\n');
+      lines[lineNumber - 1] = suggestion!;
+      const patched = lines.join('\n');
+      await assertStateParsesCleanly(patched, `Fixed state diagram:\n${patched}`);
+    }
+
+    it('normalizes trailing header syntax via normalizeStateHeaderRest with zero TRY_FAIL across case mismatch and typo headers', async () => {
+      const body = '  [*] --> Active';
+
+      const caseFixCases: readonly { label: string; header: string }[] = [
+        { label: 'case-trailing-semicolon', header: 'statediagram-v2;' },
+        { label: 'case-trailing-colon', header: 'statediagram-v2:' },
+        { label: 'case-glued-comment', header: 'statediagram-v2%%comment' },
+      ];
+      for (const tc of caseFixCases) {
+        const input = `${tc.header}\n${body}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-2h4a-${tc.label}`);
+        expect(diag.code, tc.label).toBe('HEADER_CASE_MISMATCH');
+        expect(diag.line, tc.label).toBe(1);
+        expect(diag.column, tc.label).toBe(1);
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const inlineDirectionCase = `statediagram-v2 direction LR\n${body}`;
+      const errDir = await captureParseError(inlineDirectionCase);
+      const diagDir = assertValidDiagnostic(
+        errDir.diagnostic,
+        inlineDirectionCase,
+        'state-2h4a-case-inline-direction-lr'
+      );
+      expect(diagDir.code).toBe('HEADER_CASE_MISMATCH');
+      expect(diagDir.line).toBe(1);
+      expect(diagDir.column).toBe(1);
+      expect(diagDir.suggestion).toBeUndefined();
+      expect(diagDir.hint ?? '').toContain('direction LR');
+
+      const typoSemiInput = `stateDiagrm-v2;\n${body}`;
+      const errTypo = await captureParseError(typoSemiInput);
+      const diagTypo = assertValidDiagnostic(
+        errTypo.diagnostic,
+        typoSemiInput,
+        'state-2h4a-typo-trailing-semi'
+      );
+      expect(diagTypo.code).toBe('UNKNOWN_DIAGRAM_TYPO');
+      expect(diagTypo.line).toBe(1);
+      expect(diagTypo.suggestion).toBe('stateDiagram-v2');
+      await applyStateSuggestionAndParse(typoSemiInput, diagTypo.line, diagTypo.suggestion);
+    });
+
+    it('diagnoses all 24 explicit/spaced State aliases as STATE_HEADER_SYNTAX while keeping English words and non-state headers zero-FP', async () => {
+      const body = '  [*] --> Active';
+
+      const v1Aliases: readonly string[] = [
+        'statediagram-v1',
+        'state-diagram-v1',
+        'state diagram v1',
+      ];
+      for (const alias of v1Aliases) {
+        const input = `${alias}\n${body}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-alias-v1-${alias}`);
+        expect(diag.code, alias).toBe('STATE_HEADER_SYNTAX');
+        expect(diag.line, alias).toBe(1);
+        expect(diag.suggestion, alias).toBe('stateDiagram');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const v2Aliases: readonly string[] = [
+        'state-diagram',
+        'state_diagram',
+        'statediagrams',
+        'state-diagram-v2',
+        'state_diagram_v2',
+        'statediagram_v2',
+        'statediagramv2',
+        'statediagram-beta',
+        'state-beta',
+        'statechart',
+        'state-chart',
+        'state_chart',
+        'statecharts',
+        'statemachine',
+        'state-machine',
+        'state_machine',
+        'fsm',
+        'state diagram',
+        'state diagram v2',
+        'state chart',
+        'state machine',
+      ];
+      for (const alias of v2Aliases) {
+        const input = `${alias}\n${body}`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-alias-v2-${alias}`);
+        expect(diag.code, alias).toBe('STATE_HEADER_SYNTAX');
+        expect(diag.line, alias).toBe(1);
+        expect(diag.suggestion, alias).toBe('stateDiagram-v2');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const excludedEnglishWords: readonly string[] = [
+        'statement',
+        'statements',
+        'status',
+        'static',
+        'station',
+        'statue',
+        'statute',
+        'stature',
+        'statesman',
+      ];
+      for (const word of excludedEnglishWords) {
+        const input = `${word}\n  hello world`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-excluded-${word}`);
+        expect(diag.code, word).toBe('UNKNOWN_DIAGRAM');
+        expect(diag.suggestion, word).toBeUndefined();
+      }
+
+      expect(isStateDiagram(undefined, 'stateDiagramFoo')).toBe(false);
+      expect(isStateDiagram(undefined, 'stateDiagram-v3')).toBe(false);
+    });
+
+    it('diagnoses fullwidth State headers as FULLWIDTH_PUNCTUATION with live Try: stateDiagram-v2 round-trips', async () => {
+      const fullwidthHeaders: readonly string[] = [
+        'ｓｔａｔｅDiagram-v2',
+        'stateDiagram－v2',
+        'state－diagram',
+      ];
+      for (const header of fullwidthHeaders) {
+        const input = `${header}\n  [*] --> Active`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-fw-header-${header}`);
+        expect(diag.code, header).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line, header).toBe(1);
+        expect(diag.suggestion, header).toBe('stateDiagram-v2');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+    });
+
+    it('diagnoses upgraded Step 7 findStateHeaderSyntax broken headers with 0% TRY_FAIL', async () => {
+      const brokenHeadersWithFix: readonly string[] = [
+        'stateDiagram-v2:',
+        'stateDiagram-v2：',
+        'stateDiagram-v2；',
+        'stateDiagram_v2',
+        'stateDiagramV2',
+        'stateDiagram-beta',
+      ];
+      for (const header of brokenHeadersWithFix) {
+        const input = `${header}\n  [*] --> Active`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `state-step7-header-${header}`);
+        expect(diag.code, header).toBe('STATE_HEADER_SYNTAX');
+        expect(diag.line, header).toBe(1);
+        expect(diag.suggestion, header).toBe('stateDiagram-v2');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+
+      const braceHeaderInput = 'stateDiagram-v2{\n  [*] --> Active';
+      const errBrace = await captureParseError(braceHeaderInput);
+      const diagBrace = assertValidDiagnostic(
+        errBrace.diagnostic,
+        braceHeaderInput,
+        'state-step7-header-brace'
+      );
+      expect(diagBrace.code).toBe('STATE_HEADER_SYNTAX');
+      expect(diagBrace.line).toBe(1);
+      if (diagBrace.suggestion !== undefined) {
+        await applyStateSuggestionAndParse(braceHeaderInput, diagBrace.line, diagBrace.suggestion);
+      }
+    });
+
+    it('populates optional StateDiagramStructure fields only when present, caps strayEndNoteLines at 50, and performs prevNonEmptyIdx lexical lookback', () => {
+      const emptyStructure = scanStateDiagramStructure([]);
+      expect(emptyStructure.unclosedBlocks).toEqual([]);
+      expect(emptyStructure.lineContexts).toEqual([]);
+      expect(emptyStructure.unclosedNoteQuoteLine).toBeUndefined();
+      expect(emptyStructure.unclosedAccDescrLine).toBeUndefined();
+      expect(emptyStructure.strayEndNoteLines).toBeUndefined();
+      expect(Object.keys(emptyStructure).sort()).toEqual(['lineContexts', 'unclosedBlocks']);
+
+      const cleanLines = [
+        'stateDiagram-v2',
+        '  accDescr {',
+        '    Clean description',
+        '  }',
+        '  state Active {',
+        '    [*] --> Running',
+        '  }',
+        '  note right of Active',
+        '    Valid multi-line note',
+        '  end note',
+      ];
+      const cleanStructure = scanStateDiagramStructure(cleanLines);
+      expect(cleanStructure.unclosedBlocks).toEqual([]);
+      expect(cleanStructure.unclosedNoteQuoteLine).toBeUndefined();
+      expect(cleanStructure.unclosedAccDescrLine).toBeUndefined();
+      expect(cleanStructure.strayEndNoteLines).toBeUndefined();
+      expect(cleanStructure.lineContexts[5]).toEqual<StateDiagramLineContext>({
+        inCompositeState: true,
+        compositeDepth: 1,
+        inNoteBlock: false,
+        inAccDescr: false,
+      });
+
+      const unclosedNoteQuote = scanStateDiagramStructure([
+        'stateDiagram-v2',
+        '  [*] --> Active',
+        '  note "unclosed floating note',
+      ]);
+      expect(unclosedNoteQuote.unclosedNoteQuoteLine).toBe(3);
+
+      const unclosedAccDescr = scanStateDiagramStructure([
+        'stateDiagram-v2',
+        '  accDescr {',
+        '    still open at EOF',
+      ]);
+      expect(unclosedAccDescr.unclosedAccDescrLine).toBe(2);
+
+      const strayEndNote = scanStateDiagramStructure([
+        'stateDiagram-v2',
+        '  [*] --> Active',
+        '  end note',
+        '  Active --> Done',
+        '  end note',
+      ]);
+      expect(strayEndNote.strayEndNoteLines).toEqual([3, 5]);
+
+      const eightyStrayLines = [
+        'stateDiagram-v2',
+        ...Array.from({ length: 80 }, () => '  end note'),
+      ];
+      const cappedStray = scanStateDiagramStructure(eightyStrayLines);
+      expect(cappedStray.strayEndNoteLines).toHaveLength(50);
+      expect(cappedStray.strayEndNoteLines?.[0]).toBe(2);
+      expect(cappedStray.strayEndNoteLines?.[49]).toBe(51);
+
+      const lexicalLookbackRaw = [
+        'stateDiagram-v2',
+        '  in-progress --> Active',
+        '',
+        '  %% trailing comment',
+        '',
+      ].join('\n');
+      const lexicalDiag = buildErrorDiagnostic(
+        new Error('Lexical error on line 5. Unrecognized text.'),
+        lexicalLookbackRaw,
+        { diagramType: 'stateDiagram' }
+      );
+      expect(lexicalDiag.code).toBe('STATE_HYPHEN_IN_ID');
+      expect(lexicalDiag.line).toBe(2);
+    });
+
+    it('keeps 50KB+ header tail, unclosed note quote, stray end note flood, and P1 ReDoS error messages strictly O(N)/O(L) (< 250ms)', () => {
+      const headerTail50k = `stateDiagram-v2:${'x'.repeat(50_000)}\n  [*] --> Active`;
+      expect(headerTail50k.length).toBeGreaterThanOrEqual(50_000);
+      const tHeader = performance.now();
+      const headerDiag = buildErrorDiagnostic(new Error('Parse error on line 1:'), headerTail50k, {
+        diagramType: 'stateDiagram',
+      });
+      const headerMs = performance.now() - tHeader;
+      expect(headerMs, `50KB header tail took ${headerMs.toFixed(1)}ms`).toBeLessThan(250);
+      expect(headerDiag.code).toBe('STATE_HEADER_SYNTAX');
+      expect(headerDiag.line).toBe(1);
+      expect((headerDiag.hint ?? '').length).toBeLessThanOrEqual(500);
+      expect(headerDiag.suggestion).toBeUndefined();
+
+      const noteQuote50k = `stateDiagram-v2\n  note "${'a'.repeat(50_000)}`;
+      expect(noteQuote50k.length).toBeGreaterThanOrEqual(50_000);
+      const tNote = performance.now();
+      const noteStructure = scanStateDiagramStructure(noteQuote50k.split('\n'));
+      const noteDiag = buildErrorDiagnostic(
+        new Error('Lexical error on line 2. Unrecognized text.'),
+        noteQuote50k,
+        { diagramType: 'stateDiagram' }
+      );
+      const noteMs = performance.now() - tNote;
+      expect(noteMs, `50KB unclosed note quote took ${noteMs.toFixed(1)}ms`).toBeLessThan(250);
+      expect(noteStructure.unclosedNoteQuoteLine).toBe(2);
+      expect((noteDiag.hint ?? '').length).toBeLessThanOrEqual(500);
+      expect(noteDiag.suggestion).toBeUndefined();
+
+      const strayEndNoteLines = [
+        'stateDiagram-v2',
+        ...Array.from({ length: 5_000 }, () => '  end note'),
+      ];
+      const strayEndNote50k = strayEndNoteLines.join('\n');
+      expect(strayEndNote50k.length).toBeGreaterThanOrEqual(50_000);
+      const tStray = performance.now();
+      const strayStructure = scanStateDiagramStructure(strayEndNoteLines);
+      const strayDiag = buildErrorDiagnostic(new Error('Parse error on line 2:'), strayEndNote50k, {
+        diagramType: 'stateDiagram',
+      });
+      const strayMs = performance.now() - tStray;
+      expect(strayMs, `50KB stray end note flood took ${strayMs.toFixed(1)}ms`).toBeLessThan(250);
+      expect(strayStructure.strayEndNoteLines).toHaveLength(50);
+      expect((strayDiag.hint ?? '').length).toBeLessThanOrEqual(500);
+
+      const redosStart = performance.now();
+      const redosDiag = buildErrorDiagnostic(
+        new Error(`${'state name must be a single word. found: "'.repeat(3_000)}x`),
+        'stateDiagram-v2\n  A --> B',
+        { diagramType: 'stateDiagram' }
+      );
+      const redosMs = performance.now() - redosStart;
+      expect(redosMs, `P1 ReDoS error message took ${redosMs.toFixed(1)}ms`).toBeLessThan(250);
+      expect(redosDiag.line).toBeGreaterThanOrEqual(1);
     });
   });
 });
