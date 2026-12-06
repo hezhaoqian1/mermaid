@@ -28,6 +28,13 @@ import {
 import common from '../common/common.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
+import {
+  computeGanttVertBottomLayout,
+  computeGanttVertRectHeight,
+  computeTaskVisualInterval,
+  packCompactGanttSection,
+  staggerGanttVertLabels,
+} from './ganttLayout.js';
 
 dayjs.extend(dayjsDuration);
 
@@ -50,35 +57,14 @@ const mapWeekdayToTimeFunction = {
 };
 
 /**
- * For this issue:
- * https://github.com/mermaid-js/mermaid/issues/1618
+ * Converts a Gantt task timestamp (`Date` or numeric epoch) to milliseconds, returning `NaN`
+ * for invalid or missing values instead of coercing `null`/`''` to `0`.
  *
- * Finds the number of intersections between tasks that happen at any point in time.
- * Used to figure out how many rows are needed to display the tasks when the display
- * mode is set to 'compact'.
- *
- * @param tasks
- * @param orderOffset
+ * @param {unknown} value
+ * @returns {number}
  */
-const getMaxIntersections = (tasks, orderOffset) => {
-  let timeline = [...tasks].map(() => -Infinity);
-  let sorted = [...tasks].sort((a, b) => a.startTime - b.startTime || a.order - b.order);
-  let maxIntersections = 0;
-  for (const element of sorted) {
-    for (let j = 0; j < timeline.length; j++) {
-      if (element.startTime >= timeline[j]) {
-        timeline[j] = element.endTime;
-        element.order = j + orderOffset;
-        if (j > maxIntersections) {
-          maxIntersections = j;
-        }
-        break;
-      }
-    }
-  }
-
-  return maxIntersections;
-};
+const toTimestampMs = (value) =>
+  value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Number.NaN;
 
 let w;
 const MAX_TICK_COUNT = 10000;
@@ -97,22 +83,34 @@ const toNonNegativeFinite = (value, fallback) =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 
 /**
+ * Safely reads finite bounding-box metrics (`width`, `height`, `y`) in a single `getBBox()` call.
+ *
+ * @param {SVGGraphicsElement | null | undefined} element
+ * @returns {{ width: number; height: number; y: number }}
+ */
+const safeGetBBox = (element) => {
+  if (!element || typeof element.getBBox !== 'function') {
+    return { width: 0, height: 0, y: 0 };
+  }
+  try {
+    const bbox = element.getBBox();
+    return {
+      width: bbox && Number.isFinite(bbox.width) && bbox.width > 0 ? bbox.width : 0,
+      height: bbox && Number.isFinite(bbox.height) && bbox.height > 0 ? bbox.height : 0,
+      y: bbox && Number.isFinite(bbox.y) ? bbox.y : 0,
+    };
+  } catch {
+    return { width: 0, height: 0, y: 0 };
+  }
+};
+
+/**
  * Safely reads a finite non-negative bounding-box width from an SVG element.
  *
  * @param {SVGGraphicsElement | null | undefined} element
  * @returns {number}
  */
-const safeGetBBoxWidth = (element) => {
-  if (!element || typeof element.getBBox !== 'function') {
-    return 0;
-  }
-  try {
-    const bbox = element.getBBox();
-    return bbox && Number.isFinite(bbox.width) && bbox.width > 0 ? bbox.width : 0;
-  } catch {
-    return 0;
-  }
-};
+const safeGetBBoxWidth = (element) => safeGetBBox(element).width;
 
 export const draw = function (text, id, version, diagObj) {
   const conf = getConfig().gantt;
@@ -161,10 +159,17 @@ export const draw = function (text, id, version, diagObj) {
     categoryIndexMap.set(category, i);
   }
   const categoryHeights = Object.create(null);
+  const isCompact = diagObj.db.getDisplayMode() === 'compact' || conf.displayMode === 'compact';
+  const safeBarHeight = toNonNegativeFinite(conf.barHeight, 20);
+  const safeBarGap = toNonNegativeFinite(conf.barGap, 4);
+  const safeTopPadding = toNonNegativeFinite(conf.topPadding, 50);
+  const safeGridLineStartPadding = toNonNegativeFinite(conf.gridLineStartPadding, 35);
+  const baseLeftPadding = toNonNegativeFinite(conf.leftPadding, 75);
+  const baseRightPadding = toNonNegativeFinite(conf.rightPadding, 75);
+  const rowGap = safeBarHeight + safeBarGap;
 
-  let h = 2 * conf.topPadding;
-  if (diagObj.db.getDisplayMode() === 'compact' || conf.displayMode === 'compact') {
-    const categoryElements = Object.create(null);
+  const categoryElements = isCompact ? Object.create(null) : null;
+  if (isCompact) {
     for (const element of tasksWithoutVert) {
       if (categoryElements[element.section] === undefined) {
         categoryElements[element.section] = [element];
@@ -172,33 +177,13 @@ export const draw = function (text, id, version, diagObj) {
         categoryElements[element.section].push(element);
       }
     }
-
-    let intersections = 0;
-    for (const category of Object.keys(categoryElements)) {
-      const categoryHeight = getMaxIntersections(categoryElements[category], intersections) + 1;
-      intersections += categoryHeight;
-      h += categoryHeight * (conf.barHeight + conf.barGap);
-      categoryHeights[category] = categoryHeight;
-    }
-  } else {
-    h += tasksWithoutVert.length * (conf.barHeight + conf.barGap);
-    for (const category of categories) {
-      categoryHeights[category] = 0;
-    }
-    for (const task of tasksWithoutVert) {
-      categoryHeights[task.type] = (categoryHeights[task.type] ?? 0) + 1;
-    }
   }
+  const sectionKeys = isCompact ? Object.keys(categoryElements) : categories;
 
-  // Set viewBox
-  elem.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
   const svg = root.select(`[id="${id}"]`);
 
-  const baseLeftPadding = toNonNegativeFinite(conf.leftPadding, 75);
-  const baseRightPadding = toNonNegativeFinite(conf.rightPadding, 75);
-
   const measureMaxSectionLabelWidth = () => {
-    const sectionNames = Object.keys(categoryHeights).filter((name) => name.trim().length > 0);
+    const sectionNames = sectionKeys.filter((name) => name.trim().length > 0);
     if (sectionNames.length === 0) {
       return 0;
     }
@@ -260,9 +245,7 @@ export const draw = function (text, id, version, diagObj) {
     const maxMs = Number(maxTaskEndTime);
     const spanMs = maxMs - minMs;
     const tentativePlotW = Math.max(1, w - baseLeftPadding - baseRightPadding);
-    const milestoneHalfExtent = Math.ceil(
-      Math.SQRT1_2 * toNonNegativeFinite(conf.barHeight, 20) + 2
-    );
+    const milestoneHalfExtent = Math.ceil(Math.SQRT1_2 * safeBarHeight + 2);
     for (const task of tasksWithoutVert) {
       if (!task.milestone) {
         continue;
@@ -296,12 +279,152 @@ export const draw = function (text, id, version, diagObj) {
         )
       : baseLeftPadding;
 
-  // Set timescale
+  const hasPositivePlotWidth = w > effectiveLeftPadding + baseRightPadding;
+
+  // Set timescale prior to compact row packing so external label visual intervals match rendered coordinates
   const timeScale = scaleTime()
     .domain([minTaskStartTime, maxTaskEndTime])
     .rangeRound([0, w - effectiveLeftPadding - baseRightPadding]);
 
+  const milestoneHalfWidth =
+    Math.SQRT1_2 * safeBarHeight > 0.5 * safeBarHeight + 5
+      ? Math.ceil(Math.SQRT1_2 * safeBarHeight)
+      : 0.5 * safeBarHeight;
+  const milestoneVisualHalfWidth = Math.max(
+    milestoneHalfWidth,
+    Math.ceil(Math.SQRT1_2 * safeBarHeight * 0.8 + 2)
+  );
+  const rightOverflowThreshold = effectiveLeftPadding + 0.5 * baseLeftPadding;
+
+  /**
+   * Measures unique non-empty task labels for multi-task compact sections in a single
+   * hidden-group reflow without emitting `-text` IDs.
+   *
+   * @param {string[]} uniqueLabels
+   * @returns {Map<string, number>}
+   */
+  const measureCompactTaskLabelWidths = (uniqueLabels) => {
+    const widths = new Map();
+    if (uniqueLabels.length === 0) {
+      return widths;
+    }
+    const measureGroup = svg
+      .append('g')
+      .attr('class', 'task-label-measure')
+      .style('visibility', 'hidden');
+    try {
+      const measureNode = measureGroup.node();
+      if (!measureNode) {
+        return widths;
+      }
+      const probeEntries = [];
+      for (const labelText of uniqueLabels) {
+        const probeText = doc.createElementNS('http://www.w3.org/2000/svg', 'text');
+        if (conf.fontSize !== undefined) {
+          probeText.setAttribute('font-size', String(conf.fontSize));
+        }
+        probeText.textContent = labelText;
+        measureNode.appendChild(probeText);
+        probeEntries.push({ labelText, probeText });
+      }
+      for (const entry of probeEntries) {
+        widths.set(entry.labelText, safeGetBBoxWidth(entry.probeText));
+      }
+    } finally {
+      measureGroup.remove();
+    }
+    return widths;
+  };
+
+  let h = 2 * safeTopPadding;
+  let totalRowCount = 0;
+  if (isCompact) {
+    const canMeasureVisualCompact =
+      hasPositivePlotWidth && minTaskStartTime !== undefined && maxTaskEndTime !== undefined;
+    const uniqueLabelsSet = new Set();
+    if (canMeasureVisualCompact) {
+      for (const category of sectionKeys) {
+        const sectionTasks = categoryElements[category];
+        if (sectionTasks.length <= 1) {
+          continue;
+        }
+        for (const task of sectionTasks) {
+          if (typeof task.task === 'string' && task.task.length > 0) {
+            uniqueLabelsSet.add(task.task);
+          }
+        }
+      }
+    }
+    const compactLabelWidths = measureCompactTaskLabelWidths([...uniqueLabelsSet]);
+
+    let intersections = 0;
+    for (const category of sectionKeys) {
+      const sectionTasks = categoryElements[category];
+      const useVisual = canMeasureVisualCompact && sectionTasks.length > 1;
+      const packItems = sectionTasks.map((task, index) => {
+        let visual;
+        if (useVisual) {
+          let barStartX = timeScale(task.startTime);
+          let barEndX = timeScale(task.renderEndTime ?? task.endTime);
+          if (task.milestone) {
+            const centerX = barStartX + 0.5 * (timeScale(task.endTime) - barStartX);
+            barStartX = centerX - milestoneHalfWidth;
+            barEndX = centerX + milestoneHalfWidth;
+          }
+          const textWidth =
+            typeof task.task === 'string' && task.task.length > 0
+              ? (compactLabelWidths.get(task.task) ?? 0)
+              : 0;
+          visual = computeTaskVisualInterval({
+            barStartX,
+            barEndX,
+            sidePadding: effectiveLeftPadding,
+            textWidth,
+            isMilestone: Boolean(task.milestone),
+            isClickable: Array.isArray(task.classes) && task.classes.includes('clickable'),
+            visualBarHalfWidth: task.milestone ? milestoneVisualHalfWidth : undefined,
+            rightOverflowThreshold,
+            totalWidth: w,
+            hasPositivePlotWidth,
+          });
+        }
+        return {
+          index,
+          startTime: toTimestampMs(task.startTime),
+          endTime: toTimestampMs(task.endTime),
+          originalOrder: typeof task.order === 'number' ? task.order : index,
+          visual,
+        };
+      });
+
+      const packed = packCompactGanttSection(packItems, intersections);
+      for (const [index, task] of sectionTasks.entries()) {
+        const assignedOrder = packed.orders.get(index);
+        if (assignedOrder !== undefined) {
+          task.order = assignedOrder;
+        }
+      }
+      intersections += packed.rowCount;
+      h += packed.rowCount * rowGap;
+      categoryHeights[category] = packed.rowCount;
+    }
+    totalRowCount = intersections;
+  } else {
+    totalRowCount = tasksWithoutVert.length;
+    h += totalRowCount * rowGap;
+    for (const category of categories) {
+      categoryHeights[category] = 0;
+    }
+    for (const task of tasksWithoutVert) {
+      categoryHeights[task.type] = (categoryHeights[task.type] ?? 0) + 1;
+    }
+  }
+
+  // Set initial viewBox
+  elem.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+
   let maxContentRight = w;
+  let maxContentBottom = h;
   let sectionBackgroundRects = null;
 
   /**
@@ -327,6 +450,7 @@ export const draw = function (text, id, version, diagObj) {
   makeGantt(taskArray, w, h);
 
   let finalW = w > 0 && maxContentRight > w ? maxContentRight : w;
+  const finalH = maxContentBottom > h ? maxContentBottom : h;
 
   const diagramTitle = diagObj.db.getDiagramTitle();
   const titleText = svg
@@ -344,12 +468,14 @@ export const draw = function (text, id, version, diagObj) {
     }
   }
 
+  if (finalW > w || finalH > h) {
+    elem.setAttribute('viewBox', '0 0 ' + finalW + ' ' + finalH);
+  }
   if (finalW > w) {
-    elem.setAttribute('viewBox', '0 0 ' + finalW + ' ' + h);
     sectionBackgroundRects?.attr('width', Math.max(finalW - baseRightPadding / 2, finalW - 4));
   }
 
-  configureSvgSize(svg, h, finalW, conf.useMaxWidth);
+  configureSvgSize(svg, finalH, finalW, conf.useMaxWidth);
 
   /**
    * @param tasks
@@ -357,9 +483,9 @@ export const draw = function (text, id, version, diagObj) {
    * @param pageHeight
    */
   function makeGantt(tasks, pageWidth, pageHeight) {
-    const barHeight = conf.barHeight;
-    const gap = barHeight + conf.barGap;
-    const topPadding = conf.topPadding;
+    const barHeight = safeBarHeight;
+    const gap = rowGap;
+    const topPadding = safeTopPadding;
     const leftPadding = effectiveLeftPadding;
 
     const colorScale = scaleLinear()
@@ -461,7 +587,7 @@ export const draw = function (text, id, version, diagObj) {
         // Ignore the incoming i value and use our order instead
         i = d.order;
         if (d.vert) {
-          return conf.gridLineStartPadding;
+          return safeGridLineStartPadding;
         }
         return i * theGap + theTopPad;
       })
@@ -476,7 +602,7 @@ export const draw = function (text, id, version, diagObj) {
       })
       .attr('height', function (d) {
         if (d.vert) {
-          return tasksWithoutVert.length * (conf.barHeight + conf.barGap) + conf.barHeight * 2;
+          return computeGanttVertRectHeight(totalRowCount, theGap, safeBarHeight);
         }
         return theBarHeight;
       })
@@ -544,11 +670,6 @@ export const draw = function (text, id, version, diagObj) {
       });
 
     const placementCache = new WeakMap();
-    const safeBarHeight = toNonNegativeFinite(theBarHeight, 20);
-    const milestoneHalfWidth =
-      Math.SQRT1_2 * safeBarHeight > 0.5 * safeBarHeight + 5
-        ? Math.ceil(Math.SQRT1_2 * safeBarHeight)
-        : 0.5 * theBarHeight;
     const resolveTaskLabelPlacement = (textEl, d) => {
       const cached = placementCache.get(textEl);
       if (cached) {
@@ -563,13 +684,15 @@ export const draw = function (text, id, version, diagObj) {
         endX = centerX + milestoneHalfWidth;
       }
 
-      const textWidth = safeGetBBoxWidth(textEl);
-      const rightOverflowThreshold = theSidePad + 0.5 * baseLeftPadding;
-
       if (d.vert) {
+        const bbox = safeGetBBox(textEl);
+        const textWidth = bbox.width;
+        const isClickable = Array.isArray(d.classes) && d.classes.includes('clickable');
+        const boldSlack = isClickable && textWidth > 0 ? Math.ceil(textWidth * 0.08) + 2 : 0;
+        const reservedWidth = textWidth + boldSlack;
         let x = timeScale(d.startTime) + theSidePad;
-        if (w > 0 && textWidth > 0 && x - textWidth / 2 < 4) {
-          x = Math.ceil(textWidth / 2 + 4);
+        if (w > 0 && reservedWidth > 0 && x - reservedWidth / 2 < 4) {
+          x = Math.ceil(reservedWidth / 2 + 4);
         }
         const mode =
           textWidth > endX - startX
@@ -577,39 +700,35 @@ export const draw = function (text, id, version, diagObj) {
               ? 'outsideLeft'
               : 'outsideRight'
             : 'inside';
-        const placement = { x, mode, textWidth };
+        const descent = bbox.y < 0 ? Math.max(0, bbox.y + bbox.height) : 0;
+        const placement = { x, mode, textWidth, reservedWidth, textHeight: bbox.height, descent };
         placementCache.set(textEl, placement);
-        if (w > 0 && x + textWidth / 2 + 10 > maxContentRight) {
-          maxContentRight = Math.ceil(x + textWidth / 2 + 10);
+        if (w > 0 && x + reservedWidth / 2 + 10 > maxContentRight) {
+          maxContentRight = Math.ceil(x + reservedWidth / 2 + 10);
         }
         return placement;
       }
 
-      let x;
-      let mode;
-      // Place non-empty milestone labels outside the rotated diamond, and overflowed task labels outside their bar
-      if ((d.milestone && textWidth > 0) || textWidth > endX - startX) {
-        const overflowsRight = endX + textWidth + rightOverflowThreshold > w;
-        // Guard non-positive plot widths (e.g. w === 0 in jsdom/hidden containers where timeScale
-        // produces negative endX) so outsideRight never emits negative x coordinates.
-        const fitsOutsideLeft =
-          w <= effectiveLeftPadding + baseRightPadding || startX - 5 >= textWidth;
-        if (overflowsRight && fitsOutsideLeft) {
-          x = startX + theSidePad - 5;
-          mode = 'outsideLeft';
-        } else {
-          x = endX + theSidePad + 5;
-          mode = 'outsideRight';
-          if (w > 0 && x + textWidth + 10 > maxContentRight) {
-            maxContentRight = Math.ceil(x + textWidth + 10);
-          }
-        }
-      } else {
-        x = (endX - startX) / 2 + startX + theSidePad;
-        mode = 'inside';
+      const textWidth = safeGetBBoxWidth(textEl);
+      const interval = computeTaskVisualInterval({
+        barStartX: startX,
+        barEndX: endX,
+        sidePadding: theSidePad,
+        textWidth,
+        isMilestone: Boolean(d.milestone),
+        rightOverflowThreshold,
+        totalWidth: w,
+        hasPositivePlotWidth,
+      });
+      if (
+        interval.mode === 'outsideRight' &&
+        w > 0 &&
+        interval.labelX + textWidth + 10 > maxContentRight
+      ) {
+        maxContentRight = Math.ceil(interval.labelX + textWidth + 10);
       }
 
-      const placement = { x, mode, textWidth };
+      const placement = { x: interval.labelX, mode: interval.mode, textWidth };
       placementCache.set(textEl, placement);
       return placement;
     };
@@ -633,9 +752,53 @@ export const draw = function (text, id, version, diagObj) {
       });
 
     // Phase 2 (pure read): measure all task labels before mutating any layout attributes
+    const vertEntries = [];
+    const vertElementIndex = new WeakMap();
+    let maxVertTextHeight = 0;
+    let maxVertDescent = 0;
+    let hasVisibleVertLabels = false;
     taskTextSelection.each(function (d) {
-      resolveTaskLabelPlacement(this, d);
+      const placement = resolveTaskLabelPlacement(this, d);
+      if (d.vert) {
+        const vertIndex = vertEntries.length;
+        vertElementIndex.set(this, vertIndex);
+        vertEntries.push({
+          index: vertIndex,
+          x: placement.x,
+          width: placement.reservedWidth,
+        });
+        if (placement.textWidth > 0) {
+          hasVisibleVertLabels = true;
+        }
+        if (placement.textHeight > maxVertTextHeight) {
+          maxVertTextHeight = placement.textHeight;
+        }
+        if (placement.descent > maxVertDescent) {
+          maxVertDescent = placement.descent;
+        }
+      }
     });
+
+    let vertLanes = null;
+    let vertBottomLayout = null;
+    if (vertEntries.length > 0) {
+      const staggered = staggerGanttVertLabels(vertEntries);
+      vertLanes = staggered.lanes;
+      vertBottomLayout = computeGanttVertBottomLayout({
+        baseHeight: h,
+        gridLineStartPadding: safeGridLineStartPadding,
+        totalRowCount,
+        rowGap: theGap,
+        barHeight: safeBarHeight,
+        maxLane: staggered.maxLane,
+        maxVertTextHeight,
+        maxVertDescent,
+        hasVisibleLabels: hasVisibleVertLabels,
+      });
+      if (vertBottomLayout.finalHeight > maxContentBottom) {
+        maxContentBottom = vertBottomLayout.finalHeight;
+      }
+    }
 
     // Phase 3 (pure write): apply cached coordinates and classes
     taskTextSelection
@@ -645,14 +808,12 @@ export const draw = function (text, id, version, diagObj) {
       .attr('y', function (d, i) {
         // Ignore the incoming i value and use our order instead
         if (d.vert) {
-          return (
-            conf.gridLineStartPadding +
-            tasksWithoutVert.length * (conf.barHeight + conf.barGap) +
-            60
-          );
+          const vertIndex = vertElementIndex.get(this) ?? 0;
+          const lane = vertLanes?.get(vertIndex) ?? 0;
+          return vertBottomLayout.baseVertY + lane * vertBottomLayout.vertLineStep;
         }
         i = d.order;
-        return i * theGap + conf.barHeight / 2 + (conf.fontSize / 2 - 2) + theTopPad;
+        return i * theGap + safeBarHeight / 2 + (conf.fontSize / 2 - 2) + theTopPad;
       })
       .attr('text-height', theBarHeight)
       .attr('class', function (d) {
@@ -803,10 +964,10 @@ export const draw = function (text, id, version, diagObj) {
       .append('rect')
       .attr('id', (d) => id + '-exclude-' + d.start.format('YYYY-MM-DD'))
       .attr('x', (d) => timeScale(d.start.startOf('day')) + theSidePad)
-      .attr('y', conf.gridLineStartPadding)
+      .attr('y', safeGridLineStartPadding)
       .attr('width', (d) => timeScale(d.end.endOf('day')) - timeScale(d.start.startOf('day')))
 
-      .attr('height', h - theTopPad - conf.gridLineStartPadding)
+      .attr('height', h - theTopPad - safeGridLineStartPadding)
       .attr('transform-origin', function (d, i) {
         return (
           (
@@ -862,7 +1023,7 @@ export const draw = function (text, id, version, diagObj) {
     }
 
     let bottomXAxis = axisBottom(timeScale)
-      .tickSize(-h + theTopPad + conf.gridLineStartPadding)
+      .tickSize(-h + theTopPad + safeGridLineStartPadding)
       .tickFormat(timeFormat(axisFormat));
 
     const reTickInterval = /^([1-9]\d*)(millisecond|second|minute|hour|day|week|month)$/;
@@ -936,7 +1097,7 @@ export const draw = function (text, id, version, diagObj) {
 
     if (diagObj.db.topAxisEnabled() || conf.topAxis) {
       let topXAxis = axisTop(timeScale)
-        .tickSize(-h + theTopPad + conf.gridLineStartPadding)
+        .tickSize(-h + theTopPad + safeGridLineStartPadding)
         .tickFormat(timeFormat(axisFormat));
 
       if (resultTickInterval !== null) {
