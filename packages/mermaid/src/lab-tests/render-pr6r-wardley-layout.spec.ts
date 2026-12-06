@@ -265,5 +265,65 @@ Public -> Kettle`;
       // Should use theme axisTextColor rather than hardcoded #000 on dark theme.
       expect(anchorLabel?.getAttribute('fill')).not.toBe('#000');
     });
+
+    it('renders zero-length labeled links without NaN and aligns showGrid vertical lines to wrapped title topPadding', async () => {
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        'wardley-beta': { showGrid: true },
+      });
+
+      const code = `wardley-beta
+title Enterprise Cloud Infrastructure Modernization and Multi-Region Platform Architecture Roadmap for Global Scale
+size [480, 480]
+component A [0.5, 0.5]
+component B [0.5, 0.5]
+A->B; flow`;
+
+      const { svg } = await mermaidAPI.render('wardley-r6r-audit-fixes', code);
+      expect(svg).not.toMatch(/\bNaN\b|\bInfinity\b/);
+
+      const wrapper = document.createElement('div');
+      wrapper.innerHTML = svg;
+      document.body.appendChild(wrapper);
+
+      // Zero-length labeled link must have finite x, y, and rotate transform.
+      const linkLabel = wrapper.querySelector('text.wardley-link-label');
+      expect(linkLabel).not.toBeNull();
+      expect(Number.isFinite(Number(linkLabel?.getAttribute('x')))).toBe(true);
+      expect(Number.isFinite(Number(linkLabel?.getAttribute('y')))).toBe(true);
+      expect(linkLabel?.getAttribute('transform') ?? '').not.toContain('NaN');
+
+      // Vertical showGrid lines must start at wrapped topPadding (> 48, matching Y-axis), not pierce title.
+      const yAxisLine = [...wrapper.querySelectorAll('.wardley-axes line')].find(
+        (line) => line.getAttribute('x1') === line.getAttribute('x2')
+      );
+      expect(yAxisLine).not.toBeUndefined();
+      const topPaddingY = Number(yAxisLine!.getAttribute('y1'));
+      expect(topPaddingY).toBeGreaterThan(48);
+      const verticalGridLines = [...wrapper.querySelectorAll('.wardley-grid line')].filter(
+        (line) => line.getAttribute('x1') === line.getAttribute('x2')
+      );
+      expect(verticalGridLines.length).toBe(3);
+      for (const line of verticalGridLines) {
+        expect(Number(line.getAttribute('y1'))).toBeCloseTo(topPaddingY, 3);
+      }
+    });
+
+    it('keeps clustered 400-node placeWardleyNodeLabels placement bounded and fast (<150ms)', () => {
+      const clustered = Array.from({ length: 400 }, (_, i) => ({
+        id: `n${i}`,
+        label: `Clustered Component ${i}`,
+        x: 320 + (i % 10) * 2,
+        y: 240 + Math.floor(i / 40) * 2,
+        isAnchor: false,
+        hasSourceStrategy: false,
+      }));
+      const start = performance.now();
+      const placed = placeWardleyNodeLabels(clustered, 900, 600, 48, 48, 8, 10, [], []);
+      const elapsed = performance.now() - start;
+      expect(placed.size).toBe(400);
+      expect(elapsed).toBeLessThan(150);
+    });
   });
 });

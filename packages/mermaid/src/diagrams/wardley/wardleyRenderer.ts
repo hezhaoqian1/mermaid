@@ -307,7 +307,7 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
         .append('line')
         .attr('x1', x)
         .attr('x2', x)
-        .attr('y1', configValues.padding)
+        .attr('y1', topPadding)
         .attr('y2', height - configValues.padding)
         .attr('stroke', theme.gridColor)
         .attr('stroke-dasharray', '2 6');
@@ -495,60 +495,42 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
       return null;
     });
 
-  // Add link labels
+  // Add link labels (guard zero-length links to prevent 0/0 NaN attributes)
+  const computeLinkLabelGeometry = (link: (typeof validLinks)[number]) => {
+    const sourcePos = positions.get(link.source)!;
+    const targetPos = positions.get(link.target)!;
+    const midX = (sourcePos.x + targetPos.x) / 2;
+    const midY = (sourcePos.y + targetPos.y) / 2;
+    const dx = targetPos.x - sourcePos.x;
+    const dy = targetPos.y - sourcePos.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    const offset = 8; // Distance above the line
+    const perpX = distance > 0 ? dy / distance : 0;
+    const perpY = distance > 0 ? -dx / distance : -1;
+    const labelX = midX + perpX * offset;
+    const labelY = midY + perpY * offset;
+    let angle = distance > 0 ? (Math.atan2(dy, dx) * 180) / Math.PI : 0;
+    // Flip text if it would be upside down
+    if (angle > 90 || angle < -90) {
+      angle += 180;
+    }
+    return { labelX, labelY, angle };
+  };
+
   linksGroup
     .selectAll('text')
     .data(validLinks.filter((link) => link.label))
     .enter()
     .append('text')
     .attr('class', 'wardley-link-label')
-    .attr('x', (link) => {
-      const sourcePos = positions.get(link.source)!;
-      const targetPos = positions.get(link.target)!;
-      const midX = (sourcePos.x + targetPos.x) / 2;
-      const dy = targetPos.y - sourcePos.y;
-      const dx = targetPos.x - sourcePos.x;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      const offset = 8; // Distance above the line
-      // Perpendicular x component (for offsetting horizontally)
-      const perpX = dy / distance;
-      return midX + perpX * offset;
-    })
-    .attr('y', (link) => {
-      const sourcePos = positions.get(link.source)!;
-      const targetPos = positions.get(link.target)!;
-      const midY = (sourcePos.y + targetPos.y) / 2;
-      const dx = targetPos.x - sourcePos.x;
-      const dy = targetPos.y - sourcePos.y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      const offset = 8; // Distance above the line
-      // Perpendicular y component (for offsetting vertically)
-      const perpY = -dx / distance;
-      return midY + perpY * offset;
-    })
+    .attr('x', (link) => computeLinkLabelGeometry(link).labelX)
+    .attr('y', (link) => computeLinkLabelGeometry(link).labelY)
     .attr('fill', theme.axisTextColor)
     .attr('font-size', configValues.labelFontSize)
     .attr('text-anchor', 'middle')
     .attr('dominant-baseline', 'middle')
     .attr('transform', (link) => {
-      const sourcePos = positions.get(link.source)!;
-      const targetPos = positions.get(link.target)!;
-      const midX = (sourcePos.x + targetPos.x) / 2;
-      const midY = (sourcePos.y + targetPos.y) / 2;
-      const dx = targetPos.x - sourcePos.x;
-      const dy = targetPos.y - sourcePos.y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      const offset = 8; // Distance above the line
-      // Perpendicular vector pointing "up" relative to line direction
-      const perpX = dy / distance;
-      const perpY = -dx / distance;
-      const labelX = midX + perpX * offset;
-      const labelY = midY + perpY * offset;
-      let angle = (Math.atan2(dy, dx) * 180) / Math.PI;
-      // Flip text if it would be upside down
-      if (angle > 90 || angle < -90) {
-        angle += 180;
-      }
+      const { labelX, labelY, angle } = computeLinkLabelGeometry(link);
       return `rotate(${angle} ${labelX} ${labelY})`;
     })
     .text((link) => link.label!);
