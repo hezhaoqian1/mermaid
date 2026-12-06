@@ -553,7 +553,7 @@ describe('PR #R6T block-beta end-to-end rendering', { timeout: 60_000 }, () => {
         );
         svg.innerHTML = '';
         await blockRenderer.draw('NOT_USED', 'svg', '1.0.0', roundDiagram);
-        const roundDiv = svg.querySelector('#svg-c foreignObject div');
+        const roundDiv = svg.querySelector<HTMLElement>('#svg-c foreignObject div');
         expect(roundDiv).not.toBeNull();
         expect(roundDiv!.style.whiteSpace).toBe('nowrap');
       } finally {
