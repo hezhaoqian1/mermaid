@@ -1,5 +1,6 @@
 import type { DiagramStylesProvider } from '../../diagram-api/types.js';
 import { cleanAndMerge } from '../../utils.js';
+import { parseTreeViewFontSizePx } from './treeViewLayout.js';
 import type { TreeViewDiagramStyles } from './types.js';
 
 const defaultTreeViewDiagramStyles: Required<TreeViewDiagramStyles> = {
@@ -26,9 +27,10 @@ const styles: DiagramStylesProvider = ({
     highlightBg,
     highlightStroke,
   } = cleanAndMerge(defaultTreeViewDiagramStyles, treeView);
+  const safeFontSize = `${parseTreeViewFontSizePx(labelFontSize, 16)}px`;
   return `
     .treeView-node-label {
-        font-size: ${labelFontSize};
+        font-size: ${safeFontSize};
         fill: ${labelColor};
         white-space: pre;
     }
@@ -42,7 +44,7 @@ const styles: DiagramStylesProvider = ({
         color: ${iconColor};
     }
     .treeView-node-description {
-        font-size: ${labelFontSize};
+        font-size: ${safeFontSize};
         fill: ${descriptionColor};
         font-style: italic;
         white-space: pre;
