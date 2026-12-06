@@ -1,9 +1,9 @@
 import cytoscape from 'cytoscape';
 import coseBilkent from 'cytoscape-cose-bilkent';
-import { select } from 'd3';
 import { log } from '../../../logger.js';
 import type { LayoutData, Node, Edge } from '../../types.js';
 import type { CytoscapeLayoutConfig, PositionedNode, PositionedEdge } from './types.js';
+import { computeAdaptiveCoseOptions, type PlanarRadialTreeResult } from './mindmapLayout.js';
 
 // Inject the layout algorithm into cytoscape
 cytoscape.use(coseBilkent);
@@ -89,58 +89,109 @@ export function addEdges(edges: Edge[], cy: cytoscape.Core): void {
   });
 }
 
+export const LARGE_MINDMAP_PRESET_THRESHOLD = 45;
+
 /**
  * Create and configure cytoscape instance
  * @param data - Layout data containing nodes and edges
+ * @param radialSeed - Optional deterministic planar radial tree seed for rooted mindmaps
  * @returns Promise resolving to configured cytoscape instance
  */
-export function createCytoscapeInstance(data: LayoutData): Promise<cytoscape.Core> {
-  return new Promise((resolve) => {
-    // Add temporary render element
-    const renderEl = select('body').append('div').attr('id', 'cy').attr('style', 'display:none');
-
-    const cy = cytoscape({
-      container: document.getElementById('cy'), // container to render in
-      style: [
-        {
-          selector: 'edge',
-          style: {
-            'curve-style': 'bezier',
+export function createCytoscapeInstance(
+  data: LayoutData,
+  radialSeed?: PlanarRadialTreeResult | null
+): Promise<cytoscape.Core> {
+  return new Promise((resolve, reject) => {
+    let cy: cytoscape.Core | undefined;
+    try {
+      // Run Cytoscape in headless mode (zero hidden DOM container, zero `#cy` ID collision,
+      // zero Canvas2D overhead, and full jsdom/SSR compatibility).
+      cy = cytoscape({
+        headless: true,
+        styleEnabled: false,
+        style: [
+          {
+            selector: 'edge',
+            style: {
+              'curve-style': 'bezier',
+            },
           },
-        },
-      ],
-    });
+        ],
+      });
 
-    // Remove element after layout
-    renderEl.remove();
+      const hasSeed = Boolean(radialSeed && radialSeed.positions.size > 0);
+      const seededNodes = hasSeed
+        ? data.nodes.map((node) => {
+            const seed = radialSeed!.positions.get(String(node.id));
+            if (
+              seed &&
+              (node.x === undefined || node.y === undefined || (node.x === 0 && node.y === 0))
+            ) {
+              return { ...node, x: seed.x, y: seed.y };
+            }
+            return node;
+          })
+        : data.nodes;
 
-    // Add all nodes and edges to cytoscape using the generic functions
-    addNodes(data.nodes, cy);
-    addEdges(data.edges, cy);
+      // Add all nodes and edges to cytoscape using the generic functions
+      addNodes(seededNodes, cy);
+      addEdges(data.edges, cy);
 
-    // Make cytoscape care about the dimensions of the nodes
-    cy.nodes().forEach(function (n) {
-      n.layoutDimensions = () => {
-        const nodeData = n.data();
-        return { w: nodeData.width, h: nodeData.height };
-      };
-    });
+      // Make cytoscape care about the dimensions of the nodes, guarding against 0/NaN dims
+      cy.nodes().forEach(function (n) {
+        n.layoutDimensions = () => {
+          const nodeData = n.data();
+          const w =
+            typeof nodeData.width === 'number' &&
+            Number.isFinite(nodeData.width) &&
+            nodeData.width > 0
+              ? nodeData.width
+              : 120;
+          const h =
+            typeof nodeData.height === 'number' &&
+            Number.isFinite(nodeData.height) &&
+            nodeData.height > 0
+              ? nodeData.height
+              : 44;
+          return { w, h };
+        };
+      });
 
-    // Configure and run the cose-bilkent layout
-    const layoutConfig: CytoscapeLayoutConfig = {
-      name: 'cose-bilkent',
-      // @ts-ignore Types for cose-bilkent are not correct?
-      quality: 'proof',
-      styleEnabled: false,
-      animate: false,
-    };
+      const usePresetForLargeTree = hasSeed && data.nodes.length > LARGE_MINDMAP_PRESET_THRESHOLD;
+      let layoutConfig: CytoscapeLayoutConfig;
+      if (usePresetForLargeTree) {
+        layoutConfig = {
+          name: 'preset',
+          fit: false,
+          animate: false,
+        };
+      } else {
+        const adaptive = computeAdaptiveCoseOptions(data.nodes, hasSeed);
+        layoutConfig = {
+          name: 'cose-bilkent',
+          quality: adaptive.quality,
+          styleEnabled: false,
+          animate: false,
+          randomize: adaptive.randomize,
+          idealEdgeLength: adaptive.idealEdgeLength,
+          nodeRepulsion: adaptive.nodeRepulsion,
+          gravity: adaptive.gravity,
+          numIter: adaptive.numIter,
+        };
+      }
 
-    cy.layout(layoutConfig).run();
+      // @ts-ignore Cytoscape LayoutOptions union does not include cose-bilkent plugin fields
+      cy.layout(layoutConfig).run();
 
-    cy.ready((e) => {
-      log.info('Cytoscape ready', e);
-      resolve(cy);
-    });
+      const readyCy = cy;
+      readyCy.ready((e) => {
+        log.info('Cytoscape ready', e);
+        resolve(readyCy);
+      });
+    } catch (error) {
+      cy?.destroy?.();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
 
@@ -180,19 +231,33 @@ export function extractPositionedNodes(cy: cytoscape.Core): PositionedNode[] {
 export function extractPositionedEdges(cy: cytoscape.Core): PositionedEdge[] {
   return cy.edges().map((edge) => {
     const data = edge.data();
-    const rscratch = edge._private.rscratch;
+    const rscratch = edge._private?.rscratch;
+    const srcPos = typeof edge.source === 'function' ? edge.source()?.position?.() : undefined;
+    const tgtPos = typeof edge.target === 'function' ? edge.target()?.position?.() : undefined;
+
+    const fallbackStartX = Number.isFinite(srcPos?.x) ? srcPos!.x : 0;
+    const fallbackStartY = Number.isFinite(srcPos?.y) ? srcPos!.y : 0;
+    const fallbackEndX = Number.isFinite(tgtPos?.x) ? tgtPos!.x : 0;
+    const fallbackEndY = Number.isFinite(tgtPos?.y) ? tgtPos!.y : 0;
+
+    const startX = Number.isFinite(rscratch?.startX) ? rscratch.startX : fallbackStartX;
+    const startY = Number.isFinite(rscratch?.startY) ? rscratch.startY : fallbackStartY;
+    const endX = Number.isFinite(rscratch?.endX) ? rscratch.endX : fallbackEndX;
+    const endY = Number.isFinite(rscratch?.endY) ? rscratch.endY : fallbackEndY;
+    const midX = Number.isFinite(rscratch?.midX) ? rscratch.midX : (startX + endX) / 2;
+    const midY = Number.isFinite(rscratch?.midY) ? rscratch.midY : (startY + endY) / 2;
 
     // Create a positioned edge with all original data plus position
     const positionedEdge: PositionedEdge = {
       id: data.id,
       source: data.source,
       target: data.target,
-      startX: rscratch.startX,
-      startY: rscratch.startY,
-      midX: rscratch.midX,
-      midY: rscratch.midY,
-      endX: rscratch.endX,
-      endY: rscratch.endY,
+      startX,
+      startY,
+      midX,
+      midY,
+      endX,
+      endY,
     };
 
     // Add all other properties from the original data

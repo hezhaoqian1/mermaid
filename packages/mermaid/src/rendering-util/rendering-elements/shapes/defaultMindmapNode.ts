@@ -71,7 +71,7 @@ export async function defaultMindmapNode<T extends SVGGraphicsElement>(
   label.attr('transform', `translate(${-bbox.width / 2}, ${-bbox.height / 2})`);
   shapeSvg.append(() => label.node());
 
-  updateNodeBounds(node, bg);
+  updateNodeBounds(node, bg, { width: w, height: h });
   node.calcIntersect = function (bounds: Bounds, point: Point) {
     return intersect.rect(bounds, point);
   };
