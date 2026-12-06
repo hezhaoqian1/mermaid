@@ -1,4 +1,4 @@
-// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erd erdiagram erdiagrams erds eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zeroormore
+// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr autoincrement automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erd erdiagram erdiagrams erds eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fulltext fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zerofill zeroormore
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -3767,7 +3767,11 @@ const detectUnknownDiagramHeader = (
             inlineDir !== undefined
               ? `Full-width characters detected in ER diagram header '${displayToken}'. Use ASCII 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
               : `Full-width characters detected in ER diagram header '${displayToken}'. Use ASCII 'erDiagram'.`,
-          suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+          suggestion: canSafelySuggestErHeader(
+            rawLines,
+            headerIdx,
+            normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined
+          ),
         };
       }
     }
@@ -4291,7 +4295,11 @@ const detectUnknownDiagramHeader = (
           inlineDir !== undefined
             ? `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEr[0], 32)}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
             : `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEr[0], 32)}'. Start the diagram with 'erDiagram' on its own line.`,
-        suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+        suggestion: canSafelySuggestErHeader(
+          rawLines,
+          headerIdx,
+          normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined
+        ),
       };
     }
   }
@@ -4311,7 +4319,11 @@ const detectUnknownDiagramHeader = (
           inlineDir !== undefined
             ? `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEntity[0], 32)}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
             : `Invalid ER diagram header '${displayToken}${truncateHintExcerpt(spacedEntity[0], 32)}'. Start the diagram with 'erDiagram' on its own line.`,
-        suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+        suggestion: canSafelySuggestErHeader(
+          rawLines,
+          headerIdx,
+          normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined
+        ),
       };
     }
   }
@@ -4693,7 +4705,11 @@ const detectUnknownDiagramHeader = (
             inlineDir !== undefined
               ? `Diagram headers are case-sensitive. Use 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
               : "Diagram headers are case-sensitive. Did you mean 'erDiagram'?",
-          suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+          suggestion: canSafelySuggestErHeader(
+            rawLines,
+            headerIdx,
+            normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined
+          ),
         };
       }
       if (rrCaseMode !== undefined) {
@@ -5247,7 +5263,11 @@ const detectUnknownDiagramHeader = (
         inlineDir !== undefined
           ? `Invalid ER diagram header '${displayToken}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
           : `Invalid ER diagram header '${displayToken}'. Start the diagram with 'erDiagram' on its own line.`,
-      suggestion: normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined,
+      suggestion: canSafelySuggestErHeader(
+        rawLines,
+        headerIdx,
+        normalizedRest !== undefined ? `erDiagram${normalizedRest}` : undefined
+      ),
     };
   }
 
@@ -5495,9 +5515,17 @@ const detectUnknownDiagramHeader = (
                                 : undefined,
                               rrTypoMode
                             ).suggestion
-                          : normalizedRest !== undefined
-                            ? `${bestKeyword}${normalizedRest}`
-                            : undefined;
+                          : bestKeyword === 'erDiagram'
+                            ? canSafelySuggestErHeader(
+                                rawLines,
+                                headerIdx,
+                                normalizedRest !== undefined
+                                  ? `${bestKeyword}${normalizedRest}`
+                                  : undefined
+                              )
+                            : normalizedRest !== undefined
+                              ? `${bestKeyword}${normalizedRest}`
+                              : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -16495,6 +16523,7 @@ interface ErInitialScanState {
   inDirective: boolean;
   inAccDescr: boolean;
   lastEntityToken?: ErEntityToken;
+  hasRelationDelimiter?: boolean;
 }
 
 interface ErOpenEntityEvent {
@@ -17102,8 +17131,11 @@ const advanceErInitialUntilEvent = (
       }
       const prev = pos > 0 ? line[pos - 1] : undefined;
       state.pos += 1;
-      if (prev !== '-' && prev !== '.' && !lineHasErRelationDelimiter(line)) {
-        return { kind: 'extra-close-brace', col: pos + 1 };
+      if (prev !== '-' && prev !== '.') {
+        state.hasRelationDelimiter ??= lineHasErRelationDelimiter(line);
+        if (!state.hasRelationDelimiter) {
+          return { kind: 'extra-close-brace', col: pos + 1 };
+        }
       }
       continue;
     }
@@ -17117,7 +17149,21 @@ const advanceErInitialUntilEvent = (
     }
     if ((ch === '-' || ch === '.') && (next === '-' || next === '.')) {
       state.lastEntityToken = undefined;
-      state.pos += 2;
+      let runEnd = pos + 2;
+      while (runEnd < line.length && (line[runEnd] === '-' || line[runEnd] === '.')) {
+        runEnd++;
+      }
+      state.pos = runEnd;
+      continue;
+    }
+    if (
+      (ch === '-' || ch === '.') &&
+      (next === '{' ||
+        next === '|' ||
+        ((next === 'o' || next === 'O') && (line[pos + 2] === '{' || line[pos + 2] === '|')))
+    ) {
+      state.lastEntityToken = undefined;
+      state.pos += 1;
       continue;
     }
     if ((ch === 'o' || ch === 'O') && (next === '{' || next === '|')) {
@@ -17396,6 +17442,7 @@ export function scanErDiagramStructure(
     }
 
     let inDoubleQuote = false;
+    let lineFirstNonWsIdx: number | undefined;
     const lineState: ErInitialScanState = {
       pos: 0,
       inDirective,
@@ -17542,10 +17589,17 @@ export function scanErDiagramStructure(
         }
       } else if (subgraphStack.length > 0) {
         subgraphStack.pop();
-      } else if (extraEnds.length < 50 && skipErSpacesAndDirectives(line, 0) === event.col - 1) {
-        const afterEnd = skipErSpacesAndDirectives(line, event.col - 1 + 3);
-        if (afterEnd >= line.length || line[afterEnd] === ';' || line.startsWith('%%', afterEnd)) {
-          extraEnds.push({ line: i + 1, col: event.col });
+      } else if (extraEnds.length < 50) {
+        lineFirstNonWsIdx ??= skipErSpacesAndDirectives(line, 0);
+        if (lineFirstNonWsIdx === event.col - 1) {
+          const afterEnd = skipErSpacesAndDirectives(line, event.col - 1 + 3);
+          if (
+            afterEnd >= line.length ||
+            line[afterEnd] === ';' ||
+            line.startsWith('%%', afterEnd)
+          ) {
+            extraEnds.push({ line: i + 1, col: event.col });
+          }
         }
       }
     }
@@ -18531,7 +18585,9 @@ const extractErAttributeBodySlice = (
 const buildErAttributeSuggestion = (
   line: string,
   slice: ErAttrBodySlice,
-  fixedBody: string
+  fixedBody: string,
+  structure: ErDiagramStructure,
+  lineNumber: number
 ): string | undefined => {
   const cleanBody = fixedBody.trim();
   if (!cleanBody || line.length > MAX_SUGGESTION_LENGTH) {
@@ -18539,25 +18595,41 @@ const buildErAttributeSuggestion = (
   }
   if (!slice.isInline) {
     if (slice.bodyEnd < line.length) {
-      const suffix = line.slice(slice.bodyEnd).trimEnd();
-      return `${cleanBody} ${suffix}`;
+      const suffix = line.slice(slice.bodyEnd).trim();
+      if (suffix !== '}') {
+        return undefined;
+      }
+      const candidate = `${cleanBody} ${suffix}`;
+      return candidate.length <= MAX_SUGGESTION_LENGTH ? candidate : undefined;
     }
-    return cleanBody;
+    return cleanBody.length <= MAX_SUGGESTION_LENGTH ? cleanBody : undefined;
   }
   const prefix = line.slice(0, slice.bodyStart).trimStart();
-  const suffix = slice.bodyEnd < line.length ? line.slice(slice.bodyEnd).trimEnd() : '';
+  const suffix = slice.bodyEnd < line.length ? line.slice(slice.bodyEnd).trim() : '';
+  if (suffix.length > 0 && suffix !== '}') {
+    return undefined;
+  }
   const hadLeadingSpace = isErHorizontalSpace(line[slice.bodyStart]);
   const hadTrailingSpace =
     slice.bodyEnd > slice.bodyStart && isErHorizontalSpace(line[slice.bodyEnd - 1]);
   const leadSpace = hadLeadingSpace ? ' ' : '';
   const trailSpace = hadTrailingSpace && suffix ? ' ' : '';
-  return `${prefix}${leadSpace}${cleanBody}${trailSpace}${suffix}`;
+  const candidate = `${prefix}${leadSpace}${cleanBody}${trailSpace}${suffix}`;
+  if (candidate.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const lineToVerify = suffix === '}' ? candidate : prefix;
+  if (!isCleanErTopLevelStatement(lineToVerify, structure, lineNumber)) {
+    return undefined;
+  }
+  return candidate;
 };
 
 const findErAttrSpaceSeparatedKeys = (
   line: string,
   lineNumber: number,
-  slice: ErAttrBodySlice
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
   const body = line.slice(slice.bodyStart, slice.bodyEnd);
   const tokens = tokenizeErAttributeBody(body);
@@ -18574,12 +18646,16 @@ const findErAttrSpaceSeparatedKeys = (
   }
 
   const { fixedBody } = normalizeErAdjacentKeysInBody(body);
+  let suggestion: string | undefined;
+  if (canSuggestErLine(line, structure) && isCleanErAttributeLine(fixedBody)) {
+    suggestion = buildErAttributeSuggestion(line, slice, fixedBody, structure, lineNumber);
+  }
   return {
     code: 'ER_ATTR_SPACE_SEPARATED_KEYS',
     line: lineNumber,
     column: slice.bodyStart + pairs[0].nextStart + 1,
     hint: "ER attribute keys ('PK', 'FK', 'UK') must be separated by commas (e.g. 'PK, FK').",
-    suggestion: buildErAttributeSuggestion(line, slice, fixedBody),
+    suggestion,
   };
 };
 
@@ -19459,7 +19535,9 @@ const findErInvalidAttributeSyntax = (
     line: lineNumber,
     column: slice.bodyStart + leadingSpaces + colOffset + 1,
     hint,
-    suggestion: canEmitSuggestion ? buildErAttributeSuggestion(line, slice, working) : undefined,
+    suggestion: canEmitSuggestion
+      ? buildErAttributeSuggestion(line, slice, working, structure, lineNumber)
+      : undefined,
   };
 };
 
@@ -20212,8 +20290,11 @@ const findErHeaderSyntaxError = (
           inlineDir !== undefined
             ? `The 'erDiagram' header cannot be followed by '${suffixOnly[0]}'. Write 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
             : `The 'erDiagram' header cannot be followed by '${suffixOnly[0]}'. Write 'erDiagram' on its own line.`,
-        suggestion:
-          normalizedRest !== undefined ? `${directivePrefix}erDiagram${normalizedRest}` : undefined,
+        suggestion: canSafelySuggestErHeader(
+          rawLines,
+          headerIdx,
+          normalizedRest !== undefined ? `${directivePrefix}erDiagram${normalizedRest}` : undefined
+        ),
       };
     }
     if (mappedLine !== headerLineNumber) {
@@ -20227,8 +20308,11 @@ const findErHeaderSyntaxError = (
         inlineDir !== undefined
           ? `Invalid ER diagram header '${truncateHintExcerpt(badToken, 32)}'. Start with 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
           : `Invalid ER diagram header '${truncateHintExcerpt(badToken, 32)}'. Start the diagram with 'erDiagram' on its own line.`,
-      suggestion:
-        normalizedRest !== undefined ? `${directivePrefix}erDiagram${normalizedRest}` : undefined,
+      suggestion: canSafelySuggestErHeader(
+        rawLines,
+        headerIdx,
+        normalizedRest !== undefined ? `${directivePrefix}erDiagram${normalizedRest}` : undefined
+      ),
     };
   }
 
@@ -20252,10 +20336,13 @@ const findErHeaderSyntaxError = (
         inlineDir !== undefined
           ? `The 'erDiagram' header cannot be followed by '${restChar}'. Write 'erDiagram' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
           : `The 'erDiagram' header cannot be followed by '${restChar}'. Write 'erDiagram' on its own line.`,
-      suggestion:
+      suggestion: canSafelySuggestErHeader(
+        rawLines,
+        headerIdx,
         normalizedRest !== undefined && cleanPrefix.length > 0
           ? `${cleanPrefix}${normalizedRest}`
-          : undefined,
+          : undefined
+      ),
     };
   }
 
@@ -20274,7 +20361,11 @@ const findErHeaderSyntaxError = (
       line: headerLineNumber,
       column: restIdx + 1,
       hint: "Inline '%%' comments are not allowed on the 'erDiagram' header line. Move comments to their own line.",
-      suggestion: canSuggestLength && cleanPrefix.length > 0 ? cleanPrefix : undefined,
+      suggestion: canSafelySuggestErHeader(
+        rawLines,
+        headerIdx,
+        canSuggestLength && cleanPrefix.length > 0 ? cleanPrefix : undefined
+      ),
     };
   }
 
@@ -20557,12 +20648,24 @@ const findErUnclosedQuoteInEntity = (
         }
         const candidateBody = `${line.slice(slice.bodyStart, insertPos)}"`;
         if (isCleanErAttributeLine(candidateBody)) {
-          suggestion = `${line.slice(0, insertPos).trimStart()}"${line.slice(insertPos).trimEnd()}`;
+          const candidateLine = `${line.slice(0, insertPos).trimStart()}"${line.slice(insertPos).trimEnd()}`;
+          if (
+            candidateLine.length <= MAX_SUGGESTION_LENGTH &&
+            (!slice.isInline || isCleanErTopLevelStatement(candidateLine, structure, lineNumber))
+          ) {
+            suggestion = candidateLine;
+          }
         }
       } else if (structure.unclosedBlocks.length === 0) {
         const candidateBody = `${line.slice(slice.bodyStart, slice.bodyEnd).trimEnd()}"`;
         if (isCleanErAttributeLine(candidateBody)) {
-          suggestion = buildErAttributeSuggestion(line, slice, candidateBody);
+          suggestion = buildErAttributeSuggestion(
+            line,
+            slice,
+            candidateBody,
+            structure,
+            lineNumber
+          );
         }
       }
     }
@@ -20594,7 +20697,13 @@ const findErUnclosedQuoteInEntity = (
         }
         const candidateBody = `${line.slice(slice.bodyStart, insertPos)}\``;
         if (isCleanErAttributeLine(candidateBody)) {
-          suggestion = `${line.slice(0, insertPos).trimStart()}\`${line.slice(insertPos).trimEnd()}`;
+          const candidateLine = `${line.slice(0, insertPos).trimStart()}\`${line.slice(insertPos).trimEnd()}`;
+          if (
+            candidateLine.length <= MAX_SUGGESTION_LENGTH &&
+            isCleanErTopLevelStatement(candidateLine, structure, lineNumber)
+          ) {
+            suggestion = candidateLine;
+          }
         }
       }
     }
@@ -20895,6 +21004,2920 @@ const findErEntityParenBlock = (
   };
 };
 
+const canSuggestErLine = (line: string, structure: ErDiagramStructure): boolean =>
+  line.length <= MAX_SUGGESTION_LENGTH &&
+  structure.unclosedBlocks.length === 0 &&
+  structure.extraCloseBraces === undefined &&
+  structure.extraEnds === undefined;
+
+const ER_SQL_TABLE_CONSTRAINT_RE =
+  /^(?:(?:primary|foreign)[\t ]+key[\t ]*\(|unique(?:[\t ]+(?:key|index))?[\t ]*\(|unique[\t ]+(?:key|index)\b|constraint[\t ]+\S|(?:index|fulltext|spatial)[\t ]+(?:\S+[\t ]*)?\(|key[\t ]+\S+[\t ]*\(|check[\t ]*\()/i;
+
+const ER_SQL_SINGLE_STRIP_WORDS = new Set([
+  'auto_increment',
+  'autoincrement',
+  'unsigned',
+  'null',
+  'identity',
+  'serial',
+  'zerofill',
+  'generated',
+]);
+
+const findErBalancedParenClose = (text: string, openIdx: number): number => {
+  let depth = 1;
+  let inDoubleQuote = false;
+  let inSingleQuote = false;
+  let inBacktick = false;
+  for (let idx = openIdx + 1; idx < text.length; idx++) {
+    const ch = text[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inSingleQuote) {
+      if (ch === "'") {
+        inSingleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+    } else if (ch === "'") {
+      inSingleQuote = true;
+    } else if (ch === '`') {
+      inBacktick = true;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return idx;
+      }
+    }
+  }
+  return -1;
+};
+
+const findErSqlConstraintSyntax = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  const leadingSpaces = rawBody.length - rawBody.trimStart().length;
+  const trimmedBody = rawBody.trim();
+  if (trimmedBody.length === 0) {
+    return undefined;
+  }
+
+  // (a) SQL `ENUM(...)` / `SET(...)` value-list type
+  const enumMatch = /^(enum|set)([\t ]*)\(/i.exec(trimmedBody);
+  if (enumMatch !== null) {
+    const openParenIdx = enumMatch[1].length + enumMatch[2].length;
+    const closeParenIdx = findErBalancedParenClose(trimmedBody, openParenIdx);
+    const inner =
+      closeParenIdx !== -1
+        ? trimmedBody.slice(openParenIdx + 1, closeParenIdx)
+        : trimmedBody.slice(openParenIdx + 1);
+    const hasThrowingEnumInner =
+      closeParenIdx === -1 ||
+      enumMatch[2].length > 0 ||
+      inner.includes("'") ||
+      inner.includes('"') ||
+      inner.includes(' ') ||
+      inner.includes('\t');
+    if (hasThrowingEnumInner) {
+      const sqlKeyword = enumMatch[1];
+      const lowerKeyword = sqlKeyword.toLowerCase();
+      let suggestion: string | undefined;
+      if (closeParenIdx !== -1 && canSuggestErLine(line, structure)) {
+        const afterParen = trimmedBody.slice(closeParenIdx + 1).trim();
+        if (afterParen.length > 0) {
+          const candidateBody = `${lowerKeyword} ${afterParen}`;
+          if (isCleanErAttributeLine(candidateBody)) {
+            suggestion = buildErAttributeSuggestion(
+              line,
+              slice,
+              candidateBody,
+              structure,
+              lineNumber
+            );
+          }
+        }
+      }
+      return {
+        code: 'ER_SQL_CONSTRAINT_SYNTAX',
+        line: lineNumber,
+        column: slice.bodyStart + leadingSpaces + 1,
+        hint: `ER diagrams do not support SQL '${sqlKeyword}(...)' value lists. Use '${lowerKeyword}' as the attribute type (e.g. '${lowerKeyword} status').`,
+        suggestion,
+      };
+    }
+  }
+
+  // (b) SQL table-level constraints (`PRIMARY KEY (id)`, `FOREIGN KEY ...`, `UNIQUE (email)`, `CONSTRAINT`, `INDEX`, `CHECK`)
+  const tableConstraintMatch = ER_SQL_TABLE_CONSTRAINT_RE.exec(trimmedBody);
+  if (tableConstraintMatch !== null) {
+    if (isCleanErAttributeLine(trimmedBody)) {
+      return undefined;
+    }
+    const label = truncateHintExcerpt(tableConstraintMatch[0].replace(/\($/, '').trim(), 24);
+    return {
+      code: 'ER_SQL_CONSTRAINT_SYNTAX',
+      line: lineNumber,
+      column: slice.bodyStart + leadingSpaces + 1,
+      hint: `ER entity blocks do not support SQL table-level constraints ('${label}'). Mark keys inline on attributes with 'PK', 'FK', or 'UK' (e.g. 'int id PK').`,
+    };
+  }
+
+  // (c) SQL inline column constraints after `<type> <name> [keys]`
+  const tokens = tokenizeErAttributeBody(trimmedBody);
+  if (tokens.length < 3) {
+    return undefined;
+  }
+
+  let cursor = 0;
+  const typeToken = tokens[cursor];
+  if (typeToken.kind !== 'word' || !isValidErAttributeWord(typeToken.text)) {
+    return undefined;
+  }
+  cursor++;
+  let typeText = typeToken.text;
+  if (cursor < tokens.length && tokens[cursor].kind === 'question') {
+    typeText = `${typeText}?`;
+    cursor++;
+  }
+  if (cursor >= tokens.length) {
+    return undefined;
+  }
+  const nameToken = tokens[cursor];
+  if (nameToken.kind !== 'word' || !isValidErAttributeWord(nameToken.text)) {
+    return undefined;
+  }
+  cursor++;
+
+  const collectedKeys: string[] = [];
+  const addKeyUnique = (key: string): void => {
+    const upper = key.toUpperCase();
+    if (!collectedKeys.includes(upper)) {
+      collectedKeys.push(upper);
+    }
+  };
+
+  while (cursor < tokens.length && tokens[cursor].kind === 'key') {
+    addKeyUnique(tokens[cursor].text);
+    cursor++;
+    if (cursor < tokens.length && tokens[cursor].kind === 'comma') {
+      cursor++;
+    }
+  }
+
+  if (cursor >= tokens.length) {
+    return undefined;
+  }
+
+  let hasSqlConstraint = false;
+  let hasAlwaysThrowingSql = false;
+  let hasUnsupportedClause = false;
+  let sqlWordCount = 0;
+  let firstSqlStart = -1;
+  let existingComment: string | undefined;
+  let explicitComment: string | undefined;
+  let defaultComment: string | undefined;
+  let hasConflictingComment = false;
+
+  const markSqlStart = (start: number): void => {
+    hasSqlConstraint = true;
+    if (firstSqlStart === -1) {
+      firstSqlStart = start;
+    }
+  };
+
+  let scan = cursor;
+  while (scan < tokens.length) {
+    const token = tokens[scan];
+    if (token.kind === 'semi') {
+      scan++;
+      continue;
+    }
+    if (token.kind === 'comment') {
+      if (token.text.length >= 2 && token.text.endsWith('"')) {
+        if (existingComment !== undefined) {
+          hasConflictingComment = true;
+        }
+        existingComment = token.text;
+        scan++;
+        continue;
+      }
+      return undefined;
+    }
+    if (token.kind === 'key') {
+      if (sqlWordCount % 2 === 1) {
+        hasAlwaysThrowingSql = true;
+      }
+      addKeyUnique(token.text);
+      scan++;
+      if (scan < tokens.length && tokens[scan].kind === 'comma') {
+        scan++;
+      }
+      continue;
+    }
+    if (token.kind !== 'word') {
+      return undefined;
+    }
+
+    const lower = token.text.toLowerCase();
+    const nextToken = tokens[scan + 1];
+    const nextLower = nextToken?.kind === 'word' ? nextToken.text.toLowerCase() : undefined;
+
+    if (lower === 'not' && nextLower === 'null') {
+      markSqlStart(token.start);
+      sqlWordCount += 2;
+      scan += 2;
+      continue;
+    }
+    if (lower === 'primary' && nextLower === 'key') {
+      markSqlStart(token.start);
+      addKeyUnique('PK');
+      sqlWordCount += 2;
+      scan += 2;
+      continue;
+    }
+    if (lower === 'foreign' && nextLower === 'key') {
+      markSqlStart(token.start);
+      addKeyUnique('FK');
+      sqlWordCount += 2;
+      scan += 2;
+      continue;
+    }
+    if (lower === 'unique' && nextLower === 'key') {
+      markSqlStart(token.start);
+      addKeyUnique('UK');
+      sqlWordCount += 2;
+      scan += 2;
+      continue;
+    }
+    if (lower === 'unique') {
+      markSqlStart(token.start);
+      addKeyUnique('UK');
+      sqlWordCount += 1;
+      scan++;
+      continue;
+    }
+    if (
+      ER_SQL_SINGLE_STRIP_WORDS.has(lower) ||
+      /^identity\(/i.test(token.text) ||
+      /^auto_increment\b/i.test(token.text)
+    ) {
+      markSqlStart(token.start);
+      if (token.text.includes(' ') || token.text.includes('\t')) {
+        hasAlwaysThrowingSql = true;
+      }
+      sqlWordCount += 1;
+      scan++;
+      continue;
+    }
+    if (lower === 'default') {
+      markSqlStart(token.start);
+      if (scan + 1 >= tokens.length) {
+        sqlWordCount += 1;
+        hasUnsupportedClause = true;
+        scan++;
+        continue;
+      }
+      const valToken = tokens[scan + 1];
+      if (valToken.kind === 'comment') {
+        sqlWordCount += 1;
+        if (sqlWordCount % 2 === 1) {
+          hasAlwaysThrowingSql = true;
+        }
+        const inner = valToken.text.slice(1, -1);
+        if (valToken.text.length >= 2 && valToken.text.endsWith('"') && !inner.includes('"')) {
+          if (defaultComment !== undefined) {
+            hasConflictingComment = true;
+          }
+          defaultComment = `"default: ${inner}"`;
+        } else {
+          hasUnsupportedClause = true;
+        }
+        scan += 2;
+        continue;
+      }
+      if (trimmedBody[valToken.start] === "'") {
+        hasAlwaysThrowingSql = true;
+        const closeQuote = trimmedBody.indexOf("'", valToken.start + 1);
+        if (closeQuote === -1) {
+          return undefined;
+        }
+        const inner = trimmedBody.slice(valToken.start + 1, closeQuote);
+        if (!inner.includes('"')) {
+          if (defaultComment !== undefined) {
+            hasConflictingComment = true;
+          }
+          defaultComment = `"default: ${inner}"`;
+        } else {
+          hasUnsupportedClause = true;
+        }
+        scan++;
+        while (scan < tokens.length && tokens[scan].start <= closeQuote) {
+          scan++;
+        }
+        continue;
+      }
+      const valText = valToken.text;
+      const valFirstCode = valText.charCodeAt(0);
+      const valThrows =
+        (valFirstCode >= 0x30 && valFirstCode <= 0x39) ||
+        valText.startsWith('(') ||
+        valText.startsWith('-') ||
+        valText.startsWith('+') ||
+        valText.includes("'") ||
+        valText.includes(' ') ||
+        !isValidErPlainAttributeWord(valText);
+      if (valThrows) {
+        hasAlwaysThrowingSql = true;
+      }
+      sqlWordCount += 2;
+      if (!valText.includes('"') && !valText.startsWith('(')) {
+        if (defaultComment !== undefined) {
+          hasConflictingComment = true;
+        }
+        defaultComment = `"default: ${valText}"`;
+      } else {
+        hasUnsupportedClause = true;
+      }
+      scan += 2;
+      continue;
+    }
+    if (lower === 'comment') {
+      markSqlStart(token.start);
+      if (scan + 1 >= tokens.length) {
+        sqlWordCount += 1;
+        hasUnsupportedClause = true;
+        scan++;
+        continue;
+      }
+      const nextVal = tokens[scan + 1];
+      if (nextVal.kind === 'comment') {
+        sqlWordCount += 1;
+        if (sqlWordCount % 2 === 1) {
+          hasAlwaysThrowingSql = true;
+        }
+        if (nextVal.text.length >= 2 && nextVal.text.endsWith('"')) {
+          if (explicitComment !== undefined) {
+            hasConflictingComment = true;
+          }
+          explicitComment = nextVal.text;
+        } else {
+          hasUnsupportedClause = true;
+        }
+        scan += 2;
+        continue;
+      }
+      if (trimmedBody[nextVal.start] === "'") {
+        hasAlwaysThrowingSql = true;
+        const closeQuote = trimmedBody.indexOf("'", nextVal.start + 1);
+        if (closeQuote === -1) {
+          return undefined;
+        }
+        const inner = trimmedBody.slice(nextVal.start + 1, closeQuote);
+        if (!inner.includes('"')) {
+          if (explicitComment !== undefined) {
+            hasConflictingComment = true;
+          }
+          explicitComment = `"${inner}"`;
+        } else {
+          hasUnsupportedClause = true;
+        }
+        scan++;
+        while (scan < tokens.length && tokens[scan].start <= closeQuote) {
+          scan++;
+        }
+        continue;
+      }
+      if (!isValidErPlainAttributeWord(nextVal.text)) {
+        hasAlwaysThrowingSql = true;
+      }
+      sqlWordCount += 2;
+      hasUnsupportedClause = true;
+      scan += 2;
+      continue;
+    }
+    if (lower === 'check' || /^check\(/i.test(token.text)) {
+      markSqlStart(token.start);
+      hasUnsupportedClause = true;
+      if (!isValidErPlainAttributeWord(token.text)) {
+        hasAlwaysThrowingSql = true;
+      }
+      sqlWordCount += 1;
+      scan++;
+      if (lower === 'check' && scan < tokens.length && tokens[scan].text.startsWith('(')) {
+        hasAlwaysThrowingSql = true;
+        scan++;
+      }
+      continue;
+    }
+    if (lower === 'references') {
+      markSqlStart(token.start);
+      hasUnsupportedClause = true;
+      let refWords = 1;
+      scan++;
+      while (scan < tokens.length && tokens[scan].kind !== 'semi') {
+        const refText = tokens[scan].text;
+        if (
+          refText.startsWith('(') ||
+          refText.includes(' ') ||
+          refText.includes('\t') ||
+          !isValidErPlainAttributeWord(refText)
+        ) {
+          hasAlwaysThrowingSql = true;
+        }
+        refWords++;
+        scan++;
+      }
+      if (refWords % 2 === 1) {
+        hasAlwaysThrowingSql = true;
+      }
+      sqlWordCount += refWords;
+      continue;
+    }
+    if (lower === 'on' && (nextLower === 'delete' || nextLower === 'update')) {
+      markSqlStart(token.start);
+      hasUnsupportedClause = true;
+      let onWords = 2;
+      scan += 2;
+      if (scan < tokens.length && tokens[scan].kind === 'word') {
+        if (!isValidErPlainAttributeWord(tokens[scan].text)) {
+          hasAlwaysThrowingSql = true;
+        }
+        onWords++;
+        scan++;
+        if (
+          scan < tokens.length &&
+          tokens[scan].kind === 'word' &&
+          (tokens[scan].text.toLowerCase() === 'null' ||
+            tokens[scan].text.toLowerCase() === 'action' ||
+            tokens[scan].text.toLowerCase() === 'default')
+        ) {
+          onWords++;
+          scan++;
+        }
+      }
+      sqlWordCount += onWords;
+      continue;
+    }
+
+    // Unrecognized non-SQL token in tail: bail so we never misfire on unrelated attribute syntax
+    return undefined;
+  }
+
+  if (!hasSqlConstraint) {
+    return undefined;
+  }
+
+  // Zero-FP gate: never fire on silently-valid even-word SQL prior lines (`int id NOT NULL`,
+  // `int id PRIMARY KEY`, `int id FOREIGN KEY`, `int id PK NOT NULL`).
+  if (!hasAlwaysThrowingSql && sqlWordCount % 2 === 0) {
+    return undefined;
+  }
+
+  const finalComments = [existingComment, explicitComment, defaultComment].filter(
+    (entry): entry is string => entry !== undefined
+  );
+  let suggestion: string | undefined;
+  if (
+    !hasUnsupportedClause &&
+    !hasConflictingComment &&
+    finalComments.length <= 1 &&
+    canSuggestErLine(line, structure)
+  ) {
+    const parts = [typeText, nameToken.text];
+    if (collectedKeys.length > 0) {
+      parts.push(collectedKeys.join(', '));
+    }
+    if (finalComments.length === 1) {
+      parts.push(finalComments[0]);
+    }
+    const candidateBody = parts.join(' ');
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  const sqlExcerpt = truncateHintExcerpt(
+    trimmedBody.slice(firstSqlStart >= 0 ? firstSqlStart : 0),
+    32
+  );
+  return {
+    code: 'ER_SQL_CONSTRAINT_SYNTAX',
+    line: lineNumber,
+    column: slice.bodyStart + leadingSpaces + (firstSqlStart >= 0 ? firstSqlStart : 0) + 1,
+    hint: `ER diagrams do not support SQL column constraint syntax ('${sqlExcerpt}'). Use ER keys ('PK', 'FK', 'UK') and optional double-quoted comments instead.`,
+    suggestion,
+  };
+};
+
+const findErSingleQuotedStringInEntity = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  if (!rawBody.includes("'")) {
+    return undefined;
+  }
+
+  const lastTilde = rawBody.lastIndexOf('~');
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let inTilde = false;
+  let openIdx = -1;
+  let closeIdx = -1;
+
+  for (let idx = 0; idx < rawBody.length; idx++) {
+    const ch = rawBody[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+    if (inTilde) {
+      if (ch === '~') {
+        inTilde = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      continue;
+    }
+    if (ch === '~' && lastTilde > idx) {
+      inTilde = true;
+      continue;
+    }
+    if (ch === "'" && (idx === 0 || isErHorizontalSpace(rawBody[idx - 1]))) {
+      const nextQuote = rawBody.indexOf("'", idx + 1);
+      if (nextQuote !== -1) {
+        openIdx = idx;
+        closeIdx = nextQuote;
+        break;
+      }
+    }
+  }
+
+  if (openIdx === -1 || closeIdx === -1) {
+    return undefined;
+  }
+
+  const inner = rawBody.slice(openIdx + 1, closeIdx);
+  let suggestion: string | undefined;
+  if (!inner.includes('"') && canSuggestErLine(line, structure)) {
+    const candidateBody = `${rawBody.slice(0, openIdx)}"${inner}"${rawBody.slice(closeIdx + 1)}`;
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  return {
+    code: 'ER_SINGLE_QUOTED_STRING',
+    line: lineNumber,
+    column: slice.bodyStart + openIdx + 1,
+    hint: 'ER attribute comments must use double quotes \'"..."\' instead of single quotes "\'...\'" (e.g. \'int id PK "primary key"\').',
+    suggestion,
+  };
+};
+
+const findErAttrCommentBeforeKey = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  if (!rawBody.includes('"')) {
+    return undefined;
+  }
+  const tokens = tokenizeErAttributeBody(rawBody);
+  if (tokens.length < 4) {
+    return undefined;
+  }
+
+  let cursor = 0;
+  const typeToken = tokens[cursor];
+  if (typeToken.kind !== 'word' || !isValidErAttributeWord(typeToken.text)) {
+    return undefined;
+  }
+  cursor++;
+  let typeText = typeToken.text;
+  if (cursor < tokens.length && tokens[cursor].kind === 'question') {
+    typeText = `${typeText}?`;
+    cursor++;
+  }
+  if (cursor >= tokens.length) {
+    return undefined;
+  }
+  const nameToken = tokens[cursor];
+  if (nameToken.kind !== 'word' || !isValidErAttributeWord(nameToken.text)) {
+    return undefined;
+  }
+  cursor++;
+
+  const collectedKeys: string[] = [];
+  while (
+    cursor < tokens.length &&
+    (tokens[cursor].kind === 'key' || tokens[cursor].kind === 'comma')
+  ) {
+    if (tokens[cursor].kind === 'key') {
+      collectedKeys.push(tokens[cursor].text);
+    }
+    cursor++;
+  }
+
+  if (cursor >= tokens.length || tokens[cursor].kind !== 'comment') {
+    return undefined;
+  }
+  const commentToken = tokens[cursor];
+  if (commentToken.text.length < 2 || !commentToken.text.endsWith('"')) {
+    return undefined;
+  }
+  cursor++;
+
+  if (cursor >= tokens.length || tokens[cursor].kind !== 'key') {
+    return undefined;
+  }
+
+  const firstTrailingKey = tokens[cursor];
+  while (cursor < tokens.length) {
+    const token = tokens[cursor];
+    if (token.kind === 'key') {
+      collectedKeys.push(token.text);
+      cursor++;
+      continue;
+    }
+    if (token.kind === 'comma') {
+      cursor++;
+      continue;
+    }
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  if (canSuggestErLine(line, structure)) {
+    const candidateBody = `${typeText} ${nameToken.text} ${collectedKeys.join(', ')} ${commentToken.text}`;
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  return {
+    code: 'ER_ATTR_COMMENT_BEFORE_KEY',
+    line: lineNumber,
+    column: slice.bodyStart + firstTrailingKey.start + 1,
+    hint: "ER attribute keys ('PK', 'FK', 'UK') must appear before the '\"...\"' comment (e.g. 'int id PK \"primary key\"').",
+    suggestion,
+  };
+};
+
+const findErAttrReservedKeyName = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  const tokens = tokenizeErAttributeBody(rawBody);
+  if (tokens.length === 0) {
+    return undefined;
+  }
+
+  const isReservedKeyPrefixWord = (token: ErAttrToken): boolean =>
+    token.kind === 'key' ||
+    (token.kind === 'word' && !token.text.startsWith('`') && /^(?:pk|fk|uk)\b/i.test(token.text));
+
+  // Case B: Reserved key at attribute type position (`pk id`, `fk user_id`, `pk-type id`)
+  if (isReservedKeyPrefixWord(tokens[0])) {
+    const firstLabel = truncateHintExcerpt(tokens[0].text, 24);
+    return {
+      code: 'ER_ATTR_RESERVED_KEY_NAME',
+      line: lineNumber,
+      column: slice.bodyStart + tokens[0].start + 1,
+      hint: `ER attributes must start with '<type> <name>' before key markers like '${firstLabel}' (e.g. 'int id PK'), or wrap reserved names in backticks.`,
+    };
+  }
+
+  if (tokens.length < 2) {
+    return undefined;
+  }
+
+  // Case A: Reserved key at attribute name position (`string pk`, `string PK`, `string pk-id`)
+  const typeToken = tokens[0];
+  if (typeToken.kind !== 'word' || !isValidErAttributeWord(typeToken.text)) {
+    return undefined;
+  }
+  const nameIdx = tokens[1].kind === 'question' ? 2 : 1;
+  if (nameIdx >= tokens.length) {
+    return undefined;
+  }
+  const nameToken = tokens[nameIdx];
+  if (!isReservedKeyPrefixWord(nameToken)) {
+    return undefined;
+  }
+
+  // Yield uppercase `id PK` / `email UK` / `user_id FK` (non-type + uppercase key) to `2k` (`ER_ATTR_MISSING_TYPE_OR_NAME`)
+  const isExactUppercaseKey =
+    nameToken.kind === 'key' && nameToken.text === nameToken.text.toUpperCase();
+  if (isExactUppercaseKey && !COMMON_ER_TYPES.has(extractErBaseType(typeToken.text))) {
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  if (!nameToken.text.includes('`') && canSuggestErLine(line, structure)) {
+    const candidateBody = `${rawBody.slice(0, nameToken.start)}\`${nameToken.text}\`${rawBody.slice(nameToken.end)}`;
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  const excerpt = truncateHintExcerpt(nameToken.text, 32);
+  return {
+    code: 'ER_ATTR_RESERVED_KEY_NAME',
+    line: lineNumber,
+    column: slice.bodyStart + nameToken.start + 1,
+    hint: `ER reserves 'PK', 'FK', and 'UK' (case-insensitive) as attribute key keywords. Wrap '${excerpt}' in backticks ('\`${excerpt}\`') to use it as an attribute name.`,
+    suggestion,
+  };
+};
+
+const findErAttrTrailingComma = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  if (!rawBody.includes(',')) {
+    return undefined;
+  }
+
+  const tokens = tokenizeErAttributeBody(rawBody);
+  const badCommaIndices = new Set<number>();
+  let firstBadCommaStart = -1;
+  let inAttachedWordChain = false;
+
+  for (const [idx, token] of tokens.entries()) {
+    const prev = idx > 0 ? tokens[idx - 1] : undefined;
+    if (prev === undefined || token.start > prev.end) {
+      inAttachedWordChain = false;
+    }
+
+    if (token.kind !== 'comma') {
+      if (token.kind === 'word') {
+        if (!inAttachedWordChain) {
+          inAttachedWordChain = isValidErPlainAttributeWord(token.text);
+        }
+      } else {
+        inAttachedWordChain = false;
+      }
+      continue;
+    }
+
+    // Commas directly attached to a valid plain `ATTRIBUTE_WORD` (e.g. `string name,`,
+    // `string a,,b`, `string a,,`) are consumed as part of `ATTRIBUTE_WORD` by `erDiagram.jison:37`.
+    if (inAttachedWordChain) {
+      continue;
+    }
+
+    const next = idx + 1 < tokens.length ? tokens[idx + 1] : undefined;
+
+    let isBadComma = false;
+    if (prev === undefined) {
+      // Leading comma (`, int id`)
+      isBadComma = true;
+    } else if (prev.kind === 'comma') {
+      // Consecutive commas (`PK,, FK`, `PK, , FK`, `string a, ,b`)
+      isBadComma = true;
+    } else if (prev.kind === 'key') {
+      // Valid ONLY when followed by another key (`PK, FK`, `PK , FK`); for `PK,, FK` keep first comma
+      if (next?.kind === 'comma') {
+        let look = idx + 1;
+        while (look < tokens.length && tokens[look].kind === 'comma') {
+          look++;
+        }
+        if (look >= tokens.length || tokens[look].kind !== 'key') {
+          isBadComma = true;
+        }
+      } else if (next?.kind !== 'key') {
+        isBadComma = true;
+      }
+    } else if (token.start > prev.end) {
+      // Space-separated comma after non-key word (`string name ,`, `int id , PK`)
+      isBadComma = true;
+    }
+
+    if (isBadComma) {
+      badCommaIndices.add(idx);
+      if (firstBadCommaStart === -1) {
+        firstBadCommaStart = token.start;
+      }
+    }
+  }
+
+  if (badCommaIndices.size === 0 || firstBadCommaStart === -1) {
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  if (canSuggestErLine(line, structure)) {
+    let rebuilt = '';
+    let cursor = 0;
+    for (const [idx, token] of tokens.entries()) {
+      if (!badCommaIndices.has(idx)) {
+        continue;
+      }
+      let cutStart = token.start;
+      const cutEnd = token.end;
+      while (cutStart > cursor && isErHorizontalSpace(rawBody[cutStart - 1])) {
+        const nextChar = rawBody[cutEnd];
+        if (nextChar === undefined || isErHorizontalSpace(nextChar) || nextChar === ',') {
+          cutStart--;
+        } else {
+          break;
+        }
+      }
+      rebuilt += rawBody.slice(cursor, cutStart);
+      cursor = cutEnd;
+    }
+    rebuilt += rawBody.slice(cursor);
+    const candidateBody = rebuilt.trim();
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  return {
+    code: 'ER_ATTR_TRAILING_COMMA',
+    line: lineNumber,
+    column: slice.bodyStart + firstBadCommaStart + 1,
+    hint: "Unexpected comma ',' in ER attribute. Commas inside entity blocks are only used between key markers (e.g. 'int id PK, FK').",
+    suggestion,
+  };
+};
+
+const findErAttrLeadingDigit = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  const tokens = tokenizeErAttributeBody(rawBody);
+  if (tokens.length === 0) {
+    return undefined;
+  }
+
+  let badTokenIdx = -1;
+  let inAttachedWordChain = false;
+  for (const [idx, token] of tokens.entries()) {
+    const prev = idx > 0 ? tokens[idx - 1] : undefined;
+    if (prev === undefined || token.start > prev.end) {
+      inAttachedWordChain = false;
+    }
+    if (token.kind === 'comma') {
+      continue;
+    }
+    if (token.kind !== 'word' || token.text.length === 0) {
+      inAttachedWordChain = false;
+      continue;
+    }
+    // Digits directly following an attached comma after a valid `ATTRIBUTE_WORD` (e.g. `string tag1,2`)
+    // are lexed as part of that `ATTRIBUTE_WORD` by `erDiagram.jison:37`.
+    if (inAttachedWordChain) {
+      continue;
+    }
+    const firstCode = token.text.charCodeAt(0);
+    if (firstCode >= 0x30 && firstCode <= 0x39 && !isValidErAttributeWord(token.text)) {
+      badTokenIdx = idx;
+      break;
+    }
+    inAttachedWordChain = isValidErPlainAttributeWord(token.text);
+  }
+
+  if (badTokenIdx === -1) {
+    return undefined;
+  }
+
+  const badToken = tokens[badTokenIdx];
+  let suggestion: string | undefined;
+  if (
+    badTokenIdx >= 1 &&
+    tokens.length >= 2 &&
+    !badToken.text.includes('`') &&
+    canSuggestErLine(line, structure)
+  ) {
+    const candidateBody = `${rawBody.slice(0, badToken.start)}\`${badToken.text}\`${rawBody.slice(badToken.end)}`;
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  const excerpt = truncateHintExcerpt(badToken.text, 32);
+  return {
+    code: 'ER_ATTR_LEADING_DIGIT',
+    line: lineNumber,
+    column: slice.bodyStart + badToken.start + 1,
+    hint: `ER attribute tokens cannot start with a digit ('${excerpt}'). Wrap the identifier in backticks ('\`${excerpt}\`').`,
+    suggestion,
+  };
+};
+
+const isEnclosingEntityBlockOddWordCount = (
+  rawLines: readonly string[],
+  lineIdx: number,
+  structure: ErDiagramStructure
+): boolean => {
+  // Walk back to the opening line of this entity block
+  let blockStartIdx = lineIdx;
+  while (blockStartIdx > 0 && structure.lineContexts[blockStartIdx]?.inEntityBlock) {
+    blockStartIdx--;
+  }
+
+  let totalWords = 0;
+  const countWordsInBody = (body: string): void => {
+    const tokens = tokenizeErAttributeBody(body);
+    for (const token of tokens) {
+      if (token.kind === 'word' && isValidErAttributeWord(token.text)) {
+        totalWords++;
+      }
+    }
+  };
+
+  // Count inline attributes on the opening line (if any after `{`)
+  const openerLine = rawLines[blockStartIdx] ?? '';
+  const openerSpan = findInlineEntityBlockSpan(openerLine);
+  if (openerSpan !== undefined) {
+    countWordsInBody(openerLine.slice(openerSpan.openIdx + 1, openerSpan.closeIdx));
+    if (openerSpan.closeIdx < openerLine.length) {
+      return totalWords % 2 === 1;
+    }
+  }
+
+  for (let row = blockStartIdx + 1; row < rawLines.length; row++) {
+    if (!structure.lineContexts[row]?.inEntityBlock) {
+      break;
+    }
+    const rowLine = rawLines[row] ?? '';
+    if (isCommentRawLine(rowLine) && rowLine.trim() !== '%%') {
+      continue;
+    }
+    const rowSlice = extractErAttributeBodySlice(rowLine, true, undefined);
+    if (rowSlice !== undefined) {
+      countWordsInBody(rowLine.slice(rowSlice.bodyStart, rowSlice.bodyEnd));
+    }
+    if ((rowSlice === undefined || rowSlice.bodyEnd < rowLine.length) && rowLine.includes('}')) {
+      // Reached closing `}` of this entity block
+      break;
+    }
+  }
+
+  return totalWords % 2 === 1;
+};
+
+const findErAttrMissingTypeOrName = (
+  line: string,
+  lineNumber: number,
+  slice: ErAttrBodySlice,
+  rawLines: readonly string[],
+  lineIdx: number,
+  blockClosesNearTarget: boolean,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const rawBody = line.slice(slice.bodyStart, slice.bodyEnd);
+  const tokens = tokenizeErAttributeBody(rawBody);
+  if (tokens.length === 0) {
+    return undefined;
+  }
+
+  const firstToken = tokens[0];
+  if (firstToken.kind !== 'word' || !isValidErAttributeWord(firstToken.text)) {
+    return undefined;
+  }
+
+  let afterFirst = 1;
+  const hasQuestion = afterFirst < tokens.length && tokens[afterFirst].kind === 'question';
+  if (hasQuestion) {
+    afterFirst++;
+  }
+
+  let matched = false;
+  if (afterFirst === tokens.length) {
+    // (b) Single lone `ATTRIBUTE_WORD` when the block closes and total block word count is odd
+    if (
+      (blockClosesNearTarget || slice.isInline) &&
+      isEnclosingEntityBlockOddWordCount(rawLines, lineIdx, structure)
+    ) {
+      matched = true;
+    }
+  } else if (tokens[afterFirst].kind === 'key') {
+    // (a1) Single `ATTRIBUTE_WORD` + `PK`/`FK`/`UK` key(s) [+ optional `"comment"`]
+    let scan = afterFirst + 1;
+    let validKeyTail = true;
+    while (scan < tokens.length && tokens[scan].kind === 'comma') {
+      scan++;
+      if (scan >= tokens.length || tokens[scan].kind !== 'key') {
+        validKeyTail = false;
+        break;
+      }
+      scan++;
+    }
+    if (validKeyTail && scan < tokens.length && tokens[scan].kind === 'comment') {
+      if (tokens[scan].text.length < 2 || !tokens[scan].text.endsWith('"')) {
+        validKeyTail = false;
+      } else {
+        scan++;
+      }
+    }
+    if (validKeyTail && scan === tokens.length) {
+      matched = true;
+    }
+  } else if (
+    tokens[afterFirst].kind === 'comment' &&
+    afterFirst + 1 === tokens.length &&
+    tokens[afterFirst].text.length >= 2 &&
+    tokens[afterFirst].text.endsWith('"')
+  ) {
+    // (a2) Single `ATTRIBUTE_WORD` + `"comment"`
+    matched = true;
+  }
+
+  if (!matched) {
+    return undefined;
+  }
+
+  const isCommonType = hasQuestion || COMMON_ER_TYPES.has(extractErBaseType(firstToken.text));
+  const excerpt = truncateHintExcerpt(firstToken.text, 32);
+
+  if (isCommonType) {
+    return {
+      code: 'ER_ATTR_MISSING_TYPE_OR_NAME',
+      line: lineNumber,
+      column: slice.bodyStart + firstToken.start + 1,
+      hint: `ER attributes require both '<type>' and '<name>' (found type '${excerpt}' without an attribute name, e.g. '${truncateHintExcerpt(firstToken.text, 16)} field_name').`,
+    };
+  }
+
+  const inferredType = /^(?:id|.*_id)$/i.test(firstToken.text) ? 'int' : 'string';
+  let suggestion: string | undefined;
+  if (canSuggestErLine(line, structure)) {
+    const candidateBody = `${inferredType} ${rawBody.trim()}`;
+    if (isCleanErAttributeLine(candidateBody)) {
+      suggestion = buildErAttributeSuggestion(line, slice, candidateBody, structure, lineNumber);
+    }
+  }
+
+  return {
+    code: 'ER_ATTR_MISSING_TYPE_OR_NAME',
+    line: lineNumber,
+    column: slice.bodyStart + firstToken.start + 1,
+    hint: `ER attributes require both '<type>' and '<name>' (missing type before '${excerpt}', e.g. '${inferredType} ${truncateHintExcerpt(firstToken.text, 24)}').`,
+    suggestion,
+  };
+};
+
+const findErBracketClose = (line: string, openIdx: number): number => {
+  let inDoubleQuote = false;
+  for (let idx = openIdx + 1; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd !== -1) {
+          idx = directiveEnd + 2;
+          continue;
+        }
+      }
+      return -1;
+    }
+    if (ch === ']') {
+      return idx;
+    }
+  }
+  return -1;
+};
+
+const findErInvalidSubgraphSyntax = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  if (firstPos >= line.length || !matchesLowercaseWordAt(line, firstPos, 'subgraph')) {
+    return undefined;
+  }
+  const afterKeyword = line[firstPos + 8];
+  if (
+    afterKeyword !== undefined &&
+    !isErHorizontalSpace(afterKeyword) &&
+    afterKeyword !== '{' &&
+    afterKeyword !== '['
+  ) {
+    return undefined;
+  }
+
+  const restPos = skipErSpacesAndDirectives(line, firstPos + 8);
+  const rest = line.slice(restPos).trim();
+
+  // (a) Bare `subgraph` without a name
+  if (rest.length === 0) {
+    return {
+      code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+      line: lineNumber,
+      column: firstPos + 1,
+      hint: "ER 'subgraph' declarations require a name (e.g. 'subgraph Core').",
+    };
+  }
+
+  // (f) Brace block `subgraph Core {` or `subgraph {` (outside `"..."`)
+  let braceIdx = -1;
+  let inDoubleQuote = false;
+  for (let idx = restPos; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd !== -1) {
+          idx = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (ch === '{') {
+      braceIdx = idx;
+      break;
+    }
+  }
+  if (braceIdx !== -1) {
+    return {
+      code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+      line: lineNumber,
+      column: braceIdx + 1,
+      hint: "ER subgraphs use 'subgraph <name> ... end' rather than curly braces '{ ... }'.",
+    };
+  }
+
+  // Yield quoted names with invalid `%`/`\`/`""` to `2s`, and paired `'...'` to `2t`
+  if (rest.startsWith('"')) {
+    const closeQuote = line.indexOf('"', restPos + 1);
+    if (closeQuote !== -1) {
+      const inner = line.slice(restPos + 1, closeQuote);
+      if (inner.length === 0 || inner.includes('%') || inner.includes('\\')) {
+        return undefined;
+      }
+    }
+  }
+  if (rest.startsWith("'")) {
+    const closeSingle = line.indexOf("'", restPos + 1);
+    if (closeSingle !== -1) {
+      return undefined;
+    }
+  }
+
+  const subId = consumeErEntityName(line, restPos);
+  if (!subId) {
+    return {
+      code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+      line: lineNumber,
+      column: restPos + 1,
+      hint: "Invalid ER 'subgraph' identifier. Use a valid identifier or double-quoted name (e.g. 'subgraph \"Core Domain\"').",
+    };
+  }
+
+  const subIdStr = line.slice(subId.start, subId.end);
+  const afterSubId = skipErSpacesAndDirectives(line, subId.end);
+  if (afterSubId >= line.length) {
+    return undefined;
+  }
+
+  // Bracketed title forms (`subgraph G []`, `subgraph G [Title`, `subgraph G [A -> B]`)
+  if (line[afterSubId] === '[') {
+    const closeBracket = findErBracketClose(line, afterSubId);
+
+    // (d) Unclosed `[` (`subgraph G [Title`)
+    if (closeBracket === -1) {
+      const inner = line.slice(afterSubId + 1).trim();
+      let suggestion: string | undefined;
+      if (inner.length > 0 && canSuggestErLine(line, structure)) {
+        const directClose = `${line.slice(firstPos).trimEnd()}]`;
+        if (isCleanErTopLevelStatement(directClose, structure, lineNumber)) {
+          suggestion = directClose;
+        } else if (!inner.includes('"') && !inner.includes('%') && !inner.includes('\\')) {
+          const quotedClose = `subgraph ${subIdStr} ["${inner}"]`;
+          if (isCleanErTopLevelStatement(quotedClose, structure, lineNumber)) {
+            suggestion = quotedClose;
+          }
+        }
+      }
+      return {
+        code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+        line: lineNumber,
+        column: afterSubId + 1,
+        hint: "Unclosed '[' in ER subgraph title. Add a matching ']' at the end of the title.",
+        suggestion,
+      };
+    }
+
+    const innerRaw = line.slice(afterSubId + 1, closeBracket);
+    const inner = innerRaw.trim();
+    const afterBracket = skipErSpacesAndDirectives(line, closeBracket + 1);
+
+    // (c) Empty brackets (`subgraph G []`)
+    if (inner.length === 0) {
+      let suggestion: string | undefined;
+      if (afterBracket >= line.length && canSuggestErLine(line, structure)) {
+        const candidate = `subgraph ${subIdStr}`;
+        if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+          suggestion = candidate;
+        }
+      }
+      return {
+        code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+        line: lineNumber,
+        column: afterSubId + 1,
+        hint: "ER subgraph bracket titles cannot be empty ('[]'). Provide a title inside '[...]' or remove '[]'.",
+        suggestion,
+      };
+    }
+
+    // (e) Validate every token inside `[...]` against `entityName` (`subgraph G [A -> B]`)
+    let scan = skipErSpacesAndDirectives(line, afterSubId + 1, closeBracket);
+    let invalidOffset = -1;
+    while (scan < closeBracket) {
+      const word = consumeErEntityName(line, scan, closeBracket);
+      if (!word) {
+        invalidOffset = scan;
+        break;
+      }
+      scan = skipErSpacesAndDirectives(line, word.end, closeBracket);
+    }
+
+    if (invalidOffset !== -1) {
+      // Yield quoted `%`/`\`/`""` inside brackets to `2s`
+      if (line[invalidOffset] === '"') {
+        const closeQuote = line.indexOf('"', invalidOffset + 1);
+        if (closeQuote !== -1 && closeQuote < closeBracket) {
+          const quotedInner = line.slice(invalidOffset + 1, closeQuote);
+          if (quotedInner.length === 0 || quotedInner.includes('%') || quotedInner.includes('\\')) {
+            return undefined;
+          }
+        }
+      }
+      let suggestion: string | undefined;
+      if (
+        afterBracket >= line.length &&
+        !inner.includes('"') &&
+        !inner.includes('%') &&
+        !inner.includes('\\') &&
+        canSuggestErLine(line, structure)
+      ) {
+        const candidate = `subgraph ${subIdStr} ["${inner}"]`;
+        if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+          suggestion = candidate;
+        }
+      }
+      return {
+        code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+        line: lineNumber,
+        column: invalidOffset + 1,
+        hint: `Subgraph titles containing special characters must be double-quoted inside brackets (e.g. 'subgraph ${truncateHintExcerpt(subIdStr, 24)} ["${truncateHintExcerpt(inner, 24)}"]').`,
+        suggestion,
+      };
+    }
+
+    if (afterBracket < line.length) {
+      return {
+        code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+        line: lineNumber,
+        column: afterBracket + 1,
+        hint: "Unexpected trailing text after ER subgraph title ']'. Put subgraph members on following lines.",
+      };
+    }
+
+    return undefined;
+  }
+
+  // (b) Unquoted multi-word subgraph name (`subgraph Core Domain`)
+  let suggestion: string | undefined;
+  if (
+    !rest.includes('"') &&
+    !rest.includes('%') &&
+    !rest.includes('\\') &&
+    !rest.includes('[') &&
+    !rest.includes(']') &&
+    !rest.includes('{') &&
+    !rest.includes('}') &&
+    canSuggestErLine(line, structure)
+  ) {
+    const candidate = `subgraph "${rest}"`;
+    if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+      suggestion = candidate;
+    }
+  }
+  return {
+    code: 'ER_INVALID_SUBGRAPH_SYNTAX',
+    line: lineNumber,
+    column: afterSubId + 1,
+    hint: `Multi-word ER subgraph names must be double-quoted (e.g. 'subgraph "${truncateHintExcerpt(rest, 28)}"') or use bracketed title syntax ('subgraph id [Title]').`,
+    suggestion,
+  };
+};
+
+const isCleanErStyleTail = (cssText: string): boolean => {
+  let body = cssText.trim();
+  if (body.endsWith(';')) {
+    body = body.slice(0, -1).trim();
+  }
+  if (body.length === 0) {
+    return false;
+  }
+  const declarations = body.split(',');
+  for (const decl of declarations) {
+    const item = decl.trim();
+    if (item.length === 0 || !item.includes(':')) {
+      return false;
+    }
+    for (let idx = 0; idx < item.length; idx++) {
+      const code = item.charCodeAt(idx);
+      const valid =
+        isErHorizontalSpace(item[idx]) ||
+        isAsciiWordCharCode(code) ||
+        code >= 0x80 ||
+        code === 0x2d || // '-'
+        code === 0x2a || // '*'
+        code === 0x3a || // ':'
+        code === 0x23; // '#'
+      if (!valid) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+const consumeErStyleTargetIdList = (
+  line: string,
+  startPos: number
+): { endPos: number; quotedCol?: number } => {
+  let pos = skipErSpacesAndDirectives(line, startPos);
+  if (pos >= line.length) {
+    return { endPos: -1 };
+  }
+  if (line[pos] === '"') {
+    return { endPos: -1, quotedCol: pos + 1 };
+  }
+  while (pos < line.length) {
+    const idStart = pos;
+    while (
+      pos < line.length &&
+      (isAsciiWordCharCode(line.charCodeAt(pos)) ||
+        line.charCodeAt(pos) >= 0x80 ||
+        line[pos] === '-' ||
+        line[pos] === '*')
+    ) {
+      pos++;
+    }
+    if (pos === idStart) {
+      return { endPos: -1 };
+    }
+    const afterId = pos;
+    const commaPos = skipErSpacesAndDirectives(line, afterId);
+    if (commaPos < line.length && line[commaPos] === ',') {
+      pos = skipErSpacesAndDirectives(line, commaPos + 1);
+      if (pos < line.length && line[pos] === '"') {
+        return { endPos: -1, quotedCol: pos + 1 };
+      }
+      if (pos >= line.length) {
+        return { endPos: -1 };
+      }
+      continue;
+    }
+    return { endPos: afterId };
+  }
+  return { endPos: -1 };
+};
+
+const findErInvalidStyleSyntax = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  if (firstPos >= line.length) {
+    return undefined;
+  }
+
+  const isClassDef =
+    matchesLowercaseWordAt(line, firstPos, 'classdef') &&
+    (line[firstPos + 8] === undefined || isErHorizontalSpace(line[firstPos + 8]));
+  const isStyle =
+    !isClassDef &&
+    matchesLowercaseWordAt(line, firstPos, 'style') &&
+    (line[firstPos + 5] === undefined || isErHorizontalSpace(line[firstPos + 5]));
+  const isClass =
+    !isClassDef &&
+    !isStyle &&
+    matchesLowercaseWordAt(line, firstPos, 'class') &&
+    (line[firstPos + 5] === undefined || isErHorizontalSpace(line[firstPos + 5]));
+
+  if (isStyle || isClassDef) {
+    const keywordLen = isClassDef ? 8 : 5;
+    const keywordLabel = isClassDef ? 'classDef' : 'style';
+    const afterKeyword = skipErSpacesAndDirectives(line, firstPos + keywordLen);
+    if (afterKeyword >= line.length) {
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: firstPos + 1,
+        hint: `ER '${keywordLabel}' statements require target ID(s) and CSS properties (e.g. '${keywordLabel} ${isClassDef ? 'highlight' : 'CUSTOMER'} fill:#f9f, stroke:#333').`,
+      };
+    }
+
+    const idListResult = consumeErStyleTargetIdList(line, afterKeyword);
+    if (idListResult.quotedCol !== undefined) {
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: idListResult.quotedCol,
+        hint: `ER '${keywordLabel}' statements do not accept quoted identifiers. Use an unquoted entity or class ID instead.`,
+      };
+    }
+    if (idListResult.endPos === -1) {
+      return undefined;
+    }
+
+    const cssStart = skipErSpacesAndDirectives(line, idListResult.endPos);
+    const cssTail = line.slice(cssStart).trim();
+
+    // (b) Missing CSS properties (`style CUSTOMER`, `classDef myClass`)
+    if (cssTail.length === 0 || cssTail === ';') {
+      const targetSample = truncateHintExcerpt(
+        line.slice(afterKeyword, idListResult.endPos).trim(),
+        24
+      );
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: line.trimEnd().length + 1,
+        hint: `ER '${keywordLabel}' statements require CSS properties after '${targetSample}' (e.g. '${keywordLabel} ${targetSample} fill:#f9f, stroke:#333').`,
+      };
+    }
+
+    // (a) Mid-line `;` separating CSS properties (zero-FP on valid EOL trailing `;` and
+    // HTML-entity-like `#\w+;` tokens rewritten by Mermaid's `encodeEntities` before Jison)
+    const allowSuggestion = canSuggestErLine(line, structure);
+    let firstMidLineSemiIdx = -1;
+    let fixedCss = '';
+    let copied = 0;
+    for (let idx = 0; idx < cssTail.length; idx++) {
+      if (cssTail[idx] === ';') {
+        let afterSemi = idx + 1;
+        while (afterSemi < cssTail.length && isErHorizontalSpace(cssTail[afterSemi])) {
+          afterSemi++;
+        }
+        if (afterSemi < cssTail.length) {
+          let hashScan = idx - 1;
+          while (hashScan >= 0 && isAsciiWordCharCode(cssTail.charCodeAt(hashScan))) {
+            hashScan--;
+          }
+          const closesHashEntity = hashScan < idx - 1 && hashScan >= 0 && cssTail[hashScan] === '#';
+          if (!closesHashEntity && firstMidLineSemiIdx === -1) {
+            firstMidLineSemiIdx = idx;
+            if (!allowSuggestion) {
+              break;
+            }
+          }
+          if (allowSuggestion) {
+            fixedCss += `${cssTail.slice(copied, idx).trimEnd()}, `;
+            copied = afterSemi;
+          }
+          idx = afterSemi - 1;
+        }
+      }
+    }
+
+    if (firstMidLineSemiIdx !== -1) {
+      let suggestion: string | undefined;
+      if (allowSuggestion) {
+        fixedCss += cssTail.slice(copied);
+        const prefix = line.slice(firstPos, cssStart).trimEnd();
+        if (isCleanErStyleTail(fixedCss)) {
+          suggestion = `${prefix} ${fixedCss}`;
+        }
+      }
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: cssStart + firstMidLineSemiIdx + 1,
+        hint: `ER '${keywordLabel}' CSS properties must be separated by commas ',' instead of semicolons ';' (e.g. 'fill:#f9f, stroke:#333').`,
+        suggestion,
+      };
+    }
+
+    return undefined;
+  }
+
+  if (isClass) {
+    const afterKeyword = skipErSpacesAndDirectives(line, firstPos + 5);
+    if (afterKeyword >= line.length) {
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: firstPos + 1,
+        hint: "ER 'class' statements require target entity ID(s) and class name(s) (e.g. 'class CUSTOMER highlight').",
+      };
+    }
+
+    const targets = consumeErStyleTargetIdList(line, afterKeyword);
+    if (targets.quotedCol !== undefined) {
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: targets.quotedCol,
+        hint: "ER 'class' statements do not accept quoted identifiers. Use an unquoted entity ID instead.",
+      };
+    }
+    if (targets.endPos === -1) {
+      return undefined;
+    }
+
+    const classStart = skipErSpacesAndDirectives(line, targets.endPos);
+    if (classStart >= line.length) {
+      const targetSample = truncateHintExcerpt(line.slice(afterKeyword, targets.endPos).trim(), 24);
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: line.trimEnd().length + 1,
+        hint: `ER 'class' statements require a class name after '${targetSample}' (e.g. 'class ${targetSample} highlight').`,
+      };
+    }
+
+    const classNames = consumeErStyleTargetIdList(line, classStart);
+    if (classNames.quotedCol !== undefined) {
+      return {
+        code: 'ER_INVALID_STYLE_SYNTAX',
+        line: lineNumber,
+        column: classNames.quotedCol,
+        hint: "ER 'class' statements do not accept quoted class names. Use an unquoted class ID instead.",
+      };
+    }
+
+    return undefined;
+  }
+
+  // (c2) Invalid `:::` class shorthand (`CUSTOMER:::`, `CUSTOMER:::123`, `CUSTOMER:::"cls"`, `CUSTOMER:::a,`)
+  if (
+    !line.includes(':::') ||
+    matchErAccDirectiveAt(line, firstPos) !== undefined ||
+    matchesErDirectionKeywordAt(line, firstPos)
+  ) {
+    return undefined;
+  }
+  let inDoubleQuote = false;
+  for (let idx = firstPos; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd !== -1) {
+          idx = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (line.startsWith(':::', idx)) {
+      const afterClasses = consumeErStyleClassList(line, idx);
+      if (afterClasses === -1) {
+        return {
+          code: 'ER_INVALID_STYLE_SYNTAX',
+          line: lineNumber,
+          column: idx + 1,
+          hint: "The ':::' class shorthand must be followed by one or more valid unquoted class names (e.g. 'CUSTOMER:::highlight').",
+        };
+      }
+      idx = Math.max(idx + 2, afterClasses - 1);
+    }
+  }
+
+  return undefined;
+};
+
+const findErAliasInRelationship = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (
+    !line.includes('[') ||
+    !line.includes(']') ||
+    isCommentRawLine(line) ||
+    ER_NON_RELATION_LINE_RE.test(line) ||
+    parseErRelationshipLine(line) !== undefined
+  ) {
+    return undefined;
+  }
+
+  let pos = skipErSpacesAndDirectives(line, 0);
+  const entityA = consumeErEntityName(line, pos);
+  if (!entityA) {
+    return undefined;
+  }
+
+  const aliasSpans: { start: number; end: number }[] = [];
+  pos = consumeErStyleClassList(line, entityA.end);
+  if (pos === -1) {
+    return undefined;
+  }
+  let checkA = skipErSpacesAndDirectives(line, pos);
+  if (line[checkA] === '[') {
+    const closeA = findErBracketClose(line, checkA);
+    if (closeA === -1) {
+      return undefined;
+    }
+    aliasSpans.push({ start: checkA, end: closeA + 1 });
+    pos = consumeErStyleClassList(line, closeA + 1);
+    if (pos === -1) {
+      return undefined;
+    }
+    checkA = skipErSpacesAndDirectives(line, pos);
+  }
+
+  const card1End = matchErCardinalityAt(line, checkA);
+  if (card1End === -1) {
+    return undefined;
+  }
+  const relTypeStart = skipErSpacesAndDirectives(line, card1End);
+  const relTypeEnd = matchErRelationTypeAt(line, relTypeStart);
+  if (relTypeEnd === -1) {
+    return undefined;
+  }
+  const card2Start = skipErSpacesAndDirectives(line, relTypeEnd);
+  const card2End = matchErCardinalityAt(line, card2Start);
+  if (card2End === -1) {
+    return undefined;
+  }
+
+  const entityBStart = skipErSpacesAndDirectives(line, card2End);
+  const entityB = consumeErEntityName(line, entityBStart);
+  if (!entityB) {
+    return undefined;
+  }
+  let afterB = consumeErStyleClassList(line, entityB.end);
+  if (afterB === -1) {
+    return undefined;
+  }
+  const checkB = skipErSpacesAndDirectives(line, afterB);
+  if (line[checkB] === '[') {
+    const closeB = findErBracketClose(line, checkB);
+    if (closeB === -1) {
+      return undefined;
+    }
+    aliasSpans.push({ start: checkB, end: closeB + 1 });
+    afterB = consumeErStyleClassList(line, closeB + 1);
+    if (afterB === -1) {
+      return undefined;
+    }
+  }
+
+  if (aliasSpans.length === 0) {
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  if (canSuggestErLine(line, structure)) {
+    let stripped = '';
+    let cursor = 0;
+    for (const span of aliasSpans) {
+      stripped += line.slice(cursor, span.start);
+      cursor = span.end;
+    }
+    stripped += line.slice(cursor);
+    const candidate = stripped.trim();
+    if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+      suggestion = candidate;
+    }
+  }
+
+  return {
+    code: 'ER_ALIAS_IN_RELATIONSHIP',
+    line: lineNumber,
+    column: aliasSpans[0].start + 1,
+    hint: "Entity aliases ('[...]') cannot be used inside ER relationship lines. Declare the alias separately (e.g. 'CUSTOMER[\"Primary\"]') and reference the entity ID in the relationship.",
+    suggestion,
+  };
+};
+
+const findErQuotedEntityInvalidChar = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (!line.includes('"')) {
+    return undefined;
+  }
+
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  if (
+    firstPos >= line.length ||
+    matchErAccDirectiveAt(line, firstPos) !== undefined ||
+    matchesErDirectionKeywordAt(line, firstPos) ||
+    (matchesLowercaseWordAt(line, firstPos, 'classdef') &&
+      isErHorizontalSpace(line[firstPos + 8])) ||
+    (matchesLowercaseWordAt(line, firstPos, 'style') && isErHorizontalSpace(line[firstPos + 5])) ||
+    (matchesLowercaseWordAt(line, firstPos, 'class') && isErHorizontalSpace(line[firstPos + 5]))
+  ) {
+    return undefined;
+  }
+
+  // Scan strictly BEFORE any single relationship `:` (roles after `:` allow `""`, `%`, `\`)
+  for (let idx = firstPos; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd !== -1) {
+          idx = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (ch === ':') {
+      if (line[idx + 1] === ':' && line[idx + 2] === ':') {
+        idx += 2;
+        continue;
+      }
+      break;
+    }
+    if (ch === '"') {
+      const close = line.indexOf('"', idx + 1);
+      if (close === -1) {
+        return undefined;
+      }
+      const inner = line.slice(idx + 1, close);
+      if (inner.length === 0) {
+        return {
+          code: 'ER_QUOTED_ENTITY_INVALID_CHAR',
+          line: lineNumber,
+          column: idx + 1,
+          hint: 'Quoted ER entity or subgraph names cannot be empty (\'""\'). Provide a non-empty name inside the quotes.',
+        };
+      }
+      const percentIdx = inner.indexOf('%');
+      const backslashIdx = inner.indexOf('\\');
+      if (percentIdx !== -1 || backslashIdx !== -1) {
+        const badOffset =
+          percentIdx === -1
+            ? backslashIdx
+            : backslashIdx === -1
+              ? percentIdx
+              : Math.min(percentIdx, backslashIdx);
+        const badChar = inner[badOffset];
+        return {
+          code: 'ER_QUOTED_ENTITY_INVALID_CHAR',
+          line: lineNumber,
+          column: idx + 1 + badOffset + 1,
+          hint: `Quoted ER entity names and aliases cannot contain '${badChar}' (Mermaid only allows '%', '\\\\', or empty '""' in relationship role labels after ':').`,
+        };
+      }
+      idx = close;
+    }
+  }
+
+  return undefined;
+};
+
+const findErSingleQuotedStringTopLevel = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (!line.includes("'")) {
+    return undefined;
+  }
+
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  if (
+    firstPos >= line.length ||
+    matchErAccDirectiveAt(line, firstPos) !== undefined ||
+    matchesErDirectionKeywordAt(line, firstPos) ||
+    (matchesLowercaseWordAt(line, firstPos, 'classdef') &&
+      isErHorizontalSpace(line[firstPos + 8])) ||
+    (matchesLowercaseWordAt(line, firstPos, 'style') && isErHorizontalSpace(line[firstPos + 5])) ||
+    (matchesLowercaseWordAt(line, firstPos, 'class') && isErHorizontalSpace(line[firstPos + 5]))
+  ) {
+    return undefined;
+  }
+
+  const spans: { start: number; end: number; inner: string }[] = [];
+  let inDoubleQuote = false;
+
+  // Strictly BEFORE any single relationship `:` (`: 'places'` belongs to `2z` `ER_INVALID_ROLE_LABEL`)
+  for (let idx = firstPos; idx < line.length; idx++) {
+    const ch = line[idx];
+    if (inDoubleQuote) {
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+    if (ch === '%' && line[idx + 1] === '%') {
+      if (line[idx + 2] === '{') {
+        const directiveEnd = line.indexOf('}%%', idx + 3);
+        if (directiveEnd !== -1) {
+          idx = directiveEnd + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (ch === ':') {
+      if (line[idx + 1] === ':' && line[idx + 2] === ':') {
+        idx += 2;
+        continue;
+      }
+      break;
+    }
+    if (
+      ch === "'" &&
+      (idx === firstPos || isErHorizontalSpace(line[idx - 1]) || line[idx - 1] === '[')
+    ) {
+      const close = line.indexOf("'", idx + 1);
+      if (close !== -1) {
+        spans.push({ start: idx, end: close + 1, inner: line.slice(idx + 1, close) });
+        idx = close;
+      }
+    }
+  }
+
+  if (spans.length === 0) {
+    return undefined;
+  }
+
+  let suggestion: string | undefined;
+  const allSafeEntityContent = spans.every(
+    (span) =>
+      span.inner.length > 0 &&
+      !span.inner.includes('"') &&
+      !span.inner.includes('%') &&
+      !span.inner.includes('\\')
+  );
+  if (allSafeEntityContent && canSuggestErLine(line, structure)) {
+    let rebuilt = '';
+    let cursor = 0;
+    for (const span of spans) {
+      rebuilt += `${line.slice(cursor, span.start)}"${span.inner}"`;
+      cursor = span.end;
+    }
+    rebuilt += line.slice(cursor);
+    const candidate = rebuilt.trim();
+    if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+      suggestion = candidate;
+    }
+  }
+
+  return {
+    code: 'ER_SINGLE_QUOTED_STRING',
+    line: lineNumber,
+    column: spans[0].start + 1,
+    hint: 'ER entity names, aliases, and subgraph titles must use double quotes \'"..."\' instead of single quotes "\'...\'" (e.g. \'"My Entity"\').',
+    suggestion,
+  };
+};
+
+const findErInvalidEntityAlias = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (
+    !line.includes('[') ||
+    isCommentRawLine(line) ||
+    ER_NON_RELATION_LINE_RE.test(line) ||
+    lineHasErRelationDelimiter(line)
+  ) {
+    return undefined;
+  }
+
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  const entity = consumeErEntityName(line, firstPos);
+  if (!entity) {
+    return undefined;
+  }
+  const openBracket = skipErSpacesAndDirectives(line, entity.end);
+  if (line[openBracket] !== '[') {
+    return undefined;
+  }
+
+  const entityStr = line.slice(entity.start, entity.end);
+  const closeBracket = findErBracketClose(line, openBracket);
+
+  // (a) Unclosed `[` (`CUSTOMER["Cust"`, `CUSTOMER[Cust`)
+  if (closeBracket === -1) {
+    const inner = line.slice(openBracket + 1).trim();
+    let suggestion: string | undefined;
+    if (
+      inner.length > 0 &&
+      !inner.includes('{') &&
+      !inner.includes('}') &&
+      canSuggestErLine(line, structure)
+    ) {
+      const directClose = `${line.slice(firstPos).trimEnd()}]`;
+      if (isCleanErTopLevelStatement(directClose, structure, lineNumber)) {
+        suggestion = directClose;
+      } else if (!inner.includes('"') && !inner.includes('%') && !inner.includes('\\')) {
+        const quotedClose = `${entityStr}["${inner}"]`;
+        if (isCleanErTopLevelStatement(quotedClose, structure, lineNumber)) {
+          suggestion = quotedClose;
+        }
+      }
+    }
+    return {
+      code: 'ER_INVALID_ENTITY_ALIAS',
+      line: lineNumber,
+      column: openBracket + 1,
+      hint: `Unclosed '[' in ER entity alias. Add a matching ']' (e.g. '${truncateHintExcerpt(entityStr, 24)}["Alias"]').`,
+      suggestion,
+    };
+  }
+
+  const inner = line.slice(openBracket + 1, closeBracket).trim();
+  const afterBracket = line.slice(closeBracket + 1);
+
+  // (b) Empty alias (`CUSTOMER[]`)
+  if (inner.length === 0) {
+    let suggestion: string | undefined;
+    if (canSuggestErLine(line, structure)) {
+      const trailing = afterBracket.trim();
+      const candidate = trailing.length > 0 ? `${entityStr} ${trailing}` : entityStr;
+      if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+        suggestion = candidate;
+      }
+    }
+    return {
+      code: 'ER_INVALID_ENTITY_ALIAS',
+      line: lineNumber,
+      column: openBracket + 1,
+      hint: "ER entity aliases cannot be empty ('[]'). Provide an alias inside '[...]' or remove '[]'.",
+      suggestion,
+    };
+  }
+
+  // Valid single-token alias (`CUSTOMER["Primary"]` or `CUSTOMER[Cust]`) -> zero FP
+  const aliasEntity = consumeErEntityName(inner, 0);
+  if (aliasEntity && aliasEntity.end === inner.length) {
+    return undefined;
+  }
+
+  // (c) Multi-word or special-character unquoted alias (`CUSTOMER[Primary Customer]`)
+  let suggestion: string | undefined;
+  if (
+    !inner.includes('"') &&
+    !inner.includes('%') &&
+    !inner.includes('\\') &&
+    canSuggestErLine(line, structure)
+  ) {
+    const candidate = `${entityStr}["${inner}"]${afterBracket}`.trim();
+    if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+      suggestion = candidate;
+    }
+  }
+  return {
+    code: 'ER_INVALID_ENTITY_ALIAS',
+    line: lineNumber,
+    column: openBracket + 1,
+    hint: `Multi-word or special-character ER entity aliases must be double-quoted inside brackets (e.g. '${truncateHintExcerpt(entityStr, 24)}["${truncateHintExcerpt(inner, 24)}"]').`,
+    suggestion,
+  };
+};
+
+const normalizeErLeftCardinality = (raw: string): string | undefined => {
+  const lower = raw.toLowerCase();
+  if (
+    lower === '||' ||
+    lower === '|o' ||
+    lower === '}|' ||
+    lower === '}o' ||
+    lower === 'o|' ||
+    lower === 'o{' ||
+    lower === '|{'
+  ) {
+    return lower;
+  }
+  if (lower === '|' || lower === '') {
+    return '||';
+  }
+  if (lower === '}') {
+    return '}o';
+  }
+  if (lower === '{') {
+    return 'o{';
+  }
+  if (lower === 'o') {
+    return '|o';
+  }
+  return undefined;
+};
+
+const normalizeErRightCardinality = (raw: string): string | undefined => {
+  const lower = raw.toLowerCase();
+  if (
+    lower === '||' ||
+    lower === 'o|' ||
+    lower === '|{' ||
+    lower === 'o{' ||
+    lower === '|o' ||
+    lower === '}|' ||
+    lower === '}o'
+  ) {
+    return lower;
+  }
+  if (lower === '|') {
+    return '||';
+  }
+  if (lower === '{' || lower === '') {
+    return 'o{';
+  }
+  if (lower === '}') {
+    return '}o';
+  }
+  if (lower === 'o') {
+    return 'o|';
+  }
+  return undefined;
+};
+
+const findErMalformedCrowsFoot = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  if (
+    isCommentRawLine(line) ||
+    ER_NON_RELATION_LINE_RE.test(line) ||
+    parseErRelationshipLine(line) !== undefined ||
+    lineOpensErEntityBlock(line)
+  ) {
+    return undefined;
+  }
+
+  const firstPos = skipErSpacesAndDirectives(line, 0);
+  const entityA = consumeErEntityName(line, firstPos);
+  if (!entityA) {
+    return undefined;
+  }
+  const afterA = consumeErStyleClassList(line, entityA.end);
+  if (afterA === -1) {
+    return undefined;
+  }
+  const opStart = skipErSpacesAndDirectives(line, afterA);
+  if (opStart >= line.length || line[opStart] === '[' || line[opStart] === ':') {
+    return undefined;
+  }
+
+  // Scan crow's-foot operator run (`|`, `{`, `}`, `-`, `.`, and guarded standalone `o`/`O`)
+  let scan = opStart;
+  let opEnd = opStart;
+  let hasLineChar = false;
+  let hasSymbolChar = false;
+  let compact = '';
+
+  while (scan < line.length) {
+    let nextNonWs = scan;
+    while (nextNonWs < line.length && isErHorizontalSpace(line[nextNonWs])) {
+      nextNonWs++;
+    }
+    if (nextNonWs >= line.length) {
+      break;
+    }
+    const ch = line[nextNonWs];
+    if (ch === '|' || ch === '{' || ch === '}') {
+      hasSymbolChar = true;
+      compact += ch;
+      scan = nextNonWs + 1;
+      opEnd = scan;
+      continue;
+    }
+    if (ch === '-' || ch === '.') {
+      hasLineChar = true;
+      compact += ch;
+      scan = nextNonWs + 1;
+      opEnd = scan;
+      continue;
+    }
+    if (
+      (ch === 'o' || ch === 'O') &&
+      (nextNonWs + 1 >= line.length || !isAsciiWordCharCode(line.charCodeAt(nextNonWs + 1)))
+    ) {
+      const adjacentLeft = nextNonWs === scan && compact.length > 0;
+      let afterZero = nextNonWs + 1;
+      while (afterZero < line.length && isErHorizontalSpace(line[afterZero])) {
+        afterZero++;
+      }
+      const nextAfterZero = line[afterZero];
+      const adjacentRight =
+        nextAfterZero === '|' ||
+        nextAfterZero === '{' ||
+        nextAfterZero === '}' ||
+        nextAfterZero === '-' ||
+        nextAfterZero === '.';
+      if (adjacentLeft || adjacentRight) {
+        hasSymbolChar = true;
+        compact += 'o';
+        scan = nextNonWs + 1;
+        opEnd = scan;
+        continue;
+      }
+    }
+    break;
+  }
+
+  if (opEnd === opStart || !hasLineChar || !hasSymbolChar) {
+    return undefined;
+  }
+
+  const entityBStart = skipErSpacesAndDirectives(line, opEnd);
+  const entityB = consumeErEntityName(line, entityBStart);
+  if (!entityB) {
+    return undefined;
+  }
+  const afterB = consumeErStyleClassList(line, entityB.end);
+  if (afterB === -1) {
+    return undefined;
+  }
+
+  // Split compact operator around contiguous `-`/`.` run
+  let lineStart = -1;
+  let lineEnd = -1;
+  let compactIdx = 0;
+  for (const ch of compact) {
+    if (ch === '-' || ch === '.') {
+      if (lineStart === -1) {
+        lineStart = compactIdx;
+      } else if (lineEnd !== -1) {
+        // Non-contiguous dashes/dots — reject
+        return undefined;
+      }
+    } else if (lineStart !== -1 && lineEnd === -1) {
+      lineEnd = compactIdx;
+    }
+    compactIdx++;
+  }
+  if (lineStart === -1) {
+    return undefined;
+  }
+  if (lineEnd === -1) {
+    lineEnd = compact.length;
+  }
+
+  const leftRaw = compact.slice(0, lineStart);
+  const lineRaw = compact.slice(lineStart, lineEnd);
+  const rightRaw = compact.slice(lineEnd);
+
+  const fixedLeft = normalizeErLeftCardinality(leftRaw);
+  const fixedRight = normalizeErRightCardinality(rightRaw);
+  let fixedLine: string;
+  if (!lineRaw.includes('.')) {
+    fixedLine = '--';
+  } else if (!lineRaw.includes('-')) {
+    fixedLine = '..';
+  } else {
+    fixedLine = lineRaw.startsWith('-') ? '-.' : '.-';
+  }
+
+  const rawOp = line.slice(opStart, opEnd);
+  const fixedOp =
+    fixedLeft !== undefined && fixedRight !== undefined
+      ? `${fixedLeft}${fixedLine}${fixedRight}`
+      : undefined;
+
+  let suggestion: string | undefined;
+  if (fixedOp !== undefined && canSuggestErLine(line, structure)) {
+    const entityAStr = line.slice(entityA.start, afterA).trim();
+    const entityBStr = line.slice(entityB.start, afterB).trim();
+    const rawRest = line.slice(skipErSpacesAndDirectives(line, afterB)).trim();
+    let normalizedRole: string | undefined;
+    if (rawRest.startsWith(':')) {
+      const afterColon = rawRest.slice(1).trim();
+      if (
+        afterColon.length >= 2 &&
+        afterColon.startsWith("'") &&
+        afterColon.endsWith("'") &&
+        !afterColon.slice(1, -1).includes('"')
+      ) {
+        normalizedRole = `"${afterColon.slice(1, -1)}"`;
+      } else {
+        normalizedRole = afterColon.length === 0 ? '""' : formatErRoleSuggestion(afterColon);
+      }
+    } else if (rawRest.length === 0) {
+      normalizedRole = 'relates_to';
+    } else if (
+      !rawRest.startsWith('[') &&
+      !rawRest.startsWith('{') &&
+      !rawRest.startsWith('}') &&
+      !rawRest.startsWith('%%')
+    ) {
+      normalizedRole = formatErRoleSuggestion(rawRest);
+    }
+    if (normalizedRole !== undefined) {
+      const candidate = `${entityAStr} ${fixedOp} ${entityBStr} : ${normalizedRole}`;
+      if (isCleanErTopLevelStatement(candidate, structure, lineNumber)) {
+        suggestion = candidate;
+      }
+    }
+  }
+
+  return {
+    code: 'ER_MALFORMED_CROWS_FOOT',
+    line: lineNumber,
+    column: opStart + 1,
+    hint:
+      fixedOp !== undefined
+        ? `Malformed ER crow's-foot operator '${truncateHintExcerpt(rawOp, 24)}'. Use standard notation such as '${fixedOp}' (two-character cardinalities around '--' or '..').`
+        : `Malformed ER crow's-foot operator '${truncateHintExcerpt(rawOp, 24)}'. Use two-character cardinalities around '--' or '..' (e.g. '||--o{').`,
+    suggestion,
+  };
+};
+
+const findErIncompleteRelationship = (
+  line: string,
+  lineNumber: number
+): DiagnosticMistakeMatch | undefined => {
+  if (
+    isCommentRawLine(line) ||
+    ER_NON_RELATION_LINE_RE.test(line) ||
+    parseErRelationshipLine(line) !== undefined
+  ) {
+    return undefined;
+  }
+
+  let pos = skipErSpacesAndDirectives(line, 0);
+  const entityA = consumeErEntityName(line, pos);
+  if (!entityA) {
+    return undefined;
+  }
+  pos = consumeErStyleClassList(line, entityA.end);
+  if (pos === -1) {
+    return undefined;
+  }
+  pos = skipErSpacesAndDirectives(line, pos);
+  if (line[pos] === '[') {
+    return undefined;
+  }
+
+  const relStart = pos;
+  const card1End = matchErCardinalityAt(line, pos);
+  if (card1End === -1) {
+    return undefined;
+  }
+  pos = skipErSpacesAndDirectives(line, card1End);
+  const relTypeEnd = matchErRelationTypeAt(line, pos);
+  if (relTypeEnd === -1) {
+    return undefined;
+  }
+  pos = skipErSpacesAndDirectives(line, relTypeEnd);
+  const card2End = matchErCardinalityAt(line, pos);
+  if (card2End === -1) {
+    return undefined;
+  }
+
+  const afterRel = skipErSpacesAndDirectives(line, card2End);
+  if (afterRel < line.length && line[afterRel] !== ':') {
+    return undefined;
+  }
+
+  const relText = truncateHintExcerpt(line.slice(relStart, card2End).trim(), 24);
+  const prefixSample = truncateHintExcerpt(line.slice(entityA.start, card2End).trim(), 32);
+  return {
+    code: 'ER_INCOMPLETE_RELATIONSHIP',
+    line: lineNumber,
+    column: afterRel + 1,
+    hint: `Incomplete ER relationship: missing target entity after '${relText}' (e.g. '${prefixSample} TARGET_ENTITY : relates_to').`,
+  };
+};
+
+interface ErRoleToken {
+  text: string;
+  quoted: boolean;
+  closed: boolean;
+  start: number;
+  end: number;
+}
+
+const tokenizeErRoleLabel = (rawRole: string): ErRoleToken[] => {
+  const tokens: ErRoleToken[] = [];
+  let pos = 0;
+  while (pos < rawRole.length) {
+    while (pos < rawRole.length && isErHorizontalSpace(rawRole[pos])) {
+      pos++;
+    }
+    if (pos >= rawRole.length) {
+      break;
+    }
+    if (rawRole[pos] === '"') {
+      const closeIdx = rawRole.indexOf('"', pos + 1);
+      if (closeIdx === -1) {
+        tokens.push({
+          text: rawRole.slice(pos),
+          quoted: true,
+          closed: false,
+          start: pos,
+          end: rawRole.length,
+        });
+        break;
+      }
+      tokens.push({
+        text: rawRole.slice(pos, closeIdx + 1),
+        quoted: true,
+        closed: true,
+        start: pos,
+        end: closeIdx + 1,
+      });
+      pos = closeIdx + 1;
+      continue;
+    }
+    const start = pos;
+    while (pos < rawRole.length && !isErHorizontalSpace(rawRole[pos]) && rawRole[pos] !== '"') {
+      pos++;
+    }
+    tokens.push({ text: rawRole.slice(start, pos), quoted: false, closed: true, start, end: pos });
+  }
+  return tokens;
+};
+
+const doesErRoleWordThrow = (token: string, isFirstToken: boolean, nextToken?: string): boolean => {
+  if (token.length === 0) {
+    return false;
+  }
+  const firstCode = token.charCodeAt(0);
+  if (firstCode >= 0x30 && firstCode <= 0x39) {
+    if (isFirstToken) {
+      return true;
+    }
+    // `erDiagram.jison:75-76`: `"1"(?=\s+[A-Za-z0-9_"'])` lexes as `ONLY_ONE`, not `ENTITY_ONE`
+    if (
+      token === '1' &&
+      nextToken !== undefined &&
+      nextToken.length > 0 &&
+      isErOneLookaheadCharCode(nextToken.charCodeAt(0))
+    ) {
+      return true;
+    }
+    return !ER_NUMERIC_TOKEN_RE.test(token);
+  }
+  for (let idx = 0; idx < token.length; idx++) {
+    if (!isErUnicodeTextCharCode(token.charCodeAt(idx))) {
+      return true;
+    }
+  }
+  const lower = token.toLowerCase();
+  if (ER_RESERVED_ENTITY_KEYWORDS.has(lower)) {
+    return true;
+  }
+  if (
+    token.startsWith('--') ||
+    token.startsWith('..') ||
+    token.startsWith('.-') ||
+    token.startsWith('-.')
+  ) {
+    return true;
+  }
+  if (lower.startsWith('u') && (token[1] === '.' || token[1] === '-' || token[1] === '|')) {
+    return true;
+  }
+  if (lower.startsWith('o') && (token[1] === '|' || token[1] === '{')) {
+    return true;
+  }
+  return false;
+};
+
+const ER_ROLE_PHRASE_KEYWORD_RE =
+  /(?:^|[\t ])(?:only[\t ]+one|zero[\t ]+or[\t ]+(?:one|more|many)|one[\t ]+or[\t ]+(?:zero|more|many)|optionally[\t ]+to|many\([01]\))(?=$|[\t ])/i;
+
+const findErInvalidRoleLabel = (
+  line: string,
+  lineNumber: number,
+  structure: ErDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const parsed = parseErRelationshipLine(line);
+  if (!parsed?.rest.startsWith(':')) {
+    return undefined;
+  }
+
+  const roleStartIdx = skipErSpacesAndDirectives(line, parsed.restStartIdx + 1);
+  const rawRoleOriginal = line.slice(roleStartIdx).trim();
+  const rawRole =
+    rawRoleOriginal.includes('%%{') &&
+    rawRoleOriginal.lastIndexOf('%%{') < rawRoleOriginal.lastIndexOf('}%%')
+      ? stripInlineDirectivesLinear(rawRoleOriginal).trim()
+      : rawRoleOriginal;
+  if (rawRole.length === 0) {
+    return undefined;
+  }
+
+  // Already a valid double-quoted role (`WORD`)
+  if (
+    rawRole.length >= 2 &&
+    rawRole.startsWith('"') &&
+    rawRole.endsWith('"') &&
+    !rawRole.slice(1, -1).includes('"')
+  ) {
+    return undefined;
+  }
+
+  const relationPart = line.slice(0, parsed.relationEndIdx).trim();
+  const buildSuggestion = (fixedRole: string | undefined): string | undefined => {
+    if (fixedRole === undefined || !canSuggestErLine(line, structure)) {
+      return undefined;
+    }
+    const candidate = `${relationPart} : ${fixedRole}`;
+    return isCleanErTopLevelStatement(candidate, structure, lineNumber) ? candidate : undefined;
+  };
+
+  // (a) Single-quoted role label (`: '下单'`, `: 'places order'`)
+  if (
+    rawRole.length >= 2 &&
+    rawRole.startsWith("'") &&
+    rawRole.endsWith("'") &&
+    !rawRole.slice(1, -1).includes("'")
+  ) {
+    const inner = rawRole.slice(1, -1);
+    const fixedRole = !inner.includes('"') ? `"${inner}"` : undefined;
+    return {
+      code: 'ER_INVALID_ROLE_LABEL',
+      line: lineNumber,
+      column: roleStartIdx + 1,
+      hint: 'ER relationship role labels must use double quotes \'"..."\' instead of single quotes "\'...\'" (e.g. \': "places"\').',
+      suggestion: buildSuggestion(fixedRole),
+    };
+  }
+
+  // (b) Trailing `;` on an otherwise valid simple unquoted role (`: places_order;`)
+  if (rawRole.endsWith(';')) {
+    const withoutSemi = rawRole.slice(0, -1).trim();
+    if (isErSimpleUnquotedRole(withoutSemi)) {
+      return {
+        code: 'ER_INVALID_ROLE_LABEL',
+        line: lineNumber,
+        column: roleStartIdx + rawRole.length,
+        hint: "ER relationship role labels cannot end with ';'. Remove the trailing semicolon or wrap the label in double quotes.",
+        suggestion: buildSuggestion(withoutSemi),
+      };
+    }
+  }
+
+  // (c) Check whether any word/phrase in `rawRole` actually throws in live `erDiagram.jison`
+  // (Zero-FP on silently-valid multi-word roles like `: places order`, `: places "my note"`,
+  // `: direction LR`, or `: places %%{init: {}}%%`!)
+  const roleTokens = tokenizeErRoleLabel(rawRole);
+  let throwsInParser = false;
+  const currentSegmentParts: string[] = [];
+
+  for (const [idx, roleToken] of roleTokens.entries()) {
+    if (roleToken.quoted) {
+      if (
+        currentSegmentParts.length > 0 &&
+        ER_ROLE_PHRASE_KEYWORD_RE.test(currentSegmentParts.join(' '))
+      ) {
+        throwsInParser = true;
+        break;
+      }
+      currentSegmentParts.length = 0;
+      if (!roleToken.closed) {
+        throwsInParser = true;
+        break;
+      }
+      if (idx > 0) {
+        const inner = roleToken.text.slice(1, -1);
+        if (inner.length === 0 || inner.includes('%') || inner.includes('\\')) {
+          throwsInParser = true;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const nextRoleToken = roleTokens[idx + 1];
+    const nextTokenText =
+      nextRoleToken !== undefined && nextRoleToken.start > roleToken.end
+        ? nextRoleToken.text
+        : undefined;
+    if (doesErRoleWordThrow(roleToken.text, idx === 0, nextTokenText)) {
+      throwsInParser = true;
+      break;
+    }
+    currentSegmentParts.push(roleToken.text);
+  }
+
+  if (
+    !throwsInParser &&
+    currentSegmentParts.length > 0 &&
+    ER_ROLE_PHRASE_KEYWORD_RE.test(currentSegmentParts.join(' '))
+  ) {
+    throwsInParser = true;
+  }
+
+  if (!throwsInParser) {
+    return undefined;
+  }
+
+  const fixedRole = !rawRole.includes('"') && !rawRole.includes('%%') ? `"${rawRole}"` : undefined;
+  const roleExcerpt = truncateHintExcerpt(rawRole, 32);
+  return {
+    code: 'ER_INVALID_ROLE_LABEL',
+    line: lineNumber,
+    column: roleStartIdx + 1,
+    hint: `Invalid ER relationship role label '${roleExcerpt}'. Wrap labels containing spaces, numbers, reserved keywords, or special characters in double quotes (e.g. ': "${truncateHintExcerpt(rawRole, 24)}"').`,
+    suggestion: buildSuggestion(fixedRole),
+  };
+};
+
+const wrapErMultiLineDirSuggestion = (
+  match: DiagnosticMistakeMatch,
+  multiLineDirPrefix: string | undefined,
+  allowSuggestion = true
+): DiagnosticMistakeMatch => {
+  if (multiLineDirPrefix === undefined) {
+    return match;
+  }
+  let suggestion: string | undefined;
+  if (allowSuggestion && match.suggestion !== undefined) {
+    const combined = `${multiLineDirPrefix} ${match.suggestion.trimStart()}`;
+    if (combined.length <= MAX_SUGGESTION_LENGTH) {
+      suggestion = combined;
+    }
+  }
+  return { ...match, suggestion };
+};
+
+const consumeErInitialIdList = (line: string, startPos: number): number => {
+  let scan = skipErSpacesAndDirectives(line, startPos);
+  if (scan >= line.length) {
+    return -1;
+  }
+  while (scan < line.length) {
+    if (startsErRelationTokenAt(line, scan)) {
+      return -1;
+    }
+    const idStart = scan;
+    const firstCode = line.charCodeAt(scan);
+    if (firstCode >= 0x30 && firstCode <= 0x39) {
+      return -1;
+    }
+    while (scan < line.length && isErUnicodeTextCharCode(line.charCodeAt(scan))) {
+      scan++;
+    }
+    if (scan === idStart) {
+      return -1;
+    }
+    const idToken = line.slice(idStart, scan);
+    const idLower = idToken.toLowerCase();
+    if (
+      ER_RESERVED_ENTITY_KEYWORDS.has(idLower) ||
+      idToken.startsWith('--') ||
+      idToken.startsWith('..') ||
+      idToken.startsWith('.-') ||
+      idToken.startsWith('-.') ||
+      (idLower.startsWith('u') && (idToken[1] === '.' || idToken[1] === '-')) ||
+      (idLower === 'u' && scan < line.length && line[scan] === '|') ||
+      (idLower === 'o' && scan < line.length && (line[scan] === '{' || line[scan] === '|'))
+    ) {
+      return -1;
+    }
+    const afterId = scan;
+    const commaCheck = skipErSpacesAndDirectives(line, afterId);
+    if (commaCheck < line.length && line[commaCheck] === ',') {
+      scan = skipErSpacesAndDirectives(line, commaCheck + 1);
+      continue;
+    }
+    return afterId;
+  }
+  return -1;
+};
+
+function canSafelySuggestErHeader(
+  rawLines: readonly string[],
+  headerIdx: number,
+  candidate: string | undefined
+): string | undefined {
+  if (
+    candidate === undefined ||
+    candidate.length === 0 ||
+    candidate.length > MAX_SUGGESTION_LENGTH
+  ) {
+    return undefined;
+  }
+
+  const bodyStart = headerIdx + 1;
+  const structure = scanErDiagramStructure(rawLines, bodyStart);
+  if (
+    structure.unclosedBlocks.length > 0 ||
+    structure.nestedBraceInEntity !== undefined ||
+    structure.unclosedBacktickInEntity !== undefined ||
+    structure.unclosedOrSwallowedQuote !== undefined ||
+    (structure.extraCloseBraces?.length ?? 0) > 0 ||
+    (structure.extraEnds?.length ?? 0) > 0
+  ) {
+    return undefined;
+  }
+
+  let accDescrOpen = false;
+  let directiveOpen = false;
+
+  for (let idx = bodyStart; idx < rawLines.length; idx++) {
+    const line = rawLines[idx] ?? '';
+    const lineNumber = idx + 1;
+    const context = structure.lineContexts[idx];
+
+    if (context?.inAccDescr) {
+      const closeIdx = line.indexOf('}');
+      if (closeIdx !== -1) {
+        accDescrOpen = false;
+        if (skipErSpacesAndDirectives(line, closeIdx + 1) < line.length) {
+          return undefined;
+        }
+      }
+      continue;
+    }
+
+    let effectiveLine = line;
+    if (context?.inDirective) {
+      const directiveClose = line.indexOf('}%%');
+      if (directiveClose === -1) {
+        directiveOpen = true;
+        continue;
+      }
+      directiveOpen = false;
+      const afterDirective = line.slice(directiveClose + 3);
+      if (afterDirective.trim().length === 0) {
+        continue;
+      }
+      effectiveLine = ' '.repeat(directiveClose + 3) + afterDirective;
+    }
+
+    if (idx === rawLines.length - 1 && effectiveLine.includes('%%{')) {
+      const lastDirectiveOpen = effectiveLine.lastIndexOf('%%{');
+      if (lastDirectiveOpen !== -1 && !effectiveLine.includes('}%%', lastDirectiveOpen + 3)) {
+        return undefined;
+      }
+    }
+
+    if (effectiveLine.trim().length === 0) {
+      continue;
+    }
+
+    if (isCommentRawLine(effectiveLine)) {
+      if (effectiveLine.trim() === '%%') {
+        return undefined;
+      }
+      continue;
+    }
+
+    const inEntityBlock = Boolean(context?.inEntityBlock);
+    const inlineSpan =
+      !inEntityBlock && effectiveLine.includes('{')
+        ? findInlineEntityBlockSpan(effectiveLine)
+        : undefined;
+
+    if (inEntityBlock || inlineSpan !== undefined) {
+      if (
+        findErInlineComment(effectiveLine, lineNumber, inEntityBlock, inlineSpan, structure) !==
+        undefined
+      ) {
+        return undefined;
+      }
+
+      if (!inEntityBlock && inlineSpan !== undefined) {
+        if (inlineSpan.closeIdx < effectiveLine.length) {
+          if (!isCleanErTopLevelStatement(effectiveLine, structure, lineNumber)) {
+            return undefined;
+          }
+          continue;
+        }
+        const openerPrefix = effectiveLine.slice(0, inlineSpan.openIdx + 1);
+        const inlineBody = effectiveLine.slice(inlineSpan.openIdx + 1).trim();
+        if (
+          !isCleanErTopLevelStatement(openerPrefix, structure, lineNumber) ||
+          (inlineBody.length > 0 && !isCleanErAttributeLine(inlineBody))
+        ) {
+          return undefined;
+        }
+        continue;
+      }
+
+      const attrSlice = extractErAttributeBodySlice(effectiveLine, true, undefined);
+      if (attrSlice !== undefined) {
+        const attrBody = effectiveLine.slice(attrSlice.bodyStart, attrSlice.bodyEnd).trim();
+        if (attrBody.length > 0 && !isCleanErAttributeLine(attrBody)) {
+          return undefined;
+        }
+        if (attrSlice.bodyEnd < effectiveLine.length) {
+          const closeBraceIdx = effectiveLine.indexOf('}', attrSlice.bodyEnd);
+          if (
+            closeBraceIdx === -1 ||
+            skipErSpacesAndDirectives(effectiveLine, closeBraceIdx + 1) < effectiveLine.length
+          ) {
+            return undefined;
+          }
+        }
+        continue;
+      }
+
+      const closePos = skipErSpacesAndDirectives(effectiveLine, 0);
+      if (
+        effectiveLine[closePos] !== '}' ||
+        skipErSpacesAndDirectives(effectiveLine, closePos + 1) < effectiveLine.length
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+
+    // Top-level ER statement validation
+    const firstPos = skipErSpacesAndDirectives(effectiveLine, 0);
+    if (firstPos >= effectiveLine.length) {
+      continue;
+    }
+    if (effectiveLine.startsWith('%%{', firstPos)) {
+      directiveOpen = true;
+      continue;
+    }
+
+    if (findErInlineComment(effectiveLine, lineNumber, false, undefined, structure) !== undefined) {
+      return undefined;
+    }
+
+    if (matchesErDirectionKeywordAt(effectiveLine, firstPos)) {
+      continue;
+    }
+
+    const accMatch = matchErAccDirectiveAt(effectiveLine, firstPos);
+    if (accMatch !== undefined) {
+      if (accMatch.kind === 'descr-block') {
+        const closeIdx = effectiveLine.indexOf('}', accMatch.nextIdx);
+        if (closeIdx === -1) {
+          accDescrOpen = true;
+        } else if (skipErSpacesAndDirectives(effectiveLine, closeIdx + 1) < effectiveLine.length) {
+          return undefined;
+        }
+      }
+      continue;
+    }
+
+    const isClassDef =
+      matchesLowercaseWordAt(effectiveLine, firstPos, 'classdef') &&
+      (effectiveLine[firstPos + 8] === undefined ||
+        isErHorizontalSpace(effectiveLine[firstPos + 8]));
+    const isStyle =
+      !isClassDef &&
+      matchesLowercaseWordAt(effectiveLine, firstPos, 'style') &&
+      (effectiveLine[firstPos + 5] === undefined ||
+        isErHorizontalSpace(effectiveLine[firstPos + 5]));
+    const isClass =
+      !isClassDef &&
+      !isStyle &&
+      matchesLowercaseWordAt(effectiveLine, firstPos, 'class') &&
+      (effectiveLine[firstPos + 5] === undefined ||
+        isErHorizontalSpace(effectiveLine[firstPos + 5]));
+
+    if (isStyle || isClassDef || isClass) {
+      if (findErInvalidStyleSyntax(effectiveLine, lineNumber, structure) !== undefined) {
+        return undefined;
+      }
+      const afterKeyword = skipErSpacesAndDirectives(
+        effectiveLine,
+        firstPos + (isClassDef ? 8 : 5)
+      );
+      if (isClass) {
+        // `class` stays in `INITIAL` mode (`erDiagram.jison:240-242`), requiring valid
+        // `UNICODE_TEXT` IDs (no leading digits, no reserved keywords, no trailing `;`).
+        const targetsEnd = consumeErInitialIdList(effectiveLine, afterKeyword);
+        if (targetsEnd === -1) {
+          return undefined;
+        }
+        const classStart = skipErSpacesAndDirectives(effectiveLine, targetsEnd);
+        const classesEnd = consumeErInitialIdList(effectiveLine, classStart);
+        if (classesEnd === -1) {
+          return undefined;
+        }
+        const afterClasses = skipErSpacesAndDirectives(effectiveLine, classesEnd);
+        if (afterClasses < effectiveLine.length) {
+          return undefined;
+        }
+      } else {
+        const targets = consumeErStyleTargetIdList(effectiveLine, afterKeyword);
+        if (targets.endPos === -1) {
+          return undefined;
+        }
+        const cssStart = skipErSpacesAndDirectives(effectiveLine, targets.endPos);
+        const cssTail = effectiveLine.slice(cssStart).trim();
+        const normalizedCss = cssTail.replace(/#(\w+);/g, '#$1');
+        if (!isCleanErStyleTail(normalizedCss)) {
+          return undefined;
+        }
+      }
+      continue;
+    }
+
+    const parsedRelation = parseErRelationshipLine(effectiveLine);
+    if (parsedRelation !== undefined) {
+      if (!parsedRelation.rest.startsWith(':')) {
+        return undefined;
+      }
+      const roleStart = skipErSpacesAndDirectives(effectiveLine, parsedRelation.restStartIdx + 1);
+      const rawRoleOriginal = effectiveLine.slice(roleStart).trim();
+      const rawRole =
+        rawRoleOriginal.includes('%%{') &&
+        rawRoleOriginal.lastIndexOf('%%{') < rawRoleOriginal.lastIndexOf('}%%')
+          ? stripInlineDirectivesLinear(rawRoleOriginal).trim()
+          : rawRoleOriginal;
+      if (rawRole.length === 0) {
+        return undefined;
+      }
+      if (findErInvalidRoleLabel(effectiveLine, lineNumber, structure) !== undefined) {
+        return undefined;
+      }
+      continue;
+    }
+
+    if (isCleanErTopLevelStatement(effectiveLine, structure, lineNumber)) {
+      continue;
+    }
+
+    return undefined;
+  }
+
+  if (accDescrOpen || directiveOpen) {
+    return undefined;
+  }
+
+  return candidate;
+}
+
 const detectErSyntaxMistakes = (
   rawLines: readonly string[],
   mappedLine: number,
@@ -20959,6 +23982,38 @@ const detectErSyntaxMistakes = (
     candidateIndices.push(targetIdx - 1);
   }
 
+  // When `targetIdx` is inside an entity block (e.g. closing `}` after blank/comment lines),
+  // include the nearest preceding non-empty/non-comment attribute line inside the SAME entity block.
+  let prevNonEmptyAttrIdx: number | undefined;
+  if (structure.lineContexts[targetIdx]?.inEntityBlock) {
+    for (let back = targetIdx - 1; back >= bodyStartIdx; back--) {
+      if (!structure.lineContexts[back]?.inEntityBlock) {
+        break;
+      }
+      const backLine = rawLines[back] ?? '';
+      if (
+        backLine.trim().length === 0 ||
+        (isCommentRawLine(backLine) && backLine.trim() !== '%%')
+      ) {
+        continue;
+      }
+      prevNonEmptyAttrIdx = back;
+      break;
+    }
+    if (prevNonEmptyAttrIdx !== undefined && !candidateIndices.includes(prevNonEmptyAttrIdx)) {
+      candidateIndices.push(prevNonEmptyAttrIdx);
+    }
+  }
+
+  const isEntityBlockCloseLine = (rowIdx: number): boolean => {
+    if (!structure.lineContexts[rowIdx]?.inEntityBlock) {
+      return false;
+    }
+    const rowLine = rawLines[rowIdx] ?? '';
+    return rowLine.trimStart().startsWith('}');
+  };
+  const targetIsBlockClose = isEntityBlockCloseLine(targetIdx);
+
   for (const idx of candidateIndices) {
     const line = rawLines[idx] ?? '';
     if (isCommentRawLine(line) && line.trim() !== '%%') {
@@ -20999,15 +24054,78 @@ const detectErSyntaxMistakes = (
         }
 
         // 2c: Space-separated attribute keys (`PK FK` missing comma)
-        const spaceSeparatedKeys = findErAttrSpaceSeparatedKeys(line, lineNumber, attrSlice);
+        const spaceSeparatedKeys = findErAttrSpaceSeparatedKeys(
+          line,
+          lineNumber,
+          attrSlice,
+          structure
+        );
         if (spaceSeparatedKeys) {
           return spaceSeparatedKeys;
+        }
+
+        // 2d: SQL column/table constraints & `ENUM(...)`/`SET(...)`
+        const sqlConstraint = findErSqlConstraintSyntax(line, lineNumber, attrSlice, structure);
+        if (sqlConstraint) {
+          return sqlConstraint;
+        }
+
+        // 2e: Single-quoted `'...'` attribute comment
+        const singleQuotedAttr = findErSingleQuotedStringInEntity(
+          line,
+          lineNumber,
+          attrSlice,
+          structure
+        );
+        if (singleQuotedAttr) {
+          return singleQuotedAttr;
+        }
+
+        // 2f: Attribute comment placed before `PK`/`FK`/`UK` key
+        const commentBeforeKey = findErAttrCommentBeforeKey(line, lineNumber, attrSlice, structure);
+        if (commentBeforeKey) {
+          return commentBeforeKey;
+        }
+
+        // 2g: Reserved `PK`/`FK`/`UK` keyword used as attribute name or type
+        const reservedKeyName = findErAttrReservedKeyName(line, lineNumber, attrSlice, structure);
+        if (reservedKeyName) {
+          return reservedKeyName;
+        }
+
+        // 2h: Trailing/leading/double/spaced comma in attribute
+        const trailingComma = findErAttrTrailingComma(line, lineNumber, attrSlice, structure);
+        if (trailingComma) {
+          return trailingComma;
         }
 
         // 2i: Invalid attribute syntax (`:`, `;`, `<T>`, space in `(...)`, UML visibility)
         const invalidAttr = findErInvalidAttributeSyntax(line, lineNumber, attrSlice, structure);
         if (invalidAttr) {
           return invalidAttr;
+        }
+
+        // 2j: Unquoted attribute identifier starting with ASCII digit
+        const leadingDigit = findErAttrLeadingDigit(line, lineNumber, attrSlice, structure);
+        if (leadingDigit) {
+          return leadingDigit;
+        }
+
+        // 2k: Attribute missing `<type>` or `<name>`
+        const canMatchLoneWord =
+          targetIsBlockClose ||
+          (idx === targetIdx && (attrSlice.isInline || isEntityBlockCloseLine(targetIdx + 1)));
+        const missingTypeOrName = findErAttrMissingTypeOrName(
+          line,
+          lineNumber,
+          attrSlice,
+          rawLines,
+          idx,
+          canMatchLoneWord,
+          structure
+        );
+        if (missingTypeOrName) {
+          return missingTypeOrName;
         }
       }
 
@@ -21042,23 +24160,13 @@ const detectErSyntaxMistakes = (
         structure
       );
       if (inlineComment) {
-        return multiLineDirPrefix !== undefined
-          ? {
-              ...inlineComment,
-              suggestion:
-                inlineComment.suggestion !== undefined
-                  ? `${multiLineDirPrefix} ${inlineComment.suggestion.trimStart()}`
-                  : undefined,
-            }
-          : inlineComment;
+        return wrapErMultiLineDirSuggestion(inlineComment, multiLineDirPrefix, true);
       }
 
       // 2m: Unclosed `"` at top level
       const unclosedQuote = findErUnclosedQuoteTopLevel(topLevelLine, lineNumber, structure);
       if (unclosedQuote) {
-        return multiLineDirPrefix !== undefined
-          ? { ...unclosedQuote, suggestion: undefined }
-          : unclosedQuote;
+        return wrapErMultiLineDirSuggestion(unclosedQuote, multiLineDirPrefix, false);
       }
 
       // 2n: Stray `}` or `end` at top level
@@ -21070,37 +24178,139 @@ const detectErSyntaxMistakes = (
       // 2o: Parenthesized entity block / SQL `CREATE TABLE ... (...)`
       const parenBlock = findErEntityParenBlock(topLevelLine, lineNumber, structure);
       if (parenBlock) {
-        return multiLineDirPrefix !== undefined
-          ? { ...parenBlock, suggestion: undefined }
-          : parenBlock;
+        return wrapErMultiLineDirSuggestion(parenBlock, multiLineDirPrefix, false);
+      }
+
+      // 2p: Invalid `subgraph` syntax
+      const invalidSubgraph = findErInvalidSubgraphSyntax(topLevelLine, lineNumber, structure);
+      if (invalidSubgraph) {
+        return wrapErMultiLineDirSuggestion(invalidSubgraph, multiLineDirPrefix, true);
+      }
+
+      // 2q: Invalid `style` / `classDef` / `class` / `:::` syntax
+      const invalidStyle = findErInvalidStyleSyntax(topLevelLine, lineNumber, structure);
+      if (invalidStyle) {
+        return wrapErMultiLineDirSuggestion(invalidStyle, multiLineDirPrefix, true);
+      }
+
+      // 2r: Entity alias `[...]` inside relationship line
+      const aliasInRel = findErAliasInRelationship(topLevelLine, lineNumber, structure);
+      if (aliasInRel) {
+        return wrapErMultiLineDirSuggestion(aliasInRel, multiLineDirPrefix, true);
+      }
+
+      // 2s: Forbidden `%`/`\` or empty `""` in quoted entity name or alias
+      const quotedInvalidChar = findErQuotedEntityInvalidChar(topLevelLine, lineNumber);
+      if (quotedInvalidChar) {
+        return quotedInvalidChar;
+      }
+
+      // 2t: Single-quoted `'...'` entity name, alias, or subgraph title
+      const singleQuotedTop = findErSingleQuotedStringTopLevel(topLevelLine, lineNumber, structure);
+      if (singleQuotedTop) {
+        return wrapErMultiLineDirSuggestion(singleQuotedTop, multiLineDirPrefix, true);
+      }
+
+      // 2u: Invalid standalone/block entity alias `[...]`
+      const invalidAlias = findErInvalidEntityAlias(topLevelLine, lineNumber, structure);
+      if (invalidAlias) {
+        return wrapErMultiLineDirSuggestion(invalidAlias, multiLineDirPrefix, true);
       }
 
       // 2v: Flowchart/UML/ratio/full-width arrow used in ER relationship
       const invalidArrow = findErInvalidArrow(topLevelLine, lineNumber, idx !== targetIdx);
       if (invalidArrow) {
-        return multiLineDirPrefix !== undefined
-          ? {
-              ...invalidArrow,
-              suggestion:
-                invalidArrow.suggestion !== undefined
-                  ? `${multiLineDirPrefix} ${invalidArrow.suggestion.trimStart()}`
-                  : undefined,
-            }
-          : invalidArrow;
+        return wrapErMultiLineDirSuggestion(invalidArrow, multiLineDirPrefix, true);
+      }
+
+      // 2w: Malformed crow's-foot operator
+      const malformedCrowsFoot = findErMalformedCrowsFoot(topLevelLine, lineNumber, structure);
+      if (malformedCrowsFoot) {
+        return wrapErMultiLineDirSuggestion(malformedCrowsFoot, multiLineDirPrefix, true);
+      }
+
+      // 2x: Incomplete relationship missing target entity
+      const incompleteRel = findErIncompleteRelationship(topLevelLine, lineNumber);
+      if (incompleteRel) {
+        return incompleteRel;
       }
 
       // 2y: Valid ER relationship missing `: <label>` role
       const missingRole = findErMissingRoleLabel(topLevelLine, lineNumber);
       if (missingRole) {
-        return multiLineDirPrefix !== undefined
-          ? {
-              ...missingRole,
-              suggestion:
-                missingRole.suggestion !== undefined
-                  ? `${multiLineDirPrefix} ${missingRole.suggestion.trimStart()}`
-                  : undefined,
-            }
-          : missingRole;
+        return wrapErMultiLineDirSuggestion(missingRole, multiLineDirPrefix, true);
+      }
+
+      // 2z: Invalid ER relationship role label after `:`
+      const invalidRole = findErInvalidRoleLabel(topLevelLine, lineNumber, structure);
+      if (invalidRole) {
+        return wrapErMultiLineDirSuggestion(invalidRole, multiLineDirPrefix, true);
+      }
+    }
+  }
+
+  // Enclosing-block odd-word scan when Jison failed specifically at closing `}` (e.g. an earlier
+  // line in the same block like `string email NOT NULL UNIQUE` or lone `email` followed by `int age`)
+  if (targetIsBlockClose && isEnclosingEntityBlockOddWordCount(rawLines, targetIdx, structure)) {
+    let blockStartIdx = targetIdx;
+    while (blockStartIdx > 0 && structure.lineContexts[blockStartIdx]?.inEntityBlock) {
+      blockStartIdx--;
+    }
+    const openerLine = rawLines[blockStartIdx] ?? '';
+    const openerSpan = openerLine.includes('{') ? findInlineEntityBlockSpan(openerLine) : undefined;
+    if (openerSpan !== undefined) {
+      const openerSlice = extractErAttributeBodySlice(openerLine, false, openerSpan);
+      if (openerSlice !== undefined) {
+        const openerSqlHit = findErSqlConstraintSyntax(
+          openerLine,
+          blockStartIdx + 1,
+          openerSlice,
+          structure
+        );
+        if (openerSqlHit) {
+          return openerSqlHit;
+        }
+        const openerMissingHit = findErAttrMissingTypeOrName(
+          openerLine,
+          blockStartIdx + 1,
+          openerSlice,
+          rawLines,
+          blockStartIdx,
+          true,
+          structure
+        );
+        if (openerMissingHit) {
+          return openerMissingHit;
+        }
+      }
+    }
+    for (let row = blockStartIdx + 1; row < targetIdx; row++) {
+      if (!structure.lineContexts[row]?.inEntityBlock) {
+        break;
+      }
+      const rowLine = rawLines[row] ?? '';
+      if (isCommentRawLine(rowLine) && rowLine.trim() !== '%%') {
+        continue;
+      }
+      const rowSlice = extractErAttributeBodySlice(rowLine, true, undefined);
+      if (rowSlice === undefined || isStrandedErTopLevelLine(rowLine, rowSlice, structure)) {
+        continue;
+      }
+      const sqlHit = findErSqlConstraintSyntax(rowLine, row + 1, rowSlice, structure);
+      if (sqlHit) {
+        return sqlHit;
+      }
+      const missingHit = findErAttrMissingTypeOrName(
+        rowLine,
+        row + 1,
+        rowSlice,
+        rawLines,
+        row,
+        true,
+        structure
+      );
+      if (missingHit) {
+        return missingHit;
       }
     }
   }
