@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { select } from 'd3';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { addDiagrams } from '../diagram-api/diagram-orchestration.js';
 import {
   computeRequirementBoxLayout,
@@ -7,6 +8,9 @@ import {
   estimateRequirementTextSize,
 } from '../diagrams/requirement/requirementLayout.js';
 import { mermaidAPI } from '../mermaidAPI.js';
+import fastdom from '../rendering-util/fastdom.js';
+import { requirementBox } from '../rendering-util/rendering-elements/shapes/requirementBox.js';
+import type { Node } from '../rendering-util/types.js';
 
 function parseTranslate(transform: string | null): { x: number; y: number } {
   const match = /translate\(\s*([^\s,]+)[\s,]+([^)]+)\)/.exec(transform ?? '');
@@ -293,6 +297,51 @@ describe('PR #R6U requirementDiagram end-to-end rendering', { timeout: 60_000 },
           expect(span.getAttribute('text-anchor')).toBe('start');
         }
       }
+    }
+  });
+
+  it('audit repro: batches requirementBox row measurements via fastdom.measure and wires calcIntersect', async () => {
+    const measureSpy = vi.spyOn(fastdom, 'measure');
+    try {
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        htmlLabels: false,
+      });
+
+      const { svg } = await mermaidAPI.render(
+        'req-r6u-fastdom-repro',
+        `requirementDiagram
+          functionalRequirement "并发批量测量需求" {
+            id: "REQ-PERF-BATCH"
+            text: "验证单卡片多行文本在 SVG 模式下通过 fastdom.measure 批量测量避免同步回流"
+            risk: low
+            verifymethod: test
+          }`
+      );
+      expect(svg).not.toMatch(/\bNaN\b|\bInfinity\b/);
+      // All 6 rows (stereotype, name, ID, Text, Risk, Verification) must batch via fastdom.measure
+      expect(measureSpy.mock.calls.length).toBeGreaterThanOrEqual(6);
+
+      // Direct shape check: requirementBox must expose calcIntersect for ELK/alternate layouts
+      const hostSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      document.body.appendChild(hostSvg);
+      const testNode = {
+        id: 'calc-node',
+        domId: 'calc-node',
+        isGroup: false,
+        type: 'Requirement',
+        name: 'Calc Intersect Node',
+        requirementId: 'REQ-1',
+        text: 'Body text',
+        risk: 'Low',
+        verifyMethod: 'Test',
+      } as unknown as Node;
+      await requirementBox(select(hostSvg), testNode);
+      expect(typeof testNode.calcIntersect).toBe('function');
+      hostSvg.remove();
+    } finally {
+      measureSpy.mockRestore();
     }
   });
 });

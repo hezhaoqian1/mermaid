@@ -9,9 +9,10 @@ import {
   type RequirementRowMetrics,
 } from '../../../diagrams/requirement/requirementLayout.js';
 import type { Element, Requirement } from '../../../diagrams/requirement/types.js';
-import type { D3Selection } from '../../../types.js';
+import type { Bounds, D3Selection, Point } from '../../../types.js';
 import { decodeEntities } from '../../../utils.js';
 import { createText } from '../../createText.js';
+import fastdom from '../../fastdom.js';
 import type { Node } from '../../types.js';
 import intersect from '../intersect/index.js';
 import { styles2String, userNodeOverrides } from './handDrawnShapeStyles.js';
@@ -45,57 +46,42 @@ export async function requirementBox<T extends SVGGraphicsElement>(
     .attr('class', classes)
     .attr('id', node.domId ?? node.id);
 
-  const headerRows: RenderedRequirementRow[] = [];
   const stereotypeText = isRequirementNode
     ? `&lt;&lt;${requirementNode.type}&gt;&gt;`
     : '&lt;&lt;Element&gt;&gt;';
-  const stereotypeRow = await addText(
-    shapeSvg,
-    stereotypeText,
-    node.labelStyle,
-    'center',
-    maxContentWidth
-  );
-  if (stereotypeRow) {
-    headerRows.push(stereotypeRow);
-  }
-
   const nameStyle = node.labelStyle
     ? `${node.labelStyle}; font-weight: bold;`
     : 'font-weight: bold;';
-  const nameRow = await addText(
-    shapeSvg,
-    requirementNode.name ?? '',
-    nameStyle,
-    'center',
-    maxContentWidth
+  const rawBodyFields: string[] = (
+    isRequirementNode
+      ? [
+          requirementNode.requirementId ? `ID: ${requirementNode.requirementId}` : '',
+          requirementNode.text ? `Text: ${requirementNode.text}` : '',
+          requirementNode.risk ? `Risk: ${requirementNode.risk}` : '',
+          requirementNode.verifyMethod ? `Verification: ${requirementNode.verifyMethod}` : '',
+        ]
+      : [
+          elementNode.type ? `Type: ${elementNode.type}` : '',
+          elementNode.docRef ? `Doc Ref: ${elementNode.docRef}` : '',
+        ]
+  ).filter(Boolean);
+
+  // Launch all header and body row renders concurrently so fastdom.measure batches DOM reads
+  // across every row of every card in O(1) reflow passes instead of 6*N sequential flushes.
+  const [stereotypeRow, nameRow, ...rawBodyRows] = await Promise.all([
+    addText(shapeSvg, stereotypeText, node.labelStyle, 'center', maxContentWidth),
+    addText(shapeSvg, requirementNode.name ?? '', nameStyle, 'center', maxContentWidth),
+    ...rawBodyFields.map((fieldText) =>
+      addText(shapeSvg, fieldText, node.labelStyle, 'start', maxContentWidth)
+    ),
+  ]);
+
+  const headerRows: RenderedRequirementRow[] = [stereotypeRow, nameRow].filter(
+    (row): row is RenderedRequirementRow => row !== null
   );
-  if (nameRow) {
-    headerRows.push(nameRow);
-  }
-
-  const bodyRows: RenderedRequirementRow[] = [];
-  const rawBodyFields: string[] = isRequirementNode
-    ? [
-        requirementNode.requirementId ? `ID: ${requirementNode.requirementId}` : '',
-        requirementNode.text ? `Text: ${requirementNode.text}` : '',
-        requirementNode.risk ? `Risk: ${requirementNode.risk}` : '',
-        requirementNode.verifyMethod ? `Verification: ${requirementNode.verifyMethod}` : '',
-      ]
-    : [
-        elementNode.type ? `Type: ${elementNode.type}` : '',
-        elementNode.docRef ? `Doc Ref: ${elementNode.docRef}` : '',
-      ];
-
-  for (const fieldText of rawBodyFields) {
-    if (!fieldText) {
-      continue;
-    }
-    const row = await addText(shapeSvg, fieldText, node.labelStyle, 'start', maxContentWidth);
-    if (row) {
-      bodyRows.push(row);
-    }
-  }
+  const bodyRows: RenderedRequirementRow[] = rawBodyRows.filter(
+    (row): row is RenderedRequirementRow => row !== null
+  );
 
   const layout = computeRequirementBoxLayout(
     headerRows.map((row) => row.metrics),
@@ -178,6 +164,9 @@ export async function requirementBox<T extends SVGGraphicsElement>(
     node.height = layout.totalHeight;
   }
 
+  node.calcIntersect = function (bounds: Bounds, point: Point) {
+    return intersect.rect(bounds, point);
+  };
   node.intersect = function (point) {
     return intersect.rect(node, point);
   };
@@ -260,8 +249,9 @@ async function addText<T extends SVGGraphicsElement>(
     }
 
     try {
-      const rawBox = (textElSvg as SVGGraphicsElement).getBBox();
+      const rawBox = await fastdom.measure(() => (textElSvg as SVGGraphicsElement).getBBox());
       if (
+        rawBox &&
         Number.isFinite(rawBox.width) &&
         Number.isFinite(rawBox.height) &&
         rawBox.width > 0 &&
@@ -289,7 +279,7 @@ async function addText<T extends SVGGraphicsElement>(
     if (div && alignment === 'start') {
       select(div).style('text-align', 'left');
     }
-    const rawRect = div?.getBoundingClientRect();
+    const rawRect = div ? await fastdom.measure(() => div.getBoundingClientRect()) : undefined;
     if (
       rawRect &&
       Number.isFinite(rawRect.width) &&

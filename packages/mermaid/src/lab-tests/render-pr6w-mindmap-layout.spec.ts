@@ -295,6 +295,46 @@ describe('PR #R6W mindmap pure planar layout & overlap clearance', () => {
     });
     expect(countOverlappingNodePairs(positioned)).toBe(0);
   });
+
+  it('audit repro: 1-branch wide-root radial tree keeps descendants in parent outward half-plane without slicing root', () => {
+    const nodes: Node[] = [
+      { id: '0', label: 'WideRoot', isGroup: false, width: 280, height: 100, level: 0 } as Node,
+      { id: 'p1', label: 'SingleBranch', isGroup: false, width: 120, height: 44, level: 1 } as Node,
+    ];
+    const edges: Edge[] = [{ id: 'e_0_p1', start: '0', end: 'p1' } as Edge];
+    for (let i = 0; i < 6; i++) {
+      nodes.push({
+        id: `c${i}`,
+        label: `Child ${i}`,
+        isGroup: false,
+        width: 120,
+        height: 44,
+        level: 2,
+      } as Node);
+      edges.push({ id: `e_p1_c${i}`, start: 'p1', end: `c${i}` } as Edge);
+    }
+
+    const seed = computePlanarRadialTreeLayout(nodes, edges, '0');
+    expect(seed).not.toBeNull();
+    const positionedNodes: PositionedNode[] = nodes.map((n) => {
+      const p = seed!.positions.get(n.id)!;
+      return { id: n.id, x: p.x, y: p.y, width: n.width, height: n.height };
+    });
+    const rawEdges: PositionedEdge[] = edges.map((e) => ({
+      id: e.id,
+      source: e.start!,
+      target: e.end!,
+      startX: 0,
+      startY: 0,
+      midX: 0,
+      midY: 0,
+      endX: 0,
+      endY: 0,
+    }));
+    const positionedEdges = refreshPositionedEdges(positionedNodes, rawEdges, seed);
+    expect(countOverlappingNodePairs(positionedNodes)).toBe(0);
+    expect(countEdgeNodeIntersections(positionedNodes, positionedEdges)).toBe(0);
+  });
 });
 
 describe('PR #R6W mindmap end-to-end rendering', { timeout: 60_000 }, () => {
@@ -403,7 +443,7 @@ describe('PR #R6W mindmap end-to-end rendering', { timeout: 60_000 }, () => {
       // Label-less mindmap edges must NOT generate empty .edgeLabel DOM subtrees
       expect(host.querySelectorAll('.edgeLabels .edgeLabel').length).toBe(0);
 
-      // Non-finite mindmap.padding must NOT produce r="NaN" on root circle or broken viewBox
+      // Non-finite mindmap.padding must NOT produce NaN across ANY of the 7 mindmap shapes
       mermaidAPI.initialize({
         startOnLoad: false,
         securityLevel: 'loose',
@@ -414,7 +454,12 @@ describe('PR #R6W mindmap end-to-end rendering', { timeout: 60_000 }, () => {
         'pr6w-nan-padding',
         `mindmap
   root((容错圆节点))
-    [子节点]`
+    默认节点
+    [方框节点]
+    (圆角节点)
+    {{六边形}}
+    )云朵(
+    ))爆炸((`
       );
       expect(nanPadSvg).not.toContain('NaN');
       expect(nanPadSvg).not.toContain('Infinity');

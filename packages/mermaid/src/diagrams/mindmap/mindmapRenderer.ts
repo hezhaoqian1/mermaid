@@ -44,6 +44,13 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj) => {
       typeof node.width === 'number' && Number.isFinite(node.width) && node.width > 0
         ? node.width
         : maxNodeWidth;
+    // Sanitize node.padding up front for ALL shapes (including defaultMindmapNode, hexagon,
+    // cloud, and bang) so non-finite mindmap.padding never emits NaN SVG path geometry.
+    const safePadding =
+      typeof node.padding === 'number' && Number.isFinite(node.padding) && node.padding >= 0
+        ? node.padding
+        : defaultConfig.mindmap.padding;
+    node.padding = safePadding;
 
     // Preserve mindmap.maxNodeWidth on `wrappingWidth` before clearing `node.width`, so
     // shaped nodes (`rounded`, `rect`, `hexagon`) do not collapse to flowchart's 120px default
@@ -60,11 +67,7 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj) => {
       // a compact circle with comfortable edge clearance instead of grazing the rim.
       node.wrappingWidth = Math.min(nodeMaxWidth, 148);
       node.width = 0;
-      const safePad =
-        typeof node.padding === 'number' && Number.isFinite(node.padding) && node.padding >= 0
-          ? node.padding
-          : 10;
-      node.padding = Math.max(12, safePad);
+      node.padding = Math.max(12, safePadding);
     } else if (node.shape === 'rect') {
       node.wrappingWidth = nodeMaxWidth;
       node.width = 0;
