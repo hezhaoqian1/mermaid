@@ -1,0 +1,320 @@
+import { describe, expect, it } from 'vitest';
+import { reset as resetConfig, setConfig } from '../config.js';
+import { addDetector } from '../diagram-api/detectType.js';
+import { Diagram } from '../Diagram.js';
+import architectureDetector from '../diagrams/architecture/architectureDetector.js';
+import {
+  computeArchitectureEdgeLabelWidth,
+  computeArchitectureEdgeSpacing,
+  computeArchitectureGroupBoxes,
+  computeArchitectureSegmentWeights,
+  computeServiceVisualBounds,
+  estimateArchitectureTextSize,
+  resolveTopLevelGroupOverlaps,
+  type ArchitectureGroupBox,
+} from '../diagrams/architecture/architectureLayout.js';
+import { draw } from '../diagrams/architecture/architectureRenderer.js';
+import { ensureNodeFromSelector, jsdomIt } from '../tests/util.js';
+
+const { id: detectorId, detector, loader } = architectureDetector;
+addDetector(detectorId, detector, loader);
+
+async function renderArchitecture(diagramText: string): Promise<Element> {
+  const diagram = await Diagram.fromText(diagramText, {});
+  await draw('NOT_USED', 'svg', '1.0.0', diagram);
+  return ensureNodeFromSelector('#svg');
+}
+
+describe('PR #R6S architecture layout pure helpers', () => {
+  it('estimates CJK and Latin text sizes in linear time and handles wrapping', () => {
+    expect(estimateArchitectureTextSize('', 16, 120)).toEqual({ width: 0, height: 0, lines: 0 });
+
+    const singleCjk = estimateArchitectureTextSize('核心交易账务平台', 16, 400);
+    expect(singleCjk.lines).toBe(1);
+    expect(singleCjk.width).toBeGreaterThan(120);
+    expect(singleCjk.height).toBeGreaterThanOrEqual(22);
+
+    const wrapped = estimateArchitectureTextSize('Kafka Event Broker & Schema Registry', 16, 120);
+    expect(wrapped.lines).toBeGreaterThanOrEqual(2);
+    expect(wrapped.width).toBeLessThanOrEqual(120);
+    expect(wrapped.height).toBeGreaterThan(singleCjk.height);
+
+    const explicitBreak = estimateArchitectureTextSize('第一行<br/>第二行', 16, 400);
+    expect(explicitBreak.lines).toBe(2);
+
+    // 2,000-char linear-time budget check
+    const longText = '分布式多活交易系统架构组件'.repeat(180);
+    const start = performance.now();
+    const longEstimate = estimateArchitectureTextSize(longText, 16, 200);
+    const elapsedMs = performance.now() - start;
+    expect(longEstimate.lines).toBeGreaterThan(10);
+    expect(elapsedMs).toBeLessThan(25);
+  });
+
+  it('computes service visual bounds enclosing centered multi-line bottom labels', () => {
+    const bare = computeServiceVisualBounds({
+      id: 'bare',
+      x: 100,
+      y: 200,
+      iconSize: 80,
+      labelWidth: 0,
+      labelHeight: 0,
+    });
+    expect(bare).toEqual({ x1: 100, y1: 200, x2: 180, y2: 280 });
+
+    const labeled = computeServiceVisualBounds({
+      id: 'svc',
+      x: 100,
+      y: 200,
+      iconSize: 80,
+      labelWidth: 120,
+      labelHeight: 68,
+    });
+    expect(labeled.x1).toBe(80);
+    expect(labeled.x2).toBe(200);
+    expect(labeled.y1).toBe(200);
+    expect(labeled.y2).toBe(352);
+  });
+
+  it('computes nested group boxes enclosing multi-line service labels and long group titles', () => {
+    const boxes = computeArchitectureGroupBoxes(
+      [
+        {
+          id: 'outer',
+          hasIcon: true,
+          title: 'Outer Cloud Platform Cluster',
+        },
+        {
+          id: 'inner',
+          parentId: 'outer',
+          hasIcon: true,
+          title: 'Data Ingestion & Stream Gateway',
+        },
+        {
+          id: 'empty',
+          hasIcon: false,
+          title: 'Empty Group',
+        },
+      ],
+      [
+        {
+          id: 'mq',
+          x: 100,
+          y: 100,
+          iconSize: 80,
+          labelWidth: 110,
+          labelHeight: 74,
+          parentId: 'inner',
+        },
+        {
+          id: 'etl',
+          x: 100,
+          y: 300,
+          iconSize: 80,
+          labelWidth: 118,
+          labelHeight: 60,
+          parentId: 'inner',
+        },
+      ],
+      40,
+      80,
+      16
+    );
+
+    const inner = boxes.get('inner')!;
+    const outer = boxes.get('outer')!;
+    const empty = boxes.get('empty')!;
+
+    expect(inner).toBeDefined();
+    expect(outer).toBeDefined();
+    expect(empty.width).toBeGreaterThan(80);
+
+    // Inner box must fully enclose the bottom 3-line label of `etl` (y = 300 + 80 + 64 = 444)
+    expect(inner.y + inner.height).toBeGreaterThanOrEqual(444 + 20);
+    // Inner box must widen symmetrically around the service column for its long title
+    expect(inner.width).toBeGreaterThan(260);
+    // Outer box must strictly enclose the entire inner box
+    expect(outer.x).toBeLessThan(inner.x);
+    expect(outer.y).toBeLessThan(inner.y);
+    expect(outer.x + outer.width).toBeGreaterThan(inner.x + inner.width);
+    expect(outer.y + outer.height).toBeGreaterThan(inner.y + inner.height);
+  });
+
+  it('handles cyclic parent references gracefully without infinite recursion', () => {
+    const boxes = computeArchitectureGroupBoxes(
+      [
+        { id: 'a', parentId: 'b', hasIcon: false, title: 'A' },
+        { id: 'b', parentId: 'a', hasIcon: false, title: 'B' },
+      ],
+      [],
+      40,
+      80
+    );
+    expect(boxes.size).toBe(2);
+  });
+
+  it('separates overlapping top-level groups deterministically while leaving non-overlapping groups untouched', () => {
+    const overlapping: ArchitectureGroupBox[] = [
+      { id: 'left', x: 0, y: 0, width: 320, height: 340, topPadding: 50, bottomPadding: 22 },
+      { id: 'right', x: 220, y: 120, width: 340, height: 340, topPadding: 50, bottomPadding: 22 },
+    ];
+    const shifts = resolveTopLevelGroupOverlaps(overlapping, 36);
+    expect(shifts.size).toBe(1);
+    const rightShift = shifts.get('right');
+    expect(rightShift).toBeDefined();
+    expect(rightShift!.dx).toBeGreaterThanOrEqual(136);
+    expect(rightShift!.dy).toBe(0);
+
+    const separated: ArchitectureGroupBox[] = [
+      { id: 'a', x: 0, y: 0, width: 200, height: 200, topPadding: 40, bottomPadding: 20 },
+      { id: 'b', x: 260, y: 0, width: 200, height: 200, topPadding: 40, bottomPadding: 20 },
+    ];
+    expect(resolveTopLevelGroupOverlaps(separated, 36).size).toBe(0);
+  });
+
+  it('computes safe edge label widths, multi-line edge spacing, and singularity-free segment weights', () => {
+    // Edge label width floor on tiny/zero spans
+    expect(computeArchitectureEdgeLabelWidth('X', 100, 50, 110, 50, 80)).toBeGreaterThanOrEqual(72);
+    expect(computeArchitectureEdgeLabelWidth('Y', 50, 100, 50, 100, 80)).toBeGreaterThanOrEqual(72);
+    expect(computeArchitectureEdgeLabelWidth('X', 0, 0, 260, 0, 80)).toBe(244);
+
+    // Single-line labels keep zero-drift vertical spacing
+    const singleLineSpacing = computeArchitectureEdgeSpacing(80, 40, 2, 22);
+    expect(singleLineSpacing.sameGroupIdealLength).toBe(160);
+    expect(singleLineSpacing.sameGroupVerticalGap).toBe(160);
+    expect(singleLineSpacing.crossGroupIdealLength).toBeGreaterThanOrEqual(112);
+
+    // Tall multi-line labels expand vertical spacing cleanly
+    const multiLineSpacing = computeArchitectureEdgeSpacing(80, 40, 2, 74);
+    expect(multiLineSpacing.sameGroupVerticalGap).toBeGreaterThan(
+      multiLineSpacing.sameGroupIdealLength
+    );
+
+    // Singularity-free segment weights (vertical & zero-length edges must never produce NaN)
+    const vertical = computeArchitectureSegmentWeights({ x: 50, y: 0 }, { x: 50, y: 120 }, 50, 120);
+    expect(Number.isFinite(vertical.distances)).toBe(true);
+    expect(Number.isFinite(vertical.weights)).toBe(true);
+
+    const degenerate = computeArchitectureSegmentWeights(
+      { x: 50, y: 50 },
+      { x: 50, y: 50 },
+      50,
+      50
+    );
+    expect(degenerate).toEqual({ distances: 0, weights: 0.5 });
+
+    const bend = computeArchitectureSegmentWeights({ x: 0, y: 0 }, { x: 100, y: 100 }, 100, 0);
+    expect(Number.isFinite(bend.distances)).toBe(true);
+    expect(Number.isFinite(bend.weights)).toBe(true);
+    expect(Math.abs(bend.weights - 0.5)).toBeLessThan(1e-6);
+    expect(Math.abs(Math.abs(bend.distances) - Math.SQRT1_2 * 100)).toBeLessThan(1e-6);
+  });
+});
+
+describe('PR #R6S architecture end-to-end rendering', { timeout: 20_000 }, () => {
+  jsdomIt(
+    'separates adjacent multi-line groups, adds label halos, and emits zero NaN',
+    async () => {
+      const svg = await renderArchitecture(
+        `architecture-beta
+        group ingest(cloud)[Data Ingestion & Stream Gateway]
+        group compute(server)[AI Inference & Feature Store Cluster]
+
+        service mq(server)[Kafka Event Broker & Schema Registry] in ingest
+        service etl(server)[Realtime Stream ETL Processor] in ingest
+        service llm(server)[LLM Inference Router & Model Pool] in compute
+        service vec(database)[Vector Index & Feature Database] in compute
+
+        mq:B -- T:etl
+        etl:R -- L:llm
+        llm:B -- T:vec`
+      );
+
+      // Zero NaN or Infinity anywhere in serialized SVG
+      const markup = svg.outerHTML;
+      expect(markup).not.toContain('NaN');
+      expect(markup).not.toContain('Infinity');
+
+      // Both group rects exist and are strictly non-overlapping
+      const ingestRect = svg.querySelector('#svg-group-ingest');
+      const computeRect = svg.querySelector('#svg-group-compute');
+      expect(ingestRect).not.toBeNull();
+      expect(computeRect).not.toBeNull();
+
+      const ix = Number(ingestRect!.getAttribute('x'));
+      const iy = Number(ingestRect!.getAttribute('y'));
+      const iw = Number(ingestRect!.getAttribute('width'));
+      const ih = Number(ingestRect!.getAttribute('height'));
+      const cx = Number(computeRect!.getAttribute('x'));
+      const cy = Number(computeRect!.getAttribute('y'));
+      const cw = Number(computeRect!.getAttribute('width'));
+      const ch = Number(computeRect!.getAttribute('height'));
+
+      const overlapX = Math.min(ix + iw, cx + cw) - Math.max(ix, cx);
+      const overlapY = Math.min(iy + ih, cy + ch) - Math.max(iy, cy);
+      expect(overlapX > 0 && overlapY > 0).toBe(false);
+
+      // Service label background halos exist behind service labels
+      const halos = svg.querySelectorAll('.architecture-services .architecture-label-bg');
+      expect(halos.length).toBe(4);
+    }
+  );
+
+  jsdomIt(
+    'renders CJK microservices with edge label halo, {group} border snap, and finite iconText line-clamp',
+    async () => {
+      try {
+        setConfig({
+          themeVariables: {
+            background: '#1e293b',
+          },
+        });
+        const svg = await renderArchitecture(
+          `architecture-beta
+          group edge(cloud)[接入层与多活边缘安全网关集群]
+          group core(server)[核心交易账务与数据持久化平台]
+
+          service gw "WAF"[统一接入网关与WAF安全防护] in edge
+          service auth(server)[身份认证与动态权限校验服务] in edge
+          service order(server)[分布式订单与实时风控引擎] in core
+          service db(database)[多活主从分布式数据库集群] in core
+
+          gw:R -- L:auth
+          auth{group}:R -[鉴权转发]- L:order{group}
+          order:B -- T:db`
+        );
+
+        expect(svg.outerHTML).not.toContain('NaN');
+        expect(svg.outerHTML).not.toContain('Infinity');
+
+        // Theme background color honored on both service and edge label halos
+        const serviceHalo = svg.querySelector('.architecture-services .architecture-label-bg');
+        expect(serviceHalo?.getAttribute('fill')).toBe('#1e293b');
+        const edgeHalo = svg.querySelector('.architecture-edges .architecture-label-bg');
+        expect(edgeHalo).not.toBeNull();
+        expect(edgeHalo?.getAttribute('fill')).toBe('#1e293b');
+
+        // iconText ("WAF") must emit a finite positive integer for -webkit-line-clamp (never NaN)
+        const iconTextDiv = svg.querySelector('.node-icon-text > div');
+        expect(iconTextDiv).not.toBeNull();
+        const styleAttr = iconTextDiv!.getAttribute('style') ?? '';
+        expect(styleAttr).toMatch(/-webkit-line-clamp:\s*[1-9]\d*;/);
+
+        // {group} edge snaps cleanly to the group box borders
+        const edgeGroupRect = svg.querySelector('#svg-group-edge')!;
+        const coreGroupRect = svg.querySelector('#svg-group-core')!;
+        const edgeRight =
+          Number(edgeGroupRect.getAttribute('x')) + Number(edgeGroupRect.getAttribute('width'));
+        const coreLeft = Number(coreGroupRect.getAttribute('x'));
+        const crossEdgePath = svg.querySelector('#svg-L_auth_order_0')!;
+        const pathD = crossEdgePath.getAttribute('d') ?? '';
+        const coords = pathD.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+        expect(coords.length).toBeGreaterThanOrEqual(6);
+        expect(Math.abs(coords[0] - edgeRight)).toBeLessThan(1.5);
+        expect(Math.abs(coords[coords.length - 2] - coreLeft)).toBeLessThan(1.5);
+      } finally {
+        resetConfig();
+      }
+    }
+  );
+});

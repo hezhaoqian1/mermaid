@@ -7,6 +7,12 @@ import { sanitizeText } from '../common/common.js';
 import type { ArchitectureDB } from './architectureDb.js';
 import { architectureIcons } from './architectureIcons.js';
 import {
+  computeArchitectureEdgeLabelWidth,
+  estimateArchitectureTextSize,
+  type ArchitectureGroupBox,
+  type ArchitectureLabelSize,
+} from './architectureLayout.js';
+import {
   ArchitectureDirectionArrow,
   ArchitectureDirectionArrowShift,
   edgeData,
@@ -22,14 +28,95 @@ import {
 } from './architectureTypes.js';
 import { getEdgeId } from '../../utils.js';
 
+interface MeasuredBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function resolveLabelHaloColor(config: ReturnType<typeof getConfig>): string {
+  const background = config.themeVariables?.background;
+  if (typeof background === 'string' && background.trim().length > 0) {
+    return background;
+  }
+  return '#ffffff';
+}
+
+function measureElementBox(elem: D3Element): MeasuredBox | null {
+  const node = elem.node() as SVGGElement | null;
+  if (!node || typeof node.getBBox !== 'function') {
+    return null;
+  }
+  try {
+    const box = node.getBBox();
+    if (
+      Number.isFinite(box.x) &&
+      Number.isFinite(box.y) &&
+      Number.isFinite(box.width) &&
+      Number.isFinite(box.height) &&
+      box.width > 0 &&
+      box.height > 0
+    ) {
+      return { x: box.x, y: box.y, width: box.width, height: box.height };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function insertLabelBackground(
+  textElem: D3Element,
+  fallbackWidth: number,
+  fallbackHeight: number,
+  fillColor: string,
+  centered: boolean
+): ArchitectureLabelSize {
+  const measured = measureElementBox(textElem);
+  const rectX = measured ? measured.x : centered ? -fallbackWidth / 2 : 0;
+  const rectY = measured ? measured.y : 2;
+  const rectWidth = measured ? measured.width : fallbackWidth;
+  const rectHeight = measured ? measured.height : fallbackHeight;
+
+  if (rectWidth > 0 && rectHeight > 0) {
+    const horizontalPadding = 4;
+    const verticalPadding = 2;
+    textElem
+      .insert('rect', ':first-child')
+      .attr('class', 'architecture-label-bg')
+      .attr('x', rectX - horizontalPadding)
+      .attr('y', rectY - verticalPadding)
+      .attr('width', rectWidth + horizontalPadding * 2)
+      .attr('height', rectHeight + verticalPadding * 2)
+      .attr('rx', 3)
+      .attr('ry', 3)
+      .attr('fill', fillColor)
+      .attr('fill-opacity', '0.92')
+      .attr('stroke', 'none');
+  }
+
+  const bottomExtent = measured ? Math.max(rectHeight, rectY + rectHeight) : rectHeight + 4;
+  return {
+    width: rectWidth,
+    height: rectHeight,
+    bottomExtent,
+  };
+}
+
 export const drawEdges = async function (
   edgesEl: D3Element,
   cy: cytoscape.Core,
   db: ArchitectureDB,
-  diagramId: string
+  diagramId: string,
+  groupBoxes?: Map<string, ArchitectureGroupBox>,
+  nodeShifts?: Map<string, { dx: number; dy: number }>
 ) {
+  const config = getConfig();
+  const haloColor = resolveLabelHaloColor(config);
   const padding = db.getConfigField('padding');
   const iconSize = db.getConfigField('iconSize');
+  const fontSize = db.getConfigField('fontSize');
   const halfIconSize = iconSize / 2;
   const arrowSize = iconSize / 6;
   const halfArrowSize = arrowSize / 2;
@@ -48,14 +135,33 @@ export const drawEdges = async function (
         label,
       } = edgeData(edge);
       let { x: startX, y: startY } = edge[0].sourceEndpoint();
-      const { x: midX, y: midY } = edge[0].midpoint();
+      let { x: midX, y: midY } = edge[0].midpoint();
       let { x: endX, y: endY } = edge[0].targetEndpoint();
+
+      const sourceShift = nodeShifts?.get(source);
+      const targetShift = nodeShifts?.get(target);
+      if (sourceShift) {
+        startX += sourceShift.dx;
+        startY += sourceShift.dy;
+      }
+      if (targetShift) {
+        endX += targetShift.dx;
+        endY += targetShift.dy;
+      }
 
       // Adjust the edge distance if it has the {group} modifier
       const groupEdgeShift = padding + 4;
-      // +18 comes from the service label height that extends the padding on the bottom side of each group
+      // +18 fallback comes from the service label height that extends the padding on the bottom side of each group
       if (sourceGroup) {
-        if (isArchitectureDirectionX(sourceDir)) {
+        const sourceParentId = db.getNode(source)?.in;
+        const sourceBox = sourceParentId ? groupBoxes?.get(sourceParentId) : undefined;
+        if (sourceBox) {
+          if (isArchitectureDirectionX(sourceDir)) {
+            startX = sourceDir === 'L' ? sourceBox.x : sourceBox.x + sourceBox.width;
+          } else {
+            startY = sourceDir === 'T' ? sourceBox.y : sourceBox.y + sourceBox.height;
+          }
+        } else if (isArchitectureDirectionX(sourceDir)) {
           startX += sourceDir === 'L' ? -groupEdgeShift : groupEdgeShift;
         } else {
           startY += sourceDir === 'T' ? -groupEdgeShift : groupEdgeShift + 18;
@@ -63,7 +169,15 @@ export const drawEdges = async function (
       }
 
       if (targetGroup) {
-        if (isArchitectureDirectionX(targetDir)) {
+        const targetParentId = db.getNode(target)?.in;
+        const targetBox = targetParentId ? groupBoxes?.get(targetParentId) : undefined;
+        if (targetBox) {
+          if (isArchitectureDirectionX(targetDir)) {
+            endX = targetDir === 'L' ? targetBox.x : targetBox.x + targetBox.width;
+          } else {
+            endY = targetDir === 'T' ? targetBox.y : targetBox.y + targetBox.height;
+          }
+        } else if (isArchitectureDirectionX(targetDir)) {
           endX += targetDir === 'L' ? -groupEdgeShift : groupEdgeShift;
         } else {
           endY += targetDir === 'T' ? -groupEdgeShift : groupEdgeShift + 18;
@@ -83,6 +197,15 @@ export const drawEdges = async function (
           endX += targetDir === 'L' ? halfIconSize : -halfIconSize;
         } else {
           endY += targetDir === 'T' ? halfIconSize : -halfIconSize;
+        }
+      }
+
+      if (sourceShift || targetShift) {
+        if (isArchitectureDirectionXY(sourceDir, targetDir)) {
+          [midX, midY] = isArchitectureDirectionY(sourceDir) ? [startX, endY] : [endX, startY];
+        } else {
+          midX = (startX + endX) / 2;
+          midY = (startY + endY) / 2;
         }
       }
 
@@ -130,15 +253,14 @@ export const drawEdges = async function (
               : 'Y'
             : 'XY';
 
-          let width = 0;
-          if (axis === 'X') {
-            width = Math.abs(startX - endX);
-          } else if (axis === 'Y') {
-            // Reduce width by a factor of 1.5 to avoid overlapping service labels
-            width = Math.abs(startY - endY) / 1.5;
-          } else {
-            width = Math.abs(startX - endX) / 2;
-          }
+          const width = computeArchitectureEdgeLabelWidth(
+            axis,
+            startX,
+            startY,
+            endX,
+            endY,
+            iconSize
+          );
 
           const textElem = g.append('g');
           await createText(
@@ -149,7 +271,7 @@ export const drawEdges = async function (
               width,
               classes: 'architecture-service-label',
             },
-            getConfig()
+            config
           );
 
           textElem
@@ -157,6 +279,15 @@ export const drawEdges = async function (
             .attr('alignment-baseline', 'middle')
             .attr('dominant-baseline', 'middle')
             .attr('text-anchor', 'middle');
+
+          const estimatedEdgeLabel = estimateArchitectureTextSize(label, fontSize, width);
+          insertLabelBackground(
+            textElem,
+            estimatedEdgeLabel.width,
+            estimatedEdgeLabel.height,
+            haloColor,
+            true
+          );
 
           if (axis === 'X') {
             textElem.attr('transform', 'translate(' + midX + ', ' + midY + ')');
@@ -194,8 +325,10 @@ export const drawGroups = async function (
   groupsEl: D3Element,
   cy: cytoscape.Core,
   db: ArchitectureDB,
-  diagramId: string
+  diagramId: string,
+  groupBoxes?: Map<string, ArchitectureGroupBox>
 ) {
+  const config = getConfig();
   const padding = db.getConfigField('padding');
   const groupIconSize = padding * 0.75;
 
@@ -208,49 +341,45 @@ export const drawGroups = async function (
     cy.nodes().map(async (node) => {
       const data = nodeData(node);
       if (data.type === 'group') {
-        const { h, w, x1, y1 } = node.boundingBox();
+        const computedBox = groupBoxes?.get(data.id);
+        const fallbackBox = computedBox ? null : node.boundingBox();
+        const boxX = computedBox ? computedBox.x : fallbackBox!.x1 + halfIconSize;
+        const boxY = computedBox ? computedBox.y : fallbackBox!.y1 + halfIconSize;
+        const boxWidth = computedBox ? computedBox.width : fallbackBox!.w;
+        const boxHeight = computedBox ? computedBox.height : fallbackBox!.h;
 
         const groupsNode = groupsEl.append('rect');
         groupsNode
           .attr('id', `${diagramId}-group-${data.id}`)
-          .attr('x', x1 + halfIconSize)
-          .attr('y', y1 + halfIconSize)
-          .attr('width', w)
-          .attr('height', h)
+          .attr('x', boxX)
+          .attr('y', boxY)
+          .attr('width', boxWidth)
+          .attr('height', boxHeight)
           .attr('class', 'node-bkg');
 
         const groupLabelContainer = groupsEl.append('g');
-        let shiftedX1 = x1;
-        let shiftedY1 = y1;
+        const iconInsetX = computedBox ? 8 : 1;
+        const iconInsetY = computedBox ? 6 : 1;
         if (data.icon) {
           const bkgElem = groupLabelContainer.append('g');
           bkgElem.html(
             `<g>${await getIconSVG(data.icon, { height: groupIconSize, width: groupIconSize, fallbackPrefix: architectureIcons.prefix })}</g>`
           );
-          bkgElem.attr(
-            'transform',
-            'translate(' +
-              (shiftedX1 + halfIconSize + 1) +
-              ', ' +
-              (shiftedY1 + halfIconSize + 1) +
-              ')'
-          );
-          shiftedX1 += groupIconSize;
-          // TODO: test with more values
-          // - 1 - 2 comes from the Y axis transform of the icon and label
-          shiftedY1 += fontSize / 2 - 1 - 2;
+          bkgElem.attr('transform', `translate(${boxX + iconInsetX}, ${boxY + iconInsetY})`);
         }
         if (data.label) {
+          const titleLeft = boxX + (data.icon ? iconInsetX + groupIconSize + 8 : 10);
+          const availableTitleWidth = Math.max(48, boxWidth - (titleLeft - boxX) - 10);
           const textElem = groupLabelContainer.append('g');
           await createText(
             textElem,
             data.label,
             {
               useHtmlLabels: false,
-              width: w,
+              width: availableTitleWidth,
               classes: 'architecture-service-label',
             },
-            getConfig()
+            config
           );
           textElem
             .attr('dy', '1em')
@@ -258,14 +387,36 @@ export const drawGroups = async function (
             .attr('dominant-baseline', 'start')
             .attr('text-anchor', 'start');
 
-          textElem.attr(
-            'transform',
-            'translate(' +
-              (shiftedX1 + halfIconSize + 4) +
-              ', ' +
-              (shiftedY1 + halfIconSize + 2) +
-              ')'
-          );
+          const measuredLabel = measureElementBox(textElem);
+          let titleTop: number;
+          let titleY: number;
+          if (measuredLabel) {
+            titleTop =
+              data.icon && measuredLabel.height <= groupIconSize
+                ? boxY + iconInsetY + (groupIconSize - measuredLabel.height) / 2
+                : boxY + iconInsetY + 2;
+            titleY = titleTop - measuredLabel.y;
+          } else {
+            titleTop =
+              boxY +
+              iconInsetY +
+              (data.icon ? Math.max(0, (groupIconSize - fontSize * 1.2) / 2) : 2);
+            titleY = titleTop;
+          }
+
+          textElem.attr('transform', `translate(${titleLeft}, ${titleY})`);
+
+          // Last-resort width guard if real browser glyph metrics exceed the analytical estimate.
+          if (measuredLabel) {
+            const rightEdgeNeeded = titleLeft + measuredLabel.x + measuredLabel.width + 10;
+            if (rightEdgeNeeded > boxX + boxWidth) {
+              const updatedWidth = rightEdgeNeeded - boxX;
+              groupsNode.attr('width', updatedWidth);
+              if (computedBox) {
+                computedBox.width = updatedWidth;
+              }
+            }
+          }
         }
         db.setElementForId(data.id, groupsNode);
       }
@@ -277,21 +428,25 @@ export const drawServices = async function (
   db: ArchitectureDB,
   elem: D3Element,
   services: ArchitectureService[],
-  diagramId: string
+  diagramId: string,
+  labelMetrics?: Map<string, ArchitectureLabelSize>
 ): Promise<number> {
   const config = getConfig();
+  const haloColor = resolveLabelHaloColor(config);
+  const iconSize = db.getConfigField('iconSize');
+  const configuredFontSize = db.getConfigField('fontSize');
   for (const service of services) {
     const serviceElem = elem.append('g');
-    const iconSize = db.getConfigField('iconSize');
 
     if (service.title) {
+      const labelWidthLimit = iconSize * 1.5;
       const textElem = serviceElem.append('g');
       await createText(
         textElem,
         service.title,
         {
           useHtmlLabels: false,
-          width: iconSize * 1.5,
+          width: labelWidthLimit,
           classes: 'architecture-service-label',
         },
         config
@@ -304,6 +459,20 @@ export const drawServices = async function (
         .attr('text-anchor', 'middle');
 
       textElem.attr('transform', 'translate(' + iconSize / 2 + ', ' + iconSize + ')');
+
+      const estimated = estimateArchitectureTextSize(
+        service.title,
+        configuredFontSize,
+        labelWidthLimit
+      );
+      const measured = insertLabelBackground(
+        textElem,
+        estimated.width,
+        estimated.height,
+        haloColor,
+        true
+      );
+      labelMetrics?.set(service.id, measured);
     }
 
     const bkgElem = serviceElem.append('g');
@@ -330,14 +499,19 @@ export const drawServices = async function (
         .attr('style', `height: ${iconSize}px;`)
         .append('div')
         .html(sanitizeText(service.iconText, config));
+      const parsedFontSize = Number.parseInt(
+        window
+          .getComputedStyle(divElem.node(), null)
+          .getPropertyValue('font-size')
+          .replace(/\D/g, ''),
+        10
+      );
       const fontSize =
-        parseInt(
-          window
-            .getComputedStyle(divElem.node(), null)
-            .getPropertyValue('font-size')
-            .replace(/\D/g, '')
-        ) ?? 16;
-      divElem.attr('style', `-webkit-line-clamp: ${Math.floor((iconSize - 2) / fontSize)};`);
+        Number.isFinite(parsedFontSize) && parsedFontSize > 0
+          ? parsedFontSize
+          : configuredFontSize || 16;
+      const lineClamp = Math.max(1, Math.floor((iconSize - 2) / fontSize));
+      divElem.attr('style', `-webkit-line-clamp: ${lineClamp};`);
     } else {
       bkgElem
         .append('path')
