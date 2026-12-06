@@ -229,3 +229,28 @@ export function computeBlockEdgeMidpoint(
     y: (anchorStart.y + anchorEnd.y) / 2,
   };
 }
+
+/**
+ * Computes a bounded wrapping width for block labels so a single unbroken 35+ char CJK label
+ * wraps cleanly instead of exploding an entire multi-column grid into a 2,000px billboard.
+ *
+ * Returning the exact same inner wrap limit across Pass 1 (measurement) and Pass 2 (positioned
+ * rendering) — combined with `layout.ts` never shrinking a block below its Pass-1 size — guarantees
+ * `bbox2 === bbox1` and zero horizontal inflation or spurious re-wrapping across all block shapes.
+ */
+export function computeBlockWrappingWidth(
+  widthInColumns: number | undefined,
+  baseWrappingWidth = 260
+): number {
+  const safeSpan =
+    typeof widthInColumns === 'number' && Number.isFinite(widthInColumns) && widthInColumns >= 1
+      ? Math.floor(widthInColumns)
+      : 1;
+  const safeBase =
+    typeof baseWrappingWidth === 'number' &&
+    Number.isFinite(baseWrappingWidth) &&
+    baseWrappingWidth > 0
+      ? Math.max(260, baseWrappingWidth)
+      : 260;
+  return safeBase * safeSpan;
+}

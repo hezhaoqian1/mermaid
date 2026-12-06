@@ -91,12 +91,20 @@ export const labelHelper = async <T extends SVGGraphicsElement>(
   // An explicit node width wins over the diagram-level minimum; an empty label has
   // nothing to widen. Shapes that size from both axes (circles) opt out of it.
   const minLabelWidth = label && !node.width && !ignoreMinWidth ? (node.minWidth ?? 0) : 0;
+  // For two-pass positioned nodes (block-beta), `node.width` carries the allocated outer
+  // box width (including shape chrome/padding), while `node.wrappingWidth` carries the
+  // Pass-1 inner label wrap limit. Preserving `node.wrappingWidth` on Pass 2 guarantees
+  // identical text wrapping across both passes without inflating shapes past their cells.
+  const labelWrappingWidth =
+    (node as Node & { positioned?: boolean }).positioned && node.wrappingWidth
+      ? node.wrappingWidth
+      : node.width || node.wrappingWidth || getConfig().flowchart?.wrappingWidth;
   const text = await createText(
     labelEl,
     sanitizeText(decodeEntities(label), getConfig()),
     {
       useHtmlLabels,
-      width: node.width || node.wrappingWidth || getConfig().flowchart?.wrappingWidth,
+      width: labelWrappingWidth,
       minWidth: minLabelWidth,
       classes: isMarkdown ? 'markdown-node-label' : '',
       style: node.labelStyle,

@@ -58,10 +58,16 @@ export const draw = async function (
   await insertEdges(nodes, edges, blArr, db, id);
 
   // Establish svg dimensions and get width and height
-  // Why, oh why ????
-  const renderedBounds = nodes.node()?.getBBox();
+  let renderedBounds: DOMRect | undefined;
+  try {
+    renderedBounds = nodes.node()?.getBBox();
+  } catch {
+    renderedBounds = undefined;
+  }
   const bounds2 =
     renderedBounds &&
+    Number.isFinite(renderedBounds.x) &&
+    Number.isFinite(renderedBounds.y) &&
     Number.isFinite(renderedBounds.width) &&
     Number.isFinite(renderedBounds.height)
       ? renderedBounds

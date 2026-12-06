@@ -69,8 +69,17 @@ describe('shape label wrapping', () => {
   });
 
   it('keeps an explicit node width authoritative', async () => {
-    const { div } = await renderLabel({ width: 90 });
+    const { div } = await renderLabel({ width: 90, wrappingWidth: 120 });
     expect(div.style.maxWidth).toBe('90px');
+  });
+
+  it('prefers wrappingWidth over outer box width for two-pass positioned nodes', async () => {
+    const { div } = await renderLabel({
+      width: 292,
+      wrappingWidth: 260,
+      positioned: true,
+    } as Partial<Node>);
+    expect(div.style.maxWidth).toBe('260px');
   });
 });
 
