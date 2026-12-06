@@ -7,7 +7,10 @@ import {
   type AnchorSide,
 } from '../anchoredNodes.js';
 
-type LayoutNode = NonNullable<LayoutData['nodes']>[number] & { swimlaneContentTop?: number };
+type LayoutNode = NonNullable<LayoutData['nodes']>[number] & {
+  swimlaneContentTop?: number;
+  swimlaneTitleBandHeight?: number;
+};
 type Direction = 'LR' | 'RL';
 type Axis = 'x' | 'y';
 
@@ -136,7 +139,84 @@ export function applyBtDirectionTransform(layout: LayoutData): boolean {
     return true;
   }
 
-  return mirrorAxis(layout, 'y');
+  if (!mirrorAxis(layout, 'y')) {
+    return false;
+  }
+
+  // Recompute post-mirror content top and restore top-mounted title rects so
+  // `swimlane.js` (which always renders vertical-flow headers at `laneTop`)
+  // gets accurate header clearance in BT layouts.
+  const laneModel = buildLaneModel(nodes);
+  const anchoredIds = collectAnchoredIds(nodes);
+  let mirroredContentMinY = Infinity;
+  for (const node of nodes) {
+    if (
+      node.parentId &&
+      laneModel.isLane(node.parentId) &&
+      !anchoredIds.has(node.id) &&
+      typeof node.y === 'number' &&
+      Number.isFinite(node.y)
+    ) {
+      mirroredContentMinY = Math.min(mirroredContentMinY, node.y - (node.height ?? 0) / 2);
+    }
+  }
+  if (!Number.isFinite(mirroredContentMinY)) {
+    for (const node of nodes) {
+      if (
+        !node.isGroup &&
+        !anchoredIds.has(node.id) &&
+        typeof node.y === 'number' &&
+        Number.isFinite(node.y)
+      ) {
+        mirroredContentMinY = Math.min(mirroredContentMinY, node.y - (node.height ?? 0) / 2);
+      }
+    }
+  }
+
+  if (Number.isFinite(mirroredContentMinY)) {
+    for (const node of nodes) {
+      if (!laneModel.isLane(node.id)) {
+        continue;
+      }
+      if (node.swimlaneContentTop !== undefined || node.swimlaneTitleBandHeight !== undefined) {
+        node.swimlaneContentTop = mirroredContentMinY;
+      }
+      if (
+        (node.groupTitleRect !== undefined || node.swimlaneTitleBandHeight !== undefined) &&
+        typeof node.x === 'number' &&
+        typeof node.y === 'number' &&
+        typeof node.width === 'number' &&
+        typeof node.height === 'number' &&
+        Number.isFinite(node.x) &&
+        Number.isFinite(node.y) &&
+        Number.isFinite(node.width) &&
+        Number.isFinite(node.height) &&
+        node.width > 0 &&
+        node.height > 0
+      ) {
+        const laneTop = node.y - node.height / 2;
+        const headerBottom = Math.min(mirroredContentMinY, node.y + node.height / 2);
+        const customBandHeight = node.swimlaneTitleBandHeight;
+        const bandHeight =
+          typeof customBandHeight === 'number' && Number.isFinite(customBandHeight)
+            ? Math.max(21, customBandHeight)
+            : 21;
+        const titleHeight = Math.min(bandHeight, Math.max(0, headerBottom - laneTop));
+        if (titleHeight > 0) {
+          node.groupTitleRect = {
+            left: node.x - node.width / 2,
+            right: node.x + node.width / 2,
+            top: laneTop,
+            bottom: laneTop + titleHeight,
+          };
+        } else {
+          delete node.groupTitleRect;
+        }
+      }
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -389,14 +469,15 @@ export function applyLrDirectionTransform(
   const fullContentWidth = Math.max(0, globalMaxXChild - globalMinXChild);
   const horizontalMargin = Math.max(maxPad, 10);
   const bodyWidth = fullContentWidth + 2 * horizontalMargin;
-  const laneWidth = titleBandSize + bodyWidth;
   const bodyCenter = (globalMinXChild + globalMaxXChild) / 2;
   const bodyLeft = bodyCenter - bodyWidth / 2;
-  const laneLeft = bodyLeft - titleBandSize;
-  const centerX = laneLeft + laneWidth / 2;
   const verticalMargin = Math.max(maxPad, titleBandSize);
 
   laneBounds.sort((a, b) => a.centerY - b.centerY);
+
+  const MAX_LR_SINGLE_LINE_TITLE = 280;
+  const computedSpans: { laneTop: number; laneBottom: number }[] = [];
+  let effectiveTitleBandSize = titleBandSize;
 
   for (let i = 0; i < laneBounds.length; i++) {
     const curr = laneBounds[i];
@@ -417,6 +498,41 @@ export function applyLrDirectionTransform(
       laneBottom = (curr.contentBottom + next.contentTop) / 2;
     }
 
+    const lb = curr.lane.labelBBox;
+    if (lb && Number.isFinite(lb.width) && lb.width > 0) {
+      const neededHeight = Math.min(lb.width, MAX_LR_SINGLE_LINE_TITLE) + 24;
+      const currentHeight = Math.max(0, laneBottom - laneTop);
+      if (currentHeight < neededHeight) {
+        const extra = neededHeight - currentHeight;
+        if (laneBounds.length === 1) {
+          laneTop -= extra / 2;
+          laneBottom += extra / 2;
+        } else if (i === 0) {
+          laneTop -= extra;
+        } else if (i === laneBounds.length - 1) {
+          laneBottom += extra;
+        }
+      }
+      const finalHeight = Math.max(0, laneBottom - laneTop);
+      const availTitleLen = Math.max(40, finalHeight - 16);
+      if (lb.width > availTitleLen && Number.isFinite(lb.height) && lb.height > 0) {
+        const estLines = Math.ceil(lb.width / (availTitleLen * 0.85));
+        effectiveTitleBandSize = Math.max(
+          effectiveTitleBandSize,
+          Math.ceil(estLines * lb.height + 12)
+        );
+      }
+    }
+
+    computedSpans.push({ laneTop, laneBottom });
+  }
+
+  const laneWidth = effectiveTitleBandSize + bodyWidth;
+  const laneLeft = bodyLeft - effectiveTitleBandSize;
+  const centerX = laneLeft + laneWidth / 2;
+
+  for (const [i, curr] of laneBounds.entries()) {
+    const { laneTop, laneBottom } = computedSpans[i];
     const laneHeight = Math.max(0, laneBottom - laneTop);
     const centerY = (laneTop + laneBottom) / 2;
 
@@ -425,9 +541,10 @@ export function applyLrDirectionTransform(
     curr.lane.width = laneWidth;
     curr.lane.height = laneHeight;
     curr.lane.swimlaneContentTop = curr.contentTop;
+    delete curr.lane.swimlaneTitleBandHeight;
     curr.lane.groupTitleRect = {
       left: laneLeft,
-      right: laneLeft + titleBandSize,
+      right: laneLeft + effectiveTitleBandSize,
       top: laneTop,
       bottom: laneBottom,
     };

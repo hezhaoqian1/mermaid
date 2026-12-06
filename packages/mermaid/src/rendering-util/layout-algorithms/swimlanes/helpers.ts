@@ -83,7 +83,12 @@ function assignTopLaneTitleRect(lane: Node): void {
 
   const top = y - height / 2;
   const headerBottom = Math.min(contentTop, y + height / 2);
-  const titleHeight = Math.min(TOP_LANE_TITLE_BAND_HEIGHT, Math.max(0, headerBottom - top));
+  const customBandHeight = (lane as { swimlaneTitleBandHeight?: unknown }).swimlaneTitleBandHeight;
+  const bandHeight =
+    typeof customBandHeight === 'number' && Number.isFinite(customBandHeight)
+      ? Math.max(TOP_LANE_TITLE_BAND_HEIGHT, customBandHeight)
+      : TOP_LANE_TITLE_BAND_HEIGHT;
+  const titleHeight = Math.min(bandHeight, Math.max(0, headerBottom - top));
   const bottom = top + titleHeight;
   if (bottom <= top) {
     delete lane.groupTitleRect;
@@ -457,11 +462,50 @@ export function writeBackToLayoutData(
           }
         }
 
+        let maxTitleBandHeight = TOP_LANE_TITLE_BAND_HEIGHT;
         for (const lane of topLevelGroups) {
           const w = laneWidths.get(lane.id);
           if (w != null) {
             lane.width = w;
           }
+          const lb = lane.labelBBox;
+          if (
+            lb &&
+            Number.isFinite(lb.width) &&
+            Number.isFinite(lb.height) &&
+            lb.width > 0 &&
+            lb.height > 0 &&
+            typeof lane.width === 'number' &&
+            Number.isFinite(lane.width) &&
+            lane.width > 0
+          ) {
+            const availW = Math.max(40, lane.width - Math.max(16, lane.padding ?? 0));
+            const estLines = lb.width <= availW ? 1 : Math.ceil(lb.width / (availW * 0.85));
+            const estH = estLines * lb.height;
+            if (estLines > 1 || estH > TOP_LANE_TITLE_BAND_HEIGHT) {
+              maxTitleBandHeight = Math.max(maxTitleBandHeight, Math.ceil(estH + 8));
+            }
+          }
+        }
+
+        if (maxTitleBandHeight > TOP_LANE_TITLE_BAND_HEIGHT) {
+          const isBt =
+            String((layout as { direction?: string }).direction ?? '').toUpperCase() === 'BT';
+          const topMargin = Math.max(verticalMargin, maxTitleBandHeight + 16);
+          const bottomMargin = verticalMargin;
+          const expandedTop = globalMinY - (isBt ? bottomMargin : topMargin);
+          const expandedBottom = globalMaxY + (isBt ? topMargin : bottomMargin);
+          const expandedHeight = expandedBottom - expandedTop;
+          const expandedCenterY = (expandedTop + expandedBottom) / 2;
+          for (const lane of topLevelGroups) {
+            lane.y = expandedCenterY;
+            lane.height = expandedHeight;
+            (lane as Node & { swimlaneTitleBandHeight?: number }).swimlaneTitleBandHeight =
+              maxTitleBandHeight;
+          }
+        }
+
+        for (const lane of topLevelGroups) {
           assignTopLaneTitleRect(lane);
         }
       }

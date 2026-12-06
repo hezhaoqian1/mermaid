@@ -1,5 +1,5 @@
 import { getConfig } from '../../../diagram-api/diagramAPI.js';
-import { evaluate } from '../../../config.js';
+import { getEffectiveHtmlLabels } from '../../../config.js';
 import { log } from '../../../logger.js';
 import { select } from 'd3';
 import rough from 'roughjs';
@@ -39,7 +39,7 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
   // `[data-color-id]` rules come from the flowchart stylesheet, which swimlanes reuses.
   stampColorSlot(shapeSvg, node.colorIndex, theme, borderColorArray);
 
-  const useHtmlLabels = evaluate(siteConfig.flowchart.htmlLabels);
+  const useHtmlLabels = getEffectiveHtmlLabels(siteConfig);
 
   // Determine if this is a left-to-right layout (title on left, rotated)
   const isLR = node.direction === 'LR';
@@ -47,11 +47,22 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
   // Create the label and insert it after the rects
   const labelEl = shapeSvg.insert('g').attr('class', 'cluster-label ' + labelClass);
 
+  const padding = node.padding ?? 0;
+
+  // Wrap along the title's rendered axis (vertical lane height in LR, horizontal lane width in TB/TD)
+  // with enough inset so characters never touch lane dividers and TB lanes do not widen past `node.width`.
+  const titleAxisLength = isLR ? node.height : node.width;
+  const wrapPad = isLR ? 16 : Math.max(16, padding);
+  const titleWrapWidth =
+    Number.isFinite(titleAxisLength) && titleAxisLength > wrapPad + 40
+      ? titleAxisLength - wrapPad
+      : node.width;
+
   const text = await createText(labelEl, node.label, {
     style: node.labelStyle,
     useHtmlLabels,
     isNode: true,
-    width: node.width,
+    width: titleWrapWidth,
   });
 
   // Get the size of the label
@@ -65,9 +76,10 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
     dv.attr('height', bbox.height);
   }
 
-  const padding = node.padding ?? 0;
-  const width = node.width <= bbox.width + padding ? bbox.width + padding : node.width;
-  if (node.width <= bbox.width + padding) {
+  // In LR mode, `bbox.width` lies along the vertical axis after -90° rotation, so never widen
+  // horizontal `width` with it.
+  const width = !isLR && node.width <= bbox.width + padding ? bbox.width + padding : node.width;
+  if (!isLR && node.width <= bbox.width + padding) {
     node.diff = (width - node.width) / 2 - padding;
   } else {
     node.diff = -padding;
@@ -85,19 +97,36 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
 
   // Title band sizing - for LR, the title is on the left; for TB, on top.
   //
-  // NOTE: For TB we intentionally use a smaller internal padding so that
-  // the visible gap between the title band and the first row of nodes is
-  // larger. In LR, the original padding works well visually and is kept.
-  const titlePaddingY = isLR ? 4 : 0;
-  const desiredTitleSize = bbox.height + 2 * titlePaddingY;
+  // NOTE: For single-line TB headers we keep 0 vertical padding for fixture parity;
+  // multi-line TB headers and LR headers use 4px breathing room.
+  const titlePaddingY = isLR ? 4 : bbox.height > 25 ? 4 : 0;
+  const layoutTitleBandHeight =
+    !isLR &&
+    typeof node.swimlaneTitleBandHeight === 'number' &&
+    Number.isFinite(node.swimlaneTitleBandHeight)
+      ? node.swimlaneTitleBandHeight
+      : 0;
+  const desiredTitleSize = Math.max(bbox.height + 2 * titlePaddingY, layoutTitleBandHeight);
+  const viewportOffsetX = (bbox.x ?? 0) - (bbox.left ?? 0);
+  const viewportOffsetY = (bbox.y ?? 0) - (bbox.top ?? 0);
 
   let titleRect;
   let bodyRect;
 
   if (isLR) {
     // LR layout: title band is a vertical strip on the left
-    // For rotated text, title width is based on label height (rotated)
-    const titleWidth = Math.max(desiredTitleSize, bbox.height + 2 * titlePaddingY);
+    // For rotated text, title width is based on label height (rotated) and layout-reserved band
+    const reservedBandWidth =
+      node.groupTitleRect &&
+      Number.isFinite(node.groupTitleRect.right) &&
+      Number.isFinite(node.groupTitleRect.left)
+        ? Math.max(0, node.groupTitleRect.right - node.groupTitleRect.left)
+        : 0;
+    const titleWidth = Math.max(
+      desiredTitleSize,
+      bbox.height + 2 * titlePaddingY,
+      reservedBandWidth
+    );
     const bodyX = laneLeft + titleWidth;
     const bodyWidth = Math.max(0, width - titleWidth);
 
@@ -157,7 +186,7 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
     const labelCenterY = node.y;
     labelEl.attr(
       'transform',
-      `translate(${labelCenterX}, ${labelCenterY}) rotate(-90) translate(${-bbox.width / 2}, ${-bbox.height / 2})`
+      `translate(${labelCenterX}, ${labelCenterY}) rotate(-90) translate(${-bbox.width / 2 - viewportOffsetX}, ${-bbox.height / 2 - viewportOffsetY})`
     );
   } else {
     // TB layout (default): title band is a horizontal strip on top
@@ -223,8 +252,8 @@ export const swimlane = async (parent, node, { variant = 'swimlane' } = {}) => {
     }
 
     // Place the label centered within the title band
-    const labelX = node.x - bbox.width / 2;
-    const labelY = laneTop + (titleHeight - bbox.height) / 2;
+    const labelX = node.x - bbox.width / 2 - viewportOffsetX;
+    const labelY = laneTop + (titleHeight - bbox.height) / 2 - viewportOffsetY;
     labelEl.attr('transform', `translate(${labelX}, ${labelY})`);
   }
 
