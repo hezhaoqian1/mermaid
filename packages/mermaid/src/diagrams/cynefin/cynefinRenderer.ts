@@ -6,7 +6,7 @@ import { log } from '../../logger.js';
 import { getConfig as getConfigAPI } from '../../config.js';
 import { getThemeVariables } from '../../themes/theme-default.js';
 import { cleanAndMerge } from '../../utils.js';
-import type { CynefinDB, CynefinDomain, CynefinTransition, DomainName } from './types.js';
+import type { CynefinDB, DomainName } from './types.js';
 import {
   generateFoldPath,
   generateHorizontalBoundary,
@@ -14,55 +14,31 @@ import {
   generateConfusionPath,
   resolveSeed,
 } from './cynefinBoundaries.js';
+import { computeCynefinLayout, sanitizeCynefinFontSizes } from './cynefinLayout.js';
 
-interface DomainMeta {
-  model: string;
-  practice: string;
-}
-
-const DOMAIN_META: Record<DomainName, DomainMeta> = {
-  complex: { model: 'Probe \u2192 Sense \u2192 Respond', practice: 'Emergent Practices' },
-  complicated: { model: 'Sense \u2192 Analyse \u2192 Respond', practice: 'Good Practices' },
-  clear: { model: 'Sense \u2192 Categorise \u2192 Respond', practice: 'Best Practices' },
-  chaotic: { model: 'Act \u2192 Sense \u2192 Respond', practice: 'Novel Practices' },
-  confusion: { model: '', practice: 'Disorder' },
-};
-
-interface DomainLayout {
-  cx: number;
-  cy: number;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-const getDomainLayouts = (width: number, height: number): Record<DomainName, DomainLayout> => {
-  const hw = width / 2;
-  const hh = height / 2;
-  return {
-    complex: { cx: hw / 2, cy: hh / 2, x: 0, y: 0, w: hw, h: hh },
-    complicated: { cx: hw + hw / 2, cy: hh / 2, x: hw, y: 0, w: hw, h: hh },
-    chaotic: { cx: hw / 2, cy: hh + hh / 2, x: 0, y: hh, w: hw, h: hh },
-    clear: { cx: hw + hw / 2, cy: hh + hh / 2, x: hw, y: hh, w: hw, h: hh },
-    confusion: { cx: hw, cy: hh, x: hw * 0.7, y: hh * 0.7, w: hw * 0.6, h: hh * 0.6 },
-  };
-};
-
-interface CynefinDomainColors {
+interface CynefinThemeConfig {
   complexBg: string;
   complicatedBg: string;
   chaoticBg: string;
   clearBg: string;
   confusionBg: string;
+  domainFontSize: number;
+  itemFontSize: number;
 }
 
-/** Resolve only the domain background colors from the cynefin theme block. */
-const getCynefinDomainColors = (): CynefinDomainColors => {
+/** Resolve the cynefin theme block from the current mermaid theme. */
+const getCynefinThemeConfig = (): CynefinThemeConfig & { background: string } => {
   const defaultThemeVariables = getThemeVariables();
   const currentConfig = getConfigAPI();
   const themeVariables = cleanAndMerge(defaultThemeVariables, currentConfig.themeVariables);
-  return themeVariables.cynefin as CynefinDomainColors;
+  const cynefin = themeVariables.cynefin as CynefinThemeConfig;
+  return {
+    ...cynefin,
+    background:
+      typeof themeVariables.background === 'string' && themeVariables.background
+        ? themeVariables.background
+        : '#ffffff',
+  };
 };
 
 /** Maximum items rendered inside the confusion ellipse before overflow badge is shown. */
@@ -76,30 +52,27 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
   const accTitle = db.getAccTitle();
   const accDescription = db.getAccDescription();
   const config = db.getConfig();
-  const domainColors = getCynefinDomainColors();
+  const themeCfg = getCynefinThemeConfig();
 
   log.debug('Rendering Cynefin diagram');
 
-  const width = config.width;
-  const height = config.height;
-  const padding = config.padding;
   const showDomainDescriptions = config.showDomainDescriptions;
-  const boundaryAmplitude = config.boundaryAmplitude;
-  const totalWidth = width + padding * 2;
-  const totalHeight = height + padding * 2;
+  const boundaryAmplitude =
+    typeof config.boundaryAmplitude === 'number' &&
+    Number.isFinite(config.boundaryAmplitude) &&
+    config.boundaryAmplitude >= 0
+      ? config.boundaryAmplitude
+      : 12;
 
   const domainBg: Record<DomainName, string> = {
-    complex: domainColors.complexBg,
-    complicated: domainColors.complicatedBg,
-    clear: domainColors.clearBg,
-    chaotic: domainColors.chaoticBg,
-    confusion: domainColors.confusionBg,
+    complex: themeCfg.complexBg,
+    complicated: themeCfg.complicatedBg,
+    clear: themeCfg.clearBg,
+    chaotic: themeCfg.chaoticBg,
+    confusion: themeCfg.confusionBg,
   };
 
   const svg: SVG = selectSvgElement(id);
-
-  configureSvgSize(svg, totalHeight, totalWidth, config.useMaxWidth ?? true);
-  svg.attr('viewBox', `0 0 ${totalWidth} ${totalHeight}`);
 
   // Accessibility: use <title> element (W3C recommendation for SVG)
   if (accTitle) {
@@ -109,23 +82,152 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
     svg.append('desc').text(accDescription);
   }
 
-  const root = svg.append('g').attr('transform', `translate(${padding}, ${padding})`);
+  // Single-reflow batched measurement pass inside a hidden probe group (cleaned in finally)
+  const measuredWidths = new Map<string, number>();
+  const { domainFontSize, itemFontSize, subtitleFontSize, titleFontSize } =
+    sanitizeCynefinFontSizes(themeCfg.domainFontSize, themeCfg.itemFontSize);
 
-  const layouts = getDomainLayouts(width, height);
+  const probeEntries: {
+    key: string;
+    className: string;
+    text: string;
+    fontSize: number;
+    fontWeight?: string;
+    fontStyle?: string;
+  }[] = [];
+  const seenKeys = new Set<string>();
+  const enqueueProbe = (
+    key: string,
+    className: string,
+    text: string,
+    fontSize: number,
+    fontWeight?: string,
+    fontStyle?: string
+  ) => {
+    if (!text || seenKeys.has(key)) {
+      return;
+    }
+    seenKeys.add(key);
+    probeEntries.push({ key, className, text, fontSize, fontWeight, fontStyle });
+  };
+
+  if (title) {
+    enqueueProbe(`title:${title}`, 'cynefinTitle', title, titleFontSize, 'bold');
+  }
+  const allDomainNames: DomainName[] = ['complex', 'complicated', 'chaotic', 'clear', 'confusion'];
+  for (const dName of allDomainNames) {
+    const labelStr = dName.charAt(0).toUpperCase() + dName.slice(1);
+    enqueueProbe(`domain:${labelStr}`, 'cynefinDomainLabel', labelStr, domainFontSize, 'bold');
+    const dom = domains.get(dName);
+    if (dom) {
+      for (const item of dom.items) {
+        enqueueProbe(`item:${item.label}`, 'cynefinItemText', item.label, itemFontSize);
+      }
+      if (dName === 'confusion' && dom.items.length > MAX_CONFUSION_ITEMS) {
+        const ov = `+${dom.items.length - MAX_CONFUSION_ITEMS} more`;
+        enqueueProbe(`overflow:${ov}`, 'cynefinItemText', ov, itemFontSize);
+      }
+    }
+  }
+  if (showDomainDescriptions) {
+    for (const sub of [
+      'Probe \u2192 Sense \u2192 Respond',
+      'Emergent Practices',
+      'Sense \u2192 Analyse \u2192 Respond',
+      'Good Practices',
+      'Sense \u2192 Categorise \u2192 Respond',
+      'Best Practices',
+      'Act \u2192 Sense \u2192 Respond',
+      'Novel Practices',
+      'Disorder',
+    ]) {
+      enqueueProbe(`sub:${sub}`, 'cynefinSubtitle', sub, subtitleFontSize, undefined, 'italic');
+    }
+  }
+  for (const tr of transitions) {
+    if (tr.label) {
+      enqueueProbe(
+        `arrow:${tr.label.trim()}`,
+        'cynefinArrowLabel',
+        tr.label.trim(),
+        subtitleFontSize
+      );
+    }
+  }
+
+  const probeGroup = svg.append('g').attr('visibility', 'hidden');
+  try {
+    const probeNodes: { key: string; node: SVGTextElement | null }[] = [];
+    for (const entry of probeEntries) {
+      const el = probeGroup
+        .append('text')
+        .attr('class', entry.className)
+        .attr('font-size', `${entry.fontSize}px`)
+        .text(entry.text);
+      if (entry.fontWeight) {
+        el.attr('font-weight', entry.fontWeight);
+      }
+      if (entry.fontStyle) {
+        el.attr('font-style', entry.fontStyle);
+      }
+      probeNodes.push({ key: entry.key, node: el.node() });
+    }
+    for (const { key, node } of probeNodes) {
+      if (node && typeof node.getBBox === 'function') {
+        try {
+          const bbox = node.getBBox();
+          if (Number.isFinite(bbox.width) && bbox.width > 0) {
+            measuredWidths.set(key, bbox.width);
+          }
+        } catch {
+          // Fallback to analytical width estimator in computeCynefinLayout
+        }
+      }
+    }
+  } finally {
+    probeGroup.remove();
+  }
+
+  const computed = computeCynefinLayout({
+    domains,
+    transitions,
+    title,
+    baseWidth: config.width,
+    baseHeight: config.height,
+    padding: config.padding,
+    showDomainDescriptions,
+    domainFontSize: themeCfg.domainFontSize,
+    itemFontSize: themeCfg.itemFontSize,
+    maxConfusionItems: MAX_CONFUSION_ITEMS,
+    measuredWidths,
+  });
+
+  const { width, height, padding, titleHeight, totalWidth, totalHeight } = computed;
+
+  configureSvgSize(svg, totalHeight, totalWidth, config.useMaxWidth ?? true);
+  svg.attr('viewBox', `0 0 ${totalWidth} ${totalHeight}`);
+
+  const root = svg.append('g').attr('transform', `translate(${padding}, ${padding + titleHeight})`);
+
   const seed = resolveSeed(config.seed, id);
 
   // 1. Domain background rectangles
   const bgGroup = root.append('g').attr('class', 'cynefin-backgrounds');
-  const quadrantDomains: DomainName[] = ['complex', 'complicated', 'chaotic', 'clear'];
+  const quadrantDomains: ('complex' | 'complicated' | 'chaotic' | 'clear')[] = [
+    'complex',
+    'complicated',
+    'chaotic',
+    'clear',
+  ];
   for (const domainName of quadrantDomains) {
-    const layout = layouts[domainName];
+    const rect = computed.domainRects[domainName];
     bgGroup
       .append('rect')
       .attr('class', 'cynefinDomain')
-      .attr('x', layout.x)
-      .attr('y', layout.y)
-      .attr('width', layout.w)
-      .attr('height', layout.h)
+      .attr('x', rect.x)
+      .attr('y', rect.y)
+      .attr('width', rect.width)
+      .attr('height', rect.height)
       .attr('fill', domainBg[domainName])
       .attr('fill-opacity', 0.4)
       .attr('stroke', 'none');
@@ -153,203 +255,106 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
     .attr('d', generateCliffPath(width, height))
     .attr('fill', 'none');
 
-  // 4. Confusion ellipse (center overlay) — stroke handled by .cynefinConfusion CSS class
-  // Using width*0.15 and height*0.15 gives enough room for up to ~3 item badges
-  const confusionRx = width * 0.15;
-  const confusionRy = height * 0.15;
+  // 4. Confusion ellipse (center overlay) — dynamically sized to enclose all confusion items
   root
     .append('path')
     .attr('class', 'cynefinConfusion')
-    .attr('d', generateConfusionPath(width / 2, height / 2, confusionRx, confusionRy))
+    .attr(
+      'd',
+      generateConfusionPath(
+        computed.confusionCx,
+        computed.confusionCy,
+        computed.confusionRx,
+        computed.confusionRy
+      )
+    )
     .attr('fill', domainBg.confusion)
     .attr('fill-opacity', 0.5);
 
-  // 5. Domain name labels — text styling handled by .cynefinDomainLabel CSS class
+  // 5. Domain name labels
   const labelGroup = root.append('g').attr('class', 'cynefin-labels');
-  for (const domainName of quadrantDomains) {
-    const layout = layouts[domainName];
+  for (const domainName of allDomainNames) {
+    const hdr = computed.headers[domainName];
     labelGroup
       .append('text')
       .attr('class', 'cynefinDomainLabel')
-      .attr('x', layout.cx)
-      .attr('y', showDomainDescriptions ? layout.cy - 30 : layout.cy)
+      .attr('x', hdr.cx)
+      .attr('y', hdr.labelY)
       .attr('text-anchor', 'middle')
       .attr('dominant-baseline', 'middle')
       .text(domainName.charAt(0).toUpperCase() + domainName.slice(1));
   }
 
-  // Confusion label
-  labelGroup
-    .append('text')
-    .attr('class', 'cynefinDomainLabel')
-    .attr('x', width / 2)
-    .attr('y', showDomainDescriptions ? height / 2 - 10 : height / 2)
-    .attr('text-anchor', 'middle')
-    .attr('dominant-baseline', 'middle')
-    .text('Confusion');
-
-  // 6. Domain description subtitles — text styling handled by .cynefinSubtitle CSS class
+  // 6. Domain description subtitles
   if (showDomainDescriptions) {
     const subtitleGroup = root.append('g').attr('class', 'cynefin-subtitles');
-    for (const domainName of quadrantDomains) {
-      const layout = layouts[domainName];
-      const meta = DOMAIN_META[domainName];
-
-      subtitleGroup
-        .append('text')
-        .attr('class', 'cynefinSubtitle')
-        .attr('x', layout.cx)
-        .attr('y', layout.cy - 10)
-        .attr('text-anchor', 'middle')
-        .attr('dominant-baseline', 'middle')
-        .text(meta.model);
-
-      subtitleGroup
-        .append('text')
-        .attr('class', 'cynefinSubtitle')
-        .attr('x', layout.cx)
-        .attr('y', layout.cy + 5)
-        .attr('text-anchor', 'middle')
-        .attr('dominant-baseline', 'middle')
-        .text(meta.practice);
+    for (const domainName of allDomainNames) {
+      const hdr = computed.headers[domainName];
+      if (hdr.model) {
+        subtitleGroup
+          .append('text')
+          .attr('class', 'cynefinSubtitle')
+          .attr('x', hdr.cx)
+          .attr('y', hdr.modelY)
+          .attr('text-anchor', 'middle')
+          .attr('dominant-baseline', 'middle')
+          .text(hdr.model);
+      }
+      if (hdr.practice) {
+        subtitleGroup
+          .append('text')
+          .attr('class', 'cynefinSubtitle')
+          .attr('x', hdr.cx)
+          .attr('y', hdr.practiceY)
+          .attr('text-anchor', 'middle')
+          .attr('dominant-baseline', 'middle')
+          .text(hdr.practice);
+      }
     }
-
-    // Confusion subtitle
-    subtitleGroup
-      .append('text')
-      .attr('class', 'cynefinSubtitle')
-      .attr('x', width / 2)
-      .attr('y', height / 2 + 8)
-      .attr('text-anchor', 'middle')
-      .attr('dominant-baseline', 'middle')
-      .text(DOMAIN_META.confusion.practice);
   }
 
-  // 7. Items as text badges within each domain
+  // 7. Wrapped, collision-free item badges within each domain
   const itemGroup = root.append('g').attr('class', 'cynefin-items');
-  const itemHeight = 26;
-  const itemPaddingX = 10;
+  for (const badge of computed.badges) {
+    const g = itemGroup.append('g').attr('transform', `translate(${badge.x}, ${badge.y})`);
 
-  const allDomains: DomainName[] = ['complex', 'complicated', 'chaotic', 'clear', 'confusion'];
-  for (const domainName of allDomains) {
-    const domain: CynefinDomain | undefined = domains.get(domainName);
-    if (!domain || domain.items.length === 0) {
-      continue;
-    }
+    g.append('rect')
+      .attr('class', badge.isOverflow ? 'cynefinItemOverflow' : 'cynefinItem')
+      .attr('x', 0)
+      .attr('y', 0)
+      .attr('width', badge.width)
+      .attr('height', badge.height)
+      .attr('rx', 4)
+      .attr('ry', 4)
+      .attr('fill', domainBg[badge.domain])
+      .attr('fill-opacity', badge.isOverflow ? 0.6 : 0.95);
 
-    const layout = layouts[domainName];
-    const isConfusion = domainName === 'confusion';
+    const textEl = g
+      .append('text')
+      .attr('class', 'cynefinItemText')
+      .attr('x', badge.width / 2)
+      .attr('text-anchor', 'middle')
+      .attr('dominant-baseline', 'central');
 
-    // For confusion: cap items and center the block around the ellipse center.
-    // For quadrant domains: start below the label/subtitle area.
-    let itemsToRender = domain.items;
-    let overflowCount = 0;
-    if (isConfusion && domain.items.length > MAX_CONFUSION_ITEMS) {
-      overflowCount = domain.items.length - MAX_CONFUSION_ITEMS;
-      itemsToRender = domain.items.slice(0, MAX_CONFUSION_ITEMS);
-    }
-
-    let startY: number;
-    if (isConfusion) {
-      // Center the item block below the label within the ellipse
-      const labelOffset = showDomainDescriptions ? 22 : 14;
-      startY = layout.cy + labelOffset;
+    if (badge.lines.length <= 1) {
+      textEl.attr('y', badge.height / 2).text(badge.lines[0] ?? badge.label);
     } else {
-      startY = layout.cy + (showDomainDescriptions ? 25 : 15);
-    }
-
-    // Render item badges using getBBox() for accurate width measurement
-    [...itemsToRender].forEach((item, idx) => {
-      const itemY = startY + idx * (itemHeight + 4);
-      const g = itemGroup.append('g');
-
-      // Append text first to measure actual rendered width
-      const textEl = g
-        .append('text')
-        .attr('class', 'cynefinItemText')
-        .attr('x', 0)
-        .attr('y', itemHeight / 2)
-        .attr('text-anchor', 'middle')
-        .attr('dominant-baseline', 'central')
-        .text(item.label);
-
-      // Measure rendered text width; fall back to character-count heuristic if unavailable
-      let measuredWidth = item.label.length * 7;
-      const textNode = textEl.node();
-      if (textNode && typeof textNode.getBBox === 'function') {
-        const bbox = textNode.getBBox();
-        if (bbox.width > 0) {
-          measuredWidth = bbox.width;
-        }
-      }
-
-      const badgeWidth = measuredWidth + itemPaddingX * 2;
-      const itemX = layout.cx - badgeWidth / 2;
-
-      g.attr('transform', `translate(${itemX}, ${itemY})`);
-
-      // Insert rect behind the text, sized to measured badge width
-      g.insert('rect', 'text')
-        .attr('class', 'cynefinItem')
-        .attr('x', 0)
-        .attr('y', 0)
-        .attr('width', badgeWidth)
-        .attr('height', itemHeight)
-        .attr('rx', 4)
-        .attr('ry', 4)
-        .attr('fill', domainBg[domainName])
-        .attr('fill-opacity', 0.95);
-
-      // Centre text within badge
-      textEl.attr('x', badgeWidth / 2).attr('y', itemHeight / 2);
-    });
-
-    // Overflow badge: "+N more" when confusion has more items than MAX_CONFUSION_ITEMS
-    if (overflowCount > 0) {
-      const overflowY = startY + itemsToRender.length * (itemHeight + 4);
-      const overflowLabel = `+${overflowCount} more`;
-      const g = itemGroup.append('g');
-
-      const textEl = g
-        .append('text')
-        .attr('class', 'cynefinItemText')
-        .attr('x', 0)
-        .attr('y', itemHeight / 2)
-        .attr('text-anchor', 'middle')
-        .attr('dominant-baseline', 'central')
-        .text(overflowLabel);
-
-      let measuredWidth = overflowLabel.length * 7;
-      const textNode = textEl.node();
-      if (textNode && typeof textNode.getBBox === 'function') {
-        const bbox = textNode.getBBox();
-        if (bbox.width > 0) {
-          measuredWidth = bbox.width;
-        }
-      }
-
-      const badgeWidth = measuredWidth + itemPaddingX * 2;
-      const itemX = layout.cx - badgeWidth / 2;
-
-      g.attr('transform', `translate(${itemX}, ${overflowY})`);
-
-      g.insert('rect', 'text')
-        .attr('class', 'cynefinItemOverflow')
-        .attr('x', 0)
-        .attr('y', 0)
-        .attr('width', badgeWidth)
-        .attr('height', itemHeight)
-        .attr('rx', 4)
-        .attr('ry', 4)
-        .attr('fill', domainBg[domainName])
-        .attr('fill-opacity', 0.6);
-
-      textEl.attr('x', badgeWidth / 2).attr('y', itemHeight / 2);
+      const totalTextH = badge.lines.length * badge.lineHeight;
+      const firstLineY = (badge.height - totalTextH) / 2 + badge.lineHeight / 2;
+      textEl.attr('y', firstLineY);
+      badge.lines.forEach((line, idx) => {
+        textEl
+          .append('tspan')
+          .attr('x', badge.width / 2)
+          .attr('y', firstLineY + idx * badge.lineHeight)
+          .attr('dominant-baseline', 'central')
+          .text(line);
+      });
     }
   }
 
-  // 8. Transition arrows between domain centers
-  if (transitions.length > 0) {
+  // 8. Non-piercing transition arrows routed through open corridors + pill labels
+  if (computed.transitions.length > 0) {
     const defs = svg.select('defs').empty() ? svg.append('defs') : svg.select('defs');
     const markerId = `cynefin-arrow-${id}`;
 
@@ -368,68 +373,70 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
 
     const arrowGroup = root.append('g').attr('class', 'cynefin-arrows');
 
-    transitions.forEach((transition: CynefinTransition) => {
-      const fromLayout = layouts[transition.from];
-      const toLayout = layouts[transition.to];
-      if (!fromLayout || !toLayout) {
-        return;
-      }
-
-      // Self-loops are filtered at the DB level; guard here handles any edge case
-      if (transition.from === transition.to) {
-        log.warn(`Cynefin renderer: skipping self-loop on domain "${transition.from}"`);
-        return;
-      }
-
-      // All math in root-local (unpadded) coordinates to match the <g> transform.
-      const x1 = fromLayout.cx;
-      const y1 = fromLayout.cy;
-      const x2 = toLayout.cx;
-      const y2 = toLayout.cy;
-
-      // Quadratic bezier with perpendicular offset
-      const mx = (x1 + x2) / 2;
-      const my = (y1 + y2) / 2;
-      const dx = x2 - x1;
-      const dy = y2 - y1;
-      const len = Math.sqrt(dx * dx + dy * dy);
-      const offsetAmount = len * 0.15;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const cpx = mx + nx * offsetAmount;
-      const cpy = my + ny * offsetAmount;
-
+    for (const tr of computed.transitions) {
+      const pathD =
+        tr.cp1x !== undefined &&
+        tr.cp1y !== undefined &&
+        tr.cp2x !== undefined &&
+        tr.cp2y !== undefined
+          ? `M${tr.x1},${tr.y1} C${tr.cp1x},${tr.cp1y} ${tr.cp2x},${tr.cp2y} ${tr.x2},${tr.y2}`
+          : `M${tr.x1},${tr.y1} Q${tr.cpx},${tr.cpy} ${tr.x2},${tr.y2}`;
       arrowGroup
         .append('path')
         .attr('class', 'cynefinArrowLine')
-        .attr('d', `M${x1},${y1} Q${cpx},${cpy} ${x2},${y2}`)
+        .attr('d', pathD)
         .attr('fill', 'none')
         .attr('marker-end', `url(#${markerId})`);
 
-      // Optional label — text styling handled by .cynefinArrowLabel CSS class
-      if (transition.label) {
+      if (tr.label) {
+        arrowGroup
+          .append('rect')
+          .attr('class', 'cynefinArrowLabelBg')
+          .attr('x', tr.labelX - tr.labelWidth / 2)
+          .attr('y', tr.labelY - tr.labelHeight / 2)
+          .attr('width', tr.labelWidth)
+          .attr('height', tr.labelHeight)
+          .attr('rx', 4)
+          .attr('ry', 4)
+          .attr('fill', themeCfg.background)
+          .attr('fill-opacity', 0.88);
+
         arrowGroup
           .append('text')
           .attr('class', 'cynefinArrowLabel')
-          .attr('x', cpx)
-          .attr('y', cpy - 6)
+          .attr('x', tr.labelX)
+          .attr('y', tr.labelY)
           .attr('text-anchor', 'middle')
-          .attr('dominant-baseline', 'auto')
-          .text(transition.label);
+          .attr('dominant-baseline', 'central')
+          .text(tr.label);
       }
-    });
+    }
   }
 
-  // Title — text styling handled by .cynefinTitle CSS class
-  if (title) {
-    root
+  // 9. Title in dedicated headroom above the Cynefin grid (multi-line safe)
+  if (computed.titleLines.length > 0) {
+    const titleEl = root
       .append('text')
       .attr('class', 'cynefinTitle')
       .attr('x', width / 2)
-      .attr('y', -padding / 2)
       .attr('text-anchor', 'middle')
-      .attr('dominant-baseline', 'middle')
-      .text(title);
+      .attr('dominant-baseline', 'central');
+
+    if (computed.titleLines.length === 1) {
+      titleEl.attr('y', computed.titleY).text(computed.titleLines[0]);
+    } else {
+      const blockH = computed.titleLines.length * computed.titleLineHeight;
+      const firstY = computed.titleY - blockH / 2 + computed.titleLineHeight / 2;
+      titleEl.attr('y', firstY);
+      computed.titleLines.forEach((line, idx) => {
+        titleEl
+          .append('tspan')
+          .attr('x', width / 2)
+          .attr('y', firstY + idx * computed.titleLineHeight)
+          .attr('dominant-baseline', 'central')
+          .text(line);
+      });
+    }
   }
 };
 

@@ -2,6 +2,7 @@ import type { DiagramStylesProvider } from '../../diagram-api/types.js';
 import { cleanAndMerge } from '../../utils.js';
 import { getThemeVariables } from '../../themes/theme-default.js';
 import { getConfig as getConfigAPI } from '../../config.js';
+import { sanitizeCynefinFontSizes } from './cynefinLayout.js';
 
 /**
  * Resolve the cynefin-specific theme block from the current mermaid theme.
@@ -26,19 +27,27 @@ const getCynefinTheme = () => {
   };
 };
 
+const safeStrokeWidth = (value: unknown, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+
 export const styles: DiagramStylesProvider = () => {
   const t = getCynefinTheme();
+  const { domainFontSize, itemFontSize, subtitleFontSize, titleFontSize } =
+    sanitizeCynefinFontSizes(t.domainFontSize, t.itemFontSize);
+  const boundaryWidth = safeStrokeWidth(t.boundaryWidth, 2);
+  const cliffWidth = safeStrokeWidth(t.cliffWidth, 4);
+  const arrowWidth = safeStrokeWidth(t.arrowWidth, 1.5);
   return `
 	.cynefinDomain {
 		stroke: none;
 	}
 	.cynefinDomainLabel {
-		font-size: ${t.domainFontSize}px;
+		font-size: ${domainFontSize}px;
 		font-weight: bold;
 		fill: ${t.labelColor};
 	}
 	.cynefinSubtitle {
-		font-size: ${t.itemFontSize - 1}px;
+		font-size: ${subtitleFontSize}px;
 		fill: ${t.textColor};
 		font-style: italic;
 	}
@@ -48,7 +57,7 @@ export const styles: DiagramStylesProvider = () => {
 		stroke-width: 1;
 	}
 	.cynefinItemText {
-		font-size: ${t.itemFontSize}px;
+		font-size: ${itemFontSize}px;
 		fill: ${t.textColor};
 	}
 	.cynefinItemOverflow {
@@ -59,12 +68,12 @@ export const styles: DiagramStylesProvider = () => {
 	}
 	.cynefinBoundary {
 		stroke: ${t.boundaryColor};
-		stroke-width: ${t.boundaryWidth};
+		stroke-width: ${boundaryWidth};
 		stroke-dasharray: 6 3;
 	}
 	.cynefinCliff {
 		stroke: ${t.cliffColor};
-		stroke-width: ${t.cliffWidth};
+		stroke-width: ${cliffWidth};
 	}
 	.cynefinConfusion {
 		stroke: ${t.boundaryColor};
@@ -73,7 +82,7 @@ export const styles: DiagramStylesProvider = () => {
 	}
 	.cynefinArrowLine {
 		stroke: ${t.arrowColor};
-		stroke-width: ${t.arrowWidth};
+		stroke-width: ${arrowWidth};
 		fill: none;
 	}
 	.cynefinArrowHead {
@@ -81,11 +90,14 @@ export const styles: DiagramStylesProvider = () => {
 		stroke: none;
 	}
 	.cynefinArrowLabel {
-		font-size: ${t.itemFontSize - 1}px;
+		font-size: ${subtitleFontSize}px;
 		fill: ${t.textColor};
 	}
+	.cynefinArrowLabelBg {
+		stroke: none;
+	}
 	.cynefinTitle {
-		font-size: ${t.domainFontSize + 2}px;
+		font-size: ${titleFontSize}px;
 		font-weight: bold;
 		fill: ${t.labelColor};
 	}
