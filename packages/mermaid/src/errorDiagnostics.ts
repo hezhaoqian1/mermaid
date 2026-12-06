@@ -1,4 +1,4 @@
-// cspell:ignore accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing aporia aporetic attr automator autonumber bigint bigserial bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle erdiagram eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nvarchar packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml
+// cspell:ignore abnf accdescr acctitle activat activtate activte actvate agenflow agentflow agentflowbeta agentflowchart agentflowdiagram agentflows agentflwo agntflow allowmixing anbf aporia aporetic attr automator autonumber bigint bigserial bnf bottomtop boxdrawing bytea causeandeffect causeeffect causeeffectdiagram charclass cherrypick chevrotain circ classdef classdiagram clob curv cyl cynefin cynefinbeta cynefinchart cynefindiagram cynefinframework cynefins datastore datetime deaccelerator deaccelerators deactivat deactive deactivte deactvate decelerator dedented descr designconstraint diam disactivate docrefs doublecircle ebnf enbf erdiagram eventmodel eventmodeling eventmodelingbeta eventmodelingchart eventmodelingdiagram eventmodelin eventmodelling eventmodling evntmodeling figma fishbone fishbonechart fishbonediagram fishbones float32 float64 framedrectangle fullwidth functionalrequirement gitgraph guid herringbone herringbonediagram herringbones imfo inbo indo inffo infobeta infochart infodiagram infs int32 int64 interfacerequirement ishikari ishikawa ishikawabeta ishikawachart ishikawadiagram ishikawas ishikwa jsobj jsonb kanban kanbaner kanbanism kanbanize kanbans langium leanright leftright levenshtein lindoc lineddocument linkstyle markerless mindmap multiword newpage nonterm nonterminal nonterminals numval nvarchar oneormore packetful packetize performancerequirement physicalrequirement proc procs punct quadrantchart railraod railroadabnf railroadbeta railroaddiagram railroadebnf railroadpeg railrod readmodel readmodels refdoc refdocs requirementdiagram resetframe rgbacolor rgbcolor rightleft roundedrect rulename rulenames sankey seqdiagram sequencechart sequencediagram sequencediagrams showinfo singleline skinparam smallint spaceline spacelist squarerect statediagram subproc swimlane swimlanes syntaxdiagram timeframe timestamptz tinyint topbottom topdown treemap treemapped treemapper treemapping treemaps treeview treeviews uint unactivate unput unquoted usecase usecases varbinary varchar venned venner venning venns verificationmethod verifymethods wardely wardley wardleybeta wardleychart wardleydiagram wardleymap wardleymaps wardleys wardly xychart zenuml zeroormore
 import * as yaml from 'js-yaml';
 import { directiveRegex, matchFrontMatter, normalizeHtmlTagQuotes } from './diagram-api/regexes.js';
 
@@ -1264,6 +1264,10 @@ const KNOWN_DIAGRAM_KEYWORDS = [
   'cynefin-beta',
   'info',
   'eventmodeling',
+  'railroad-beta',
+  'railroad-ebnf-beta',
+  'railroad-abnf-beta',
+  'railroad-peg-beta',
   'C4Context',
   'C4Container',
   'C4Component',
@@ -2436,6 +2440,210 @@ const normalizeEventModelingHeaderRest = (headerRest: string | undefined): strin
   return undefined;
 };
 
+export type RailroadSubMode = 'ir' | 'ebnf' | 'abnf' | 'peg';
+
+const getRailroadCanonicalHeader = (mode: RailroadSubMode): string => {
+  switch (mode) {
+    case 'ir':
+      return 'railroad-beta';
+    case 'ebnf':
+      return 'railroad-ebnf-beta';
+    case 'abnf':
+      return 'railroad-abnf-beta';
+    case 'peg':
+      return 'railroad-peg-beta';
+  }
+};
+
+const getRailroadModeFromCanonical = (canonical: string): RailroadSubMode | undefined => {
+  switch (canonical) {
+    case 'railroad-beta':
+      return 'ir';
+    case 'railroad-ebnf-beta':
+      return 'ebnf';
+    case 'railroad-abnf-beta':
+      return 'abnf';
+    case 'railroad-peg-beta':
+      return 'peg';
+    default:
+      return undefined;
+  }
+};
+
+const RAILROAD_EXCLUDED_HEADER_WORD_RE =
+  /^(?:rails?|railing|railways?|roads?|roadways?|pegs?|pegged|pegging|pegboard)(?:$|[\s!,.:;?：；])/i;
+
+const RAILROAD_EBNF_ALIAS_RE =
+  /^(?:railroad[_-]?e?bnf(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?|e?bnf(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?)$/i;
+
+const RAILROAD_ABNF_ALIAS_RE =
+  /^(?:railroad[_-]?abnf(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?|abnf(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?)$/i;
+
+const RAILROAD_PEG_ALIAS_RE =
+  /^(?:railroad[_-]?peg(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?|peg[_-](?:beta|alpha|v\d+|diagrams?|charts?)|peg(?:beta|diagrams?|charts?))$/i;
+
+const RAILROAD_GENERIC_ALIAS_RE =
+  /^(?:railroad(?:[_-]?(?:beta|alpha|v\d+|diagrams?|charts?))?|syntax[_-]?diagrams?)$/i;
+
+const hasPegBodySyntax = (rawLines: readonly string[], headerIdx: number): boolean => {
+  const scanLimit = Math.min(rawLines.length, headerIdx + 41);
+  for (let i = headerIdx + 1; i < scanLimit; i++) {
+    const raw = rawLines[i] ?? '';
+    if (raw.trim().length === 0 || isCommentRawLine(raw)) {
+      continue;
+    }
+    const sample = raw.length > 256 ? raw.slice(0, 256) : raw;
+    if (/^\s*[A-Z_a-z][\w-]*[\t ]*<-/.test(sample)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const inferRailroadModeFromBody = (
+  rawLines: readonly string[],
+  headerIdx: number
+): RailroadSubMode => {
+  const scanLimit = Math.min(rawLines.length, headerIdx + 41);
+  let ebnfSignals = 0;
+  let abnfSignals = 0;
+  let hasEqRule = false;
+  for (let i = headerIdx + 1; i < scanLimit; i++) {
+    const raw = rawLines[i] ?? '';
+    const trimmed = raw.trimStart();
+    if (trimmed.length === 0 || isCommentRawLine(raw)) {
+      continue;
+    }
+    const sample = trimmed.length > 512 ? trimmed.slice(0, 512) : trimmed;
+    if (sample.startsWith('#') || /^[A-Z_a-z][\w-]*[\t ]*<-/.test(sample)) {
+      return 'peg';
+    }
+    if (
+      /\b(?:sequence|choice|optional|oneOrMore|zeroOrMore|terminal|nonterminal|special)[\t ]*\(/.test(
+        sample
+      )
+    ) {
+      return 'ir';
+    }
+    if (sample.startsWith('/*') || sample.startsWith('(*')) {
+      ebnfSignals++;
+      continue;
+    }
+    if (/^[A-Z_a-z][\w-]*[\t ]*::=/.test(sample)) {
+      ebnfSignals++;
+      continue;
+    }
+    if (/^[A-Z_a-z][\w-]*[\t ]*=/.test(sample)) {
+      hasEqRule = true;
+    }
+    if (
+      /%[BDXbdx][\dA-Fa-f]+/.test(sample) ||
+      /(?:^|[\s(/[])\d*\*\d*(?=["%(A-Z[a-z])/.test(sample)
+    ) {
+      abnfSignals++;
+    }
+    let inQuote = '';
+    for (let k = 0; k < sample.length; k++) {
+      const ch = sample.charAt(k);
+      if (inQuote.length > 0) {
+        if (ch === '\\' && k + 1 < sample.length) {
+          k++;
+        } else if (ch === inQuote) {
+          inQuote = '';
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        if (ch === "'") {
+          ebnfSignals++;
+        }
+      } else if (ch === '%' && sample.charAt(k + 1) === '%') {
+        break;
+      } else if (ch === '|' || ch === '{' || ch === '}') {
+        ebnfSignals++;
+      } else if (ch === '/' && sample.charAt(k + 1) !== '*') {
+        abnfSignals++;
+      } else if (ch === '/' && sample.charAt(k + 1) === '*') {
+        ebnfSignals++;
+        break;
+      }
+    }
+  }
+  if (abnfSignals > 0 && ebnfSignals === 0) {
+    return 'abnf';
+  }
+  if (ebnfSignals > 0 || hasEqRule) {
+    return 'ebnf';
+  }
+  return 'ir';
+};
+
+const resolveRailroadHeaderAlias = (
+  lowerToken: string,
+  rawLines: readonly string[],
+  headerIdx: number
+): { mode: RailroadSubMode; canonical: string } | undefined => {
+  if (RAILROAD_EBNF_ALIAS_RE.test(lowerToken)) {
+    return { mode: 'ebnf', canonical: 'railroad-ebnf-beta' };
+  }
+  if (RAILROAD_ABNF_ALIAS_RE.test(lowerToken)) {
+    return { mode: 'abnf', canonical: 'railroad-abnf-beta' };
+  }
+  if (RAILROAD_PEG_ALIAS_RE.test(lowerToken)) {
+    return { mode: 'peg', canonical: 'railroad-peg-beta' };
+  }
+  if (RAILROAD_GENERIC_ALIAS_RE.test(lowerToken)) {
+    const mode =
+      lowerToken === 'railroad-beta' ? 'ir' : inferRailroadModeFromBody(rawLines, headerIdx);
+    return { mode, canonical: getRailroadCanonicalHeader(mode) };
+  }
+  return undefined;
+};
+
+const RAILROAD_INLINE_META_START_RE =
+  /^(?:title(?=$|[\t ]|%%)|accTitle[\t ]*:|accDescr(?:[\t ]*:|\s*{|$)|%%(?!{))/;
+
+const normalizeRailroadHeaderRest = (
+  headerRest: string | undefined,
+  mode: RailroadSubMode
+): string | undefined => {
+  if (headerRest === undefined) {
+    return undefined;
+  }
+  const trimmed = headerRest.trim();
+  if (trimmed.length === 0 || /^[:;：；]+$/.test(trimmed)) {
+    return '';
+  }
+  if (trimmed.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  if (trimmed.startsWith('%%{') && stripInlineDirectivesLinear(trimmed).trim().length === 0) {
+    return ` ${trimmed}`;
+  }
+  let candidate = trimmed;
+  if (
+    candidate.startsWith(':') ||
+    candidate.startsWith(';') ||
+    candidate.startsWith('：') ||
+    candidate.startsWith('；')
+  ) {
+    candidate = candidate.slice(1).trim();
+    if (candidate.length === 0) {
+      return '';
+    }
+  }
+  if (
+    RAILROAD_INLINE_META_START_RE.test(candidate) ||
+    ((mode === 'ir' || mode === 'ebnf') && candidate.startsWith('/*')) ||
+    (mode === 'ebnf' && candidate.startsWith('(*')) ||
+    (mode === 'peg' && candidate.startsWith('#'))
+  ) {
+    return ` ${candidate}`;
+  }
+  return undefined;
+};
+
 const isJsWhitespaceCode = (code: number): boolean =>
   code === 0x20 ||
   code === 0x09 ||
@@ -3438,6 +3646,46 @@ const detectUnknownDiagramHeader = (
           ).suggestion,
         };
       }
+      if (!RAILROAD_EXCLUDED_HEADER_WORD_RE.test(usecasePrefixLower)) {
+        const rrAlias = resolveRailroadHeaderAlias(usecasePrefixLower, rawLines, headerIdx);
+        if (rrAlias !== undefined) {
+          const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+          const normalizedRest = normalizeRailroadHeaderRest(combinedRest, rrAlias.mode);
+          const candidate =
+            normalizedRest !== undefined ? `${rrAlias.canonical}${normalizedRest}` : undefined;
+          return {
+            code: 'FULLWIDTH_PUNCTUATION',
+            line: headerLineNumber,
+            column: column + firstFwIdx,
+            hint: `Full-width characters detected in Railroad diagram header '${displayToken}'. Use ASCII '${rrAlias.canonical}'.`,
+            suggestion: evaluateRailroadPatchedLine(
+              rawLines,
+              headerIdx,
+              headerLineNumber,
+              candidate,
+              rrAlias.mode
+            ).suggestion,
+          };
+        }
+      } else if (usecasePrefixLower === 'peg' && hasPegBodySyntax(rawLines, headerIdx)) {
+        const combinedRest = headerRest !== undefined ? `${usecaseTail}${headerRest}` : undefined;
+        const normalizedRest = normalizeRailroadHeaderRest(combinedRest, 'peg');
+        const candidate =
+          normalizedRest !== undefined ? `railroad-peg-beta${normalizedRest}` : undefined;
+        return {
+          code: 'FULLWIDTH_PUNCTUATION',
+          line: headerLineNumber,
+          column: column + firstFwIdx,
+          hint: `Full-width characters detected in Railroad PEG diagram header '${displayToken}'. Use ASCII 'railroad-peg-beta'.`,
+          suggestion: evaluateRailroadPatchedLine(
+            rawLines,
+            headerIdx,
+            headerLineNumber,
+            candidate,
+            'peg'
+          ).suggestion,
+        };
+      }
     }
   }
 
@@ -3808,6 +4056,108 @@ const detectUnknownDiagramHeader = (
     }
   }
 
+  // Spaced Railroad headers (`railroad ebnf`, `railroad abnf`, `railroad peg`, `railroad bnf`,
+  // `railroad beta`, `railroad diagram`, `syntax diagram`, `ebnf beta`, `abnf beta`, `peg beta`)
+  if (lowerToken === 'railroad' && headerRest !== undefined) {
+    const spacedRr =
+      /^[\t ]+(?:(ebnf|bnf|abnf|peg)(?:[\t ]+(?:beta|alpha|v\d+|diagrams?|charts?))?|(?:beta|alpha|v\d+|diagrams?|charts?))(?=$|[\s:;：；]|%%|\/\*|\(\*|#)/i.exec(
+        headerRest
+      );
+    if (spacedRr) {
+      const subTag = (spacedRr[1] ?? '').toLowerCase();
+      const mode: RailroadSubMode =
+        subTag === 'ebnf' || subTag === 'bnf'
+          ? 'ebnf'
+          : subTag === 'abnf'
+            ? 'abnf'
+            : subTag === 'peg'
+              ? 'peg'
+              : inferRailroadModeFromBody(rawLines, headerIdx);
+      const canonical = getRailroadCanonicalHeader(mode);
+      const afterSpaced = headerRest.slice(spacedRr[0].length);
+      const normalizedRest = normalizeRailroadHeaderRest(afterSpaced, mode);
+      const candidate = normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+      return {
+        code: 'RAILROAD_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Railroad diagram header '${displayToken}${truncateHintExcerpt(spacedRr[0], 24)}'. Start the diagram with '${canonical}'.`,
+        suggestion: evaluateRailroadPatchedLine(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          candidate,
+          mode
+        ).suggestion,
+      };
+    }
+  }
+  if (lowerToken === 'syntax' && headerRest !== undefined) {
+    const spacedSyntax =
+      /^[\t ]+diagrams?(?:[\t ]+(?:(ebnf|bnf|abnf|peg)|beta))?(?=$|[\s:;：；]|%%|\/\*|\(\*|#)/i.exec(
+        headerRest
+      );
+    if (spacedSyntax) {
+      const subTag = (spacedSyntax[1] ?? '').toLowerCase();
+      const mode: RailroadSubMode =
+        subTag === 'ebnf' || subTag === 'bnf'
+          ? 'ebnf'
+          : subTag === 'abnf'
+            ? 'abnf'
+            : subTag === 'peg'
+              ? 'peg'
+              : inferRailroadModeFromBody(rawLines, headerIdx);
+      const canonical = getRailroadCanonicalHeader(mode);
+      const afterSpaced = headerRest.slice(spacedSyntax[0].length);
+      const normalizedRest = normalizeRailroadHeaderRest(afterSpaced, mode);
+      const candidate = normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+      return {
+        code: 'RAILROAD_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Railroad diagram header '${displayToken}${truncateHintExcerpt(spacedSyntax[0], 24)}'. Start the diagram with '${canonical}'.`,
+        suggestion: evaluateRailroadPatchedLine(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          candidate,
+          mode
+        ).suggestion,
+      };
+    }
+  }
+  if (
+    (lowerToken === 'ebnf' ||
+      lowerToken === 'bnf' ||
+      lowerToken === 'abnf' ||
+      lowerToken === 'peg') &&
+    headerRest !== undefined
+  ) {
+    const spacedGrammar =
+      /^[\t ]+(?:beta|railroad|diagrams?|charts?)(?=$|[\s:;：；]|%%|\/\*|\(\*|#)/i.exec(headerRest);
+    if (spacedGrammar) {
+      const mode: RailroadSubMode =
+        lowerToken === 'abnf' ? 'abnf' : lowerToken === 'peg' ? 'peg' : 'ebnf';
+      const canonical = getRailroadCanonicalHeader(mode);
+      const afterSpaced = headerRest.slice(spacedGrammar[0].length);
+      const normalizedRest = normalizeRailroadHeaderRest(afterSpaced, mode);
+      const candidate = normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+      return {
+        code: 'RAILROAD_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Railroad diagram header '${displayToken}${truncateHintExcerpt(spacedGrammar[0], 24)}'. Start the diagram with '${canonical}'.`,
+        suggestion: evaluateRailroadPatchedLine(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          candidate,
+          mode
+        ).suggestion,
+      };
+    }
+  }
+
   // Spaced `sequence diagram` / `sequence chart` checked BEFORE generic handling
   if (lowerToken === 'sequence' && headerRest !== undefined) {
     const spacedSeq = /^[\t ]+(?:diagram|chart)s?(?=$|[\s:;：；]|%%)/i.exec(headerRest);
@@ -4044,6 +4394,7 @@ const detectUnknownDiagramHeader = (
       continue;
     }
     if (canonical.toLowerCase() === lowerToken && canonical !== token) {
+      const rrCaseMode = getRailroadModeFromCanonical(canonical);
       const normalizedRest =
         canonical === 'gitGraph'
           ? normalizeGitGraphHeaderRest(headerRest)
@@ -4106,7 +4457,12 @@ const detectUnknownDiagramHeader = (
                                                               ? normalizeEventModelingHeaderRest(
                                                                   headerRest
                                                                 )
-                                                              : headerRest;
+                                                              : rrCaseMode !== undefined
+                                                                ? normalizeRailroadHeaderRest(
+                                                                    headerRest,
+                                                                    rrCaseMode
+                                                                  )
+                                                                : headerRest;
       if (canonical === 'usecase-beta') {
         const inlineDir = extractUsecaseInlineDirection(headerRest);
         const candidate =
@@ -4196,6 +4552,23 @@ const detectUnknownDiagramHeader = (
             headerIdx,
             headerLineNumber,
             candidate
+          ).suggestion,
+        };
+      }
+      if (rrCaseMode !== undefined) {
+        const candidate =
+          normalizedRest !== undefined ? `${canonical}${normalizedRest}` : undefined;
+        return {
+          code: 'HEADER_CASE_MISMATCH',
+          line: headerLineNumber,
+          column,
+          hint: `Diagram headers are case-sensitive. Did you mean '${canonical}'?`,
+          suggestion: evaluateRailroadPatchedLine(
+            rawLines,
+            headerIdx,
+            headerLineNumber,
+            candidate,
+            rrCaseMode
           ).suggestion,
         };
       }
@@ -4642,6 +5015,84 @@ const detectUnknownDiagramHeader = (
     };
   }
 
+  // Exact Railroad canonical header followed by rejected delimiter (`railroad-beta:`, `railroad-ebnf-beta;`, etc.)
+  const rrExactMode = getRailroadModeFromCanonical(token);
+  if (rrExactMode !== undefined) {
+    const normalizedRest = normalizeRailroadHeaderRest(headerRest, rrExactMode);
+    const candidate = normalizedRest !== undefined ? `${token}${normalizedRest}` : undefined;
+    let trailStart = tokenMatch[0].length;
+    while (
+      trailStart < headerLine.length &&
+      isJsWhitespaceCode(headerLine.charCodeAt(trailStart))
+    ) {
+      trailStart++;
+    }
+    const trailExcerpt = truncateHintExcerpt(
+      headerLine.slice(trailStart, trailStart + 32).trim(),
+      24
+    );
+    return {
+      code: 'RAILROAD_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column: column + token.length,
+      hint: `Unexpected trailing character '${trailExcerpt}' after '${token}'. Start the diagram with '${token}'.`,
+      suggestion: evaluateRailroadPatchedLine(
+        rawLines,
+        headerIdx,
+        headerLineNumber,
+        candidate,
+        rrExactMode
+      ).suggestion,
+    };
+  }
+
+  // Explicit Railroad aliases checked BEFORE fuzzy Levenshtein (`ebnf`, `abnf`, `bnf`, `railroad`,
+  // `railroad-ebnf`, `railroad-abnf`, `railroad-peg`, `railroad_beta`, `syntax-diagram`, etc.)
+  if (
+    !RAILROAD_EXCLUDED_HEADER_WORD_RE.test(lowerToken) &&
+    getRailroadModeFromCanonical(lowerToken) === undefined
+  ) {
+    const rrAlias = resolveRailroadHeaderAlias(lowerToken, rawLines, headerIdx);
+    if (rrAlias !== undefined) {
+      const normalizedRest = normalizeRailroadHeaderRest(headerRest, rrAlias.mode);
+      const candidate =
+        normalizedRest !== undefined ? `${rrAlias.canonical}${normalizedRest}` : undefined;
+      return {
+        code: 'RAILROAD_HEADER_SYNTAX',
+        line: headerLineNumber,
+        column,
+        hint: `Invalid Railroad diagram header '${displayToken}'. Start the diagram with '${rrAlias.canonical}'.`,
+        suggestion: evaluateRailroadPatchedLine(
+          rawLines,
+          headerIdx,
+          headerLineNumber,
+          candidate,
+          rrAlias.mode
+        ).suggestion,
+      };
+    }
+  }
+
+  // Body-gated bare `peg` / `PEG` BEFORE fuzzy Levenshtein (otherwise dist('peg', 'pie') === 2 hijacks it)
+  if (lowerToken === 'peg' && hasPegBodySyntax(rawLines, headerIdx)) {
+    const normalizedRest = normalizeRailroadHeaderRest(headerRest, 'peg');
+    const candidate =
+      normalizedRest !== undefined ? `railroad-peg-beta${normalizedRest}` : undefined;
+    return {
+      code: 'RAILROAD_HEADER_SYNTAX',
+      line: headerLineNumber,
+      column,
+      hint: `Invalid Railroad PEG diagram header '${displayToken}'. Start the diagram with 'railroad-peg-beta'.`,
+      suggestion: evaluateRailroadPatchedLine(
+        rawLines,
+        headerIdx,
+        headerLineNumber,
+        candidate,
+        'peg'
+      ).suggestion,
+    };
+  }
+
   if (lowerToken.length >= 3) {
     let bestKeyword: string | undefined;
     let bestDist = 3;
@@ -4704,6 +5155,12 @@ const detectUnknownDiagramHeader = (
       if (canonical === 'eventmodeling' && EM_EXCLUDED_HEADER_WORD_RE.test(lowerToken)) {
         continue;
       }
+      if (
+        getRailroadModeFromCanonical(canonical) !== undefined &&
+        RAILROAD_EXCLUDED_HEADER_WORD_RE.test(lowerToken)
+      ) {
+        continue;
+      }
       if (startsWithC4 && !isC4CanonicalHeader(canonical)) {
         continue;
       }
@@ -4728,6 +5185,7 @@ const detectUnknownDiagramHeader = (
       }
     }
     if (bestKeyword && bestDist <= 2) {
+      const rrTypoMode = getRailroadModeFromCanonical(bestKeyword);
       const normalizedRest =
         bestKeyword === 'gitGraph'
           ? normalizeGitGraphHeaderRest(headerRest)
@@ -4793,7 +5251,12 @@ const detectUnknownDiagramHeader = (
                                                                 ? normalizeEventModelingHeaderRest(
                                                                     headerRest
                                                                   )
-                                                                : headerRest;
+                                                                : rrTypoMode !== undefined
+                                                                  ? normalizeRailroadHeaderRest(
+                                                                      headerRest,
+                                                                      rrTypoMode
+                                                                    )
+                                                                  : headerRest;
       const typoSuggestion =
         bestKeyword === 'usecase-beta'
           ? evaluateUsecasePatchedLine(
@@ -4855,9 +5318,19 @@ const detectUnknownDiagramHeader = (
                               ? `${bestKeyword}${normalizedRest}`
                               : undefined
                           ).suggestion
-                        : normalizedRest !== undefined
-                          ? `${bestKeyword}${normalizedRest}`
-                          : undefined;
+                        : rrTypoMode !== undefined
+                          ? evaluateRailroadPatchedLine(
+                              rawLines,
+                              headerIdx,
+                              headerLineNumber,
+                              normalizedRest !== undefined
+                                ? `${bestKeyword}${normalizedRest}`
+                                : undefined,
+                              rrTypoMode
+                            ).suggestion
+                          : normalizedRest !== undefined
+                            ? `${bestKeyword}${normalizedRest}`
+                            : undefined;
       return {
         code: 'UNKNOWN_DIAGRAM_TYPO',
         line: headerLineNumber,
@@ -5676,6 +6149,63 @@ export function isEventModelingDiagram(diagramType?: string, headerLine?: string
   return false;
 }
 
+/**
+ * Resolves the Mermaid Railroad sub-grammar mode (`'ir'`, `'ebnf'`, `'abnf'`, or `'peg'`)
+ * from an explicit `diagramType` or optional `headerLine` fallback matching the 4 live
+ * detectors (`railroad-beta`, `railroad-ebnf-beta`, `railroad-abnf-beta`, `railroad-peg-beta`).
+ */
+export function detectRailroadMode(
+  diagramType?: string,
+  headerLine?: string
+): RailroadSubMode | undefined {
+  const dt = (diagramType ?? '').trim().toLowerCase();
+  if (dt === 'error') {
+    return undefined;
+  }
+  if (dt === 'railroad' || dt === 'railroad-beta') {
+    return 'ir';
+  }
+  if (dt === 'railroadebnf' || dt === 'railroad-ebnf-beta' || dt === 'railroad-ebnf') {
+    return 'ebnf';
+  }
+  if (dt === 'railroadabnf' || dt === 'railroad-abnf-beta' || dt === 'railroad-abnf') {
+    return 'abnf';
+  }
+  if (dt === 'railroadpeg' || dt === 'railroad-peg-beta' || dt === 'railroad-peg') {
+    return 'peg';
+  }
+  if (dt.length > 0) {
+    return undefined;
+  }
+  if (headerLine !== undefined) {
+    const afterLeadingDir = headerLine.includes('%%{')
+      ? splitLeadingInlineDirectives(headerLine).rest.trimStart()
+      : headerLine.trimStart();
+    if (/^railroad-ebnf-beta/i.test(afterLeadingDir)) {
+      return 'ebnf';
+    }
+    if (/^railroad-abnf-beta/i.test(afterLeadingDir)) {
+      return 'abnf';
+    }
+    if (/^railroad-peg-beta/i.test(afterLeadingDir)) {
+      return 'peg';
+    }
+    if (/^railroad-beta/i.test(afterLeadingDir)) {
+      return 'ir';
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Checks whether the current diagram (by explicit `diagramType` or header line) belongs to
+ * the Mermaid Railroad diagram family (`railroad-beta`, `railroad-ebnf-beta`,
+ * `railroad-abnf-beta`, or `railroad-peg-beta`).
+ */
+export function isRailroadDiagram(diagramType?: string, headerLine?: string): boolean {
+  return detectRailroadMode(diagramType, headerLine) !== undefined;
+}
+
 const isColonDelimitedDiagram = (diagramType: string | undefined, headerLine: string): boolean => {
   if (isErDiagram(diagramType, headerLine) || isStateDiagram(diagramType, headerLine)) {
     return true;
@@ -5799,6 +6329,9 @@ interface FullwidthScanOptions {
   isEventModeling?: boolean;
   eventModelingStructure?: EventModelingDiagramStructure;
   eventModelingRawLines?: readonly string[];
+  isRailroad?: boolean;
+  railroadStructure?: RailroadDiagramStructure;
+  railroadRawLines?: readonly string[];
   sequenceStructure?: SequenceDiagramStructure;
   flowchartStructure?: FlowchartDiagramStructure;
   classStructure?: ClassDiagramStructure;
@@ -6814,6 +7347,18 @@ const scanLineForFullwidth = (
     );
   }
   if (options.isEventModeling) {
+    return undefined;
+  }
+  if (options.isRailroad && options.railroadStructure) {
+    return scanRailroadLineForFullwidth(
+      options.railroadRawLines ?? [],
+      line,
+      lineNumber,
+      options.railroadStructure.headerIdx,
+      options.railroadStructure
+    );
+  }
+  if (options.isRailroad) {
     return undefined;
   }
   if (
@@ -101820,6 +102365,4073 @@ const detectEventModelingSyntaxMistakes = (
   }
 };
 
+// ============================================================================
+// Railroad Diagram Family (`railroad-beta`, `railroad-ebnf-beta`,
+// `railroad-abnf-beta`, `railroad-peg-beta`) — Live-Parity O(N) Scanner & Diagnostics
+// ============================================================================
+
+interface RailroadOpenPos {
+  line: number;
+  col: number;
+}
+
+interface RailroadFullwidthIssue {
+  column: number;
+  token: string;
+  ascii: string;
+}
+
+interface RailroadPostDirLine {
+  rawLine: number;
+  colOffset: number;
+  rawPrefix: string;
+  hadMidLineDirective: boolean;
+  text: string;
+}
+
+interface RailroadDelimFrame {
+  open: '(' | '[' | '{';
+  close: ')' | ']' | '}';
+  line: number;
+  col: number;
+}
+
+interface RailroadIrFrame {
+  kind: 'multi' | 'single' | 'leaf';
+  name: string;
+  openLine: number;
+  openCol: number;
+  phase: 'EXPECT_ARG' | 'AFTER_ARG';
+  argCount: number;
+}
+
+type RailroadErrorKind =
+  | 'HEADER_CASE_MISMATCH'
+  | 'HEADER_SYNTAX'
+  | 'BODY_FULLWIDTH'
+  | 'MISSING_SEMICOLON'
+  | 'WRONG_ASSIGNMENT_OP'
+  | 'WRONG_ALTERNATION_OP'
+  | 'ABNF_COMMENT_BUG'
+  | 'IR_CONSTRUCTOR_SYNTAX'
+  | 'ABNF_SYNTAX'
+  | 'PEG_CHARCLASS_UNSUPPORTED'
+  | 'TITLE_PLACEMENT'
+  | 'TITLE_PREFIX_STEAL'
+  | 'UNCLOSED_DELIMITER'
+  | 'UNCLOSED_STRING'
+  | 'UNEXPECTED_STATEMENT';
+
+interface RailroadError {
+  kind: RailroadErrorKind;
+  line: number;
+  col: number;
+  detail?: string;
+  rawToken?: string;
+  expected?: string;
+  openLine?: number;
+  openCol?: number;
+  fwIssues?: readonly RailroadFullwidthIssue[];
+  fwTotal?: number;
+  candidateLine?: string;
+}
+
+interface RailroadDiagramStructure {
+  mode: RailroadSubMode;
+  headerIdx: number;
+  scanStartIdx: number;
+  valid: boolean;
+  firstError?: RailroadError;
+}
+
+const RR_IR_CONSTRUCTOR_KINDS = new Map<string, 'multi' | 'single' | 'leaf'>([
+  ['sequence', 'multi'],
+  ['choice', 'multi'],
+  ['optional', 'single'],
+  ['oneOrMore', 'single'],
+  ['zeroOrMore', 'single'],
+  ['terminal', 'leaf'],
+  ['nonterminal', 'leaf'],
+  ['special', 'leaf'],
+]);
+
+const RR_IR_CONSTRUCTOR_ALIAS_MAP = new Map<string, string>([
+  ['sequence', 'sequence'],
+  ['choice', 'choice'],
+  ['optional', 'optional'],
+  ['oneormore', 'oneOrMore'],
+  ['zeroormore', 'zeroOrMore'],
+  ['terminal', 'terminal'],
+  ['nonterminal', 'nonterminal'],
+  ['special', 'special'],
+]);
+
+const RR_IR_SHORT_CONSTRUCTOR_ALIAS_MAP = new Map<string, string>([
+  ['seq', 'sequence'],
+  ['alt', 'choice'],
+  ['or', 'choice'],
+  ['opt', 'optional'],
+  ['plus', 'oneOrMore'],
+  ['star', 'zeroOrMore'],
+  ['repeat', 'zeroOrMore'],
+  ['term', 'terminal'],
+  ['nonterm', 'nonterminal'],
+]);
+
+const isRrAsciiLetter = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+
+const isRrAsciiDigit = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const isRrHexDigit = (code: number): boolean =>
+  isRrAsciiDigit(code) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+
+const isRrIdStart = (code: number, mode: RailroadSubMode): boolean =>
+  mode === 'abnf' ? isRrAsciiLetter(code) : isRrAsciiLetter(code) || code === 0x5f;
+
+const isRrAnyWordPart = (code: number): boolean =>
+  isRrAsciiLetter(code) || isRrAsciiDigit(code) || code === 0x5f || code === 0x2d;
+
+const isRrReservedHeaderWord = (
+  word: string,
+  code: string,
+  idEnd: number,
+  canonical: string
+): boolean =>
+  word === canonical &&
+  (idEnd >= code.length ||
+    isWardleyHorizontalWs(code.charCodeAt(idEnd)) ||
+    code.startsWith('%%', idEnd));
+
+const toRailroadFullwidthAsciiChar = (code: number): string | undefined => {
+  if (code >= 0xff01 && code <= 0xff5e) {
+    return String.fromCharCode(code - 0xfee0);
+  }
+  switch (code) {
+    case 0x3000:
+      return ' ';
+    case 0x201c:
+    case 0x201d:
+      return '"';
+    case 0x2018:
+    case 0x2019:
+      return "'";
+    case 0x2013:
+    case 0x2014:
+      return '-';
+    case 0x3010:
+    case 0x300c:
+    case 0x300e:
+      return '[';
+    case 0x3011:
+    case 0x300d:
+    case 0x300f:
+      return ']';
+    case 0x3001:
+      return ',';
+    case 0x3002:
+      return '.';
+    default:
+      return undefined;
+  }
+};
+
+const MAX_RR_FULLWIDTH_RUN_EXCERPT = 25;
+
+const replaceRrEntrySpan = (
+  entry: RailroadPostDirLine,
+  startIdx: number,
+  endIdx: number,
+  replacement: string
+): string | undefined => {
+  if (entry.hadMidLineDirective) {
+    return undefined;
+  }
+  return `${entry.rawPrefix}${entry.text.slice(0, startIdx)}${replacement}${entry.text.slice(endIdx)}`;
+};
+
+const scanRrFullwidthOnLine = (
+  entry: RailroadPostDirLine,
+  startPos: number,
+  mode: RailroadSubMode
+): {
+  issues: RailroadFullwidthIssue[];
+  totalIssues: number;
+  candidateLine: string | undefined;
+} => {
+  const code = entry.text;
+  const issues: RailroadFullwidthIssue[] = [];
+  let totalIssues = 0;
+  const canBuildCandidate =
+    !entry.hadMidLineDirective && entry.rawPrefix.length + code.length <= MAX_SUGGESTION_LENGTH;
+  let rebuilt = canBuildCandidate ? `${entry.rawPrefix}${code.slice(0, startPos)}` : '';
+  let runStart = -1;
+  let runRaw = '';
+  let runAscii = '';
+
+  const flushRun = (): void => {
+    if (runStart !== -1) {
+      totalIssues++;
+      if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+        issues.push({
+          column: entry.colOffset + runStart + 1,
+          token: runRaw,
+          ascii: runAscii,
+        });
+      }
+      runStart = -1;
+      runRaw = '';
+      runAscii = '';
+    }
+  };
+
+  let i = startPos;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    // Stop at line comments
+    if (c === 0x25 && code.charCodeAt(i + 1) === 0x25) {
+      flushRun();
+      if (canBuildCandidate) {
+        rebuilt += code.slice(i);
+      }
+      break;
+    }
+    if (mode === 'peg' && c === 0x23) {
+      flushRun();
+      if (canBuildCandidate) {
+        rebuilt += code.slice(i);
+      }
+      break;
+    }
+    if (mode === 'abnf' && c === 0x3b && i + 1 < code.length) {
+      flushRun();
+      if (canBuildCandidate) {
+        rebuilt += code.slice(i);
+      }
+      break;
+    }
+    // Skip block comments in IR / EBNF
+    if ((mode === 'ir' || mode === 'ebnf') && c === 0x2f && code.charCodeAt(i + 1) === 0x2a) {
+      flushRun();
+      const closeIdx = code.indexOf('*/', i + 2);
+      const end = closeIdx === -1 ? code.length : closeIdx + 2;
+      if (canBuildCandidate) {
+        rebuilt += code.slice(i, end);
+      }
+      i = end;
+      continue;
+    }
+    // Skip ISO comments in EBNF
+    if (mode === 'ebnf' && c === 0x28 && code.charCodeAt(i + 1) === 0x2a) {
+      flushRun();
+      const closeIdx = code.indexOf('*)', i + 2);
+      const end = closeIdx === -1 ? code.length : closeIdx + 2;
+      if (canBuildCandidate) {
+        rebuilt += code.slice(i, end);
+      }
+      i = end;
+      continue;
+    }
+    // Skip ASCII quoted string safe zones
+    if (c === 0x22 || (mode !== 'abnf' && c === 0x27)) {
+      flushRun();
+      const allowEsc = mode !== 'abnf';
+      let j = i + 1;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (allowEsc && sc === 0x5c && j + 1 < code.length) {
+          j += 2;
+          continue;
+        }
+        j++;
+        if (sc === c) {
+          break;
+        }
+      }
+      if (canBuildCandidate) {
+        rebuilt += code.slice(i, j);
+      }
+      i = j;
+      continue;
+    }
+    // Skip EBNF `? ... ?` special sequences
+    if (mode === 'ebnf' && c === 0x3f) {
+      let j = i + 1;
+      let hasNonWs = false;
+      let closed = false;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (sc === 0x3b) {
+          break;
+        }
+        if (sc === 0x3f) {
+          if (hasNonWs) {
+            closed = true;
+            j++;
+          }
+          break;
+        }
+        if (!isJsWhitespaceCode(sc)) {
+          hasNonWs = true;
+        }
+        j++;
+      }
+      if (closed) {
+        flushRun();
+        if (canBuildCandidate) {
+          rebuilt += code.slice(i, j);
+        }
+        i = j;
+        continue;
+      }
+    }
+    // Preserve inner CJK text when replacing fullwidth smart quotes `“...”` / `‘...’`
+    if (c === 0x201c || (mode !== 'abnf' && c === 0x2018)) {
+      const asciiQ = c === 0x201c ? '"' : "'";
+      const closeFw = c === 0x201c ? 0x201d : 0x2019;
+      if (runStart === -1) {
+        runStart = i;
+      }
+      if (runRaw.length < MAX_RR_FULLWIDTH_RUN_EXCERPT) {
+        runRaw += code.charAt(i);
+        runAscii += asciiQ;
+      }
+      flushRun();
+      if (canBuildCandidate) {
+        rebuilt += asciiQ;
+      }
+      let j = i + 1;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (sc === closeFw) {
+          totalIssues++;
+          if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+            issues.push({
+              column: entry.colOffset + j + 1,
+              token: code.charAt(j),
+              ascii: asciiQ,
+            });
+          }
+          if (canBuildCandidate) {
+            rebuilt += code.slice(i + 1, j) + asciiQ;
+          }
+          j++;
+          break;
+        }
+        if (sc === (c === 0x201c ? 0x22 : 0x27)) {
+          if (canBuildCandidate) {
+            rebuilt += code.slice(i + 1, j + 1);
+          }
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (j === code.length && canBuildCandidate) {
+        const lastCh = code.charCodeAt(j - 1);
+        if (lastCh !== closeFw && lastCh !== (c === 0x201c ? 0x22 : 0x27)) {
+          rebuilt += code.slice(i + 1, j);
+        }
+      }
+      i = j;
+      continue;
+    }
+
+    // Preserve inner CJK text in `title ...`, `accTitle:...`, `accDescr:...`, `accDescr { ... }`
+    if (
+      (i === 0 || isJsWhitespaceCode(code.charCodeAt(i - 1))) &&
+      (code.startsWith('title', i) ||
+        code.startsWith('accTitle', i) ||
+        code.startsWith('accDescr', i))
+    ) {
+      const kwLen = code.startsWith('title', i) ? 5 : 8;
+      const afterKw = i + kwLen;
+      if (afterKw >= code.length || !isRrAnyWordPart(code.charCodeAt(afterKw))) {
+        const isTitleKw = kwLen === 5;
+        const isAccDescrKw = code.startsWith('accDescr', i);
+        const sepPos = afterKw;
+        if (isTitleKw) {
+          const nextC = sepPos < code.length ? code.charCodeAt(sepPos) : -1;
+          if (nextC === 0x20 || nextC === 0x09 || nextC === 0x3000 || nextC === 0xff1a) {
+            flushRun();
+            if (canBuildCandidate) {
+              rebuilt += 'title';
+            }
+            if (nextC === 0x3000 || nextC === 0xff1a) {
+              totalIssues++;
+              if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+                issues.push({
+                  column: entry.colOffset + sepPos + 1,
+                  token: code.charAt(sepPos),
+                  ascii: ' ',
+                });
+              }
+              if (canBuildCandidate) {
+                const afterRest = skipWardleyHorizontalWs(code, sepPos + 1);
+                rebuilt += afterRest < code.length ? ` ${code.slice(afterRest)}` : '';
+              }
+            } else if (canBuildCandidate) {
+              rebuilt += code.slice(sepPos);
+            }
+            break;
+          }
+        } else {
+          // `accTitle` / `accDescr`: map any fullwidth whitespace/colon/brace directly after keyword,
+          // then keep the free-text payload verbatim so CJK punctuation inside metadata is preserved.
+          const afterWs = skipWardleyHorizontalWs(code, afterKw);
+          let afterJsWs = afterWs;
+          while (afterJsWs < code.length && isJsWhitespaceCode(code.charCodeAt(afterJsWs))) {
+            afterJsWs++;
+          }
+          const sepCh = afterJsWs < code.length ? code.charAt(afterJsWs) : '';
+          if (
+            sepCh === ':' ||
+            sepCh === '：' ||
+            (isAccDescrKw && (sepCh === '{' || sepCh === '｛'))
+          ) {
+            flushRun();
+            if (canBuildCandidate) {
+              rebuilt += code.slice(i, afterWs);
+            }
+            for (let w = afterWs; w < afterJsWs; w++) {
+              const wc = code.charCodeAt(w);
+              if (wc === 0x3000) {
+                totalIssues++;
+                if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+                  issues.push({
+                    column: entry.colOffset + w + 1,
+                    token: '\u3000',
+                    ascii: ' ',
+                  });
+                }
+                if (canBuildCandidate) {
+                  rebuilt += ' ';
+                }
+              } else if (canBuildCandidate) {
+                rebuilt += code.charAt(w);
+              }
+            }
+            if (sepCh === ':' || sepCh === '：') {
+              if (sepCh === '：') {
+                totalIssues++;
+                if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+                  issues.push({
+                    column: entry.colOffset + afterJsWs + 1,
+                    token: '：',
+                    ascii: ':',
+                  });
+                }
+              }
+              if (canBuildCandidate) {
+                rebuilt += `:${code.slice(afterJsWs + 1)}`;
+              }
+              break;
+            }
+            // `accDescr { ... }` / `accDescr ｛ ... ｝`
+            if (sepCh === '｛') {
+              totalIssues++;
+              if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+                issues.push({
+                  column: entry.colOffset + afterJsWs + 1,
+                  token: '｛',
+                  ascii: '{',
+                });
+              }
+            }
+            let closePos = afterJsWs + 1;
+            let closeKind: 0 | 1 | 2 = 0;
+            while (closePos < code.length) {
+              const cc = code.charCodeAt(closePos);
+              if (cc === 0x7d) {
+                closeKind = 1;
+                break;
+              }
+              if (cc === 0xff5d) {
+                closeKind = 2;
+                break;
+              }
+              closePos++;
+            }
+            if (closeKind === 1) {
+              if (canBuildCandidate) {
+                rebuilt += `{${code.slice(afterJsWs + 1, closePos + 1)}`;
+              }
+              i = closePos + 1;
+              continue;
+            }
+            if (closeKind === 2) {
+              totalIssues++;
+              if (issues.length < MAX_FULLWIDTH_ISSUES_PER_LINE) {
+                issues.push({
+                  column: entry.colOffset + closePos + 1,
+                  token: '｝',
+                  ascii: '}',
+                });
+              }
+              if (canBuildCandidate) {
+                rebuilt += `{${code.slice(afterJsWs + 1, closePos)}}`;
+              }
+              i = closePos + 1;
+              continue;
+            }
+            if (canBuildCandidate) {
+              rebuilt += `{${code.slice(afterJsWs + 1)}`;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const mapped = toRailroadFullwidthAsciiChar(c);
+    if (mapped !== undefined) {
+      if (runStart === -1) {
+        runStart = i;
+      }
+      if (runRaw.length < MAX_RR_FULLWIDTH_RUN_EXCERPT) {
+        runRaw += code.charAt(i);
+        runAscii += mapped;
+      }
+      if (canBuildCandidate) {
+        rebuilt += mapped;
+      }
+    } else {
+      flushRun();
+      if (canBuildCandidate) {
+        rebuilt += code.charAt(i);
+      }
+    }
+    i++;
+  }
+  flushRun();
+  return {
+    issues,
+    totalIssues,
+    candidateLine: canBuildCandidate ? rebuilt : undefined,
+  };
+};
+
+const replaceRrLineOperatorOutsideSafeZones = (
+  entry: RailroadPostDirLine,
+  startPos: number,
+  fromChar: string,
+  toChar: string,
+  mode: RailroadSubMode
+): string | undefined => {
+  if (entry.hadMidLineDirective) {
+    return undefined;
+  }
+  const code = entry.text;
+  if (entry.rawPrefix.length + code.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  const fromCode = fromChar.charCodeAt(0);
+  let out = `${entry.rawPrefix}${code.slice(0, startPos)}`;
+  let i = startPos;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 0x25 && code.charCodeAt(i + 1) === 0x25) {
+      out += code.slice(i);
+      break;
+    }
+    if (mode === 'peg' && c === 0x23) {
+      out += code.slice(i);
+      break;
+    }
+    if (mode === 'abnf' && c === 0x3b && i + 1 < code.length) {
+      out += code.slice(i);
+      break;
+    }
+    if ((mode === 'ir' || mode === 'ebnf') && c === 0x2f && code.charCodeAt(i + 1) === 0x2a) {
+      const closeIdx = code.indexOf('*/', i + 2);
+      const end = closeIdx === -1 ? code.length : closeIdx + 2;
+      out += code.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (mode === 'ebnf' && c === 0x28 && code.charCodeAt(i + 1) === 0x2a) {
+      const closeIdx = code.indexOf('*)', i + 2);
+      const end = closeIdx === -1 ? code.length : closeIdx + 2;
+      out += code.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (c === 0x22 || (mode !== 'abnf' && c === 0x27)) {
+      const allowEsc = mode !== 'abnf';
+      let j = i + 1;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (allowEsc && sc === 0x5c && j + 1 < code.length) {
+          j += 2;
+          continue;
+        }
+        j++;
+        if (sc === c) {
+          break;
+        }
+      }
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (mode === 'ebnf' && c === 0x3f) {
+      let j = i + 1;
+      let hasNonWs = false;
+      let closed = false;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (sc === 0x3b) {
+          break;
+        }
+        if (sc === 0x3f) {
+          if (hasNonWs) {
+            closed = true;
+            j++;
+          }
+          break;
+        }
+        if (!isJsWhitespaceCode(sc)) {
+          hasNonWs = true;
+        }
+        j++;
+      }
+      if (closed) {
+        out += code.slice(i, j);
+        i = j;
+        continue;
+      }
+    }
+    if (c === fromCode) {
+      out += toChar;
+    } else {
+      out += code.charAt(i);
+    }
+    i++;
+  }
+  return out;
+};
+
+const replaceAbnfSingleQuotesOnLine = (
+  entry: RailroadPostDirLine,
+  startPos: number
+): string | undefined => {
+  if (entry.hadMidLineDirective) {
+    return undefined;
+  }
+  const code = entry.text;
+  if (entry.rawPrefix.length + code.length > MAX_SUGGESTION_LENGTH) {
+    return undefined;
+  }
+  let out = `${entry.rawPrefix}${code.slice(0, startPos)}`;
+  let i = startPos;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 0x25 && code.charCodeAt(i + 1) === 0x25) {
+      out += code.slice(i);
+      break;
+    }
+    if (c === 0x3b && i + 1 < code.length) {
+      out += code.slice(i);
+      break;
+    }
+    if (c === 0x22) {
+      const closeIdx = code.indexOf('"', i + 1);
+      const end = closeIdx === -1 ? code.length : closeIdx + 1;
+      out += code.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (c === 0x27) {
+      const closeIdx = code.indexOf("'", i + 1);
+      if (closeIdx === -1) {
+        return undefined;
+      }
+      const inner = code.slice(i + 1, closeIdx);
+      if (inner.includes('"')) {
+        return undefined;
+      }
+      out += `"${inner}"`;
+      i = closeIdx + 1;
+      continue;
+    }
+    out += code.charAt(i);
+    i++;
+  }
+  return out;
+};
+
+const peekRrNextRuleHeader = (code: string, startPos: number, mode: RailroadSubMode): boolean => {
+  if (startPos >= code.length || !isRrIdStart(code.charCodeAt(startPos), mode)) {
+    return false;
+  }
+  let k = startPos + 1;
+  while (k < code.length && isRrAnyWordPart(code.charCodeAt(k))) {
+    k++;
+  }
+  const afterId = skipWardleyHorizontalWs(code, k);
+  if (afterId >= code.length) {
+    return false;
+  }
+  const nextCh = code.charAt(afterId);
+  if (nextCh === '=') {
+    return true;
+  }
+  if (code.startsWith('::=', afterId) || code.startsWith('<-', afterId)) {
+    return true;
+  }
+  return false;
+};
+
+const matchRrAssignmentOp = (
+  code: string,
+  pos: number
+): { op: string; len: number } | undefined => {
+  if (code.startsWith('::=', pos)) {
+    return { op: '::=', len: 3 };
+  }
+  if (code.startsWith(':=', pos)) {
+    return { op: ':=', len: 2 };
+  }
+  if (code.startsWith('<-', pos)) {
+    return { op: '<-', len: 2 };
+  }
+  if (code.startsWith('->', pos)) {
+    return { op: '->', len: 2 };
+  }
+  if (code.startsWith('=>', pos)) {
+    return { op: '=>', len: 2 };
+  }
+  if (code.startsWith('=/', pos)) {
+    return { op: '=/', len: 2 };
+  }
+  if (code.startsWith('==', pos)) {
+    return { op: '==', len: 2 };
+  }
+  if (code.startsWith('::', pos)) {
+    return { op: '::', len: 2 };
+  }
+  const ch = code.charAt(pos);
+  if (ch === '=' || ch === ':') {
+    return { op: ch, len: 1 };
+  }
+  return undefined;
+};
+
+const isRrValidAssignmentOp = (op: string, mode: RailroadSubMode): boolean => {
+  if (mode === 'peg') {
+    return op === '<-';
+  }
+  if (mode === 'ebnf') {
+    return op === '=' || op === '::=';
+  }
+  return op === '=';
+};
+
+const getRrPreferredAssignmentOp = (mode: RailroadSubMode): string => (mode === 'peg' ? '<-' : '=');
+
+const buildRailroadFullwidthHint = (
+  issues: readonly RailroadFullwidthIssue[],
+  lineNumber: number,
+  totalIssues = issues.length
+): string => {
+  const listed = issues
+    .map(
+      (issue) =>
+        `'${truncateHintExcerpt(issue.token, 24)}' -> '${truncateHintExcerpt(issue.ascii, 24)}'`
+    )
+    .join(', ');
+  const overflowCount = Math.max(0, totalIssues - issues.length);
+  const overflowSuffix =
+    overflowCount > 0 ? ` (... and ${overflowCount} more on line ${lineNumber})` : '';
+  return `Full-width punctuation or characters detected on line ${lineNumber} (${listed})${overflowSuffix}. Replace them with ASCII syntax characters.`;
+};
+
+/**
+ * Live-parity O(N) mode-aware structural scanner for all 4 Mermaid Railroad sub-grammars
+ * (`railroad-beta`, `railroad-ebnf-beta`, `railroad-abnf-beta`, `railroad-peg-beta`).
+ * Mirrors `removeDirectives`, `cleanupComments`, `AbstractMermaidTokenBuilder`, and each
+ * sub-grammar's `.langium` rules with zero deep recursion and zero write-only heap arrays.
+ */
+const scanRailroadStructure = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  mode: RailroadSubMode,
+  scanStartIdx = 0
+): RailroadDiagramStructure => {
+  const safeStart = Math.max(0, Math.min(scanStartIdx, rawLines.length));
+  const canonical = getRailroadCanonicalHeader(mode);
+  let firstError: RailroadError | undefined;
+
+  const recordError = (err: RailroadError): void => {
+    if (firstError === undefined) {
+      firstError = err;
+    }
+  };
+  const hasError = (): boolean => firstError !== undefined;
+
+  // 1. O(N) `removeDirectives` mirror. Avoid allocating `postDirLines` when no `%%{` exists.
+  let anyDirective = false;
+  for (let i = safeStart; i < rawLines.length; i++) {
+    if ((rawLines[i] ?? '').includes('%%{')) {
+      anyDirective = true;
+      break;
+    }
+  }
+
+  let postDirLines: RailroadPostDirLine[] | undefined;
+  if (anyDirective) {
+    const dirLines: RailroadPostDirLine[] = [];
+    const sliceText = rawLines.slice(safeStart).join('\n');
+    const sliceLen = sliceText.length;
+    let curRawLine = safeStart + 1;
+    let curLineStartInSlice = 0;
+    let lineText = '';
+    let lineStartRawLine = curRawLine;
+    let lineColOffset = 0;
+    let lineHadMidLineDirective = false;
+    let lineHadNonDirectiveNonWs = false;
+
+    const pushLine = (): void => {
+      const rawPrefix =
+        lineColOffset > 0 ? (rawLines[lineStartRawLine - 1] ?? '').slice(0, lineColOffset) : '';
+      dirLines.push({
+        rawLine: lineStartRawLine,
+        colOffset: lineColOffset,
+        rawPrefix,
+        hadMidLineDirective: lineHadMidLineDirective,
+        text: lineText,
+      });
+    };
+
+    let pos = 0;
+    while (pos < sliceLen) {
+      const code = sliceText.charCodeAt(pos);
+      if (code === 0x0a) {
+        pushLine();
+        pos++;
+        curRawLine++;
+        curLineStartInSlice = pos;
+        lineText = '';
+        lineStartRawLine = curRawLine;
+        lineColOffset = 0;
+        lineHadMidLineDirective = false;
+        lineHadNonDirectiveNonWs = false;
+        continue;
+      }
+      if (
+        code === 0x25 &&
+        sliceText.charCodeAt(pos + 1) === 0x25 &&
+        sliceText.charCodeAt(pos + 2) === 0x7b
+      ) {
+        let k = pos + 3;
+        while (k < sliceLen && isJsWhitespaceCode(sliceText.charCodeAt(k))) {
+          k++;
+        }
+        if (k < sliceLen && isIshikawaAsciiWordCode(sliceText.charCodeAt(k))) {
+          if (lineHadNonDirectiveNonWs) {
+            lineHadMidLineDirective = true;
+          }
+          const closeIdx = sliceText.indexOf('}%%', k);
+          const dirEnd = closeIdx === -1 ? sliceLen : closeIdx + 3;
+          let crossedNewline = false;
+          for (let j = pos; j < dirEnd; j++) {
+            if (sliceText.charCodeAt(j) === 0x0a) {
+              crossedNewline = true;
+              curRawLine++;
+              curLineStartInSlice = j + 1;
+            }
+          }
+          if (!lineHadNonDirectiveNonWs) {
+            lineText = '';
+            if (crossedNewline) {
+              lineStartRawLine = curRawLine;
+            }
+            lineColOffset = dirEnd - curLineStartInSlice;
+          }
+          pos = dirEnd;
+          continue;
+        }
+        lineText += '%%{';
+        lineHadNonDirectiveNonWs = true;
+        pos += 3;
+        continue;
+      }
+      const chunkStart = pos;
+      while (pos < sliceLen) {
+        const c = sliceText.charCodeAt(pos);
+        if (
+          c === 0x0a ||
+          (c === 0x25 &&
+            sliceText.charCodeAt(pos + 1) === 0x25 &&
+            sliceText.charCodeAt(pos + 2) === 0x7b)
+        ) {
+          break;
+        }
+        if (!lineHadNonDirectiveNonWs && !isJsWhitespaceCode(c)) {
+          lineHadNonDirectiveNonWs = true;
+        }
+        pos++;
+      }
+      lineText += sliceText.slice(chunkStart, pos);
+    }
+    pushLine();
+    postDirLines = dirLines;
+  }
+
+  // 2. Iterative state machine across lines
+  let seenHeader = false;
+  let seenRule = false;
+  let ruleState: 'IDLE' | 'EXPECT_ASSIGN' | 'IN_EXPR' = 'IDLE';
+  const readRuleState = (): 'IDLE' | 'EXPECT_ASSIGN' | 'IN_EXPR' => ruleState;
+  let ruleNamePos: RailroadOpenPos | undefined;
+  let inBlockComment: { kind: '/*' | '(*'; line: number; col: number } | undefined;
+  let inAccDescr: RailroadOpenPos | undefined;
+  let awaitingAccDescrBrace: RailroadOpenPos | undefined;
+  let inString:
+    | {
+        quote: '"' | "'";
+        line: number;
+        col: number;
+        openIdx: number;
+        entry: RailroadPostDirLine;
+      }
+    | undefined;
+  let inSpecialSeq: { line: number; col: number; hasNonWs: boolean } | undefined;
+
+  // Expression-level iterative state
+  const delimStack: RailroadDelimFrame[] = [];
+  const irStack: RailroadIrFrame[] = [];
+  let pendingIrConstructor:
+    | { kind: RailroadIrFrame['kind']; name: string; line: number; col: number }
+    | undefined;
+  const readPendingIrConstructor = () => pendingIrConstructor;
+  let irPhase: 'EXPECT_EXPR' | 'AFTER_EXPR' = 'EXPECT_EXPR';
+  let ebnfPhase: 'EXPECT_PRIMARY' | 'EXPECT_EXCEPT_PRIMARY' | 'AFTER_TERM' = 'EXPECT_PRIMARY';
+  let abnfPhase: 'EXPECT_ELEMENT' | 'AFTER_REPEAT' | 'AFTER_ELEMENT' = 'EXPECT_ELEMENT';
+  let pegPhase: 'EXPECT_ELEMENT' | 'AFTER_PREFIX' | 'AFTER_PRIMARY' | 'AFTER_SUFFIX' =
+    'EXPECT_ELEMENT';
+
+  let lastExprEntry: RailroadPostDirLine | undefined;
+  let lastExprTokenEndIdx = 0;
+  let lastExprLine = 0;
+  let lastExprEndCol = 1;
+  let lastRhsIdStartIdx = -1;
+  let lastRhsIdLine = 0;
+  let hasExprTokenBeforeLastId = false;
+
+  // ABNF-specific tracking for postfix `*` (`DIGIT* ;`), swallowed `;` comments, and `\"` escapes
+  let abnfLastElem:
+    | { entry: RailroadPostDirLine; startIdx: number; endIdx: number; line: number }
+    | undefined;
+  let abnfPendingPostfixStar:
+    | {
+        entry: RailroadPostDirLine;
+        elemStart: number;
+        elemEnd: number;
+        starEnd: number;
+        line: number;
+        col: number;
+      }
+    | undefined;
+  let abnfLastStringEndedBackslash = false;
+  let abnfSwallowedSemi:
+    | {
+        entry: RailroadPostDirLine;
+        line: number;
+        col: number;
+        codeIdx: number;
+        isSecondRule: boolean;
+      }
+    | undefined;
+  const readAbnfSwallowedSemi = () => abnfSwallowedSemi;
+
+  const isExprComplete = (): boolean => {
+    if (mode === 'ir') {
+      return irStack.length === 0 && pendingIrConstructor === undefined && irPhase === 'AFTER_EXPR';
+    }
+    if (mode === 'ebnf') {
+      return delimStack.length === 0 && ebnfPhase === 'AFTER_TERM';
+    }
+    if (mode === 'abnf') {
+      return delimStack.length === 0 && abnfPhase === 'AFTER_ELEMENT';
+    }
+    return delimStack.length === 0 && (pegPhase === 'AFTER_PRIMARY' || pegPhase === 'AFTER_SUFFIX');
+  };
+
+  const resetExprState = (): void => {
+    delimStack.length = 0;
+    irStack.length = 0;
+    pendingIrConstructor = undefined;
+    irPhase = 'EXPECT_EXPR';
+    ebnfPhase = 'EXPECT_PRIMARY';
+    abnfPhase = 'EXPECT_ELEMENT';
+    pegPhase = 'EXPECT_ELEMENT';
+    lastExprEntry = undefined;
+    lastExprTokenEndIdx = 0;
+    lastExprLine = 0;
+    lastExprEndCol = 1;
+    lastRhsIdStartIdx = -1;
+    lastRhsIdLine = 0;
+    hasExprTokenBeforeLastId = false;
+    abnfLastElem = undefined;
+    abnfPendingPostfixStar = undefined;
+    abnfLastStringEndedBackslash = false;
+    abnfSwallowedSemi = undefined;
+  };
+
+  const markExprTokenEnd = (entry: RailroadPostDirLine, endIdx: number): void => {
+    lastExprEntry = entry;
+    lastExprTokenEndIdx = endIdx;
+    lastExprLine = entry.rawLine;
+    lastExprEndCol = entry.colOffset + endIdx + 1;
+  };
+
+  const emitFullwidthAt = (entry: RailroadPostDirLine, pos: number): void => {
+    const fw = scanRrFullwidthOnLine(entry, pos, mode);
+    if (fw.issues.length > 0) {
+      recordError({
+        kind: 'BODY_FULLWIDTH',
+        line: entry.rawLine,
+        col: fw.issues[0].column,
+        fwIssues: fw.issues,
+        fwTotal: fw.totalIssues,
+        candidateLine: fw.candidateLine,
+      });
+    } else {
+      const ch = entry.text.charAt(pos);
+      const mapped = toRailroadFullwidthAsciiChar(entry.text.charCodeAt(pos)) ?? ' ';
+      recordError({
+        kind: 'BODY_FULLWIDTH',
+        line: entry.rawLine,
+        col: entry.colOffset + pos + 1,
+        fwIssues: [{ column: entry.colOffset + pos + 1, token: ch, ascii: mapped }],
+        fwTotal: 1,
+        candidateLine: replaceRrEntrySpan(entry, pos, pos + 1, mapped),
+      });
+    }
+  };
+
+  const emitMissingSemiOnLastExpr = (): void => {
+    const swallowed = readAbnfSwallowedSemi();
+    if (mode === 'abnf' && swallowed !== undefined) {
+      recordError({
+        kind: 'ABNF_COMMENT_BUG',
+        line: swallowed.line,
+        col: swallowed.col,
+        detail: swallowed.isSecondRule ? 'SECOND_RULE_SAME_LINE' : 'TRAILING_AFTER_SEMI',
+        rawToken: ';',
+        candidateLine: swallowed.isSecondRule
+          ? undefined
+          : replaceRrEntrySpan(
+              swallowed.entry,
+              swallowed.codeIdx + 1,
+              swallowed.entry.text.length,
+              ''
+            ),
+      });
+      return;
+    }
+    if (lastExprEntry !== undefined) {
+      recordError({
+        kind: 'MISSING_SEMICOLON',
+        line: lastExprLine,
+        col: lastExprEndCol,
+        candidateLine: replaceRrEntrySpan(
+          lastExprEntry,
+          lastExprTokenEndIdx,
+          lastExprTokenEndIdx,
+          ' ;'
+        ),
+      });
+    }
+  };
+
+  const emitAbnfPostfixStar = (): boolean => {
+    if (abnfPendingPostfixStar === undefined) {
+      return false;
+    }
+    const pending = abnfPendingPostfixStar;
+    const elemText = pending.entry.text.slice(pending.elemStart, pending.elemEnd);
+    recordError({
+      kind: 'ABNF_SYNTAX',
+      line: pending.line,
+      col: pending.col,
+      detail: 'POSTFIX_STAR',
+      rawToken: '*',
+      candidateLine: replaceRrEntrySpan(
+        pending.entry,
+        pending.elemStart,
+        pending.starEnd,
+        `*${elemText}`
+      ),
+    });
+    return true;
+  };
+
+  const processLine = (entry: RailroadPostDirLine): void => {
+    const code = entry.text;
+    const rawLine = entry.rawLine;
+    const colOffset = entry.colOffset;
+
+    // `cleanupComments` strips full-line `^\s*%%(?!{)[^\n]+` BEFORE Langium (even inside multiline constructs).
+    if (colOffset === 0) {
+      const trimLeft = code.trimStart();
+      if (trimLeft.startsWith('%%') && !trimLeft.startsWith('%%{') && trimLeft.length > 2) {
+        return;
+      }
+    }
+
+    let cur = 0;
+
+    // Continue active multi-line block/ISO comment
+    if (inBlockComment !== undefined) {
+      const closeSeq = inBlockComment.kind === '/*' ? '*/' : '*)';
+      const closeIdx = code.indexOf(closeSeq, cur);
+      if (closeIdx === -1) {
+        return;
+      }
+      cur = closeIdx + 2;
+      inBlockComment = undefined;
+    }
+
+    // Continue active multi-line `accDescr { ... }`
+    if (inAccDescr !== undefined) {
+      const closeIdx = code.indexOf('}', cur);
+      if (closeIdx === -1) {
+        return;
+      }
+      cur = closeIdx + 1;
+      inAccDescr = undefined;
+    }
+
+    // Continue active multi-line string literal
+    if (inString !== undefined) {
+      const openString = inString;
+      const quoteCode = openString.quote.charCodeAt(0);
+      const allowEsc = mode !== 'abnf';
+      let j = cur;
+      let closed = false;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (allowEsc && sc === 0x5c) {
+          if (j + 1 >= code.length) {
+            recordError({
+              kind: 'UNCLOSED_STRING',
+              line: openString.line,
+              col: openString.col,
+              rawToken: openString.quote,
+            });
+            return;
+          }
+          j += 2;
+          continue;
+        }
+        if (sc === quoteCode) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        return;
+      }
+      inString = undefined;
+      cur = j;
+      if (mode === 'ir') {
+        const top = irStack.length > 0 ? irStack[irStack.length - 1] : undefined;
+        if (top === undefined || top.kind !== 'leaf') {
+          recordError({
+            kind: 'IR_CONSTRUCTOR_SYNTAX',
+            line: openString.line,
+            col: openString.col,
+            detail: 'RAW_STRING_IN_IR',
+            rawToken: openString.quote,
+          });
+          return;
+        }
+        top.argCount++;
+        top.phase = 'AFTER_ARG';
+      } else if (mode === 'ebnf') {
+        ebnfPhase = 'AFTER_TERM';
+      } else if (mode === 'abnf') {
+        abnfLastStringEndedBackslash = j >= 2 && code.charCodeAt(j - 2) === 0x5c;
+        abnfSwallowedSemi = undefined;
+        abnfPhase = 'AFTER_ELEMENT';
+      } else {
+        pegPhase = 'AFTER_PRIMARY';
+      }
+      markExprTokenEnd(entry, cur);
+    }
+
+    // Continue active multi-line EBNF `? ... ?` special sequence
+    if (inSpecialSeq !== undefined) {
+      let j = cur;
+      let closed = false;
+      while (j < code.length) {
+        const sc = code.charCodeAt(j);
+        if (sc === 0x3b) {
+          recordError({
+            kind: 'UNCLOSED_DELIMITER',
+            line: inSpecialSeq.line,
+            col: inSpecialSeq.col,
+            detail: 'UNCLOSED_SPECIAL_SEQUENCE',
+            rawToken: '?',
+            expected: '?',
+          });
+          return;
+        }
+        if (sc === 0x3f) {
+          if (!inSpecialSeq.hasNonWs) {
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: inSpecialSeq.line,
+              col: inSpecialSeq.col,
+              detail: 'EMPTY_SPECIAL_SEQUENCE',
+              rawToken: '? ?',
+              expected: '?',
+            });
+            return;
+          }
+          closed = true;
+          j++;
+          break;
+        }
+        if (!isJsWhitespaceCode(sc)) {
+          inSpecialSeq.hasNonWs = true;
+        }
+        j++;
+      }
+      if (!closed) {
+        return;
+      }
+      inSpecialSeq = undefined;
+      ebnfPhase = 'AFTER_TERM';
+      cur = j;
+      markExprTokenEnd(entry, cur);
+    }
+
+    // Main token loop on this line
+    while (cur < code.length && !hasError()) {
+      cur = skipWardleyHorizontalWs(code, cur);
+      if (cur >= code.length) {
+        break;
+      }
+
+      // Handle pending `accDescr` awaiting `{` BEFORE inline comment skipping (`ACC_DESCR` `\s*{`
+      // does not skip inline `%%`, `/*`, `(*`, `#`, or ABNF `;...` comments between `accDescr` and `{`).
+      if (awaitingAccDescrBrace !== undefined) {
+        const ch = code.charAt(cur);
+        if (ch === '{') {
+          const openCol = colOffset + cur + 1;
+          awaitingAccDescrBrace = undefined;
+          const closeIdx = code.indexOf('}', cur + 1);
+          if (closeIdx === -1) {
+            inAccDescr = { line: rawLine, col: openCol };
+            break;
+          }
+          cur = closeIdx + 1;
+          continue;
+        }
+        if (ch === '｛') {
+          awaitingAccDescrBrace = undefined;
+          const fwIssues: RailroadFullwidthIssue[] = [
+            { column: colOffset + cur + 1, token: '｛', ascii: '{' },
+          ];
+          const closeAscii = code.indexOf('}', cur + 1);
+          const closeFw = code.indexOf('｝', cur + 1);
+          let candidate: string | undefined;
+          if (closeFw !== -1 && (closeAscii === -1 || closeFw < closeAscii)) {
+            fwIssues.push({ column: colOffset + closeFw + 1, token: '｝', ascii: '}' });
+            candidate = entry.hadMidLineDirective
+              ? undefined
+              : `${entry.rawPrefix}${code.slice(0, cur)}{${code.slice(cur + 1, closeFw)}}${code.slice(closeFw + 1)}`;
+          } else {
+            candidate = replaceRrEntrySpan(entry, cur, cur + 1, '{');
+          }
+          recordError({
+            kind: 'BODY_FULLWIDTH',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            fwIssues,
+            fwTotal: fwIssues.length,
+            candidateLine: candidate,
+          });
+          return;
+        }
+        if (
+          code.startsWith('%%', cur) ||
+          ((mode === 'ir' || mode === 'ebnf') && code.startsWith('/*', cur)) ||
+          (mode === 'ebnf' && code.startsWith('(*', cur)) ||
+          (mode === 'peg' && ch === '#') ||
+          (mode === 'abnf' && ch === ';' && cur + 1 < code.length)
+        ) {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'ACCDESCR_INLINE_COMMENT',
+            rawToken: 'accDescr',
+          });
+          return;
+        }
+        recordError({
+          kind: 'UNCLOSED_DELIMITER',
+          line: awaitingAccDescrBrace.line,
+          col: awaitingAccDescrBrace.col,
+          detail: 'UNCLOSED_ACCDESCR',
+          rawToken: 'accDescr',
+          expected: '{ ... }',
+        });
+        return;
+      }
+
+      // Skip comments valid in this mode
+      if (code.startsWith('%%', cur)) {
+        break;
+      }
+      if (mode === 'peg' && code.charCodeAt(cur) === 0x23) {
+        break;
+      }
+      if (mode === 'abnf' && code.charCodeAt(cur) === 0x3b && cur + 1 < code.length) {
+        // Live Mermaid v12.3.0 ABNF lexer: `hidden terminal ABNF_COMMENT: /;[^\n\r]*/` beats
+        // keyword `';'` whenever len > 1, skipping `;...` to EOL in ALL parser states.
+        if (
+          ruleState === 'IN_EXPR' &&
+          rawLine === lastExprLine &&
+          isExprComplete() &&
+          abnfSwallowedSemi === undefined
+        ) {
+          const afterWs = skipWardleyHorizontalWs(code, cur + 1);
+          const isSecondRule = afterWs < code.length && peekRrNextRuleHeader(code, afterWs, 'abnf');
+          abnfSwallowedSemi = {
+            entry,
+            line: rawLine,
+            col: colOffset + cur + 1,
+            codeIdx: cur,
+            isSecondRule,
+          };
+        }
+        break;
+      }
+      if ((mode === 'ir' || mode === 'ebnf') && code.startsWith('/*', cur)) {
+        const closeIdx = code.indexOf('*/', cur + 2);
+        if (closeIdx === -1) {
+          inBlockComment = { kind: '/*', line: rawLine, col: colOffset + cur + 1 };
+          break;
+        }
+        cur = closeIdx + 2;
+        continue;
+      }
+      if (mode === 'ebnf' && code.startsWith('(*', cur)) {
+        const closeIdx = code.indexOf('*)', cur + 2);
+        if (closeIdx === -1) {
+          inBlockComment = { kind: '(*', line: rawLine, col: colOffset + cur + 1 };
+          break;
+        }
+        cur = closeIdx + 2;
+        continue;
+      }
+
+      // Phase 1: Validate diagram header line (`AbstractMermaidTokenBuilder`: `<kw>(?:(?=%%)|(?!\S))`)
+      if (!seenHeader) {
+        const headerStart = cur;
+        if (toRailroadFullwidthAsciiChar(code.charCodeAt(cur)) !== undefined) {
+          emitFullwidthAt(entry, cur);
+          return;
+        }
+        let headerEnd = cur;
+        while (
+          headerEnd < code.length &&
+          !isWardleyHorizontalWs(code.charCodeAt(headerEnd)) &&
+          !code.startsWith('%%', headerEnd) &&
+          toRailroadFullwidthAsciiChar(code.charCodeAt(headerEnd)) === undefined
+        ) {
+          headerEnd++;
+        }
+        const headerToken = code.slice(headerStart, headerEnd);
+        const headerLower = headerToken.toLowerCase();
+
+        // Exact canonical header with valid boundary
+        if (headerToken === canonical) {
+          const nextChCode = headerEnd < code.length ? code.charCodeAt(headerEnd) : -1;
+          if (nextChCode !== -1 && toRailroadFullwidthAsciiChar(nextChCode) !== undefined) {
+            // e.g. `railroad-ebnf-beta：` or `railroad-beta\u3000a = ...`
+            const fwCh = code.charAt(headerEnd);
+            if (fwCh === '：' || fwCh === '；') {
+              const restAfterFw = code.slice(headerEnd + 1);
+              const norm = normalizeRailroadHeaderRest(restAfterFw, mode);
+              recordError({
+                kind: 'BODY_FULLWIDTH',
+                line: rawLine,
+                col: colOffset + headerEnd + 1,
+                fwIssues: [
+                  {
+                    column: colOffset + headerEnd + 1,
+                    token: fwCh,
+                    ascii: fwCh === '：' ? ':' : ';',
+                  },
+                ],
+                fwTotal: 1,
+                candidateLine:
+                  norm !== undefined && !entry.hadMidLineDirective
+                    ? `${entry.rawPrefix}${code.slice(0, headerStart)}${canonical}${norm}`
+                    : undefined,
+              });
+              return;
+            }
+            emitFullwidthAt(entry, headerEnd);
+            return;
+          }
+          seenHeader = true;
+          cur = headerEnd;
+          continue;
+        }
+
+        // Case-insensitive match of canonical header (`Railroad-beta`, `RAILROAD-EBNF-BETA`)
+        if (headerLower === canonical) {
+          const restAfter = code.slice(headerEnd);
+          const norm = normalizeRailroadHeaderRest(restAfter, mode);
+          const candidate = !entry.hadMidLineDirective
+            ? `${entry.rawPrefix}${code.slice(0, headerStart)}${canonical}${norm ?? restAfter}`
+            : undefined;
+          recordError({
+            kind: 'HEADER_CASE_MISMATCH',
+            line: rawLine,
+            col: colOffset + headerStart + 1,
+            rawToken: headerToken,
+            expected: canonical,
+            candidateLine: candidate,
+          });
+          return;
+        }
+
+        // Canonical prefix with immediately attached junk (`railroad-beta:`, `railroad-beta/*c*/`,
+        // `railroad-peg-beta#c`, `railroad-abnf-beta;comment`, `railroad-beta2`, `Railroad-beta:`)
+        if (headerLower.startsWith(canonical) && headerToken.length > canonical.length) {
+          const suffixStart = headerStart + canonical.length;
+          const suffixRest = code.slice(suffixStart);
+          const hasCaseDiff = !headerToken.startsWith(canonical);
+          const isAttachedComment =
+            ((mode === 'ir' || mode === 'ebnf') && suffixRest.startsWith('/*')) ||
+            (mode === 'ebnf' && suffixRest.startsWith('(*')) ||
+            (mode === 'peg' && suffixRest.startsWith('#')) ||
+            (mode === 'abnf' && suffixRest.startsWith(';') && suffixRest.length > 1);
+          let candidate: string | undefined;
+          if (!entry.hadMidLineDirective) {
+            if (isAttachedComment) {
+              candidate = `${entry.rawPrefix}${code.slice(0, headerStart)}${canonical} ${suffixRest}`;
+            } else {
+              const norm = normalizeRailroadHeaderRest(suffixRest, mode);
+              if (norm !== undefined) {
+                candidate = `${entry.rawPrefix}${code.slice(0, headerStart)}${canonical}${norm}`;
+              } else if (/^[\w-]+$/.test(suffixRest.trim())) {
+                candidate = `${entry.rawPrefix}${code.slice(0, headerStart)}${canonical}`;
+              }
+            }
+          }
+          recordError({
+            kind: 'HEADER_SYNTAX',
+            line: rawLine,
+            col: colOffset + (hasCaseDiff ? headerStart : suffixStart) + 1,
+            rawToken: hasCaseDiff ? headerToken : code.slice(suffixStart, headerEnd),
+            expected: canonical,
+            detail: isAttachedComment ? 'COMMENT_ATTACHED' : 'TRAILING_JUNK',
+            candidateLine: candidate,
+          });
+          return;
+        }
+
+        recordError({
+          kind: 'HEADER_SYNTAX',
+          line: rawLine,
+          col: colOffset + headerStart + 1,
+          rawToken: headerToken,
+          expected: canonical,
+        });
+        return;
+      }
+
+      // Fullwidth character check outside safe zones
+      const curCode = code.charCodeAt(cur);
+      const currentChar = code.charAt(cur);
+      if (toRailroadFullwidthAsciiChar(curCode) !== undefined) {
+        emitFullwidthAt(entry, cur);
+        return;
+      }
+
+      // Cross-mode unsupported comment syntax (`//` in all 4; `#` outside PEG; `/*` outside IR/EBNF; `(*` in IDLE outside EBNF)
+      if (code.startsWith('//', cur)) {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNSUPPORTED_COMMENT_STYLE',
+          rawToken: '//',
+          candidateLine: replaceRrEntrySpan(entry, cur, cur + 2, '%%'),
+        });
+        return;
+      }
+      if (currentChar === '#' && mode !== 'peg') {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNSUPPORTED_COMMENT_STYLE',
+          rawToken: '#',
+          candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, '%%'),
+        });
+        return;
+      }
+      if (code.startsWith('/*', cur) && mode !== 'ir' && mode !== 'ebnf') {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNSUPPORTED_COMMENT_STYLE',
+          rawToken: '/*',
+        });
+        return;
+      }
+      if (ruleState === 'IDLE' && code.startsWith('(*', cur) && mode !== 'ebnf') {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNSUPPORTED_COMMENT_STYLE',
+          rawToken: '(*',
+        });
+        return;
+      }
+
+      // Missing semicolon across lines: at the start of a new line when previous rule expression is complete
+      if (
+        ruleState === 'IN_EXPR' &&
+        rawLine > lastExprLine &&
+        lastExprLine > 0 &&
+        isExprComplete() &&
+        peekRrNextRuleHeader(code, cur, mode)
+      ) {
+        emitMissingSemiOnLastExpr();
+        return;
+      }
+
+      // ======================== STATE: IDLE ========================
+      if (ruleState === 'IDLE') {
+        // ABNF bare `;` at exact EOL in IDLE (`;...` len > 1 is already skipped above as `ABNF_COMMENT`)
+        if (currentChar === ';') {
+          if (mode === 'abnf') {
+            recordError({
+              kind: 'ABNF_COMMENT_BUG',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'BARE_SEMICOLON',
+              rawToken: ';',
+              candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ''),
+            });
+            return;
+          }
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'STRAY_SEMICOLON',
+            rawToken: ';',
+            candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ''),
+          });
+          return;
+        }
+
+        // Metadata: `title` (also check `TITLE` prefix steal!)
+        if (code.startsWith('title', cur)) {
+          const after = cur + 5;
+          const nextCh = after < code.length ? code.charAt(after) : '';
+          const nextCode = after < code.length ? code.charCodeAt(after) : -1;
+          if (!seenRule) {
+            if (
+              after >= code.length ||
+              isWardleyHorizontalWs(nextCode) ||
+              code.startsWith('%%', after)
+            ) {
+              // Valid `TITLE` metadata (consumes to `%%` or EOL)
+              break;
+            }
+            if (nextCh === ':') {
+              const afterColon = skipWardleyHorizontalWs(code, after + 1);
+              const restText = code.slice(afterColon);
+              const repl = restText.length > 0 ? ` ${restText}` : '';
+              recordError({
+                kind: 'TITLE_PLACEMENT',
+                line: rawLine,
+                col: colOffset + after + 1,
+                detail: 'TITLE_COLON',
+                rawToken: ':',
+                candidateLine: replaceRrEntrySpan(entry, after, code.length, repl),
+              });
+              return;
+            }
+            if (nextCh === '：' || nextCh === '\u3000') {
+              const afterFw = skipWardleyHorizontalWs(code, after + 1);
+              const restText = code.slice(afterFw);
+              const repl = restText.length > 0 ? ` ${restText}` : '';
+              recordError({
+                kind: 'BODY_FULLWIDTH',
+                line: rawLine,
+                col: colOffset + after + 1,
+                fwIssues: [{ column: colOffset + after + 1, token: nextCh, ascii: ' ' }],
+                fwTotal: 1,
+                candidateLine: replaceRrEntrySpan(entry, after, code.length, repl),
+              });
+              return;
+            }
+            // Chevrotain `TITLE` consumes 5 chars `title`; if remainder cannot start a valid rule ID,
+            // it fails immediately (e.g. `title-line = ...`, `title1 = ...`, ABNF `title_bar = ...`).
+            if (!isRrIdStart(nextCode, mode)) {
+              let wordEnd = after;
+              while (wordEnd < code.length && isRrAnyWordPart(code.charCodeAt(wordEnd))) {
+                wordEnd++;
+              }
+              recordError({
+                kind: 'TITLE_PREFIX_STEAL',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                rawToken: code.slice(cur, wordEnd),
+              });
+              return;
+            }
+            // Otherwise `TITLE` matches empty `title`, and the suffix lexes as an ID in live Langium.
+            cur = after;
+            continue;
+          } else {
+            // After at least one rule, `TITLE` is forbidden. Distinguish rule-name steal vs metadata placement.
+            let wordEnd = after;
+            while (wordEnd < code.length && isRrAnyWordPart(code.charCodeAt(wordEnd))) {
+              wordEnd++;
+            }
+            const afterWordWs = skipWardleyHorizontalWs(code, wordEnd);
+            const opAhead = matchRrAssignmentOp(code, afterWordWs);
+            const looksLikeRule = wordEnd > after || (opAhead !== undefined && opAhead.op !== ':');
+            if (looksLikeRule) {
+              recordError({
+                kind: 'TITLE_PREFIX_STEAL',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                rawToken: code.slice(cur, wordEnd),
+              });
+              return;
+            }
+            recordError({
+              kind: 'TITLE_PLACEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'AFTER_RULES',
+              rawToken: 'title',
+            });
+            return;
+          }
+        }
+
+        // Metadata: `accTitle:`
+        if (
+          code.startsWith('accTitle', cur) &&
+          (cur + 8 >= code.length || !isRrAnyWordPart(code.charCodeAt(cur + 8)))
+        ) {
+          const afterWord = cur + 8;
+          const afterWs = skipWardleyHorizontalWs(code, afterWord);
+          const nextCh = afterWs < code.length ? code.charAt(afterWs) : '';
+          const opAhead = matchRrAssignmentOp(code, afterWs);
+          const isRuleNamedAccTitle = opAhead !== undefined && opAhead.op !== ':';
+          if (!isRuleNamedAccTitle) {
+            if (seenRule) {
+              recordError({
+                kind: 'TITLE_PLACEMENT',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'AFTER_RULES',
+                rawToken: 'accTitle',
+              });
+              return;
+            }
+            if (nextCh === ':') {
+              break;
+            }
+            if (nextCh === '：' || nextCh === '\u3000') {
+              emitFullwidthAt(entry, cur);
+              return;
+            }
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'ACCTITLE_MISSING_COLON',
+              rawToken: 'accTitle',
+            });
+            return;
+          }
+        }
+
+        // Metadata: `accDescr:` / `accDescr { ... }`
+        if (
+          code.startsWith('accDescr', cur) &&
+          (cur + 8 >= code.length || !isRrAnyWordPart(code.charCodeAt(cur + 8)))
+        ) {
+          const afterWord = cur + 8;
+          const afterWs = skipWardleyHorizontalWs(code, afterWord);
+          const nextCh = afterWs < code.length ? code.charAt(afterWs) : '';
+          const opAhead = matchRrAssignmentOp(code, afterWs);
+          const isRuleNamedAccDescr = opAhead !== undefined && opAhead.op !== ':';
+          if (!isRuleNamedAccDescr) {
+            if (seenRule) {
+              recordError({
+                kind: 'TITLE_PLACEMENT',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'AFTER_RULES',
+                rawToken: 'accDescr',
+              });
+              return;
+            }
+            if (nextCh === ':') {
+              break;
+            }
+            if (nextCh === '{') {
+              const closeIdx = code.indexOf('}', afterWs + 1);
+              if (closeIdx === -1) {
+                inAccDescr = { line: rawLine, col: colOffset + afterWs + 1 };
+                break;
+              }
+              cur = closeIdx + 1;
+              continue;
+            }
+            if (afterWs >= code.length) {
+              awaitingAccDescrBrace = { line: rawLine, col: colOffset + cur + 1 };
+              break;
+            }
+            if (
+              code.startsWith('%%', afterWs) ||
+              ((mode === 'ir' || mode === 'ebnf') && code.startsWith('/*', afterWs)) ||
+              (mode === 'ebnf' && code.startsWith('(*', afterWs)) ||
+              (mode === 'peg' && nextCh === '#') ||
+              (mode === 'abnf' && nextCh === ';' && afterWs + 1 < code.length)
+            ) {
+              recordError({
+                kind: 'UNEXPECTED_STATEMENT',
+                line: rawLine,
+                col: colOffset + afterWs + 1,
+                detail: 'ACCDESCR_INLINE_COMMENT',
+                rawToken: 'accDescr',
+              });
+              return;
+            }
+            if (nextCh === '：' || nextCh === '｛' || nextCh === '\u3000') {
+              emitFullwidthAt(entry, cur);
+              return;
+            }
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'ACCDESCR_SYNTAX',
+              rawToken: 'accDescr',
+            });
+            return;
+          }
+        }
+
+        // Rule name identifier
+        if (isRrAsciiLetter(curCode) || curCode === 0x5f) {
+          let idEnd = cur + 1;
+          while (idEnd < code.length && isRrAnyWordPart(code.charCodeAt(idEnd))) {
+            idEnd++;
+          }
+          const word = code.slice(cur, idEnd);
+
+          // The canonical diagram header keyword followed by whitespace/EOL/`%%` is reserved by TokenBuilder
+          if (isRrReservedHeaderWord(word, code, idEnd, canonical)) {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'RESERVED_HEADER_ID',
+              rawToken: word,
+            });
+            return;
+          }
+
+          // ABNF forbids `_` in `ABNF_RULENAME` (`/[A-Za-z][A-Za-z0-9-]*/`)
+          if (mode === 'abnf') {
+            const underIdx = word.indexOf('_');
+            if (underIdx !== -1) {
+              const fixedName = word.replace(/_/g, '-');
+              const canFix = !fixedName.startsWith('-');
+              recordError({
+                kind: 'ABNF_SYNTAX',
+                line: rawLine,
+                col: colOffset + cur + underIdx + 1,
+                detail: 'UNDERSCORE_IN_RULENAME',
+                rawToken: word,
+                candidateLine: canFix
+                  ? replaceRrEntrySpan(entry, cur, idEnd, fixedName)
+                  : undefined,
+              });
+              return;
+            }
+          }
+
+          // IR constructor keywords are reserved and cannot be used as exact rule names
+          if (mode === 'ir' && RR_IR_CONSTRUCTOR_KINDS.has(word)) {
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'RESERVED_CONSTRUCTOR_RULE_NAME',
+              rawToken: word,
+            });
+            return;
+          }
+
+          seenRule = true;
+          ruleState = 'EXPECT_ASSIGN';
+          ruleNamePos = { line: rawLine, col: colOffset + cur + 1 };
+          cur = idEnd;
+          continue;
+        }
+
+        // Unexpected token at statement start
+        let tokEnd = cur + 1;
+        while (tokEnd < code.length && !isWardleyHorizontalWs(code.charCodeAt(tokEnd))) {
+          tokEnd++;
+        }
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'INVALID_RULE_START',
+          rawToken: code.slice(cur, tokEnd),
+        });
+        return;
+      }
+
+      // ======================== STATE: EXPECT_ASSIGN ========================
+      if (ruleState === 'EXPECT_ASSIGN') {
+        const matchedOp = matchRrAssignmentOp(code, cur);
+        if (matchedOp !== undefined) {
+          if (isRrValidAssignmentOp(matchedOp.op, mode)) {
+            ruleState = 'IN_EXPR';
+            resetExprState();
+            cur += matchedOp.len;
+            continue;
+          }
+          const preferred = getRrPreferredAssignmentOp(mode);
+          recordError({
+            kind: 'WRONG_ASSIGNMENT_OP',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: matchedOp.op,
+            expected: preferred,
+            detail: mode === 'abnf' && matchedOp.op === '=/' ? 'ABNF_INCREMENTAL_ALT' : undefined,
+            candidateLine: replaceRrEntrySpan(entry, cur, cur + matchedOp.len, preferred),
+          });
+          return;
+        }
+
+        let tokEnd = cur + 1;
+        while (tokEnd < code.length && !isWardleyHorizontalWs(code.charCodeAt(tokEnd))) {
+          tokEnd++;
+        }
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'MISSING_ASSIGNMENT_OP',
+          rawToken: code.slice(cur, tokEnd),
+          expected: getRrPreferredAssignmentOp(mode),
+        });
+        return;
+      }
+
+      // ======================== STATE: IN_EXPR ========================
+      // Mode 1: IR (`railroad-beta`)
+      if (mode === 'ir') {
+        if (pendingIrConstructor !== undefined) {
+          if (currentChar === '(') {
+            irStack.push({
+              kind: pendingIrConstructor.kind,
+              name: pendingIrConstructor.name,
+              openLine: rawLine,
+              openCol: colOffset + cur + 1,
+              phase: 'EXPECT_ARG',
+              argCount: 0,
+            });
+            pendingIrConstructor = undefined;
+            irPhase = 'EXPECT_EXPR';
+            cur++;
+            continue;
+          }
+          recordError({
+            kind: 'IR_CONSTRUCTOR_SYNTAX',
+            line: pendingIrConstructor.line,
+            col: pendingIrConstructor.col,
+            detail: 'MISSING_OPEN_PAREN',
+            rawToken: pendingIrConstructor.name,
+            expected: '(',
+          });
+          return;
+        }
+        const top = irStack[irStack.length - 1];
+        const expectingArg =
+          top !== undefined ? top.phase === 'EXPECT_ARG' : irPhase === 'EXPECT_EXPR';
+
+        if (expectingArg) {
+          if (top !== undefined && top.kind === 'leaf') {
+            // `terminal(...)`, `nonterminal(...)`, `special(...)` accept ONLY `RR_STRING`
+            if (currentChar === '"' || currentChar === "'") {
+              const quoteCode = curCode;
+              let j = cur + 1;
+              let closed = false;
+              while (j < code.length) {
+                const sc = code.charCodeAt(j);
+                if (sc === 0x5c) {
+                  if (j + 1 >= code.length) {
+                    recordError({
+                      kind: 'UNCLOSED_STRING',
+                      line: rawLine,
+                      col: colOffset + cur + 1,
+                      rawToken: currentChar,
+                    });
+                    return;
+                  }
+                  j += 2;
+                  continue;
+                }
+                if (sc === quoteCode) {
+                  closed = true;
+                  j++;
+                  break;
+                }
+                j++;
+              }
+              if (!closed) {
+                inString = {
+                  quote: currentChar,
+                  line: rawLine,
+                  col: colOffset + cur + 1,
+                  openIdx: cur,
+                  entry,
+                };
+                break;
+              }
+              top.argCount++;
+              top.phase = 'AFTER_ARG';
+              cur = j;
+              markExprTokenEnd(entry, cur);
+              continue;
+            }
+            if (currentChar === ')') {
+              recordError({
+                kind: 'IR_CONSTRUCTOR_SYNTAX',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'EMPTY_ARGS',
+                rawToken: top.name,
+              });
+              return;
+            }
+            let argEnd = cur;
+            while (
+              argEnd < code.length &&
+              !isWardleyHorizontalWs(code.charCodeAt(argEnd)) &&
+              code.charAt(argEnd) !== '(' &&
+              code.charAt(argEnd) !== ')' &&
+              code.charAt(argEnd) !== ',' &&
+              code.charAt(argEnd) !== ';'
+            ) {
+              argEnd++;
+            }
+            const rawArg = code.slice(cur, argEnd);
+            const afterArgWs = skipWardleyHorizontalWs(code, argEnd);
+            const isNestedCall = code.charAt(afterArgWs) === '(';
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: isNestedCall ? 'NON_STRING_LEAF_ARG' : 'UNQUOTED_LEAF_ARG',
+              rawToken: rawArg,
+              expected: top.name,
+              candidateLine:
+                !isNestedCall && rawArg.length > 0 && !rawArg.includes('"')
+                  ? replaceRrEntrySpan(entry, cur, argEnd, `"${rawArg}"`)
+                  : undefined,
+            });
+            return;
+          }
+
+          // Top-level or multi/single constructor expects one of the 8 constructors
+          if (currentChar === ')') {
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: top !== undefined && top.argCount > 0 ? 'TRAILING_COMMA' : 'EMPTY_ARGS',
+              rawToken: top?.name ?? ')',
+            });
+            return;
+          }
+          if (currentChar === ',') {
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'UNEXPECTED_COMMA',
+              rawToken: ',',
+            });
+            return;
+          }
+          if (currentChar === ';') {
+            if (irStack.length > 0) {
+              const open = irStack[irStack.length - 1];
+              recordError({
+                kind: 'UNCLOSED_DELIMITER',
+                line: open.openLine,
+                col: open.openCol,
+                detail: 'UNCLOSED_GROUP',
+                rawToken: '(',
+                expected: ')',
+              });
+              return;
+            }
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'EMPTY_EXPRESSION',
+              rawToken: ';',
+            });
+            return;
+          }
+          if (currentChar === '"' || currentChar === "'") {
+            const quoteCode = curCode;
+            let j = cur + 1;
+            let closed = false;
+            while (j < code.length) {
+              const sc = code.charCodeAt(j);
+              if (sc === 0x5c) {
+                if (j + 1 >= code.length) {
+                  recordError({
+                    kind: 'UNCLOSED_STRING',
+                    line: rawLine,
+                    col: colOffset + cur + 1,
+                    rawToken: currentChar,
+                  });
+                  return;
+                }
+                j += 2;
+                continue;
+              }
+              if (sc === quoteCode) {
+                closed = true;
+                j++;
+                break;
+              }
+              j++;
+            }
+            if (!closed) {
+              inString = {
+                quote: currentChar,
+                line: rawLine,
+                col: colOffset + cur + 1,
+                openIdx: cur,
+                entry,
+              };
+              break;
+            }
+            const literal = code.slice(cur, j);
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'RAW_STRING_IN_IR',
+              rawToken: literal,
+              candidateLine: replaceRrEntrySpan(entry, cur, j, `terminal(${literal})`),
+            });
+            return;
+          }
+          if (isRrAsciiLetter(curCode) || curCode === 0x5f) {
+            let wordEnd = cur + 1;
+            while (wordEnd < code.length && isRrAnyWordPart(code.charCodeAt(wordEnd))) {
+              wordEnd++;
+            }
+            const word = code.slice(cur, wordEnd);
+            if (word.startsWith('title')) {
+              recordError({
+                kind: 'TITLE_PREFIX_STEAL',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                rawToken: word,
+              });
+              return;
+            }
+            const kind = RR_IR_CONSTRUCTOR_KINDS.get(word);
+            if (kind === undefined) {
+              const normKey = word.toLowerCase().replace(/[_-]/g, '');
+              const afterWordWs = skipWardleyHorizontalWs(code, wordEnd);
+              const followedByParen =
+                code.charAt(afterWordWs) === '(' || code.charAt(afterWordWs) === '（';
+              const mapped =
+                RR_IR_CONSTRUCTOR_ALIAS_MAP.get(normKey) ??
+                (followedByParen ? RR_IR_SHORT_CONSTRUCTOR_ALIAS_MAP.get(normKey) : undefined);
+              if (mapped !== undefined) {
+                recordError({
+                  kind: 'IR_CONSTRUCTOR_SYNTAX',
+                  line: rawLine,
+                  col: colOffset + cur + 1,
+                  detail: 'WRONG_CONSTRUCTOR_NAME',
+                  rawToken: word,
+                  expected: mapped,
+                  candidateLine: followedByParen
+                    ? replaceRrEntrySpan(entry, cur, wordEnd, mapped)
+                    : undefined,
+                });
+                return;
+              }
+              recordError({
+                kind: 'IR_CONSTRUCTOR_SYNTAX',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: followedByParen ? 'UNKNOWN_CONSTRUCTOR' : 'BARE_IDENTIFIER_IN_IR',
+                rawToken: word,
+              });
+              return;
+            }
+
+            // Valid IR constructor: await `(` after optional whitespace/comments/newlines
+            pendingIrConstructor = {
+              kind,
+              name: word,
+              line: rawLine,
+              col: colOffset + cur + 1,
+            };
+            cur = wordEnd;
+            continue;
+          }
+
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNEXPECTED_TOKEN',
+            rawToken: currentChar,
+          });
+          return;
+        }
+
+        // IR AFTER_ARG / AFTER_EXPR
+        if (top !== undefined) {
+          if (currentChar === ')') {
+            irStack.pop();
+            if (irStack.length === 0) {
+              irPhase = 'AFTER_EXPR';
+            } else {
+              const parent = irStack[irStack.length - 1];
+              parent.argCount++;
+              parent.phase = 'AFTER_ARG';
+            }
+            cur++;
+            markExprTokenEnd(entry, cur);
+            continue;
+          }
+          if (currentChar === ',') {
+            if (top.kind === 'multi') {
+              top.phase = 'EXPECT_ARG';
+              cur++;
+              continue;
+            }
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'TOO_MANY_ARGS',
+              rawToken: top.name,
+            });
+            return;
+          }
+          if (currentChar === ';') {
+            const candidate =
+              irStack.length === 1 && top.openLine === rawLine
+                ? replaceRrEntrySpan(entry, cur, cur, ')')
+                : undefined;
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: top.openLine,
+              col: top.openCol,
+              detail: 'UNCLOSED_GROUP',
+              rawToken: '(',
+              expected: ')',
+              candidateLine: candidate,
+            });
+            return;
+          }
+          if (top.kind === 'multi') {
+            if (currentChar === '|' || currentChar === '/') {
+              recordError({
+                kind: 'IR_CONSTRUCTOR_SYNTAX',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'MISSING_COMMA',
+                rawToken: currentChar,
+                expected: ',',
+                candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ','),
+              });
+              return;
+            }
+            recordError({
+              kind: 'IR_CONSTRUCTOR_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'MISSING_COMMA',
+              rawToken: currentChar,
+              expected: ',',
+              candidateLine:
+                lastExprEntry === entry
+                  ? replaceRrEntrySpan(entry, lastExprTokenEndIdx, lastExprTokenEndIdx, ',')
+                  : undefined,
+            });
+            return;
+          }
+          recordError({
+            kind: 'IR_CONSTRUCTOR_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNCLOSED_OR_EXTRA_ARG',
+            rawToken: top.name,
+            expected: ')',
+          });
+          return;
+        }
+
+        // IR top-level AFTER_EXPR -> expect `;`
+        if (currentChar === ';') {
+          ruleState = 'IDLE';
+          resetExprState();
+          cur++;
+          continue;
+        }
+        if (currentChar === ')') {
+          recordError({
+            kind: 'UNCLOSED_DELIMITER',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNMATCHED_CLOSE',
+            rawToken: ')',
+            candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ''),
+          });
+          return;
+        }
+        if (currentChar === '|' || currentChar === '/' || currentChar === ',') {
+          recordError({
+            kind: 'IR_CONSTRUCTOR_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'INFIX_OPERATOR_IN_IR',
+            rawToken: currentChar,
+          });
+          return;
+        }
+        if (peekRrNextRuleHeader(code, cur, 'ir')) {
+          recordError({
+            kind: 'MISSING_SEMICOLON',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            candidateLine: replaceRrEntrySpan(entry, cur, cur, '; '),
+          });
+          return;
+        }
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'EXPECTED_SEMICOLON',
+          rawToken: currentChar,
+          expected: ';',
+        });
+        return;
+      }
+
+      // Mode 2: EBNF (`railroad-ebnf-beta`)
+      if (mode === 'ebnf') {
+        if (currentChar === ';') {
+          if (delimStack.length > 0) {
+            const open = delimStack[delimStack.length - 1];
+            const canClose =
+              delimStack.length === 1 && open.line === rawLine && ebnfPhase === 'AFTER_TERM';
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: open.line,
+              col: open.col,
+              detail: 'UNCLOSED_GROUP',
+              rawToken: open.open,
+              expected: open.close,
+              candidateLine: canClose ? replaceRrEntrySpan(entry, cur, cur, open.close) : undefined,
+            });
+            return;
+          }
+          if (ebnfPhase !== 'AFTER_TERM') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: lastExprLine > 0 ? 'TRAILING_OPERATOR' : 'EMPTY_EXPRESSION',
+              rawToken: ';',
+            });
+            return;
+          }
+          ruleState = 'IDLE';
+          resetExprState();
+          cur++;
+          continue;
+        }
+
+        // `/` alternation mistake (recall `/*` already handled above!)
+        if (currentChar === '/') {
+          recordError({
+            kind: 'WRONG_ALTERNATION_OP',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: '/',
+            expected: '|',
+            candidateLine: replaceRrLineOperatorOutsideSafeZones(entry, 0, '/', '|', 'ebnf'),
+          });
+          return;
+        }
+
+        // Quoted string literal (`"..."` or `'...'`)
+        if (currentChar === '"' || currentChar === "'") {
+          const quoteCode = curCode;
+          let j = cur + 1;
+          let closed = false;
+          while (j < code.length) {
+            const sc = code.charCodeAt(j);
+            if (sc === 0x5c) {
+              if (j + 1 >= code.length) {
+                recordError({
+                  kind: 'UNCLOSED_STRING',
+                  line: rawLine,
+                  col: colOffset + cur + 1,
+                  rawToken: currentChar,
+                });
+                return;
+              }
+              j += 2;
+              continue;
+            }
+            if (sc === quoteCode) {
+              closed = true;
+              j++;
+              break;
+            }
+            j++;
+          }
+          if (!closed) {
+            inString = {
+              quote: currentChar,
+              line: rawLine,
+              col: colOffset + cur + 1,
+              openIdx: cur,
+              entry,
+            };
+            break;
+          }
+          ebnfPhase = 'AFTER_TERM';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur = j;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // EBNF `?`: either special sequence `? ... ?` or postfix `?`
+        if (currentChar === '?') {
+          const isExpectingPrimary = ebnfPhase !== 'AFTER_TERM';
+          let j = cur + 1;
+          let hasNonWs = false;
+          let foundClose = false;
+          let hitSemi = false;
+          while (j < code.length) {
+            const sc = code.charCodeAt(j);
+            if (sc === 0x3b) {
+              hitSemi = true;
+              break;
+            }
+            if (sc === 0x3f) {
+              foundClose = true;
+              j++;
+              break;
+            }
+            if (!isJsWhitespaceCode(sc)) {
+              hasNonWs = true;
+            }
+            j++;
+          }
+          if (foundClose) {
+            if (!hasNonWs) {
+              if (isExpectingPrimary) {
+                recordError({
+                  kind: 'UNCLOSED_DELIMITER',
+                  line: rawLine,
+                  col: colOffset + cur + 1,
+                  detail: 'EMPTY_SPECIAL_SEQUENCE',
+                  rawToken: code.slice(cur, j),
+                  expected: '?',
+                });
+                return;
+              }
+              cur++;
+              markExprTokenEnd(entry, cur);
+              continue;
+            }
+            ebnfPhase = 'AFTER_TERM';
+            hasExprTokenBeforeLastId = true;
+            lastRhsIdStartIdx = -1;
+            cur = j;
+            markExprTokenEnd(entry, cur);
+            continue;
+          }
+          if (isExpectingPrimary) {
+            if (hitSemi) {
+              recordError({
+                kind: 'UNCLOSED_DELIMITER',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                detail: 'UNCLOSED_SPECIAL_SEQUENCE',
+                rawToken: '?',
+                expected: '?',
+              });
+              return;
+            }
+            inSpecialSeq = { line: rawLine, col: colOffset + cur + 1, hasNonWs };
+            break;
+          }
+          // Postfix `?` operator
+          cur++;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // Opening delimiters `(`, `[`, `{`
+        if (currentChar === '(' || currentChar === '[' || currentChar === '{') {
+          const closeCh: ')' | ']' | '}' =
+            currentChar === '(' ? ')' : currentChar === '[' ? ']' : '}';
+          delimStack.push({
+            open: currentChar,
+            close: closeCh,
+            line: rawLine,
+            col: colOffset + cur + 1,
+          });
+          ebnfPhase = 'EXPECT_PRIMARY';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur++;
+          continue;
+        }
+
+        // Closing delimiters `)`, `]`, `}`
+        if (currentChar === ')' || currentChar === ']' || currentChar === '}') {
+          if (delimStack.length === 0) {
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'UNMATCHED_CLOSE',
+              rawToken: currentChar,
+              candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ''),
+            });
+            return;
+          }
+          const open = delimStack[delimStack.length - 1];
+          if (open.close !== currentChar) {
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'MISMATCHED_DELIMITER',
+              rawToken: currentChar,
+              expected: open.close,
+              openLine: open.line,
+              openCol: open.col,
+              candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, open.close),
+            });
+            return;
+          }
+          if (ebnfPhase !== 'AFTER_TERM') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'EMPTY_GROUP_OR_TRAILING_OP',
+              rawToken: currentChar,
+            });
+            return;
+          }
+          delimStack.pop();
+          ebnfPhase = 'AFTER_TERM';
+          cur++;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // Binary separators `|` and `,`
+        if (currentChar === '|' || currentChar === ',') {
+          if (ebnfPhase !== 'AFTER_TERM') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: currentChar === '|' ? 'UNEXPECTED_ALTERNATION' : 'UNEXPECTED_COMMA',
+              rawToken: currentChar,
+            });
+            return;
+          }
+          ebnfPhase = 'EXPECT_PRIMARY';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur++;
+          continue;
+        }
+
+        // Postfixes `*`, `+`, and exception `-`
+        if (currentChar === '*' || currentChar === '+') {
+          if (ebnfPhase !== 'AFTER_TERM') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'MISPLACED_QUANTIFIER',
+              rawToken: currentChar,
+            });
+            return;
+          }
+          cur++;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+        if (currentChar === '-') {
+          if (ebnfPhase !== 'AFTER_TERM') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'UNEXPECTED_TOKEN',
+              rawToken: '-',
+            });
+            return;
+          }
+          ebnfPhase = 'EXPECT_EXCEPT_PRIMARY';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur++;
+          continue;
+        }
+
+        // Identifier (`EBNF_ID`)
+        if (isRrAsciiLetter(curCode) || curCode === 0x5f) {
+          let idEnd = cur + 1;
+          while (idEnd < code.length && isRrAnyWordPart(code.charCodeAt(idEnd))) {
+            idEnd++;
+          }
+          const word = code.slice(cur, idEnd);
+          if (isRrReservedHeaderWord(word, code, idEnd, canonical)) {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'RESERVED_HEADER_ID',
+              rawToken: word,
+            });
+            return;
+          }
+          if (word.startsWith('title')) {
+            recordError({
+              kind: 'TITLE_PREFIX_STEAL',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              rawToken: word,
+            });
+            return;
+          }
+          if (ebnfPhase === 'AFTER_TERM' && delimStack.length === 0) {
+            lastRhsIdStartIdx = cur;
+            lastRhsIdLine = rawLine;
+          } else {
+            hasExprTokenBeforeLastId = true;
+            lastRhsIdStartIdx = -1;
+          }
+          ebnfPhase = 'AFTER_TERM';
+          cur = idEnd;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // Same-line missing semicolon between two rules (`a = "0" b = "1" ;`)
+        if (
+          delimStack.length === 0 &&
+          lastRhsIdStartIdx !== -1 &&
+          lastRhsIdLine === rawLine &&
+          hasExprTokenBeforeLastId &&
+          matchRrAssignmentOp(code, cur) !== undefined
+        ) {
+          recordError({
+            kind: 'MISSING_SEMICOLON',
+            line: rawLine,
+            col: colOffset + lastRhsIdStartIdx + 1,
+            candidateLine: replaceRrEntrySpan(entry, lastRhsIdStartIdx, lastRhsIdStartIdx, '; '),
+          });
+          return;
+        }
+
+        // Unquoted numeric literal in EBNF
+        if (isRrAsciiDigit(curCode)) {
+          let numEnd = cur + 1;
+          while (numEnd < code.length && isRrAsciiDigit(code.charCodeAt(numEnd))) {
+            numEnd++;
+          }
+          const numText = code.slice(cur, numEnd);
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNQUOTED_NUMBER',
+            rawToken: numText,
+            candidateLine: replaceRrEntrySpan(entry, cur, numEnd, `"${numText}"`),
+          });
+          return;
+        }
+
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNEXPECTED_TOKEN',
+          rawToken: currentChar,
+        });
+        return;
+      }
+
+      // Mode 3: ABNF (`railroad-abnf-beta`)
+      if (mode === 'abnf') {
+        if (currentChar === ';') {
+          if (abnfPhase === 'AFTER_REPEAT') {
+            if (emitAbnfPostfixStar()) {
+              return;
+            }
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'DANGLING_REPEAT',
+              rawToken: ';',
+            });
+            return;
+          }
+          if (delimStack.length > 0) {
+            const open = delimStack[delimStack.length - 1];
+            const canClose =
+              delimStack.length === 1 && open.line === rawLine && abnfPhase === 'AFTER_ELEMENT';
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: open.line,
+              col: open.col,
+              detail: 'UNCLOSED_GROUP',
+              rawToken: open.open,
+              expected: open.close,
+              candidateLine: canClose ? replaceRrEntrySpan(entry, cur, cur, open.close) : undefined,
+            });
+            return;
+          }
+          if (abnfPhase !== 'AFTER_ELEMENT') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: lastExprLine > 0 ? 'TRAILING_OPERATOR' : 'EMPTY_EXPRESSION',
+              rawToken: ';',
+            });
+            return;
+          }
+          // Bare `;` at exact EOL cleanly terminates the ABNF rule (`;...` len > 1 is handled above).
+          ruleState = 'IDLE';
+          resetExprState();
+          cur++;
+          continue;
+        }
+
+        // `|` alternation mistake in ABNF (use `/`)
+        if (currentChar === '|') {
+          recordError({
+            kind: 'WRONG_ALTERNATION_OP',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: '|',
+            expected: '/',
+            candidateLine: replaceRrLineOperatorOutsideSafeZones(entry, 0, '|', '/', 'abnf'),
+          });
+          return;
+        }
+
+        // Single-quoted string in ABNF (`'text'` -> `"text"`)
+        if (currentChar === "'") {
+          const closeIdx = code.indexOf("'", cur + 1);
+          const rawLit = closeIdx !== -1 ? code.slice(cur, closeIdx + 1) : code.slice(cur);
+          recordError({
+            kind: 'ABNF_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'SINGLE_QUOTED_STRING',
+            rawToken: rawLit,
+            candidateLine: closeIdx !== -1 ? replaceAbnfSingleQuotesOnLine(entry, 0) : undefined,
+          });
+          return;
+        }
+
+        // Double-quoted string (`"[^"]*"`, NO backslash escapes!)
+        if (currentChar === '"') {
+          if (abnfLastStringEndedBackslash) {
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'ABNF_BACKSLASH_ESCAPE',
+              rawToken: '\\"',
+            });
+            return;
+          }
+          const closeIdx = code.indexOf('"', cur + 1);
+          if (closeIdx === -1) {
+            inString = { quote: '"', line: rawLine, col: colOffset + cur + 1, openIdx: cur, entry };
+            break;
+          }
+          abnfLastStringEndedBackslash =
+            closeIdx > cur + 1 && code.charCodeAt(closeIdx - 1) === 0x5c;
+          abnfLastElem = { entry, startIdx: cur, endIdx: closeIdx + 1, line: rawLine };
+          abnfPendingPostfixStar = undefined;
+          abnfSwallowedSemi = undefined;
+          abnfPhase = 'AFTER_ELEMENT';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur = closeIdx + 1;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+        abnfLastStringEndedBackslash = false;
+
+        // Postfix `+` and `?` quantifiers (invalid in ABNF!)
+        if (currentChar === '+') {
+          let candidate: string | undefined;
+          if (
+            abnfPhase === 'AFTER_ELEMENT' &&
+            abnfLastElem !== undefined &&
+            abnfLastElem.line === rawLine
+          ) {
+            const elemText = entry.text.slice(abnfLastElem.startIdx, abnfLastElem.endIdx);
+            candidate = replaceRrEntrySpan(entry, abnfLastElem.startIdx, cur + 1, `1*${elemText}`);
+          }
+          recordError({
+            kind: 'ABNF_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'POSTFIX_PLUS',
+            rawToken: '+',
+            candidateLine: candidate,
+          });
+          return;
+        }
+        if (currentChar === '?') {
+          let candidate: string | undefined;
+          if (
+            abnfPhase === 'AFTER_ELEMENT' &&
+            abnfLastElem !== undefined &&
+            abnfLastElem.line === rawLine
+          ) {
+            const elemText = entry.text.slice(abnfLastElem.startIdx, abnfLastElem.endIdx);
+            candidate = replaceRrEntrySpan(
+              entry,
+              abnfLastElem.startIdx,
+              cur + 1,
+              `[ ${elemText} ]`
+            );
+          }
+          recordError({
+            kind: 'ABNF_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'POSTFIX_QUESTION',
+            rawToken: '?',
+            candidateLine: candidate,
+          });
+          return;
+        }
+
+        // Curly braces `{ ... }` (EBNF repetition, unsupported in ABNF)
+        if (currentChar === '{' || currentChar === '}') {
+          recordError({
+            kind: 'ABNF_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNSUPPORTED_CURLY_BRACE',
+            rawToken: currentChar,
+          });
+          return;
+        }
+
+        // Comma `,` (unsupported in ABNF concatenation)
+        if (currentChar === ',') {
+          recordError({
+            kind: 'ABNF_SYNTAX',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNEXPECTED_COMMA',
+            rawToken: ',',
+            candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ' '),
+          });
+          return;
+        }
+
+        // Numeric value `%[xXdDbB][0-9A-Fa-f]+(?:-[0-9A-Fa-f]+|\.[0-9A-Fa-f]+)*`
+        if (currentChar === '%') {
+          const baseCh = cur + 1 < code.length ? code.charAt(cur + 1) : '';
+          let validNumVal = false;
+          let numEnd = cur + 1;
+          if (
+            (baseCh === 'x' ||
+              baseCh === 'X' ||
+              baseCh === 'd' ||
+              baseCh === 'D' ||
+              baseCh === 'b' ||
+              baseCh === 'B') &&
+            cur + 2 < code.length &&
+            isRrHexDigit(code.charCodeAt(cur + 2))
+          ) {
+            numEnd = cur + 2;
+            while (numEnd < code.length && isRrHexDigit(code.charCodeAt(numEnd))) {
+              numEnd++;
+            }
+            validNumVal = true;
+            while (
+              numEnd < code.length &&
+              (code.charAt(numEnd) === '-' || code.charAt(numEnd) === '.')
+            ) {
+              if (numEnd + 1 >= code.length || !isRrHexDigit(code.charCodeAt(numEnd + 1))) {
+                validNumVal = false;
+                numEnd++;
+                break;
+              }
+              numEnd++;
+              while (numEnd < code.length && isRrHexDigit(code.charCodeAt(numEnd))) {
+                numEnd++;
+              }
+            }
+          } else {
+            while (
+              numEnd < code.length &&
+              !isWardleyHorizontalWs(code.charCodeAt(numEnd)) &&
+              code.charAt(numEnd) !== ';' &&
+              code.charAt(numEnd) !== ')' &&
+              code.charAt(numEnd) !== ']' &&
+              code.charAt(numEnd) !== '/'
+            ) {
+              numEnd++;
+            }
+          }
+          if (!validNumVal) {
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'INVALID_NUMVAL',
+              rawToken: code.slice(cur, numEnd),
+            });
+            return;
+          }
+          abnfLastElem = { entry, startIdx: cur, endIdx: numEnd, line: rawLine };
+          abnfPendingPostfixStar = undefined;
+          abnfSwallowedSemi = undefined;
+          abnfPhase = 'AFTER_ELEMENT';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur = numEnd;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // Prefix repetition: `ABNF_REPEAT` (`[0-9]*\*[0-9]*`) or `ABNF_EXACT_REPEAT` (`[0-9]+`)
+        if (currentChar === '*' || isRrAsciiDigit(curCode)) {
+          if (abnfPhase === 'AFTER_REPEAT') {
+            if (emitAbnfPostfixStar()) {
+              return;
+            }
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'DOUBLE_REPEAT',
+              rawToken: currentChar,
+            });
+            return;
+          }
+          let repEnd = cur;
+          while (repEnd < code.length && isRrAsciiDigit(code.charCodeAt(repEnd))) {
+            repEnd++;
+          }
+          const isStarOnly =
+            currentChar === '*' &&
+            (cur + 1 >= code.length || !isRrAsciiDigit(code.charCodeAt(cur + 1)));
+          if (repEnd < code.length && code.charAt(repEnd) === '*') {
+            repEnd++;
+            while (repEnd < code.length && isRrAsciiDigit(code.charCodeAt(repEnd))) {
+              repEnd++;
+            }
+          }
+          if (
+            isStarOnly &&
+            abnfPhase === 'AFTER_ELEMENT' &&
+            abnfLastElem !== undefined &&
+            abnfLastElem.line === rawLine
+          ) {
+            abnfPendingPostfixStar = {
+              entry,
+              elemStart: abnfLastElem.startIdx,
+              elemEnd: abnfLastElem.endIdx,
+              starEnd: repEnd,
+              line: rawLine,
+              col: colOffset + cur + 1,
+            };
+          } else {
+            abnfPendingPostfixStar = undefined;
+          }
+          abnfSwallowedSemi = undefined;
+          abnfPhase = 'AFTER_REPEAT';
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur = repEnd;
+          continue;
+        }
+
+        // Alternation `/`
+        if (currentChar === '/') {
+          if (abnfPhase === 'AFTER_REPEAT') {
+            if (emitAbnfPostfixStar()) {
+              return;
+            }
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'DANGLING_REPEAT',
+              rawToken: '/',
+            });
+            return;
+          }
+          if (abnfPhase !== 'AFTER_ELEMENT') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'UNEXPECTED_ALTERNATION',
+              rawToken: '/',
+            });
+            return;
+          }
+          abnfPhase = 'EXPECT_ELEMENT';
+          abnfLastElem = undefined;
+          abnfPendingPostfixStar = undefined;
+          abnfSwallowedSemi = undefined;
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur++;
+          continue;
+        }
+
+        // Opening delimiters `(` and `[`
+        if (currentChar === '(' || currentChar === '[') {
+          const closeCh: ')' | ']' = currentChar === '(' ? ')' : ']';
+          delimStack.push({
+            open: currentChar,
+            close: closeCh,
+            line: rawLine,
+            col: colOffset + cur + 1,
+          });
+          abnfPhase = 'EXPECT_ELEMENT';
+          abnfLastElem = undefined;
+          abnfPendingPostfixStar = undefined;
+          abnfSwallowedSemi = undefined;
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+          cur++;
+          continue;
+        }
+
+        // Closing delimiters `)` and `]`
+        if (currentChar === ')' || currentChar === ']') {
+          if (abnfPhase === 'AFTER_REPEAT') {
+            if (emitAbnfPostfixStar()) {
+              return;
+            }
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'DANGLING_REPEAT',
+              rawToken: currentChar,
+            });
+            return;
+          }
+          if (delimStack.length === 0) {
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'UNMATCHED_CLOSE',
+              rawToken: currentChar,
+              candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ''),
+            });
+            return;
+          }
+          const open = delimStack[delimStack.length - 1];
+          if (open.close !== currentChar) {
+            recordError({
+              kind: 'UNCLOSED_DELIMITER',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'MISMATCHED_DELIMITER',
+              rawToken: currentChar,
+              expected: open.close,
+              openLine: open.line,
+              openCol: open.col,
+              candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, open.close),
+            });
+            return;
+          }
+          if (abnfPhase !== 'AFTER_ELEMENT') {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'EMPTY_GROUP_OR_TRAILING_OP',
+              rawToken: currentChar,
+            });
+            return;
+          }
+          const closedFrame = delimStack.pop();
+          abnfLastElem =
+            closedFrame !== undefined && closedFrame.line === rawLine
+              ? {
+                  entry,
+                  startIdx: closedFrame.col - 1 - colOffset,
+                  endIdx: cur + 1,
+                  line: rawLine,
+                }
+              : undefined;
+          abnfPendingPostfixStar = undefined;
+          abnfSwallowedSemi = undefined;
+          abnfPhase = 'AFTER_ELEMENT';
+          cur++;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // Rule name reference (`ABNF_RULENAME: /[A-Za-z][A-Za-z0-9-]*/`)
+        if (isRrAsciiLetter(curCode) || curCode === 0x5f) {
+          let idEnd = cur + 1;
+          while (idEnd < code.length && isRrAnyWordPart(code.charCodeAt(idEnd))) {
+            idEnd++;
+          }
+          const word = code.slice(cur, idEnd);
+          if (isRrReservedHeaderWord(word, code, idEnd, canonical)) {
+            recordError({
+              kind: 'UNEXPECTED_STATEMENT',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              detail: 'RESERVED_HEADER_ID',
+              rawToken: word,
+            });
+            return;
+          }
+          if (word.startsWith('title')) {
+            recordError({
+              kind: 'TITLE_PREFIX_STEAL',
+              line: rawLine,
+              col: colOffset + cur + 1,
+              rawToken: word,
+            });
+            return;
+          }
+          const underIdx = word.indexOf('_');
+          if (underIdx !== -1) {
+            const fixedName = word.replace(/_/g, '-');
+            const canFix = !fixedName.startsWith('-');
+            recordError({
+              kind: 'ABNF_SYNTAX',
+              line: rawLine,
+              col: colOffset + cur + underIdx + 1,
+              detail: 'UNDERSCORE_IN_RULENAME',
+              rawToken: word,
+              candidateLine: canFix ? replaceRrEntrySpan(entry, cur, idEnd, fixedName) : undefined,
+            });
+            return;
+          }
+          if (abnfPhase === 'AFTER_ELEMENT' && delimStack.length === 0) {
+            lastRhsIdStartIdx = cur;
+            lastRhsIdLine = rawLine;
+          } else {
+            hasExprTokenBeforeLastId = true;
+            lastRhsIdStartIdx = -1;
+          }
+          abnfLastElem = { entry, startIdx: cur, endIdx: idEnd, line: rawLine };
+          abnfPendingPostfixStar = undefined;
+          abnfSwallowedSemi = undefined;
+          abnfPhase = 'AFTER_ELEMENT';
+          cur = idEnd;
+          markExprTokenEnd(entry, cur);
+          continue;
+        }
+
+        // Same-line missing semicolon between two ABNF rules
+        if (
+          delimStack.length === 0 &&
+          lastRhsIdStartIdx !== -1 &&
+          lastRhsIdLine === rawLine &&
+          hasExprTokenBeforeLastId &&
+          matchRrAssignmentOp(code, cur) !== undefined
+        ) {
+          recordError({
+            kind: 'MISSING_SEMICOLON',
+            line: rawLine,
+            col: colOffset + lastRhsIdStartIdx + 1,
+            candidateLine: replaceRrEntrySpan(entry, lastRhsIdStartIdx, lastRhsIdStartIdx, '; '),
+          });
+          return;
+        }
+
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNEXPECTED_TOKEN',
+          rawToken: currentChar,
+        });
+        return;
+      }
+
+      // Mode 4: PEG (`railroad-peg-beta`)
+      if (currentChar === ';') {
+        if (delimStack.length > 0) {
+          const open = delimStack[delimStack.length - 1];
+          const canClose =
+            delimStack.length === 1 &&
+            open.line === rawLine &&
+            (pegPhase === 'AFTER_PRIMARY' || pegPhase === 'AFTER_SUFFIX');
+          recordError({
+            kind: 'UNCLOSED_DELIMITER',
+            line: open.line,
+            col: open.col,
+            detail: 'UNCLOSED_GROUP',
+            rawToken: open.open,
+            expected: open.close,
+            candidateLine: canClose ? replaceRrEntrySpan(entry, cur, cur, open.close) : undefined,
+          });
+          return;
+        }
+        if (pegPhase !== 'AFTER_PRIMARY' && pegPhase !== 'AFTER_SUFFIX') {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: lastExprLine > 0 ? 'TRAILING_OPERATOR' : 'EMPTY_EXPRESSION',
+            rawToken: ';',
+          });
+          return;
+        }
+        ruleState = 'IDLE';
+        resetExprState();
+        cur++;
+        continue;
+      }
+
+      // `|` alternation mistake in PEG (use `/`)
+      if (currentChar === '|') {
+        recordError({
+          kind: 'WRONG_ALTERNATION_OP',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          rawToken: '|',
+          expected: '/',
+          candidateLine: replaceRrLineOperatorOutsideSafeZones(entry, 0, '|', '/', 'peg'),
+        });
+        return;
+      }
+
+      // `[...]` character classes are unsupported in `railroad-peg-beta`
+      if (currentChar === '[' || currentChar === ']') {
+        let excerptEnd = cur + 1;
+        if (currentChar === '[') {
+          const closeBracket = code.indexOf(']', cur + 1);
+          if (closeBracket !== -1) {
+            excerptEnd = closeBracket + 1;
+          }
+        }
+        recordError({
+          kind: 'PEG_CHARCLASS_UNSUPPORTED',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          rawToken: code.slice(cur, excerptEnd),
+        });
+        return;
+      }
+
+      // `{...}` unsupported in PEG
+      if (currentChar === '{' || currentChar === '}') {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'PEG_UNSUPPORTED_BRACE',
+          rawToken: currentChar,
+        });
+        return;
+      }
+
+      // Comma `,` unsupported in PEG sequences
+      if (currentChar === ',') {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNEXPECTED_COMMA',
+          rawToken: ',',
+          candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ' '),
+        });
+        return;
+      }
+
+      // Quoted string literal (`"..."` or `'...'`)
+      if (currentChar === '"' || currentChar === "'") {
+        const quoteCode = curCode;
+        let j = cur + 1;
+        let closed = false;
+        while (j < code.length) {
+          const sc = code.charCodeAt(j);
+          if (sc === 0x5c) {
+            if (j + 1 >= code.length) {
+              recordError({
+                kind: 'UNCLOSED_STRING',
+                line: rawLine,
+                col: colOffset + cur + 1,
+                rawToken: currentChar,
+              });
+              return;
+            }
+            j += 2;
+            continue;
+          }
+          if (sc === quoteCode) {
+            closed = true;
+            j++;
+            break;
+          }
+          j++;
+        }
+        if (!closed) {
+          inString = {
+            quote: currentChar,
+            line: rawLine,
+            col: colOffset + cur + 1,
+            openIdx: cur,
+            entry,
+          };
+          break;
+        }
+        pegPhase = 'AFTER_PRIMARY';
+        hasExprTokenBeforeLastId = true;
+        lastRhsIdStartIdx = -1;
+        cur = j;
+        markExprTokenEnd(entry, cur);
+        continue;
+      }
+
+      // Ordered choice `/`
+      if (currentChar === '/') {
+        if (pegPhase !== 'AFTER_PRIMARY' && pegPhase !== 'AFTER_SUFFIX') {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNEXPECTED_ALTERNATION',
+            rawToken: '/',
+          });
+          return;
+        }
+        pegPhase = 'EXPECT_ELEMENT';
+        hasExprTokenBeforeLastId = true;
+        lastRhsIdStartIdx = -1;
+        cur++;
+        continue;
+      }
+
+      // Prefix predicate `&` / `!` (at most ONE before a suffix)
+      if (currentChar === '&' || currentChar === '!') {
+        if (pegPhase === 'AFTER_PREFIX') {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'PEG_DOUBLE_PREFIX',
+            rawToken: currentChar,
+          });
+          return;
+        }
+        pegPhase = 'AFTER_PREFIX';
+        hasExprTokenBeforeLastId = true;
+        lastRhsIdStartIdx = -1;
+        cur++;
+        continue;
+      }
+
+      // Suffix quantifier `?` / `*` / `+` (at most ONE after a primary)
+      if (currentChar === '?' || currentChar === '*' || currentChar === '+') {
+        if (pegPhase === 'AFTER_SUFFIX') {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'PEG_DOUBLE_SUFFIX',
+            rawToken: currentChar,
+          });
+          return;
+        }
+        if (pegPhase !== 'AFTER_PRIMARY') {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'MISPLACED_QUANTIFIER',
+            rawToken: currentChar,
+          });
+          return;
+        }
+        pegPhase = 'AFTER_SUFFIX';
+        cur++;
+        markExprTokenEnd(entry, cur);
+        continue;
+      }
+
+      // Any-char wildcard `.`
+      if (currentChar === '.') {
+        pegPhase = 'AFTER_PRIMARY';
+        hasExprTokenBeforeLastId = true;
+        lastRhsIdStartIdx = -1;
+        cur++;
+        markExprTokenEnd(entry, cur);
+        continue;
+      }
+
+      // Group `(` / `)`
+      if (currentChar === '(') {
+        delimStack.push({ open: '(', close: ')', line: rawLine, col: colOffset + cur + 1 });
+        pegPhase = 'EXPECT_ELEMENT';
+        hasExprTokenBeforeLastId = true;
+        lastRhsIdStartIdx = -1;
+        cur++;
+        continue;
+      }
+      if (currentChar === ')') {
+        if (delimStack.length === 0) {
+          recordError({
+            kind: 'UNCLOSED_DELIMITER',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'UNMATCHED_CLOSE',
+            rawToken: ')',
+            candidateLine: replaceRrEntrySpan(entry, cur, cur + 1, ''),
+          });
+          return;
+        }
+        if (pegPhase !== 'AFTER_PRIMARY' && pegPhase !== 'AFTER_SUFFIX') {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'EMPTY_GROUP_OR_TRAILING_OP',
+            rawToken: ')',
+          });
+          return;
+        }
+        delimStack.pop();
+        pegPhase = 'AFTER_PRIMARY';
+        cur++;
+        markExprTokenEnd(entry, cur);
+        continue;
+      }
+
+      // Identifier (`PEG_ID`)
+      if (isRrAsciiLetter(curCode) || curCode === 0x5f) {
+        let idEnd = cur + 1;
+        while (idEnd < code.length && isRrAnyWordPart(code.charCodeAt(idEnd))) {
+          idEnd++;
+        }
+        const word = code.slice(cur, idEnd);
+        if (isRrReservedHeaderWord(word, code, idEnd, canonical)) {
+          recordError({
+            kind: 'UNEXPECTED_STATEMENT',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            detail: 'RESERVED_HEADER_ID',
+            rawToken: word,
+          });
+          return;
+        }
+        if (word.startsWith('title')) {
+          recordError({
+            kind: 'TITLE_PREFIX_STEAL',
+            line: rawLine,
+            col: colOffset + cur + 1,
+            rawToken: word,
+          });
+          return;
+        }
+        if (
+          (pegPhase === 'AFTER_PRIMARY' || pegPhase === 'AFTER_SUFFIX') &&
+          delimStack.length === 0
+        ) {
+          lastRhsIdStartIdx = cur;
+          lastRhsIdLine = rawLine;
+        } else {
+          hasExprTokenBeforeLastId = true;
+          lastRhsIdStartIdx = -1;
+        }
+        pegPhase = 'AFTER_PRIMARY';
+        cur = idEnd;
+        markExprTokenEnd(entry, cur);
+        continue;
+      }
+
+      // Same-line missing semicolon between two PEG rules
+      if (
+        delimStack.length === 0 &&
+        lastRhsIdStartIdx !== -1 &&
+        lastRhsIdLine === rawLine &&
+        hasExprTokenBeforeLastId &&
+        matchRrAssignmentOp(code, cur) !== undefined
+      ) {
+        recordError({
+          kind: 'MISSING_SEMICOLON',
+          line: rawLine,
+          col: colOffset + lastRhsIdStartIdx + 1,
+          candidateLine: replaceRrEntrySpan(entry, lastRhsIdStartIdx, lastRhsIdStartIdx, '; '),
+        });
+        return;
+      }
+
+      // Unquoted numeric literal in PEG
+      if (isRrAsciiDigit(curCode)) {
+        let numEnd = cur + 1;
+        while (numEnd < code.length && isRrAsciiDigit(code.charCodeAt(numEnd))) {
+          numEnd++;
+        }
+        const numText = code.slice(cur, numEnd);
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: rawLine,
+          col: colOffset + cur + 1,
+          detail: 'UNQUOTED_NUMBER',
+          rawToken: numText,
+          candidateLine: replaceRrEntrySpan(entry, cur, numEnd, `"${numText}"`),
+        });
+        return;
+      }
+
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: rawLine,
+        col: colOffset + cur + 1,
+        detail: 'UNEXPECTED_TOKEN',
+        rawToken: currentChar,
+      });
+      return;
+    }
+  };
+
+  // Drive line loop with immediate fail-fast and zero eager array allocation on non-directive inputs
+  if (postDirLines !== undefined) {
+    for (const postDirLine of postDirLines) {
+      if (hasError()) {
+        break;
+      }
+      processLine(postDirLine);
+    }
+  } else {
+    for (let i = safeStart; i < rawLines.length; i++) {
+      if (hasError()) {
+        break;
+      }
+      processLine({
+        rawLine: i + 1,
+        colOffset: 0,
+        rawPrefix: '',
+        hadMidLineDirective: false,
+        text: rawLines[i] ?? '',
+      });
+    }
+  }
+
+  // 3. EOF checks
+  if (!hasError()) {
+    if (inBlockComment !== undefined) {
+      recordError({
+        kind: 'UNCLOSED_DELIMITER',
+        line: inBlockComment.line,
+        col: inBlockComment.col,
+        detail: inBlockComment.kind === '/*' ? 'UNCLOSED_BLOCK_COMMENT' : 'UNCLOSED_ISO_COMMENT',
+        rawToken: inBlockComment.kind,
+        expected: inBlockComment.kind === '/*' ? '*/' : '*)',
+      });
+    } else if (inAccDescr !== undefined) {
+      recordError({
+        kind: 'UNCLOSED_DELIMITER',
+        line: inAccDescr.line,
+        col: inAccDescr.col,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: '{',
+        expected: '}',
+      });
+    } else if (awaitingAccDescrBrace !== undefined) {
+      recordError({
+        kind: 'UNCLOSED_DELIMITER',
+        line: awaitingAccDescrBrace.line,
+        col: awaitingAccDescrBrace.col,
+        detail: 'UNCLOSED_ACCDESCR',
+        rawToken: 'accDescr',
+        expected: '{ ... }',
+      });
+    } else if (inString !== undefined) {
+      let candidate: string | undefined;
+      const strEntry = inString.entry;
+      const lineText = strEntry.text;
+      // Single-line safe closure: insert matching quote before trailing `;` (or before `) ;` in IR)
+      const tailTrim = lineText.trimEnd();
+      if (tailTrim.endsWith(';')) {
+        let insertAt = tailTrim.length - 1;
+        while (
+          insertAt > inString.openIdx + 1 &&
+          isWardleyHorizontalWs(tailTrim.charCodeAt(insertAt - 1))
+        ) {
+          insertAt--;
+        }
+        if (
+          mode === 'ir' &&
+          insertAt > inString.openIdx + 1 &&
+          tailTrim.charAt(insertAt - 1) === ')'
+        ) {
+          insertAt--;
+        }
+        candidate = replaceRrEntrySpan(strEntry, insertAt, insertAt, inString.quote);
+      }
+      recordError({
+        kind: 'UNCLOSED_STRING',
+        line: inString.line,
+        col: inString.col,
+        rawToken: inString.quote,
+        candidateLine: candidate,
+      });
+    } else if (inSpecialSeq !== undefined) {
+      recordError({
+        kind: 'UNCLOSED_DELIMITER',
+        line: inSpecialSeq.line,
+        col: inSpecialSeq.col,
+        detail: 'UNCLOSED_SPECIAL_SEQUENCE',
+        rawToken: '?',
+        expected: '?',
+      });
+    } else if (readPendingIrConstructor() !== undefined) {
+      const pendingIr = readPendingIrConstructor();
+      if (pendingIr !== undefined) {
+        recordError({
+          kind: 'IR_CONSTRUCTOR_SYNTAX',
+          line: pendingIr.line,
+          col: pendingIr.col,
+          detail: 'MISSING_OPEN_PAREN',
+          rawToken: pendingIr.name,
+          expected: '(',
+        });
+      }
+    } else if (irStack.length > 0) {
+      const open = irStack[irStack.length - 1];
+      recordError({
+        kind: 'UNCLOSED_DELIMITER',
+        line: open.openLine,
+        col: open.openCol,
+        detail: 'UNCLOSED_GROUP',
+        rawToken: '(',
+        expected: ')',
+      });
+    } else if (delimStack.length > 0) {
+      const open = delimStack[delimStack.length - 1];
+      recordError({
+        kind: 'UNCLOSED_DELIMITER',
+        line: open.line,
+        col: open.col,
+        detail: 'UNCLOSED_GROUP',
+        rawToken: open.open,
+        expected: open.close,
+      });
+    } else if (readRuleState() === 'EXPECT_ASSIGN') {
+      recordError({
+        kind: 'UNEXPECTED_STATEMENT',
+        line: ruleNamePos?.line ?? headerIdx + 1,
+        col: ruleNamePos?.col ?? 1,
+        detail: 'MISSING_ASSIGNMENT_OP',
+        expected: getRrPreferredAssignmentOp(mode),
+      });
+    } else if (readRuleState() === 'IN_EXPR') {
+      if (isExprComplete()) {
+        emitMissingSemiOnLastExpr();
+      } else if (mode === 'abnf' && abnfPendingPostfixStar !== undefined) {
+        emitAbnfPostfixStar();
+      } else {
+        recordError({
+          kind: 'UNEXPECTED_STATEMENT',
+          line: lastExprLine > 0 ? lastExprLine : (ruleNamePos?.line ?? headerIdx + 1),
+          col: lastExprLine > 0 ? lastExprEndCol : (ruleNamePos?.col ?? 1),
+          detail: 'INCOMPLETE_RULE',
+        });
+      }
+    }
+  }
+
+  return {
+    mode,
+    headerIdx,
+    scanStartIdx: safeStart,
+    valid: seenHeader && firstError === undefined,
+    firstError,
+  };
+};
+
+const MAX_RAILROAD_PATCH_LINES = 2_000;
+
+const evaluateRailroadPatchedLine = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  targetLine: number,
+  candidateLine: string | undefined,
+  mode: RailroadSubMode,
+  scanStartIdx = headerIdx
+): {
+  resolved: boolean;
+  suggestion: string | undefined;
+} => {
+  if (candidateLine === undefined || rawLines.length > MAX_RAILROAD_PATCH_LINES) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const clean = candidateLine.trimEnd();
+  if (clean.includes('\n') || clean.includes('\r')) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (clean.trim().length === 0 || clean.length > MAX_SUGGESTION_LENGTH) {
+    return { resolved: false, suggestion: undefined };
+  }
+  const lineIdx = targetLine - 1;
+  if (lineIdx < 0 || lineIdx >= rawLines.length) {
+    return { resolved: false, suggestion: undefined };
+  }
+  if (lineIdx === headerIdx) {
+    const afterDir = clean.includes('%%{') ? splitLeadingInlineDirectives(clean).rest : clean;
+    const trimmed = afterDir.trimStart();
+    const canonical = getRailroadCanonicalHeader(mode);
+    if (!trimmed.startsWith(canonical)) {
+      return { resolved: false, suggestion: undefined };
+    }
+    const nextIdx = canonical.length;
+    if (
+      nextIdx < trimmed.length &&
+      !isWardleyHorizontalWs(trimmed.charCodeAt(nextIdx)) &&
+      !trimmed.startsWith('%%', nextIdx)
+    ) {
+      return { resolved: false, suggestion: undefined };
+    }
+  }
+  const patched = [...rawLines];
+  patched[lineIdx] = clean;
+  const check = scanRailroadStructure(patched, headerIdx, mode, scanStartIdx);
+  return {
+    resolved: check.valid,
+    suggestion: check.valid ? clean : undefined,
+  };
+};
+
+const scanRailroadLineForFullwidth = (
+  rawLines: readonly string[],
+  _line: string,
+  lineNumber: number,
+  headerIdx: number,
+  structure: RailroadDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  // P0-1 O(1) gate: return immediately unless `structure.firstError` is a fullwidth hit on this line
+  const err = structure.firstError;
+  if (err === undefined || err.kind !== 'BODY_FULLWIDTH' || err.line !== lineNumber) {
+    return undefined;
+  }
+  const issues = err.fwIssues ?? [];
+  const suggestion = evaluateRailroadPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    structure.mode,
+    structure.scanStartIdx
+  ).suggestion;
+  return {
+    code: 'FULLWIDTH_PUNCTUATION',
+    line: err.line,
+    column: err.col,
+    hint: buildRailroadFullwidthHint(issues, err.line, err.fwTotal ?? issues.length),
+    suggestion,
+  };
+};
+
+const detectRailroadSyntaxMistakes = (
+  rawLines: readonly string[],
+  headerIdx: number,
+  structure: RailroadDiagramStructure
+): DiagnosticMistakeMatch | undefined => {
+  const err = structure.firstError;
+  if (err === undefined) {
+    return undefined;
+  }
+  const mode = structure.mode;
+  const canonical = getRailroadCanonicalHeader(mode);
+  const suggestion = evaluateRailroadPatchedLine(
+    rawLines,
+    headerIdx,
+    err.line,
+    err.candidateLine,
+    mode,
+    structure.scanStartIdx
+  ).suggestion;
+
+  switch (err.kind) {
+    case 'HEADER_CASE_MISMATCH':
+      return {
+        code: 'HEADER_CASE_MISMATCH',
+        line: err.line,
+        column: err.col,
+        hint: `Diagram headers are case-sensitive. Use lowercase '${canonical}' instead of '${truncateHintExcerpt(err.rawToken ?? '', 24)}'.`,
+        suggestion,
+      };
+
+    case 'HEADER_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'COMMENT_ATTACHED'
+          ? `Add whitespace between '${canonical}' and the inline comment '${tok}'.`
+          : `Invalid Railroad diagram header token '${tok}'. Start the diagram with '${canonical}' followed by whitespace or a newline.`;
+      return {
+        code: 'RAILROAD_HEADER_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'BODY_FULLWIDTH': {
+      const issues = err.fwIssues ?? [];
+      return {
+        code: 'FULLWIDTH_PUNCTUATION',
+        line: err.line,
+        column: err.col,
+        hint: buildRailroadFullwidthHint(issues, err.line, err.fwTotal ?? issues.length),
+        suggestion,
+      };
+    }
+
+    case 'MISSING_SEMICOLON':
+      return {
+        code: 'RAILROAD_MISSING_SEMICOLON',
+        line: err.line,
+        column: err.col,
+        hint: `Missing ';' at the end of this '${canonical}' rule. Every rule definition must terminate with ';'.`,
+        suggestion,
+      };
+
+    case 'WRONG_ASSIGNMENT_OP': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      const hint =
+        err.detail === 'ABNF_INCREMENTAL_ALT'
+          ? "Incremental alternation '=/' is not supported in 'railroad-abnf-beta'. Combine alternatives in a single '=' rule using '/'."
+          : mode === 'peg'
+            ? `Invalid PEG rule operator '${tok}'. Use '<-' to define rules in 'railroad-peg-beta'.`
+            : mode === 'ebnf'
+              ? `Invalid EBNF rule operator '${tok}'. Use '=' or '::=' to define rules in 'railroad-ebnf-beta'.`
+              : `Invalid rule operator '${tok}' in '${canonical}'. Use '=' to define rules.`;
+      return {
+        code: 'RAILROAD_WRONG_ASSIGNMENT_OP',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'WRONG_ALTERNATION_OP': {
+      const hint =
+        mode === 'ebnf'
+          ? "Unexpected '/' in 'railroad-ebnf-beta'. EBNF alternation uses '|' instead of '/'."
+          : `Unexpected '|' in '${canonical}'. ${mode === 'abnf' ? 'ABNF' : 'PEG'} alternation uses '/' instead of '|'.`;
+      return {
+        code: 'RAILROAD_WRONG_ALTERNATION_OP',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'ABNF_COMMENT_BUG': {
+      let hint: string;
+      if (err.detail === 'SECOND_RULE_SAME_LINE') {
+        hint =
+          "In 'railroad-abnf-beta', placing another rule after ';' on the same line causes ABNF ';' comment lexing to swallow the rule terminator. Put each rule on its own line ending immediately at ';'.";
+      } else if (err.detail === 'BARE_SEMICOLON') {
+        hint =
+          "A bare ';' at end of line in 'railroad-abnf-beta' is lexed as a rule terminator instead of a comment. Remove the stray ';' or write a '%%' comment.";
+      } else {
+        hint =
+          "In 'railroad-abnf-beta', any text or spaces after ';' on a rule line are lexed as an ABNF comment, swallowing the rule's ';' terminator. End the rule line immediately at ';' and place comments on their own line.";
+      }
+      return {
+        code: 'RAILROAD_ABNF_COMMENT_BUG',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'IR_CONSTRUCTOR_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'RESERVED_CONSTRUCTOR_RULE_NAME') {
+        hint = `'${tok}' is a reserved constructor keyword in 'railroad-beta' and cannot be used as a rule name. Rename the rule (e.g. '${tok}_rule').`;
+      } else if (err.detail === 'WRONG_CONSTRUCTOR_NAME') {
+        hint = `Invalid IR constructor '${tok}'. Constructors in 'railroad-beta' are case-sensitive camelCase; use '${err.expected ?? 'sequence'}'.`;
+      } else if (err.detail === 'UNQUOTED_LEAF_ARG') {
+        hint = `'${err.expected ?? 'terminal'}(...)' requires a quoted string literal argument, not bare '${tok}'. Wrap it in quotes (e.g. '${err.expected ?? 'terminal'}("${tok}")').`;
+      } else if (err.detail === 'NON_STRING_LEAF_ARG') {
+        hint = `'${err.expected ?? 'terminal'}(...)' only accepts a single quoted string literal, not a nested expression '${tok}'.`;
+      } else if (err.detail === 'RAW_STRING_IN_IR') {
+        hint = `'railroad-beta' requires explicit constructor calls instead of bare string literal ${tok}. Use terminal(${tok}).`;
+      } else if (err.detail === 'BARE_IDENTIFIER_IN_IR') {
+        hint = `Bare identifier '${tok}' is not valid in 'railroad-beta'. Wrap rule references in nonterminal("${tok}") or literals in terminal("${tok}").`;
+      } else if (err.detail === 'MISSING_COMMA') {
+        hint = "Arguments to 'sequence(...)' and 'choice(...)' must be separated by commas ','.";
+      } else if (err.detail === 'TOO_MANY_ARGS') {
+        hint = `'${tok}(...)' accepts exactly one argument. Wrap multiple elements in sequence(...) or choice(...).`;
+      } else if (err.detail === 'EMPTY_ARGS') {
+        hint = `'${tok}()' requires at least one argument.`;
+      } else if (err.detail === 'TRAILING_COMMA' || err.detail === 'UNEXPECTED_COMMA') {
+        hint =
+          "Unexpected ',' in 'railroad-beta' constructor arguments. Remove the stray or trailing comma.";
+      } else if (err.detail === 'MISSING_OPEN_PAREN') {
+        hint = `Expected '(' immediately after IR constructor '${tok}'.`;
+      } else if (err.detail === 'INFIX_OPERATOR_IN_IR') {
+        hint = `Infix operator '${tok}' is not supported in 'railroad-beta'. Use choice(...) for alternatives or sequence(...) for concatenation.`;
+      } else {
+        hint = `Unknown IR constructor '${tok}'. Valid constructors are sequence, choice, optional, oneOrMore, zeroOrMore, terminal, nonterminal, and special.`;
+      }
+      return {
+        code: 'RAILROAD_IR_CONSTRUCTOR_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'ABNF_SYNTAX': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'SINGLE_QUOTED_STRING') {
+        hint = `Single-quoted strings (${tok}) are not valid in 'railroad-abnf-beta'. ABNF requires double-quoted strings ("...").`;
+      } else if (err.detail === 'ABNF_BACKSLASH_ESCAPE') {
+        hint =
+          "Backslash escapes like '\\\"' are not supported in 'railroad-abnf-beta' string literals. Use a numeric value such as %x22 instead.";
+      } else if (err.detail === 'POSTFIX_PLUS') {
+        hint =
+          "Postfix '+' repetition is not valid in ABNF. Use the prefix repetition form '1*element' instead.";
+      } else if (err.detail === 'POSTFIX_STAR') {
+        hint =
+          "Postfix '*' repetition is not valid in ABNF. Use the prefix repetition form '*element' instead.";
+      } else if (err.detail === 'POSTFIX_QUESTION') {
+        hint =
+          "Postfix '?' optional syntax is not valid in ABNF. Wrap optional elements in '[ element ]' instead.";
+      } else if (err.detail === 'UNDERSCORE_IN_RULENAME') {
+        hint = `Underscores are not allowed in ABNF rule names ('${tok}'). Use hyphens instead (e.g. '${truncateHintExcerpt(tok.replace(/_/g, '-'), 24)}').`;
+      } else if (err.detail === 'INVALID_NUMVAL') {
+        hint = `Invalid ABNF numeric value '${tok}'. Use %x (hex), %d (decimal), or %b (binary) followed by digits (e.g. %x41-5A or %d48.49).`;
+      } else if (err.detail === 'UNSUPPORTED_CURLY_BRACE') {
+        hint = `Curly braces '${tok}' are not valid in ABNF. Use prefix '*' for repetition (e.g. *element or 1*element).`;
+      } else if (err.detail === 'UNEXPECTED_COMMA') {
+        hint =
+          'Commas are not used between ABNF elements. Separate concatenated elements with whitespace.';
+      } else if (err.detail === 'DOUBLE_REPEAT') {
+        hint =
+          "Consecutive ABNF repetition prefixes are not allowed. Use a single prefix such as '1*3element' or group with '( ... )'.";
+      } else {
+        hint =
+          "ABNF repetition prefix must be followed by an element (rulename, string, %numval, '(...)', or '[...]').";
+      }
+      return {
+        code: 'RAILROAD_ABNF_SYNTAX',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'PEG_CHARCLASS_UNSUPPORTED':
+      return {
+        code: 'RAILROAD_PEG_CHARCLASS_UNSUPPORTED',
+        line: err.line,
+        column: err.col,
+        hint: `Character classes like '${truncateHintExcerpt(err.rawToken ?? '[...]', 24)}' are not supported in 'railroad-peg-beta'. Express alternatives with quoted literals (e.g. "0" / "1") or a named rule.`,
+        suggestion: undefined,
+      };
+
+    case 'TITLE_PLACEMENT': {
+      const tok = truncateHintExcerpt(err.rawToken ?? 'title', 24);
+      const hint =
+        err.detail === 'TITLE_COLON'
+          ? `Do not place ':' directly after 'title' in '${canonical}'. Write 'title <text>' separated by a space.`
+          : `'${tok}' metadata must appear before all grammar rules in '${canonical}'. Move it immediately below the diagram header.`;
+      return {
+        code: 'RAILROAD_TITLE_PLACEMENT',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'TITLE_PREFIX_STEAL':
+      return {
+        code: 'RAILROAD_TITLE_PREFIX_STEAL',
+        line: err.line,
+        column: err.col,
+        hint: `Identifier '${truncateHintExcerpt(err.rawToken ?? 'title', 24)}' starts with 'title', which is lexed as the diagram TITLE token in '${canonical}'. Rename the rule so it does not start with 'title' (e.g. 'heading' or 'doc_title').`,
+        suggestion: undefined,
+      };
+
+    case 'UNCLOSED_DELIMITER': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'UNCLOSED_BLOCK_COMMENT') {
+        hint = "Unclosed '/* ... */' block comment. Add a matching '*/' to close it.";
+      } else if (err.detail === 'UNCLOSED_ISO_COMMENT') {
+        hint = "Unclosed '(* ... *)' ISO EBNF comment. Add a matching '*)' to close it.";
+      } else if (err.detail === 'UNCLOSED_ACCDESCR') {
+        hint =
+          "Unclosed 'accDescr { ... }' block. Add a matching '}' to close the accessibility description.";
+      } else if (err.detail === 'EMPTY_SPECIAL_SEQUENCE') {
+        hint =
+          "Empty EBNF special sequence '? ?'. Special sequences require at least one non-whitespace character between '?' delimiters and cannot contain ';'.";
+      } else if (err.detail === 'UNCLOSED_SPECIAL_SEQUENCE') {
+        hint =
+          "Unclosed EBNF special sequence '? ... ?'. Add a closing '?' before ';' (and include at least one non-whitespace character).";
+      } else if (err.detail === 'UNMATCHED_CLOSE') {
+        hint = `Unexpected closing delimiter '${tok}' with no matching opener.`;
+      } else if (err.detail === 'MISMATCHED_DELIMITER') {
+        hint = `Mismatched closing delimiter '${tok}'; expected '${err.expected ?? ')'}' to match the opener at line ${err.openLine ?? err.line}, column ${err.openCol ?? 1}.`;
+      } else {
+        hint = `Unclosed '${tok}' delimiter. Add a matching '${err.expected ?? ')'}' before ending the rule.`;
+      }
+      return {
+        code: 'RAILROAD_UNCLOSED_DELIMITER',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+
+    case 'UNCLOSED_STRING': {
+      const q = err.rawToken === "'" ? "'" : '"';
+      return {
+        code: 'RAILROAD_UNCLOSED_STRING',
+        line: err.line,
+        column: err.col,
+        hint: `Unclosed string literal starting with ${q}. Add a matching ${q} to close the literal.`,
+        suggestion,
+      };
+    }
+
+    case 'UNEXPECTED_STATEMENT': {
+      const tok = truncateHintExcerpt(err.rawToken ?? '', 24);
+      let hint: string;
+      if (err.detail === 'UNSUPPORTED_COMMENT_STYLE') {
+        hint = `Comment syntax '${tok}' is not supported in '${canonical}'. Use '%%' for comments.`;
+      } else if (err.detail === 'STRAY_SEMICOLON') {
+        hint = `Unexpected stray ';' in '${canonical}'. Remove the extra semicolon.`;
+      } else if (err.detail === 'MISSING_ASSIGNMENT_OP') {
+        hint = `Expected rule operator '${err.expected ?? '='}' after rule name in '${canonical}'.`;
+      } else if (err.detail === 'EMPTY_EXPRESSION') {
+        hint = `Empty rule definition before ';' in '${canonical}'. Provide a grammar expression before ';'.`;
+      } else if (
+        err.detail === 'TRAILING_OPERATOR' ||
+        err.detail === 'EMPTY_GROUP_OR_TRAILING_OP'
+      ) {
+        hint = `Expected an expression before '${tok}' in '${canonical}'.`;
+      } else if (err.detail === 'UNEXPECTED_ALTERNATION') {
+        hint = `Unexpected alternation operator '${tok}' with no left-hand operand.`;
+      } else if (err.detail === 'UNEXPECTED_COMMA') {
+        hint =
+          mode === 'peg'
+            ? 'Commas are not used between PEG sequence elements. Separate elements with whitespace.'
+            : "Unexpected ',' in EBNF sequence. Place ',' only between two terms.";
+      } else if (err.detail === 'MISPLACED_QUANTIFIER') {
+        hint = `Quantifier '${tok}' must directly follow an element or group.`;
+      } else if (err.detail === 'PEG_DOUBLE_PREFIX') {
+        hint = `PEG allows at most one '&' or '!' predicate directly before a term. Group nested predicates with parentheses (e.g. '&(!a)').`;
+      } else if (err.detail === 'PEG_DOUBLE_SUFFIX') {
+        hint = `PEG allows at most one '?', '*', or '+' suffix per term. Group with parentheses (e.g. '(a+)*').`;
+      } else if (err.detail === 'PEG_UNSUPPORTED_BRACE') {
+        hint = `Curly braces '${tok}' are not supported in 'railroad-peg-beta'. Use '*' or '+' with parentheses for repetition.`;
+      } else if (err.detail === 'UNQUOTED_NUMBER') {
+        hint = `Bare numeric literal '${tok}' is not valid in '${canonical}'. Quote it as "${tok}".`;
+      } else if (err.detail === 'ACCTITLE_MISSING_COLON') {
+        hint = "Expected ':' after 'accTitle' (e.g. 'accTitle: My accessible title').";
+      } else if (err.detail === 'ACCDESCR_SYNTAX') {
+        hint = "Expected ':' or '{ ... }' after 'accDescr'.";
+      } else if (err.detail === 'ACCDESCR_INLINE_COMMENT') {
+        hint =
+          "Inline comments cannot appear between 'accDescr' and '{'. Place '{' directly after 'accDescr' or on the next blank line.";
+      } else if (err.detail === 'RESERVED_HEADER_ID') {
+        hint = `'${tok}' is the diagram header keyword and cannot be used as an identifier followed by whitespace.`;
+      } else if (err.detail === 'INCOMPLETE_RULE') {
+        hint = `Incomplete rule definition in '${canonical}'. Finish the expression and terminate the rule with ';'.`;
+      } else {
+        hint = `Unexpected token '${tok}' in '${canonical}'.`;
+      }
+      return {
+        code: 'RAILROAD_UNEXPECTED_STATEMENT',
+        line: err.line,
+        column: err.col,
+        hint,
+        suggestion,
+      };
+    }
+  }
+};
+
 const MAX_DIAGNOSTIC_RAW_TEXT_LENGTH = 500_000;
 
 /**
@@ -101966,6 +106578,8 @@ export function buildErrorDiagnostic(
   const isCynefin = isCynefinDiagram(options?.diagramType, headerLine);
   const isInfo = isInfoDiagram(options?.diagramType, headerLine);
   const isEventModeling = isEventModelingDiagram(options?.diagramType, headerLine);
+  const railroadMode = detectRailroadMode(options?.diagramType, headerLine);
+  const isRailroad = railroadMode !== undefined;
   const flowJisonHash = isFlowchartEarly ? extractJisonHash(error) : undefined;
   const sequenceJisonHash = isSequence ? extractJisonHash(error) : undefined;
   const stateJisonHash = isState ? extractJisonHash(error) : undefined;
@@ -102316,6 +106930,10 @@ export function buildErrorDiagnostic(
   const eventModelingStructure = isEventModeling
     ? scanEventModelingStructure(rawLines, headerIdx, frontmatterLineOffset)
     : undefined;
+  const railroadStructure =
+    isRailroad && railroadMode !== undefined
+      ? scanRailroadStructure(rawLines, headerIdx, railroadMode, frontmatterLineOffset)
+      : undefined;
   const stopAtAsciiColon = isColonDelimitedDiagram(options?.diagramType, headerLine);
   const skipFreeTextDecl = hasFreeTextDeclarations(options?.diagramType, headerLine);
   const isEofError = /got 'eof'|unexpected end of input/i.test(message);
@@ -102424,6 +107042,9 @@ export function buildErrorDiagnostic(
     isEventModeling,
     eventModelingStructure,
     eventModelingRawLines: rawLines,
+    isRailroad,
+    railroadStructure,
+    railroadRawLines: rawLines,
     sequenceStructure,
     flowchartStructure,
     classStructure,
@@ -102633,7 +107254,8 @@ export function buildErrorDiagnostic(
         isAgentflow ||
         isCynefin ||
         isInfo ||
-        isEventModeling,
+        isEventModeling ||
+        isRailroad,
       diagramType: options?.diagramType,
     });
   }
@@ -102666,7 +107288,8 @@ export function buildErrorDiagnostic(
         isAgentflow ||
         isCynefin ||
         isInfo ||
-        isEventModeling,
+        isEventModeling ||
+        isRailroad,
       diagramType: options?.diagramType,
     });
   }
@@ -102825,6 +107448,8 @@ export function buildErrorDiagnostic(
     syntaxMistake = detectInfoSyntaxMistakes(rawLines, headerIdx, infoStructure);
   } else if (isEventModeling && eventModelingStructure) {
     syntaxMistake = detectEventModelingSyntaxMistakes(rawLines, headerIdx, eventModelingStructure);
+  } else if (isRailroad && railroadStructure) {
+    syntaxMistake = detectRailroadSyntaxMistakes(rawLines, headerIdx, railroadStructure);
   }
   if (syntaxMistake) {
     return finalizeDiagnostic({
@@ -102849,7 +107474,8 @@ export function buildErrorDiagnostic(
         isAgentflow ||
         isCynefin ||
         isInfo ||
-        isEventModeling,
+        isEventModeling ||
+        isRailroad,
       diagramType: options?.diagramType,
     });
   }
@@ -102882,7 +107508,8 @@ export function buildErrorDiagnostic(
         isAgentflow ||
         isCynefin ||
         isInfo ||
-        isEventModeling,
+        isEventModeling ||
+        isRailroad,
       diagramType: options?.diagramType,
     });
   }
