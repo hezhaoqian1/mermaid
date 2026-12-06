@@ -1,17 +1,21 @@
-import type * as d3 from 'd3';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 import type { Diagram } from '../../Diagram.js';
 import { log } from '../../logger.js';
 import { selectSvgElement } from '../../rendering-util/selectSvgElement.js';
 import { configureSvgSize } from '../../setupGraphViewbox.js';
 import type { WardleyBuildResult, WardleyNode } from './wardleyBuilder.js';
+import {
+  computeWardleyAnnotationsBoxLayout,
+  computeWardleyNotesLayout,
+  computeWardleyTitleLayout,
+  placeWardleyNodeLabels,
+  type WardleyRect,
+} from './wardleyLayout.js';
 
 // Wardley DB does not sanitize text, so we can only use `.text()` for labels.
 /* eslint no-restricted-properties: ["error", {"property": "html"}] */
 
 const DEFAULT_STAGES = ['Genesis', 'Custom Built', 'Product', 'Commodity'];
-
-type WardleyText = d3.Selection<SVGTextElement, unknown, Element | null, unknown>;
 
 interface WardleyTheme {
   backgroundColor: string;
@@ -144,22 +148,49 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
     .attr('height', height)
     .attr('fill', theme.backgroundColor);
 
+  const titleLayout = computeWardleyTitleLayout(
+    title,
+    width,
+    configValues.padding,
+    configValues.axisFontSize
+  );
+  const topPadding = titleLayout.chartTopPadding;
   const chartWidth = width - configValues.padding * 2;
-  const chartHeight = height - configValues.padding * 2;
+  const chartHeight = height - configValues.padding - topPadding;
 
   // Render title if present
-  if (title) {
-    root
-      .append('text')
-      .attr('class', 'wardley-title')
-      .attr('x', width / 2)
-      .attr('y', configValues.padding / 2)
-      .attr('fill', theme.axisTextColor)
-      .attr('font-size', configValues.axisFontSize * 1.05)
-      .attr('font-weight', 'bold')
-      .attr('text-anchor', 'middle')
-      .attr('dominant-baseline', 'middle')
-      .text(title);
+  if (title && titleLayout.lines.length > 0) {
+    if (titleLayout.isDefaultFit || titleLayout.lines.length <= 1) {
+      root
+        .append('text')
+        .attr('class', 'wardley-title')
+        .attr('x', width / 2)
+        .attr('y', titleLayout.firstLineY)
+        .attr('fill', theme.axisTextColor)
+        .attr('font-size', titleLayout.fontSize)
+        .attr('font-weight', 'bold')
+        .attr('text-anchor', 'middle')
+        .attr('dominant-baseline', 'middle')
+        .text(title);
+    } else {
+      const titleEl = root
+        .append('text')
+        .attr('class', 'wardley-title')
+        .attr('x', width / 2)
+        .attr('y', titleLayout.firstLineY)
+        .attr('fill', theme.axisTextColor)
+        .attr('font-size', titleLayout.fontSize)
+        .attr('font-weight', 'bold')
+        .attr('text-anchor', 'middle')
+        .attr('dominant-baseline', 'middle');
+      for (const [lineIndex, line] of titleLayout.lines.entries()) {
+        titleEl
+          .append('tspan')
+          .attr('x', width / 2)
+          .attr('dy', lineIndex === 0 ? 0 : titleLayout.lineHeight)
+          .text(line);
+      }
+    }
   }
 
   const projectX = (value: number) => configValues.padding + (value / 100) * chartWidth;
@@ -178,7 +209,7 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
     .append('line')
     .attr('x1', configValues.padding)
     .attr('x2', configValues.padding)
-    .attr('y1', configValues.padding)
+    .attr('y1', topPadding)
     .attr('y2', height - configValues.padding)
     .attr('stroke', theme.axisColor)
     .attr('stroke-width', 1);
@@ -200,15 +231,12 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
     .append('text')
     .attr('class', 'wardley-axis-label wardley-axis-label-y')
     .attr('x', configValues.padding / 3)
-    .attr('y', configValues.padding + chartHeight / 2)
+    .attr('y', topPadding + chartHeight / 2)
     .attr('fill', theme.axisTextColor)
     .attr('font-size', configValues.axisFontSize)
     .attr('font-weight', 'bold')
     .attr('text-anchor', 'middle')
-    .attr(
-      'transform',
-      `rotate(-90 ${configValues.padding / 3} ${configValues.padding + chartHeight / 2})`
-    )
+    .attr('transform', `rotate(-90 ${configValues.padding / 3} ${topPadding + chartHeight / 2})`)
     .text(yLabel);
 
   const stages =
@@ -249,9 +277,9 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
           .append('line')
           .attr('x1', startX)
           .attr('x2', startX)
-          .attr('y1', configValues.padding)
+          .attr('y1', topPadding)
           .attr('y2', height - configValues.padding)
-          .attr('stroke', '#000')
+          .attr('stroke', theme.axisColor)
           .attr('stroke-width', 1)
           .attr('stroke-dasharray', '5 5')
           .attr('opacity', 0.8);
@@ -410,50 +438,46 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
     .attr('x1', (link) => {
       const sourcePos = positions.get(link.source)!;
       const targetPos = positions.get(link.target)!;
-      const sourceNode = data.nodes.find((n) => n.id === link.source)!;
-      const radius = sourceNode.isPipelineParent
+      const radius = sourcePos.node.isPipelineParent
         ? squareSize / Math.sqrt(2)
         : configValues.nodeRadius;
       const dx = targetPos.x - sourcePos.x;
       const dy = targetPos.y - sourcePos.y;
       const distance = Math.sqrt(dx * dx + dy * dy);
-      return sourcePos.x + (dx / distance) * radius;
+      return distance > 0 ? sourcePos.x + (dx / distance) * radius : sourcePos.x;
     })
     .attr('y1', (link) => {
       const sourcePos = positions.get(link.source)!;
       const targetPos = positions.get(link.target)!;
-      const sourceNode = data.nodes.find((n) => n.id === link.source)!;
-      const radius = sourceNode.isPipelineParent
+      const radius = sourcePos.node.isPipelineParent
         ? squareSize / Math.sqrt(2)
         : configValues.nodeRadius;
       const dx = targetPos.x - sourcePos.x;
       const dy = targetPos.y - sourcePos.y;
       const distance = Math.sqrt(dx * dx + dy * dy);
-      return sourcePos.y + (dy / distance) * radius;
+      return distance > 0 ? sourcePos.y + (dy / distance) * radius : sourcePos.y;
     })
     .attr('x2', (link) => {
       const sourcePos = positions.get(link.source)!;
       const targetPos = positions.get(link.target)!;
-      const targetNode = data.nodes.find((n) => n.id === link.target)!;
-      const radius = targetNode.isPipelineParent
+      const radius = targetPos.node.isPipelineParent
         ? squareSize / Math.sqrt(2)
         : configValues.nodeRadius;
       const dx = sourcePos.x - targetPos.x;
       const dy = sourcePos.y - targetPos.y;
       const distance = Math.sqrt(dx * dx + dy * dy);
-      return targetPos.x + (dx / distance) * radius;
+      return distance > 0 ? targetPos.x + (dx / distance) * radius : targetPos.x;
     })
     .attr('y2', (link) => {
       const sourcePos = positions.get(link.source)!;
       const targetPos = positions.get(link.target)!;
-      const targetNode = data.nodes.find((n) => n.id === link.target)!;
-      const radius = targetNode.isPipelineParent
+      const radius = targetPos.node.isPipelineParent
         ? squareSize / Math.sqrt(2)
         : configValues.nodeRadius;
       const dx = sourcePos.x - targetPos.x;
       const dy = sourcePos.y - targetPos.y;
       const distance = Math.sqrt(dx * dx + dy * dy);
-      return targetPos.y + (dy / distance) * radius;
+      return distance > 0 ? targetPos.y + (dy / distance) * radius : targetPos.y;
     })
     .attr('stroke', theme.linkStroke)
     .attr('stroke-width', 1)
@@ -776,50 +800,131 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
     .attr('stroke', theme.componentStroke)
     .attr('stroke-width', 6);
 
+  // Precompute obstacle boxes for collision-aware node label, note & annotation placement.
+  const obstacleCircles: WardleyRect[] = [];
+  for (const node of data.nodes) {
+    if (node.className === 'anchor') {
+      continue;
+    }
+    const pos = positions.get(node.id);
+    if (!pos) {
+      continue;
+    }
+    const r = node.sourceStrategy
+      ? configValues.nodeRadius + 11
+      : node.isPipelineParent
+        ? squareSize / 2 + 2
+        : configValues.nodeRadius + 2;
+    obstacleCircles.push({
+      x0: pos.x - r,
+      y0: pos.y - r,
+      x1: pos.x + r,
+      y1: pos.y + r,
+      ownerId: node.id,
+    });
+  }
+  for (const annotation of data.annotations) {
+    for (const coord of annotation.coordinates) {
+      const cx = projectX(coord.x);
+      const cy = projectY(coord.y);
+      obstacleCircles.push({
+        x0: cx - 12,
+        y0: cy - 12,
+        x1: cx + 12,
+        y1: cy + 12,
+      });
+    }
+  }
+
+  const annotationsBoxLayout =
+    data.annotations.length > 0 && data.annotationsBox
+      ? computeWardleyAnnotationsBoxLayout(
+          data.annotations,
+          projectX(data.annotationsBox.x),
+          projectY(data.annotationsBox.y),
+          width,
+          height,
+          configValues.padding,
+          topPadding
+        )
+      : null;
+
+  const blockedRects: WardleyRect[] = [];
+  if (annotationsBoxLayout) {
+    blockedRects.push(annotationsBoxLayout.rect);
+  }
+
+  const placedNotes =
+    data.notes.length > 0
+      ? computeWardleyNotesLayout(
+          data.notes.map((note) => ({
+            x: projectX(note.x),
+            y: projectY(note.y),
+            text: note.text,
+          })),
+          width,
+          height,
+          configValues.padding,
+          topPadding,
+          [...obstacleCircles, ...blockedRects]
+        )
+      : [];
+  for (const note of placedNotes) {
+    blockedRects.push(note.rect);
+  }
+
+  const placedNodeLabels = placeWardleyNodeLabels(
+    data.nodes.map((node) => {
+      const pos = positions.get(node.id)!;
+      return {
+        id: node.id,
+        label: node.label,
+        x: pos.x,
+        y: pos.y,
+        isAnchor: node.className === 'anchor',
+        hasSourceStrategy: Boolean(node.sourceStrategy),
+        labelOffsetX: node.labelOffsetX,
+        labelOffsetY: node.labelOffsetY,
+      };
+    }),
+    width,
+    height,
+    configValues.padding,
+    topPadding,
+    configValues.nodeLabelOffset,
+    configValues.labelFontSize,
+    obstacleCircles,
+    blockedRects
+  );
+
   nodeEnter
     .append('text')
-    .attr('x', (node) => {
-      const pos = positions.get(node.id)!;
-      // Anchors have no offset, centered on position
-      if (node.className === 'anchor') {
-        return node.labelOffsetX !== undefined ? pos.x + node.labelOffsetX : pos.x;
-      }
-      let defaultOffset = configValues.nodeLabelOffset;
-      // Apply automatic spacing for components with source strategy
-      if (node.sourceStrategy && node.labelOffsetX === undefined) {
-        defaultOffset += 10;
-      }
-      const customOffset = node.labelOffsetX ?? defaultOffset;
-      return pos.x + customOffset;
-    })
-    .attr('y', (node) => {
-      const pos = positions.get(node.id)!;
-      // Anchors have small upward offset, centered on position
-      if (node.className === 'anchor') {
-        return node.labelOffsetY !== undefined ? pos.y + node.labelOffsetY : pos.y - 3;
-      }
-      let defaultOffset = -configValues.nodeLabelOffset;
-      // Apply automatic spacing for components with source strategy
-      if (node.sourceStrategy && node.labelOffsetY === undefined) {
-        defaultOffset -= 10;
-      }
-      const customOffset = node.labelOffsetY ?? defaultOffset;
-      return pos.y + customOffset;
-    })
+    .attr('x', (node) => placedNodeLabels.get(node.id)?.x ?? positions.get(node.id)!.x)
+    .attr('y', (node) => placedNodeLabels.get(node.id)?.y ?? positions.get(node.id)!.y)
     .attr('class', 'wardley-node-label')
     .attr('fill', (node) => {
       if (node.className === 'evolved') {
         return theme.evolutionStroke;
       }
       if (node.className === 'anchor') {
-        return '#000';
+        return theme.axisTextColor;
       }
       return theme.componentLabelColor;
     })
     .attr('font-size', configValues.labelFontSize)
     .attr('font-weight', (node) => (node.className === 'anchor' ? 'bold' : 'normal'))
-    .attr('text-anchor', (node) => (node.className === 'anchor' ? 'middle' : 'start'))
-    .attr('dominant-baseline', (node) => (node.className === 'anchor' ? 'middle' : 'auto'))
+    .attr(
+      'text-anchor',
+      (node) =>
+        placedNodeLabels.get(node.id)?.textAnchor ??
+        (node.className === 'anchor' ? 'middle' : 'start')
+    )
+    .attr(
+      'dominant-baseline',
+      (node) =>
+        placedNodeLabels.get(node.id)?.dominantBaseline ??
+        (node.className === 'anchor' ? 'middle' : 'auto')
+    )
     .text((node) => node.label);
 
   // Render annotations
@@ -859,7 +964,7 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
           .attr('cx', coord.x)
           .attr('cy', coord.y)
           .attr('r', 10)
-          .attr('fill', 'white')
+          .attr('fill', theme.annotationFill)
           .attr('stroke', theme.axisColor)
           .attr('stroke-width', 1.5);
 
@@ -871,108 +976,75 @@ export const draw = (text: string, id: string, _version: string, diagObj: Diagra
           .attr('text-anchor', 'middle')
           .attr('dominant-baseline', 'central')
           .attr('font-size', 10)
-          .attr('fill', theme.axisTextColor)
+          .attr('fill', theme.annotationTextColor)
           .attr('font-weight', 'bold')
           .text(annotation.number);
       });
     });
 
-    // Draw annotations text box if position is defined
-    if (data.annotationsBox) {
-      let boxX = projectX(data.annotationsBox.x);
-      let boxY = projectY(data.annotationsBox.y);
-      const padding = 10;
-      const lineHeight = 16;
-      const fontSize = 11;
-
-      // Create text box group
+    // Draw wrapped, boundary-clamped annotations box if position is defined
+    if (annotationsBoxLayout) {
       const textBoxGroup = annotationsGroup.append('g').attr('class', 'wardley-annotations-box');
 
-      // Sort annotations by number
-      const sortedAnnotations = [...data.annotations]
-        .filter((a) => a.text)
-        .sort((a, b) => a.number - b.number);
+      textBoxGroup
+        .append('rect')
+        .attr('x', annotationsBoxLayout.x)
+        .attr('y', annotationsBoxLayout.y)
+        .attr('width', annotationsBoxLayout.width)
+        .attr('height', annotationsBoxLayout.height)
+        .attr('fill', theme.annotationFill)
+        .attr('stroke', theme.annotationStroke)
+        .attr('stroke-width', 1.5)
+        .attr('rx', 4)
+        .attr('ry', 4);
 
-      // Draw text lines (temporarily to measure)
-      const textElements: WardleyText[] = [];
-      sortedAnnotations.forEach((annotation, idx) => {
-        const text = textBoxGroup
+      for (const line of annotationsBoxLayout.lines) {
+        textBoxGroup
           .append('text')
-          .attr('x', boxX + padding)
-          .attr('y', boxY + padding + (idx + 1) * lineHeight)
-          .attr('font-size', fontSize)
-          .attr('fill', theme.axisTextColor)
+          .attr('x', annotationsBoxLayout.x + annotationsBoxLayout.padding)
+          .attr('y', line.y)
+          .attr('font-size', annotationsBoxLayout.fontSize)
+          .attr('fill', theme.annotationTextColor)
           .attr('text-anchor', 'start')
           .attr('dominant-baseline', 'middle')
-          .text(`${annotation.number}. ${annotation.text}`);
-        textElements.push(text);
-      });
-
-      // Calculate box dimensions based on text
-      if (textElements.length > 0) {
-        let maxWidth = 0;
-        let maxHeight = 0;
-        textElements.forEach((text) => {
-          const textNode = text.node()!;
-          // Use getComputedTextLength for more accurate width measurement
-          const textWidth = textNode.getComputedTextLength();
-          maxWidth = Math.max(maxWidth, textWidth);
-          const bbox = textNode.getBBox();
-          maxHeight = Math.max(maxHeight, bbox.height);
-        });
-
-        // Add extra buffer to padding to ensure text fits comfortably
-        const boxWidth = maxWidth + padding * 2 + 105; // Extra 105px buffer for safety
-        const boxHeight = sortedAnnotations.length * lineHeight + padding * 2 + maxHeight / 2;
-
-        // Constrain box to stay within map boundaries
-        const minX = configValues.padding;
-        const maxX = width - configValues.padding - boxWidth;
-        const minY = configValues.padding;
-        const maxY = height - configValues.padding - boxHeight;
-
-        boxX = Math.max(minX, Math.min(boxX, maxX));
-        boxY = Math.max(minY, Math.min(boxY, maxY));
-
-        // Update text positions after clamping
-        textElements.forEach((text, idx) => {
-          text.attr('x', boxX + padding).attr('y', boxY + padding + (idx + 1) * lineHeight);
-        });
-
-        // Draw box background (insert before text)
-        textBoxGroup
-          .insert('rect', 'text')
-          .attr('x', boxX)
-          .attr('y', boxY)
-          .attr('width', boxWidth)
-          .attr('height', boxHeight)
-          .attr('fill', 'white')
-          .attr('stroke', theme.axisColor)
-          .attr('stroke-width', 1.5)
-          .attr('rx', 4)
-          .attr('ry', 4);
+          .text(line.text);
       }
     }
   }
 
-  // Render notes
-  if (data.notes.length > 0) {
+  // Render wrapped, boundary-clamped notes
+  if (placedNotes.length > 0) {
     const notesGroup = root.append('g').attr('class', 'wardley-notes');
 
-    data.notes.forEach((note) => {
-      const noteX = projectX(note.x);
-      const noteY = projectY(note.y);
-
-      notesGroup
-        .append('text')
-        .attr('x', noteX)
-        .attr('y', noteY)
-        .attr('text-anchor', 'start')
-        .attr('font-size', 11)
-        .attr('fill', theme.axisTextColor)
-        .attr('font-weight', 'bold')
-        .text(note.text);
-    });
+    for (const note of placedNotes) {
+      if (note.lines.length <= 1) {
+        notesGroup
+          .append('text')
+          .attr('x', note.x)
+          .attr('y', note.y)
+          .attr('text-anchor', 'start')
+          .attr('font-size', note.fontSize)
+          .attr('fill', theme.axisTextColor)
+          .attr('font-weight', 'bold')
+          .text(note.lines[0] ?? '');
+      } else {
+        const noteEl = notesGroup
+          .append('text')
+          .attr('x', note.x)
+          .attr('y', note.y)
+          .attr('text-anchor', 'start')
+          .attr('font-size', note.fontSize)
+          .attr('fill', theme.axisTextColor)
+          .attr('font-weight', 'bold');
+        for (const [lineIndex, line] of note.lines.entries()) {
+          noteEl
+            .append('tspan')
+            .attr('x', note.x)
+            .attr('dy', lineIndex === 0 ? 0 : note.lineHeight)
+            .text(line);
+        }
+      }
+    }
   }
 
   // Render accelerators (large right-pointing arrows)
