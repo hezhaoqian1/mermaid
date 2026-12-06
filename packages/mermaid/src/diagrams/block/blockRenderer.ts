@@ -67,7 +67,8 @@ export const draw = async function (
       ? renderedBounds
       : bounds;
   if (bounds2) {
-    const magicFactor = Math.max(1, Math.round(0.125 * (bounds2.width / bounds2.height)));
+    const magicFactor =
+      bounds2.height > 0 ? Math.max(1, Math.round(0.125 * (bounds2.width / bounds2.height))) : 1;
     const height = bounds2.height + magicFactor + 10;
     const width = bounds2.width + 10;
     const { useMaxWidth } = conf!;
