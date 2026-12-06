@@ -1,4 +1,5 @@
 import { select } from 'd3';
+import { evaluate } from '../../config.js';
 import { getConfig } from '../../diagram-api/diagramAPI.js';
 import type { DrawDefinition, SVG } from '../../diagram-api/types.js';
 import { log } from '../../logger.js';
@@ -103,9 +104,17 @@ export const prepareUsecaseLayoutData = (
 ): UsecaseLayoutData => {
   data.diagramId = diagramId;
   data.markers = [...USECASE_MARKERS];
+  const globalUseHtmlLabels = evaluate(getConfig()?.htmlLabels);
   for (const node of data.nodes) {
     const renderingNode = node as UsecaseRenderingNode;
     renderingNode.domId = usecaseNodeDomId(node.id);
+    if (
+      !node.isGroup &&
+      (node.shape === 'usecaseEllipse' || node.shape === 'rect') &&
+      !(node.useHtmlLabels || globalUseHtmlLabels)
+    ) {
+      node.centerLabel = true;
+    }
     if (node.label !== undefined && node.labelType === 'text') {
       node.label = escapePlainLabel(node.label);
     }

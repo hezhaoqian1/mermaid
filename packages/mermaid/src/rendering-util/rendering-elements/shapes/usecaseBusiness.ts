@@ -6,6 +6,7 @@ import type { Node } from '../../types.js';
 import intersect from '../intersect/index.js';
 import { styles2String, userNodeOverrides } from './handDrawnShapeStyles.js';
 import { getNodeClasses, insertLabel, labelHelper, updateNodeBounds } from './util.js';
+import { ensureEllipseContainsLabel } from './usecaseEllipse.js';
 
 type BusinessUsecaseNode = Node & {
   business?: boolean;
@@ -69,9 +70,13 @@ export async function usecaseBusiness<T extends SVGGraphicsElement>(
   const labelHeight = labelBox.height + (stereotypeBox?.height ?? 0) + labelGap;
   const labelWidth = Math.max(labelBox.width, stereotypeBox?.width ?? 0);
   const padding = halfPadding ?? 10;
-  // Same vertical air as `usecaseEllipse`, so both ovals share one silhouette.
-  const radiusX = labelWidth / 2 + padding * 2;
-  const radiusY = labelHeight / 2 + padding * 2;
+  // Same vertical air & 4-corner containment as `usecaseEllipse`, so both ovals share one silhouette.
+  const { radiusX, radiusY } = ensureEllipseContainsLabel(
+    labelWidth / 2 + padding * 2,
+    labelHeight / 2 + padding * 2,
+    labelWidth,
+    labelHeight
+  );
   const markerInset = Math.min(Math.max(padding / 5, 1), padding / 2);
   const markerStartX = labelWidth / 2 + markerInset;
   const markerEndX = radiusX - markerInset;
