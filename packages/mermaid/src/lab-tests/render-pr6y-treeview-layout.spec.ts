@@ -85,9 +85,23 @@ describe('PR #R6Y treeView-beta pure layout helpers', () => {
     expect(urlWrapped.lines.length).toBeGreaterThanOrEqual(2);
     expect(urlWrapped.maxLineWidth).toBeLessThanOrEqual(385);
 
-    // 5. Explicit multiline newlines preserved as separate lines
-    const multiPara = wrapTreeViewDescription('第一段说明\n第二段说明', 400, 16);
-    expect(multiPara.lines).toEqual(['第一段说明', '第二段说明']);
+    // 5. Explicit multiline newlines (\n, \r\n, and bare \r) preserved without stack overflow
+    const multiPara = wrapTreeViewDescription(
+      '第一段说明\n第二段说明\r第三段说明\r\n第四段说明',
+      400,
+      16
+    );
+    expect(multiPara.lines).toEqual(['第一段说明', '第二段说明', '第三段说明', '第四段说明']);
+
+    // Consecutive opening quotes/brackets must not be left dangling at line end
+    const consecutiveOpen = wrapTreeViewDescription(
+      '核心支付对账系统说明文字测试“（重要规则与容灾演练条目）”，请严格核对。',
+      220,
+      16
+    );
+    for (const line of consecutiveOpen.lines) {
+      expect(line.at(-1)).not.toMatch(/[([{‘“《「『【（]$/);
+    }
 
     // 6. Surrogate-pair CJK Extension B & emoji width estimation
     expect(estimateTreeViewTextWidth('𠮷🚀', 16)).toBeGreaterThanOrEqual(32);
@@ -397,6 +411,7 @@ describe('PR #R6Y treeView-beta end-to-end rendering', { timeout: 60_000 }, () =
   it('batches all hidden probe DOM writes before the first getBBox read (single-reflow) and sanitizes NaN theme fontSize', async () => {
     let firstReadSiblingCount = -1;
     let totalProbeReads = 0;
+    const prevGetBBoxDesc = Object.getOwnPropertyDescriptor(SVGElement.prototype, 'getBBox');
 
     Object.defineProperty(SVGElement.prototype, 'getBBox', {
       configurable: true,
@@ -419,34 +434,42 @@ describe('PR #R6Y treeView-beta end-to-end rendering', { timeout: 60_000 }, () =
       },
     });
 
-    mermaidAPI.initialize({
-      securityLevel: 'strict',
-      logLevel: 'fatal',
-      treeView: {
-        showIcons: true,
-        lineThickness: Number.NaN,
-      },
-      themeVariables: {
+    try {
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
         treeView: {
-          labelFontSize: 'NaNpx',
+          showIcons: true,
+          lineThickness: Number.NaN,
         },
-      },
-    });
+        themeVariables: {
+          treeView: {
+            labelFontSize: 'NaNpx',
+          },
+        },
+      });
 
-    const lines = ['treeView-beta', '    "root-app/"'];
-    for (let i = 1; i <= 30; i++) {
-      lines.push(`        "service-file-${i}.ts" ## 服务组件 ${i} 说明文档`);
+      const lines = ['treeView-beta', '    "root-app/"'];
+      for (let i = 1; i <= 30; i++) {
+        lines.push(`        "service-file-${i}.ts" ## 服务组件 ${i} 说明文档`);
+      }
+
+      const { svg } = await mermaidAPI.render('treeview-r6y-batch', lines.join('\n'));
+      expect(svg).not.toContain('NaN');
+      expect(totalProbeReads).toBeGreaterThanOrEqual(60);
+      // Every probe <text> node was appended BEFORE the first getBBox() call (zero interleaved reflow thrashing)
+      expect(firstReadSiblingCount).toBe(totalProbeReads);
+
+      const host = document.createElement('div');
+      host.innerHTML = svg;
+      expect(host.querySelector('g[visibility="hidden"]')).toBeNull();
+    } finally {
+      if (prevGetBBoxDesc) {
+        Object.defineProperty(SVGElement.prototype, 'getBBox', prevGetBBoxDesc);
+      } else {
+        Reflect.deleteProperty(SVGElement.prototype, 'getBBox');
+      }
     }
-
-    const { svg } = await mermaidAPI.render('treeview-r6y-batch', lines.join('\n'));
-    expect(svg).not.toContain('NaN');
-    expect(totalProbeReads).toBeGreaterThanOrEqual(60);
-    // Every probe <text> node was appended BEFORE the first getBBox() call (zero interleaved reflow thrashing)
-    expect(firstReadSiblingCount).toBe(totalProbeReads);
-
-    const host = document.createElement('div');
-    host.innerHTML = svg;
-    expect(host.querySelector('g[visibility="hidden"]')).toBeNull();
   });
 
   it('audit repro P1-1 & P2-2: expands highlight rects and viewBox to contain real wrapped wide-Latin/CJK tspan width without clipping or orphan closing punctuation', async () => {
@@ -458,6 +481,7 @@ describe('PR #R6Y treeView-beta end-to-end rendering', { timeout: 60_000 }, () =
 
     // P1-1: simulate real browser italic wide-glyph rendering where wrapped <text> with <tspan>
     // renders wider (e.g. 510px) than analytical pre-wrap estimate (~420px)
+    const prevGetBBoxDesc = Object.getOwnPropertyDescriptor(SVGElement.prototype, 'getBBox');
     Object.defineProperty(SVGElement.prototype, 'getBBox', {
       configurable: true,
       value(this: SVGElement) {
@@ -478,39 +502,47 @@ describe('PR #R6Y treeView-beta end-to-end rendering', { timeout: 60_000 }, () =
       },
     });
 
-    mermaidAPI.initialize({
-      securityLevel: 'strict',
-      logLevel: 'fatal',
-      treeView: { showIcons: true, lineThickness: 2 },
-    });
+    try {
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        treeView: { showIcons: true, lineThickness: 2 },
+      });
 
-    const diagram = `treeView-beta
+      const diagram = `treeView-beta
     "services/"
         "GatewaySync.ts" :::highlight ## WWW_MMM_ORDER_GATEWAY_SYNC_PROTOCOL_V3 与分布式事务多活容灾切换核心引擎调度服务
         "HealthCheck.ts" :::highlight ## 健康检查探针
 `;
 
-    const { svg } = await mermaidAPI.render('treeview-r6y-p1-wide-italic', diagram);
-    const host = document.createElement('div');
-    host.innerHTML = svg;
-    const svgEl = host.querySelector('svg')!;
-    const [vbX, , vbW] = (svgEl.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
+      const { svg } = await mermaidAPI.render('treeview-r6y-p1-wide-italic', diagram);
+      const host = document.createElement('div');
+      host.innerHTML = svg;
+      const svgEl = host.querySelector('svg')!;
+      const [vbX, , vbW] = (svgEl.getAttribute('viewBox') ?? '').split(/\s+/).map(Number);
 
-    const descEl = [...svgEl.querySelectorAll('text.treeView-node-description')].find(
-      (t) => t.querySelectorAll('tspan').length > 1
-    );
-    expect(descEl).toBeDefined();
-    const descX = Number(descEl!.getAttribute('x'));
-    const renderedDescRight = descX + 510;
+      const descEl = [...svgEl.querySelectorAll('text.treeView-node-description')].find(
+        (t) => t.querySelectorAll('tspan').length > 1
+      );
+      expect(descEl).toBeDefined();
+      const descX = Number(descEl!.getAttribute('x'));
+      const renderedDescRight = descX + 510;
 
-    // Both highlight rects must expand uniformly to enclose the true 510px wrapped description
-    const hlRects = [...svgEl.querySelectorAll('rect.treeView-highlight-bg')];
-    expect(hlRects).toHaveLength(2);
-    const rightEdges = hlRects.map(
-      (r) => Number(r.getAttribute('x')) + Number(r.getAttribute('width'))
-    );
-    expect(Math.max(...rightEdges) - Math.min(...rightEdges)).toBe(0);
-    expect(rightEdges[0]).toBeGreaterThanOrEqual(renderedDescRight + 5);
-    expect(vbX + vbW).toBeGreaterThanOrEqual(rightEdges[0] + 1);
+      // Both highlight rects must expand uniformly to enclose the true 510px wrapped description
+      const hlRects = [...svgEl.querySelectorAll('rect.treeView-highlight-bg')];
+      expect(hlRects).toHaveLength(2);
+      const rightEdges = hlRects.map(
+        (r) => Number(r.getAttribute('x')) + Number(r.getAttribute('width'))
+      );
+      expect(Math.max(...rightEdges) - Math.min(...rightEdges)).toBe(0);
+      expect(rightEdges[0]).toBeGreaterThanOrEqual(renderedDescRight + 5);
+      expect(vbX + vbW).toBeGreaterThanOrEqual(rightEdges[0] + 1);
+    } finally {
+      if (prevGetBBoxDesc) {
+        Object.defineProperty(SVGElement.prototype, 'getBBox', prevGetBBoxDesc);
+      } else {
+        Reflect.deleteProperty(SVGElement.prototype, 'getBBox');
+      }
+    }
   });
 });

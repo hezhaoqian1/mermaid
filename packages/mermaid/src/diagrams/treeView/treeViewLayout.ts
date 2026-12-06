@@ -250,14 +250,16 @@ export function wrapTreeViewDescription(
 
   if (/[\n\r]/.test(normalized)) {
     const paragraphs = normalized
-      .split(/\r?\n/)
+      .split(/\r\n|\r|\n/)
       .map((part) => part.trim())
       .filter((part) => part.length > 0);
     const allLines: string[] = [];
     let maxParagraphW = 0;
     for (const paragraph of paragraphs) {
       const wrapped = wrapTreeViewDescription(paragraph, safeMaxW, safeFont);
-      allLines.push(...wrapped.lines);
+      for (const line of wrapped.lines) {
+        allLines.push(line);
+      }
       if (wrapped.maxLineWidth > maxParagraphW) {
         maxParagraphW = wrapped.maxLineWidth;
       }
@@ -356,8 +358,10 @@ export function wrapTreeViewDescription(
         } else if (lastSpace > start) {
           end = lastSpace;
         }
-      } else if (NO_LINE_END_PUNCTUATION.has(chars[end - 1]) && end - 1 > start) {
-        end = end - 1;
+      } else if (NO_LINE_END_PUNCTUATION.has(chars[end - 1])) {
+        while (end - 1 > start && NO_LINE_END_PUNCTUATION.has(chars[end - 1])) {
+          end--;
+        }
       }
     }
 
