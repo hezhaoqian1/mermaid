@@ -348,6 +348,15 @@ describe('PR #R6X cynefin-beta pure layout helpers', () => {
         ).toBeLessThanOrEqual(qr.x + qr.width);
       }
 
+      // P1-2 (mainline review): distinct diagonal axes (complex->clear vs chaotic->complicated)
+      // must route around opposite flanks of the Confusion ellipse (never sharing one flank in an X)
+      expect(layout.transitions).toHaveLength(2);
+      const [diagA, diagB] = layout.transitions;
+      expect(
+        (diagA.cpx - layout.confusionCx) * (diagB.cpx - layout.confusionCx),
+        `Distinct diagonal axes must use opposite flanks at baseWidth=${narrowW}`
+      ).toBeLessThan(0);
+
       // P1-1: Sampled points on every diagonal transition stay strictly outside the Confusion ellipse
       for (const tr of layout.transitions) {
         for (let s = 1; s <= 19; s++) {
@@ -489,6 +498,7 @@ describe('PR #R6X cynefin-beta pure layout helpers', () => {
         { from: 'complicated', to: 'clear', label: '固化' },
         { from: 'clear', to: 'chaotic', label: '跌落' },
         { from: 'chaotic', to: 'complex', label: '恢复' },
+        { from: 'unknown-domain' as DomainName, to: 'clear', label: 'Ignored' },
       ],
       baseWidth: Number.NaN,
       baseHeight: -400,
@@ -612,6 +622,18 @@ describe('PR #R6X cynefin-beta end-to-end rendering', { timeout: 60_000 }, () =>
     expect(arrowLines).toHaveLength(5);
     expect(arrowHalos).toHaveLength(5);
     expect(arrowLabels).toHaveLength(5);
+
+    // P1-1 (mainline review): SVG paint order must render ALL arrow paths BEFORE ALL label pills & texts
+    const arrowGroupChildren = [...svgEl!.querySelectorAll('g.cynefin-arrows > *')];
+    const lastPathIndex = arrowGroupChildren.reduce(
+      (acc, el, idx) => (el.matches('path.cynefinArrowLine') ? idx : acc),
+      -1
+    );
+    const firstLabelIndex = arrowGroupChildren.findIndex((el) =>
+      el.matches('rect.cynefinArrowLabelBg, text.cynefinArrowLabel')
+    );
+    expect(lastPathIndex).toBeGreaterThanOrEqual(0);
+    expect(firstLabelIndex).toBeGreaterThan(lastPathIndex);
   });
 
   it('batches all hidden probe DOM writes before the first getBBox read (single-reflow) and handles NaN boundaryAmplitude + hidden descriptions', async () => {

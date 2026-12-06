@@ -373,6 +373,7 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
 
     const arrowGroup = root.append('g').attr('class', 'cynefin-arrows');
 
+    // Pass 1: draw all arrow paths first so no subsequent path can paint over an earlier label pill
     for (const tr of computed.transitions) {
       const pathD =
         tr.cp1x !== undefined &&
@@ -387,7 +388,10 @@ const draw: DrawDefinition = (_text, id, _version, diagram: Diagram) => {
         .attr('d', pathD)
         .attr('fill', 'none')
         .attr('marker-end', `url(#${markerId})`);
+    }
 
+    // Pass 2: draw all label pill halos and label texts strictly above all arrow lines
+    for (const tr of computed.transitions) {
       if (tr.label) {
         arrowGroup
           .append('rect')

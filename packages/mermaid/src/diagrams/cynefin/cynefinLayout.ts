@@ -892,6 +892,9 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
     const toH = headers[tr.to];
     const fromBox = contentBoxes[tr.from];
     const toBox = contentBoxes[tr.to];
+    if (!fromH || !toH || !fromBox || !toBox) {
+      return;
+    }
 
     const isHorizTop =
       (tr.from === 'complex' && tr.to === 'complicated') ||
@@ -1045,21 +1048,28 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
       x2 = toH.cx;
       y2 = toTop ? Math.max(toBox.y + toBox.height + 10, topCorridorY) : botCorridorY;
 
-      const fromLeft = tr.from === 'complex' || tr.from === 'chaotic';
+      const isComplexClearAxis =
+        (tr.from === 'complex' && tr.to === 'clear') ||
+        (tr.from === 'clear' && tr.to === 'complex');
       const leftXBase = Math.max(14, confusionCx - confusionRx - 56);
       const rightXBase = Math.min(width - 14, confusionCx + confusionRx + 56);
+      const parallelPush = Math.floor(sibPos / 2) * 32;
 
-      const cornerA: [number, number] = [
-        fromLeft ? leftXBase : rightXBase,
-        toTop ? topCorridorY : botCorridorY,
+      // Complex<->Clear valid outer corners: bottom-left (left flank) & top-right (right flank).
+      // Chaotic<->Complicated valid outer corners: bottom-right (right flank) & top-left (left flank).
+      // Opposite default flanks keep the two distinct diagonal axes on opposite sides of Confusion.
+      const leftCorner: [number, number] = [
+        Math.max(14, leftXBase - parallelPush),
+        isComplexClearAxis ? botCorridorY : topCorridorY,
       ];
-      const cornerB: [number, number] = [
-        fromLeft ? rightXBase : leftXBase,
-        fromTop ? topCorridorY : botCorridorY,
+      const rightCorner: [number, number] = [
+        Math.min(width - 14, rightXBase + parallelPush),
+        isComplexClearAxis ? topCorridorY : botCorridorY,
       ];
 
-      const orderedCorners =
-        isBidirectional && sibPos % 2 === 1 ? [cornerB, cornerA] : [cornerA, cornerB];
+      const preferLeft =
+        isBidirectional && sibPos % 2 === 1 ? !isComplexClearAxis : isComplexClearAxis;
+      const orderedCorners = preferLeft ? [leftCorner, rightCorner] : [rightCorner, leftCorner];
 
       const candidateControls: [number, number][] = [];
       for (const [baseCx, baseCy] of orderedCorners) {
@@ -1169,8 +1179,9 @@ export function computeCynefinLayout(input: CynefinLayoutInput): CynefinComputed
             penalty += rectOverlapArea(candidateRect, obs, 2);
           }
         }
-        for (const prev of placedArrowLabels) {
-          penalty += rectOverlapArea(candidateRect, prev, 2) * 2;
+        const labelScanStart = Math.max(0, placedArrowLabels.length - 40);
+        for (let p = labelScanStart; p < placedArrowLabels.length; p++) {
+          penalty += rectOverlapArea(candidateRect, placedArrowLabels[p], 2) * 2;
         }
         if (rectHitsEllipse(candidateRect, confusionCx, confusionCy, confusionRx, confusionRy, 2)) {
           penalty += 500;
