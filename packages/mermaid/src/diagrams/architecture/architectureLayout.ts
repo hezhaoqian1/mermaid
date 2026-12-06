@@ -352,6 +352,40 @@ export function computeArchitectureGroupBoxes(
   return boxes;
 }
 
+export interface ArchitecturePoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Computes the exact SVG port coordinate of a service or junction node from its Cytoscape
+ * position `(pos.x, pos.y)` and port direction (`L`/`R`/`T`/`B`), where the node icon spans
+ * `[pos.x, pos.x + iconSize] x [pos.y, pos.y + iconSize]`.
+ *
+ * Computing endpoints directly from live node positions avoids Cytoscape's stale vs flushed
+ * `rscratch` race after post-layout group overlap shifts.
+ */
+export function computeArchitecturePortPoint(
+  nodePos: ArchitecturePoint,
+  dir: 'L' | 'R' | 'T' | 'B',
+  iconSize: number
+): ArchitecturePoint {
+  const safeIcon = Math.max(16, safeNonNegative(iconSize, 80));
+  const half = safeIcon / 2;
+  const x = Number.isFinite(nodePos.x) ? nodePos.x : 0;
+  const y = Number.isFinite(nodePos.y) ? nodePos.y : 0;
+  switch (dir) {
+    case 'L':
+      return { x, y: y + half };
+    case 'R':
+      return { x: x + safeIcon, y: y + half };
+    case 'T':
+      return { x: x + half, y };
+    case 'B':
+      return { x: x + half, y: y + safeIcon };
+  }
+}
+
 /**
  * Computes deterministic non-overlapping subtree translations `(dx, dy)` for sibling
  * top-level architecture groups whose tight visual boxes overlap after force-directed
@@ -367,8 +401,17 @@ export function resolveTopLevelGroupOverlaps(
     return shifts;
   }
 
-  // Mutable working copies sorted left-to-right, then top-to-bottom for deterministic shifts.
+  // Filter finite boxes and sort with a strict weak ordering for deterministic separation.
   const working = topLevelBoxes
+    .filter(
+      (box) =>
+        Number.isFinite(box.x) &&
+        Number.isFinite(box.y) &&
+        Number.isFinite(box.width) &&
+        Number.isFinite(box.height) &&
+        box.width >= 0 &&
+        box.height >= 0
+    )
     .map((box) => ({
       id: box.id,
       x: box.x,
@@ -378,9 +421,13 @@ export function resolveTopLevelGroupOverlaps(
       dx: 0,
       dy: 0,
     }))
-    .sort((a, b) => (Math.abs(a.x - b.x) > 4 ? a.x - b.x : a.y - b.y));
+    .sort((a, b) => a.x - b.x || a.y - b.y || a.id.localeCompare(b.id));
 
-  // Bounded relaxation passes (at most 6 passes for O(G^2) with small G).
+  if (working.length <= 1) {
+    return shifts;
+  }
+
+  // Bounded relaxation passes with exact directional clearance (clears even fully contained boxes in 1 pass).
   const maxPasses = 6;
   for (let pass = 0; pass < maxPasses; pass++) {
     let moved = false;
@@ -389,33 +436,38 @@ export function resolveTopLevelGroupOverlaps(
         const a = working[i];
         const b = working[j];
 
-        const aCx = a.x + a.width / 2;
-        const aCy = a.y + a.height / 2;
-        const bCx = b.x + b.width / 2;
-        const bCy = b.y + b.height / 2;
-
         const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) + safeGap;
         const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) + safeGap;
 
         if (overlapX > 0 && overlapY > 0) {
-          // Separate along the axis of smaller penetration so overall topology stays intact.
-          if (overlapX <= overlapY) {
-            const push = Math.ceil(overlapX);
+          const aCx = a.x + a.width / 2;
+          const aCy = a.y + a.height / 2;
+          const bCx = b.x + b.width / 2;
+          const bCy = b.y + b.height / 2;
+
+          // Compute exact distance required to completely clear the sibling on each axis.
+          const pushX = Math.ceil(
+            bCx >= aCx ? a.x + a.width + safeGap - b.x : b.x + b.width + safeGap - a.x
+          );
+          const pushY = Math.ceil(
+            bCy >= aCy ? a.y + a.height + safeGap - b.y : b.y + b.height + safeGap - a.y
+          );
+
+          if (pushX <= pushY) {
             if (bCx >= aCx) {
-              b.x += push;
-              b.dx += push;
+              b.x += pushX;
+              b.dx += pushX;
             } else {
-              a.x += push;
-              a.dx += push;
+              a.x += pushX;
+              a.dx += pushX;
             }
           } else {
-            const push = Math.ceil(overlapY);
             if (bCy >= aCy) {
-              b.y += push;
-              b.dy += push;
+              b.y += pushY;
+              b.dy += pushY;
             } else {
-              a.y += push;
-              a.dy += push;
+              a.y += pushY;
+              a.dy += pushY;
             }
           }
           moved = true;

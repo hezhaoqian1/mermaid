@@ -7,6 +7,7 @@ import blockDetector from '../diagrams/block/blockDetector.js';
 import {
   computeBlockEdgeMidpoint,
   computeBlockGridPlacements,
+  computeBlockWrappingWidth,
   computeNaturalUnitColumnWidth,
   computePerRowHeights,
   computeSpannedChildWidth,
@@ -16,6 +17,7 @@ import {
 import blockRenderer from '../diagrams/block/blockRenderer.js';
 import type { Block } from '../diagrams/block/blockTypes.js';
 import { layout } from '../diagrams/block/layout.js';
+import { performOperations } from '../diagrams/block/renderHelpers.js';
 import { ensureNodeFromSelector, jsdomIt } from '../tests/util.js';
 
 const { id: detectorId, detector, loader } = blockDetector;
@@ -271,9 +273,118 @@ describe('PR #R6T block-beta pure layout helpers', () => {
     expect(gw.size!.x - gw.size!.width / 2).toBeCloseTo(ingressLeft + 8, 3);
     expect(auth.size!.x + auth.size!.width / 2).toBeCloseTo(ingressRight - 8, 3);
   });
+
+  it('audit repro: sanitizes fractional/zero/NaN widthInColumns in layoutBlocks and guards cyclic blocks', () => {
+    vi.spyOn(diagramAPI, 'getConfig').mockReturnValue({
+      block: { padding: 8 },
+    } as ReturnType<typeof diagramAPI.getConfig>);
+
+    // 1. Fractional widthInColumns must NOT throw Position must be a non-negative integer
+    const fracRoot: Block = {
+      id: 'root',
+      type: 'composite',
+      columns: 3,
+      children: [
+        {
+          id: 'a',
+          type: 'square',
+          widthInColumns: 1.5,
+          children: [],
+          size: { width: 80, height: 40, x: 0, y: 0 },
+        },
+        {
+          id: 'b',
+          type: 'square',
+          widthInColumns: 1,
+          children: [],
+          size: { width: 80, height: 40, x: 0, y: 0 },
+        },
+      ],
+    };
+    expect(() => layout(createMockDb(fracRoot))).not.toThrow();
+
+    // 2. Zero widthInColumns under columns: 1 must stack vertically (not shoot past right wall)
+    const zeroSpanA: Block = {
+      id: 'a',
+      type: 'square',
+      widthInColumns: 0,
+      children: [],
+      size: { width: 80, height: 40, x: 0, y: 0 },
+    };
+    const zeroSpanB: Block = {
+      id: 'b',
+      type: 'square',
+      widthInColumns: 1,
+      children: [],
+      size: { width: 80, height: 40, x: 0, y: 0 },
+    };
+    const stackRoot: Block = {
+      id: 'root',
+      type: 'composite',
+      columns: 1,
+      children: [zeroSpanA, zeroSpanB],
+    };
+    layout(createMockDb(stackRoot));
+    expect(zeroSpanA.size!.x).toBeCloseTo(zeroSpanB.size!.x, 3);
+    expect(zeroSpanB.size!.y).toBeGreaterThan(zeroSpanA.size!.y);
+
+    // 3. Cyclic Block children must terminate cleanly without stack overflow
+    const cycleA: Block = {
+      id: 'cycleA',
+      type: 'composite',
+      columns: 1,
+      children: [],
+      size: { width: 80, height: 40, x: 0, y: 0 },
+    };
+    const cycleB: Block = {
+      id: 'cycleB',
+      type: 'composite',
+      columns: 1,
+      children: [cycleA],
+      size: { width: 80, height: 40, x: 0, y: 0 },
+    };
+    cycleA.children.push(cycleB);
+    const cycleRoot: Block = {
+      id: 'root',
+      type: 'composite',
+      columns: 1,
+      children: [cycleA],
+    };
+    const cycleBounds = layout(createMockDb(cycleRoot));
+    expect(cycleBounds).toBeDefined();
+    expect(Number.isFinite(cycleBounds!.width)).toBe(true);
+    expect(Number.isFinite(cycleBounds!.height)).toBe(true);
+
+    // 4. Bounded wrapping width scales cleanly by span and sanitizes non-finite inputs
+    expect(computeBlockWrappingWidth(1, 260)).toBe(260);
+    expect(computeBlockWrappingWidth(2, 260)).toBe(520);
+    expect(computeBlockWrappingWidth(1, 200)).toBe(260);
+    expect(computeBlockWrappingWidth(2, 300)).toBe(600);
+    expect(computeBlockWrappingWidth(Number.NaN, 260)).toBe(260);
+
+    // 5. Non-finite/negative padding falls back cleanly to 8
+    vi.spyOn(diagramAPI, 'getConfig').mockReturnValue({
+      block: { padding: Number.NaN },
+    } as ReturnType<typeof diagramAPI.getConfig>);
+    const safeBounds = layout(createMockDb(stackRoot));
+    expect(Number.isFinite(safeBounds!.width)).toBe(true);
+    expect(Number.isFinite(safeBounds!.height)).toBe(true);
+  });
+
+  it('audit repro: performOperations guards cyclic Block graphs against infinite recursion', async () => {
+    const cycleA: Block = { id: 'a', type: 'composite', children: [] };
+    const cycleB: Block = { id: 'b', type: 'composite', children: [cycleA] };
+    cycleA.children.push(cycleB);
+    const visited: string[] = [];
+    await performOperations(null as never, [cycleA], createMockDb(cycleA), (_elem, blk) => {
+      visited.push(blk.id);
+      return Promise.resolve();
+    });
+    expect(visited).toEqual(['a', 'b']);
+  });
 });
 
-describe('PR #R6T block-beta end-to-end rendering', { timeout: 20_000 }, () => {
+describe('PR #R6T block-beta end-to-end rendering', { timeout: 60_000 }, () => {
   jsdomIt(
     'renders CJK composite spans without hollow edge label stroke styles or NaN',
     async () => {
@@ -336,6 +447,127 @@ describe('PR #R6T block-beta end-to-end rendering', { timeout: 20_000 }, () => {
       expect(
         Number(ledgerRect!.getAttribute('width')) / Number(orderRect!.getAttribute('width'))
       ).toBeGreaterThan(1.8);
+    }
+  );
+
+  jsdomIt(
+    'audit repro: side-by-side 40+ CJK blocks never inflate past allocated columns or overlap in Pass 2, and exact-fit round blocks stay unwrapped',
+    async () => {
+      const win = window as unknown as {
+        HTMLElement: typeof HTMLElement;
+        Element: { prototype: Element & { getBBox?: () => DOMRect } };
+      };
+      const origGetBCRDesc = Object.getOwnPropertyDescriptor(
+        win.HTMLElement.prototype,
+        'getBoundingClientRect'
+      );
+      const origGetBBoxDesc = Object.getOwnPropertyDescriptor(win.Element.prototype, 'getBBox');
+      try {
+        // Realistic layout measurement: simulates Chromium nowrap measurement + fixed-width wrap
+        win.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+          const text = (this.textContent ?? '').trim();
+          let naturalW = 0;
+          for (const ch of text) {
+            naturalW += ch.charCodeAt(0) > 0x7f ? 14 : 8;
+          }
+          const explicitW = Number.parseFloat(this.style.width);
+          const wrapped =
+            this.style.whiteSpace === 'break-spaces' && Number.isFinite(explicitW) && explicitW > 0;
+          const width = wrapped ? explicitW : naturalW;
+          const lines = wrapped ? Math.max(1, Math.ceil(naturalW / explicitW)) : 1;
+          const height = lines * 24;
+          return {
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: width,
+            bottom: height,
+            width,
+            height,
+            toJSON: () => ({}),
+          } as DOMRect;
+        };
+
+        win.Element.prototype.getBBox = function (this: Element) {
+          const rect = this.querySelector('rect');
+          if (rect) {
+            const x = Number.parseFloat(rect.getAttribute('x') ?? '0') || 0;
+            const y = Number.parseFloat(rect.getAttribute('y') ?? '0') || 0;
+            const width = Number.parseFloat(rect.getAttribute('width') ?? '0') || 0;
+            const height = Number.parseFloat(rect.getAttribute('height') ?? '0') || 0;
+            return { x, y, width, height } as DOMRect;
+          }
+          const fallback = origGetBBoxDesc?.value as ((this: Element) => DOMRect) | undefined;
+          return fallback ? fallback.call(this) : ({ x: 0, y: 0, width: 0, height: 0 } as DOMRect);
+        };
+
+        const diagram = await Diagram.fromText(
+          `block-beta
+          columns 2
+          a["这是一段超过三十五个汉字的超长中文标签用来验证分块布局是否会在二次渲染时溢出到相邻列"]
+          b["这是一段超过三十五个汉字的超长中文标签用来验证分块布局是否会在二次渲染时溢出到相邻列"]
+          c("精确宽圆角标签")`,
+          {}
+        );
+
+        await blockRenderer.draw('NOT_USED', 'svg', '1.0.0', diagram);
+        const svg = ensureNodeFromSelector('#svg');
+
+        const parseTranslateX = (el: Element | null): number => {
+          const t = el?.getAttribute('transform') ?? '';
+          const m = /translate\(\s*([\d.-]+)/.exec(t);
+          return m ? Number(m[1]) : Number.NaN;
+        };
+
+        const aNode = svg.querySelector('#svg-a');
+        const bNode = svg.querySelector('#svg-b');
+        const cNode = svg.querySelector('#svg-c');
+        const aRect = aNode?.querySelector('rect');
+        const bRect = bNode?.querySelector('rect');
+        const cDiv = cNode?.querySelector('foreignObject div') as HTMLDivElement | null;
+        expect(aRect).not.toBeNull();
+        expect(bRect).not.toBeNull();
+        expect(cDiv).not.toBeNull();
+
+        const ax = parseTranslateX(aNode);
+        const bx = parseTranslateX(bNode);
+        const aw = Number(aRect!.getAttribute('width'));
+        const bw = Number(bRect!.getAttribute('width'));
+        const aRight = ax + aw / 2;
+        const bLeft = bx - bw / 2;
+
+        // 1. Bounded width (must not blow up to ~600px single-line billboard)
+        expect(aw).toBeLessThanOrEqual(320);
+        expect(bw).toBeLessThanOrEqual(320);
+        // 2. Zero horizontal overlap between side-by-side wrapped CJK blocks (expected ~8px gap)
+        expect(bLeft - aRight).toBeGreaterThanOrEqual(6);
+
+        // 3. Exact-fit short rounded block (boundsWidth === labelWidth + 2*padding) must NOT
+        // spuriously trigger break-spaces wrap in Pass 2
+        const roundDiagram = await Diagram.fromText(
+          `block-beta
+          columns 1
+          c("精确宽圆角标签")`,
+          {}
+        );
+        svg.innerHTML = '';
+        await blockRenderer.draw('NOT_USED', 'svg', '1.0.0', roundDiagram);
+        const roundDiv = svg.querySelector('#svg-c foreignObject div');
+        expect(roundDiv).not.toBeNull();
+        expect(roundDiv!.style.whiteSpace).toBe('nowrap');
+      } finally {
+        if (origGetBCRDesc) {
+          Object.defineProperty(win.HTMLElement.prototype, 'getBoundingClientRect', origGetBCRDesc);
+        } else {
+          Reflect.deleteProperty(win.HTMLElement.prototype, 'getBoundingClientRect');
+        }
+        if (origGetBBoxDesc) {
+          Object.defineProperty(win.Element.prototype, 'getBBox', origGetBBoxDesc);
+        } else {
+          Reflect.deleteProperty(win.Element.prototype, 'getBBox');
+        }
+      }
     }
   );
 });

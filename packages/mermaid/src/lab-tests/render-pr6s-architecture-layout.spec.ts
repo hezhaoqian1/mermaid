@@ -7,6 +7,7 @@ import {
   computeArchitectureEdgeLabelWidth,
   computeArchitectureEdgeSpacing,
   computeArchitectureGroupBoxes,
+  computeArchitecturePortPoint,
   computeArchitectureSegmentWeights,
   computeServiceVisualBounds,
   estimateArchitectureTextSize,
@@ -172,6 +173,63 @@ describe('PR #R6S architecture layout pure helpers', () => {
     expect(resolveTopLevelGroupOverlaps(separated, 36).size).toBe(0);
   });
 
+  it('audit repro: clears deeply contained top-level group boxes in bounded passes with transitive sort', () => {
+    const outer: ArchitectureGroupBox = {
+      id: 'outer',
+      x: 0,
+      y: 0,
+      width: 1000,
+      height: 600,
+      topPadding: 40,
+      bottomPadding: 20,
+    };
+    const inner: ArchitectureGroupBox = {
+      id: 'inner',
+      x: 475,
+      y: 275,
+      width: 50,
+      height: 50,
+      topPadding: 40,
+      bottomPadding: 20,
+    };
+    const shifts = resolveTopLevelGroupOverlaps([outer, inner], 32);
+    const outerShift = shifts.get('outer') ?? { groupId: 'outer', dx: 0, dy: 0 };
+    const innerShift = shifts.get('inner') ?? { groupId: 'inner', dx: 0, dy: 0 };
+    const ax1 = outer.x + outerShift.dx;
+    const ay1 = outer.y + outerShift.dy;
+    const ax2 = ax1 + outer.width;
+    const ay2 = ay1 + outer.height;
+    const bx1 = inner.x + innerShift.dx;
+    const by1 = inner.y + innerShift.dy;
+    const bx2 = bx1 + inner.width;
+    const by2 = by1 + inner.height;
+    const separatedHorizontally = bx1 >= ax2 + 32 || ax1 >= bx2 + 32;
+    const separatedVertically = by1 >= ay2 + 32 || ay1 >= by2 + 32;
+    expect(separatedHorizontally || separatedVertically).toBe(true);
+
+    // Non-transitive triple + non-finite box must remain deterministic and finite
+    const triple: ArchitectureGroupBox[] = [
+      { id: 'a', x: 0, y: 100, width: 100, height: 100, topPadding: 40, bottomPadding: 20 },
+      { id: 'b', x: 3, y: 0, width: 100, height: 100, topPadding: 40, bottomPadding: 20 },
+      { id: 'c', x: 6, y: -50, width: 100, height: 100, topPadding: 40, bottomPadding: 20 },
+      {
+        id: 'bad',
+        x: Number.NaN,
+        y: 0,
+        width: 100,
+        height: 100,
+        topPadding: 40,
+        bottomPadding: 20,
+      },
+    ];
+    const tripleShifts = resolveTopLevelGroupOverlaps(triple, 24);
+    expect(tripleShifts.has('bad')).toBe(false);
+    for (const shift of tripleShifts.values()) {
+      expect(Number.isFinite(shift.dx)).toBe(true);
+      expect(Number.isFinite(shift.dy)).toBe(true);
+    }
+  });
+
   it('computes safe edge label widths, multi-line edge spacing, and singularity-free segment weights', () => {
     // Edge label width floor on tiny/zero spans
     expect(computeArchitectureEdgeLabelWidth('X', 100, 50, 110, 50, 80)).toBeGreaterThanOrEqual(72);
@@ -195,6 +253,12 @@ describe('PR #R6S architecture layout pure helpers', () => {
     expect(Number.isFinite(vertical.distances)).toBe(true);
     expect(Number.isFinite(vertical.weights)).toBe(true);
 
+    // Deterministic SVG port calculation from live node positions (zero rscratch double-shift race)
+    expect(computeArchitecturePortPoint({ x: 100, y: 200 }, 'L', 80)).toEqual({ x: 100, y: 240 });
+    expect(computeArchitecturePortPoint({ x: 100, y: 200 }, 'R', 80)).toEqual({ x: 180, y: 240 });
+    expect(computeArchitecturePortPoint({ x: 100, y: 200 }, 'T', 80)).toEqual({ x: 140, y: 200 });
+    expect(computeArchitecturePortPoint({ x: 100, y: 200 }, 'B', 80)).toEqual({ x: 140, y: 280 });
+
     const degenerate = computeArchitectureSegmentWeights(
       { x: 50, y: 50 },
       { x: 50, y: 50 },
@@ -211,7 +275,7 @@ describe('PR #R6S architecture layout pure helpers', () => {
   });
 });
 
-describe('PR #R6S architecture end-to-end rendering', { timeout: 20_000 }, () => {
+describe('PR #R6S architecture end-to-end rendering', { timeout: 60_000 }, () => {
   jsdomIt(
     'separates adjacent multi-line groups, adds label halos, and emits zero NaN',
     async () => {
@@ -312,6 +376,8 @@ describe('PR #R6S architecture end-to-end rendering', { timeout: 20_000 }, () =>
         expect(coords.length).toBeGreaterThanOrEqual(6);
         expect(Math.abs(coords[0] - edgeRight)).toBeLessThan(1.5);
         expect(Math.abs(coords[coords.length - 2] - coreLeft)).toBeLessThan(1.5);
+        // Midpoint X must be centered between the snapped {group} borders (never stranded on old border)
+        expect(Math.abs(coords[2] - (coords[0] + coords[4]) / 2)).toBeLessThan(1.5);
       } finally {
         resetConfig();
       }

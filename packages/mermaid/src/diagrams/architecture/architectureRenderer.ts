@@ -45,7 +45,13 @@ import {
   isArchitectureDirectionY,
   nodeData,
 } from './architectureTypes.js';
-import { drawEdges, drawGroups, drawJunctions, drawServices } from './svgDraw.js';
+import {
+  drawEdges,
+  drawGroups,
+  drawJunctions,
+  drawServices,
+  measureArchitectureGroupLabels,
+} from './svgDraw.js';
 
 registerIconPacks([
   {
@@ -332,7 +338,7 @@ function getRelativeConstraints(
       if (hint.direction === 'row') {
         relativeConstraints.push({ left: a, right: b, gap: hintGap });
       } else {
-        relativeConstraints.push({ top: a, bottom: b, gap: hintGap });
+        relativeConstraints.push({ top: a, bottom: b, gap: verticalGap });
       }
     }
   });
@@ -611,18 +617,24 @@ function buildArchitectureGroupBoxes(
   cy: cytoscape.Core,
   groups: ArchitectureGroup[],
   labelMetrics: Map<string, ArchitectureLabelSize>,
-  db: ArchitectureDB
+  db: ArchitectureDB,
+  groupLabelMetrics?: Map<string, { width: number; height: number }>
 ): Map<string, ArchitectureGroupBox> {
   const iconSize = db.getConfigField('iconSize');
   const padding = db.getConfigField('padding');
   const fontSize = db.getConfigField('fontSize');
 
-  const groupSpecs: ArchitectureGroupNodeSpec[] = groups.map((group) => ({
-    id: group.id,
-    parentId: group.in,
-    hasIcon: Boolean(group.icon),
-    title: group.title,
-  }));
+  const groupSpecs: ArchitectureGroupNodeSpec[] = groups.map((group) => {
+    const measuredTitle = groupLabelMetrics?.get(group.id);
+    return {
+      id: group.id,
+      parentId: group.in,
+      hasIcon: Boolean(group.icon),
+      title: group.title,
+      labelWidth: measuredTitle?.width,
+      labelHeight: measuredTitle?.height,
+    };
+  });
 
   const serviceExtents: ArchitectureServiceExtent[] = [];
   cy.nodes().forEach((node) => {
@@ -691,9 +703,9 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
   );
 
   let groupBoxes: Map<string, ArchitectureGroupBox> | undefined;
-  let nodeShifts: Map<string, { dx: number; dy: number }> | undefined;
   if (groups.length > 0) {
-    groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db);
+    const groupLabelMetrics = await measureArchitectureGroupLabels(db, groupElem, groups);
+    groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
     const topLevelBoxes: ArchitectureGroupBox[] = [];
     for (const group of groups) {
       if (!group.in) {
@@ -705,7 +717,6 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
     }
     const groupShifts = resolveTopLevelGroupOverlaps(topLevelBoxes, 36);
     if (groupShifts.size > 0) {
-      nodeShifts = new Map<string, { dx: number; dy: number }>();
       cy.startBatch();
       for (const [groupId, shift] of groupShifts.entries()) {
         const groupNode = cy.getElementById(groupId);
@@ -716,16 +727,15 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj: Diagram)
           }
           const pos = descendant.position();
           descendant.position({ x: pos.x + shift.dx, y: pos.y + shift.dy });
-          nodeShifts!.set(descendantData.id, { dx: shift.dx, dy: shift.dy });
         });
       }
       cy.endBatch();
-      groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db);
+      groupBoxes = buildArchitectureGroupBoxes(cy, groups, labelMetrics, db, groupLabelMetrics);
     }
   }
 
   await drawGroups(groupElem, cy, db, id, groupBoxes);
-  await drawEdges(edgesElem, cy, db, id, groupBoxes, nodeShifts);
+  await drawEdges(edgesElem, cy, db, id, groupBoxes);
   positionNodes(db, cy);
 
   setupGraphViewbox(undefined, svg, db.getConfigField('padding'), db.getConfigField('useMaxWidth'));

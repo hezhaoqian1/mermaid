@@ -11,7 +11,7 @@ import type { D3Selection } from '../../types.js';
 import type { ShapeID } from '../../rendering-util/rendering-elements/shapes.js';
 import { getStylesFromArray } from '../../utils.js';
 import type { BlockDB } from './blockDB.js';
-import { computeBlockEdgeMidpoint } from './blockLayout.js';
+import { computeBlockEdgeMidpoint, computeBlockWrappingWidth } from './blockLayout.js';
 import type { Block } from './blockTypes.js';
 
 function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
@@ -102,8 +102,13 @@ function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
   // Use vertex id as text in the box if no text is provided by the graph definition
   const vertexText = vertex.label;
 
+  const config = getConfig();
   const bounds = vertex.size ?? { width: 0, height: 0, x: 0, y: 0 };
   const dbDiagramId = db.getDiagramId();
+  const wrappingWidth = computeBlockWrappingWidth(
+    vertex.widthInColumns,
+    config.flowchart?.wrappingWidth ?? 260
+  );
   // Add the node
   const node = {
     labelStyle: styles.labelStyle,
@@ -123,15 +128,15 @@ function getNodeFromBlock(block: Block, db: BlockDB, positioned = false) {
     directions: vertex.directions,
     width: bounds.width || undefined,
     height: bounds.height || undefined,
-    wrappingWidth: bounds.width || Number.POSITIVE_INFINITY,
+    wrappingWidth,
     x: bounds.x,
     y: bounds.y,
     positioned,
     intersect: undefined,
-    padding: padding ?? getConfig()?.block?.padding ?? 0,
+    padding: padding ?? config?.block?.padding ?? 0,
     widthInColumns: vertex.widthInColumns ?? 1,
     colorIndex: vertex.colorIndex,
-    look: getConfig().look,
+    look: config.look,
   };
   return node;
 }
@@ -148,11 +153,26 @@ async function calculateBlockSize(
   // Add the element to the DOM to size it
   const config = getConfig();
   const nodeEl = await insertNode(elem, node, { config });
-  const boundingBox = nodeEl.node()?.getBBox() ?? { width: 0, height: 0 };
+  let measuredWidth = 0;
+  let measuredHeight = 0;
+  try {
+    const boundingBox = nodeEl.node()?.getBBox();
+    if (boundingBox) {
+      if (Number.isFinite(boundingBox.width) && boundingBox.width >= 0) {
+        measuredWidth = boundingBox.width;
+      }
+      if (Number.isFinite(boundingBox.height) && boundingBox.height >= 0) {
+        measuredHeight = boundingBox.height;
+      }
+    }
+  } catch {
+    // Fallback to 0x0 if getBBox throws on hidden/detached SVG nodes
+  } finally {
+    nodeEl.remove();
+  }
   const obj = db.getBlock(node.id);
-  obj.size = { width: boundingBox.width, height: boundingBox.height, x: 0, y: 0, node: nodeEl };
+  obj.size = { width: measuredWidth, height: measuredHeight, x: 0, y: 0 };
   db.setBlock(obj);
-  nodeEl.remove();
 }
 type ActionFun = typeof calculateBlockSize;
 
@@ -191,12 +211,21 @@ export async function performOperations(
   elem: d3.Selection<SVGGElement, unknown, HTMLElement, any>,
   blocks: Block[],
   db: BlockDB,
-  operation: ActionFun
+  operation: ActionFun,
+  visiting = new Set<Block>()
 ) {
   for (const block of blocks) {
-    await operation(elem, block, db);
-    if (block.children) {
-      await performOperations(elem, block.children, db, operation);
+    if (visiting.has(block)) {
+      continue;
+    }
+    visiting.add(block);
+    try {
+      await operation(elem, block, db);
+      if (block.children) {
+        await performOperations(elem, block.children, db, operation, visiting);
+      }
+    } finally {
+      visiting.delete(block);
     }
   }
 }

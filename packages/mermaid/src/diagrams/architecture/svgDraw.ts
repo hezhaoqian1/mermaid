@@ -8,6 +8,7 @@ import type { ArchitectureDB } from './architectureDb.js';
 import { architectureIcons } from './architectureIcons.js';
 import {
   computeArchitectureEdgeLabelWidth,
+  computeArchitecturePortPoint,
   estimateArchitectureTextSize,
   type ArchitectureGroupBox,
   type ArchitectureLabelSize,
@@ -23,6 +24,7 @@ import {
   isArchitectureDirectionY,
   isArchitecturePairXY,
   nodeData,
+  type ArchitectureGroup,
   type ArchitectureJunction,
   type ArchitectureService,
 } from './architectureTypes.js';
@@ -104,13 +106,84 @@ function insertLabelBackground(
   };
 }
 
+export const measureArchitectureGroupLabels = async function (
+  db: ArchitectureDB,
+  groupsEl: D3Element,
+  groups: ArchitectureGroup[]
+): Promise<Map<string, { width: number; height: number }>> {
+  const measured = new Map<string, { width: number; height: number }>();
+  if (groups.length === 0) {
+    return measured;
+  }
+
+  const config = getConfig();
+  const padding = db.getConfigField('padding');
+  const iconSize = db.getConfigField('iconSize');
+  const fontSize = db.getConfigField('fontSize');
+  const groupIconSize = padding * 0.75;
+  const maxPreferredWidth = Math.max(iconSize * 4.75, 240);
+
+  const probeContainer = groupsEl.append('g').attr('visibility', 'hidden');
+  try {
+    // Batch all DOM writes first, then perform a single read pass to avoid G interleaved reflows.
+    const probes: {
+      group: ArchitectureGroup;
+      maxTitleWidth: number;
+      textProbe: D3Element;
+    }[] = [];
+
+    for (const group of groups) {
+      if (!group.title) {
+        continue;
+      }
+      const iconAllowance = group.icon ? 8 + groupIconSize + 8 : 10;
+      const maxTitleWidth = Math.max(48, maxPreferredWidth - iconAllowance - 12);
+      const textProbe = probeContainer.append('g');
+      await createText(
+        textProbe,
+        group.title,
+        {
+          useHtmlLabels: false,
+          width: maxTitleWidth,
+          classes: 'architecture-service-label',
+        },
+        config
+      );
+      textProbe
+        .attr('dy', '1em')
+        .attr('alignment-baseline', 'middle')
+        .attr('dominant-baseline', 'start')
+        .attr('text-anchor', 'start');
+      probes.push({ group, maxTitleWidth, textProbe });
+    }
+
+    for (const { group, maxTitleWidth, textProbe } of probes) {
+      const box = measureElementBox(textProbe);
+      if (box) {
+        measured.set(group.id, {
+          width: Math.ceil(box.width),
+          height: Math.ceil(box.height),
+        });
+      } else {
+        const estimated = estimateArchitectureTextSize(group.title, fontSize, maxTitleWidth);
+        measured.set(group.id, {
+          width: Math.ceil(estimated.width * 1.06),
+          height: estimated.height,
+        });
+      }
+    }
+  } finally {
+    probeContainer.remove();
+  }
+  return measured;
+};
+
 export const drawEdges = async function (
   edgesEl: D3Element,
   cy: cytoscape.Core,
   db: ArchitectureDB,
   diagramId: string,
-  groupBoxes?: Map<string, ArchitectureGroupBox>,
-  nodeShifts?: Map<string, { dx: number; dy: number }>
+  groupBoxes?: Map<string, ArchitectureGroupBox>
 ) {
   const config = getConfig();
   const haloColor = resolveLabelHaloColor(config);
@@ -134,20 +207,19 @@ export const drawEdges = async function (
         targetGroup,
         label,
       } = edgeData(edge);
-      let { x: startX, y: startY } = edge[0].sourceEndpoint();
-      let { x: midX, y: midY } = edge[0].midpoint();
-      let { x: endX, y: endY } = edge[0].targetEndpoint();
+      const sourceNode = edge.source?.();
+      const targetNode = edge.target?.();
+      const computedStart =
+        sourceNode && typeof sourceNode.position === 'function'
+          ? computeArchitecturePortPoint(sourceNode.position(), sourceDir, iconSize)
+          : edge[0].sourceEndpoint();
+      const computedEnd =
+        targetNode && typeof targetNode.position === 'function'
+          ? computeArchitecturePortPoint(targetNode.position(), targetDir, iconSize)
+          : edge[0].targetEndpoint();
 
-      const sourceShift = nodeShifts?.get(source);
-      const targetShift = nodeShifts?.get(target);
-      if (sourceShift) {
-        startX += sourceShift.dx;
-        startY += sourceShift.dy;
-      }
-      if (targetShift) {
-        endX += targetShift.dx;
-        endY += targetShift.dy;
-      }
+      let { x: startX, y: startY } = computedStart;
+      let { x: endX, y: endY } = computedEnd;
 
       // Adjust the edge distance if it has the {group} modifier
       const groupEdgeShift = padding + 4;
@@ -200,13 +272,15 @@ export const drawEdges = async function (
         }
       }
 
-      if (sourceShift || targetShift) {
-        if (isArchitectureDirectionXY(sourceDir, targetDir)) {
-          [midX, midY] = isArchitectureDirectionY(sourceDir) ? [startX, endY] : [endX, startY];
-        } else {
-          midX = (startX + endX) / 2;
-          midY = (startY + endY) / 2;
-        }
+      // Compute final midpoint/bend deterministically from final snapped endpoints so both
+      // shifted groups and unshifted `{group}` borders stay aligned without rscratch races.
+      let midX: number;
+      let midY: number;
+      if (isArchitectureDirectionXY(sourceDir, targetDir)) {
+        [midX, midY] = isArchitectureDirectionY(sourceDir) ? [startX, endY] : [endX, startY];
+      } else {
+        midX = (startX + endX) / 2;
+        midY = (startY + endY) / 2;
       }
 
       if (edge[0]._private.rscratch) {
@@ -405,18 +479,6 @@ export const drawGroups = async function (
           }
 
           textElem.attr('transform', `translate(${titleLeft}, ${titleY})`);
-
-          // Last-resort width guard if real browser glyph metrics exceed the analytical estimate.
-          if (measuredLabel) {
-            const rightEdgeNeeded = titleLeft + measuredLabel.x + measuredLabel.width + 10;
-            if (rightEdgeNeeded > boxX + boxWidth) {
-              const updatedWidth = rightEdgeNeeded - boxX;
-              groupsNode.attr('width', updatedWidth);
-              if (computedBox) {
-                computedBox.width = updatedWidth;
-              }
-            }
-          }
         }
         db.setElementForId(data.id, groupsNode);
       }
