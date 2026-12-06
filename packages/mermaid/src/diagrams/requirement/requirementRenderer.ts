@@ -9,7 +9,7 @@ import utils from '../../utils.js';
 export const draw = async function (text: string, id: string, _version: string, diag: any) {
   log.info('REF0:');
   log.info('Drawing requirement diagram (unified)', id);
-  const { securityLevel, state: conf, layout, look } = getConfig();
+  const { securityLevel, requirement: reqConf, state: stateConf, layout, look } = getConfig();
 
   const data4Layout = diag.db.getData() as LayoutData;
 
@@ -19,8 +19,8 @@ export const draw = async function (text: string, id: string, _version: string, 
   data4Layout.type = diag.type;
   data4Layout.layoutAlgorithm = getRegisteredLayoutAlgorithm(layout);
 
-  data4Layout.nodeSpacing = conf?.nodeSpacing ?? 50;
-  data4Layout.rankSpacing = conf?.rankSpacing ?? 50;
+  data4Layout.nodeSpacing = stateConf?.nodeSpacing ?? 50;
+  data4Layout.rankSpacing = stateConf?.rankSpacing ?? 50;
   data4Layout.markers =
     look === 'neo'
       ? ['requirement_contains_neo', 'requirement_arrow_neo']
@@ -31,9 +31,14 @@ export const draw = async function (text: string, id: string, _version: string, 
   utils.insertTitle(
     svg,
     'requirementDiagramTitleText',
-    conf?.titleTopMargin ?? 25,
+    stateConf?.titleTopMargin ?? 25,
     diag.db.getDiagramTitle()
   );
 
-  setupViewPortForSVG(svg, padding, 'requirementDiagram', conf?.useMaxWidth ?? true);
+  setupViewPortForSVG(
+    svg,
+    padding,
+    'requirementDiagram',
+    reqConf?.useMaxWidth ?? stateConf?.useMaxWidth ?? true
+  );
 };
