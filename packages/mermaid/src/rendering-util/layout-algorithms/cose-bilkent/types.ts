@@ -21,6 +21,7 @@ export interface PositionedEdge {
   midY: number;
   endX: number;
   endY: number;
+  points?: { x: number; y: number }[];
   [key: string]: unknown; // Allow additional properties
 }
 
@@ -36,8 +37,14 @@ export interface LayoutResult {
  * Cytoscape layout configuration
  */
 export interface CytoscapeLayoutConfig {
-  name: 'cose-bilkent';
-  quality: 'proof';
-  styleEnabled: boolean;
-  animate: boolean;
+  name: 'cose-bilkent' | 'preset';
+  quality?: 'draft' | 'default' | 'proof';
+  styleEnabled?: boolean;
+  animate?: boolean;
+  randomize?: boolean;
+  idealEdgeLength?: number;
+  nodeRepulsion?: number;
+  gravity?: number;
+  numIter?: number;
+  fit?: boolean;
 }

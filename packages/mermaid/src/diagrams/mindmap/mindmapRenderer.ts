@@ -3,32 +3,9 @@ import { log } from '../../logger.js';
 import { getDiagramElement } from '../../rendering-util/insertElementsForSize.js';
 import { getRegisteredLayoutAlgorithm, render } from '../../rendering-util/render.js';
 import { setupViewPortForSVG } from '../../rendering-util/setupViewPortForSVG.js';
-import type { LayoutData } from '../../rendering-util/types.js';
-import type { FilledMindMapNode } from './mindmapTypes.js';
 import defaultConfig from '../../defaultConfig.js';
 import type { MindmapDB } from './mindmapDb.js';
 import { getConfig } from '../../config.js';
-
-/**
- * Update the layout data with actual node dimensions after drawing
- */
-function _updateNodeDimensions(data4Layout: LayoutData, mindmapRoot: FilledMindMapNode) {
-  const updateNode = (node: FilledMindMapNode) => {
-    // Find the corresponding node in the layout data
-    const layoutNode = data4Layout.nodes.find((n) => n.id === node.id.toString());
-    if (layoutNode) {
-      // Update with the actual dimensions calculated by drawNode
-      layoutNode.width = node.width;
-      layoutNode.height = node.height;
-      log.debug('Updated node dimensions:', node.id, 'width:', node.width, 'height:', node.height);
-    }
-
-    // Recursively update children
-    node.children?.forEach(updateNode);
-  };
-
-  updateNode(mindmapRoot);
-}
 
 export const draw: DrawDefinition = async (text, id, _version, diagObj) => {
   log.debug('Rendering mindmap diagram\n' + text);
@@ -55,21 +32,50 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj) => {
     return;
   }
 
+  const rawMaxNodeWidth =
+    data4Layout.config.mindmap?.maxNodeWidth ?? defaultConfig.mindmap.maxNodeWidth;
+  const maxNodeWidth =
+    typeof rawMaxNodeWidth === 'number' && Number.isFinite(rawMaxNodeWidth) && rawMaxNodeWidth > 0
+      ? rawMaxNodeWidth
+      : defaultConfig.mindmap.maxNodeWidth;
+
   data4Layout.nodes.forEach((node) => {
+    const nodeMaxWidth =
+      typeof node.width === 'number' && Number.isFinite(node.width) && node.width > 0
+        ? node.width
+        : maxNodeWidth;
+
+    // Preserve mindmap.maxNodeWidth on `wrappingWidth` before clearing `node.width`, so
+    // shaped nodes (`rounded`, `rect`, `hexagon`) do not collapse to flowchart's 120px default
+    // while short labels remain compact instead of stretching to maxNodeWidth.
     if (node.shape === 'rounded') {
       node.radius = 15;
       node.taper = 15;
       node.stroke = 'none';
+      node.wrappingWidth = nodeMaxWidth;
       node.width = 0;
       node.padding = 15;
-    } else if (node.shape === 'circle') {
-      node.padding = 10;
+    } else if (node.shape === 'mindmapCircle' || node.shape === 'circle') {
+      // Cap circle label wrapping so long CJK root titles balance cleanly into 2 lines inside
+      // a compact circle with comfortable edge clearance instead of grazing the rim.
+      node.wrappingWidth = Math.min(nodeMaxWidth, 148);
+      node.width = 0;
+      const safePad =
+        typeof node.padding === 'number' && Number.isFinite(node.padding) && node.padding >= 0
+          ? node.padding
+          : 10;
+      node.padding = Math.max(12, safePad);
     } else if (node.shape === 'rect') {
+      node.wrappingWidth = nodeMaxWidth;
       node.width = 0;
       node.padding = 10;
     } else if (node.shape === 'hexagon') {
+      node.wrappingWidth = nodeMaxWidth;
       node.width = 0;
       node.height = 0;
+    } else {
+      node.wrappingWidth = nodeMaxWidth;
+      node.width = 0;
     }
   });
 
@@ -107,9 +113,16 @@ export const draw: DrawDefinition = async (text, id, _version, diagObj) => {
   }
 
   // Setup the view box and size of the svg element using config from data4Layout
+  const rawViewBoxPadding = data4Layout.config.mindmap?.padding ?? defaultConfig.mindmap.padding;
+  const viewBoxPadding =
+    typeof rawViewBoxPadding === 'number' &&
+    Number.isFinite(rawViewBoxPadding) &&
+    rawViewBoxPadding >= 0
+      ? rawViewBoxPadding
+      : defaultConfig.mindmap.padding;
   setupViewPortForSVG(
     svg,
-    data4Layout.config.mindmap?.padding ?? defaultConfig.mindmap.padding,
+    viewBoxPadding,
     'mindmapDiagram',
     data4Layout.config.mindmap?.useMaxWidth ?? defaultConfig.mindmap.useMaxWidth
   );
