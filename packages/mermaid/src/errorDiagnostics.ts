@@ -7858,12 +7858,16 @@ const scanLineForFullwidth = (
       if (/^statediagram(?:-v2)?[\t ]*[：；]/i.test(stateHeaderRest)) {
         return undefined;
       }
-      const fwDashMatch = /^(statediagram)([–—－])(v2)(?=[\s:;：；]|%%|$)/i.exec(stateHeaderRest);
+      const fwDashMatch = /^(statediagram)([–—－＿])(v\d+|beta)(?=[\s:;{：；]|%%|$)/i.exec(
+        stateHeaderRest
+      );
       if (fwDashMatch) {
         const afterFw = stateHeaderRest.slice(fwDashMatch[0].length);
         const inlineDir = extractStateInlineDirection(afterFw);
         const normalizedRest = normalizeStateHeaderRest(afterFw);
         const directivePrefix = line.slice(0, stateHeaderStart).trimStart();
+        const canonical =
+          fwDashMatch[3].toLowerCase() === 'v1' ? 'stateDiagram' : 'stateDiagram-v2';
         const structureClean =
           options.stateStructure === undefined ||
           (options.stateStructure.unclosedBlocks.length === 0 &&
@@ -7873,17 +7877,18 @@ const scanLineForFullwidth = (
             options.stateStructure.strayEndNoteLines === undefined);
         const candidate =
           structureClean && normalizedRest !== undefined
-            ? `${directivePrefix}stateDiagram-v2${normalizedRest}`
+            ? `${directivePrefix}${canonical}${normalizedRest}`
             : undefined;
         const displayToken = truncateHintExcerpt(fwDashMatch[0], 40);
+        const fwCharKind = fwDashMatch[2] === '＿' ? 'underscore' : 'dash';
         return {
           code: 'FULLWIDTH_PUNCTUATION',
           line: lineNumber,
           column: stateHeaderStart + fwDashMatch[1].length + 1,
           hint:
             inlineDir !== undefined
-              ? `Full-width dash '${fwDashMatch[2]}' detected in State diagram header '${displayToken}'. Use ASCII 'stateDiagram-v2' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
-              : `Full-width dash '${fwDashMatch[2]}' detected in State diagram header '${displayToken}'. Use ASCII 'stateDiagram-v2'.`,
+              ? `Full-width ${fwCharKind} '${fwDashMatch[2]}' detected in State diagram header '${displayToken}'. Use ASCII '${canonical}' on its own line, and place 'direction ${inlineDir}' on a separate line below it.`
+              : `Full-width ${fwCharKind} '${fwDashMatch[2]}' detected in State diagram header '${displayToken}'. Use ASCII '${canonical}'.`,
           suggestion:
             candidate !== undefined && candidate.length <= MAX_SUGGESTION_LENGTH
               ? candidate
@@ -29937,6 +29942,7 @@ const STATE_RESERVED_IDS = new Set([
   'classdef',
   'scale',
   'state',
+  'statediagram',
 ]);
 const STATE_CLEAN_OPERAND_RE = /^(?:\[\*]|[^\s":{}-]+)(?::::[^\s":{}-]+)?$/;
 const STATE_SINGLE_ID_RE = /^[^\s":[\]{}-]+(?::::[^\s":{}-]+)?$/;
@@ -30000,6 +30006,9 @@ interface StatePrefixScan {
 }
 
 const scanStatePrefixBeforeColonOrComment = (line: string): StatePrefixScan => {
+  if (!line.includes(':') && !line.includes('%%') && !line.includes('#')) {
+    return { prefixEnd: line.length, colonIdx: -1, commentIdx: -1 };
+  }
   let inDoubleQuote = false;
   let colonIdx = -1;
   let commentIdx = -1;
@@ -30353,6 +30362,9 @@ const isCleanStateLabelPrefix = (prefix: string, inCompositeState: boolean): boo
 };
 
 const hasUnquotedStateArrow = (line: string): boolean => {
+  if (!line.includes('-->')) {
+    return false;
+  }
   let inDoubleQuote = false;
   let prevBoundary = true;
   for (let i = 0; i < line.length; i++) {
@@ -30397,7 +30409,8 @@ const findStateMissingKeyword = (
   bodyStartIdx: number,
   lineCtx: StateDiagramLineContext,
   rawStateToken: unknown,
-  isLexicalError: boolean
+  isLexicalError: boolean,
+  structure?: StateDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
   if (rawStateToken !== 'STRUCT_START' && !(isLexicalError && lineCtx.inCompositeState)) {
     return undefined;
@@ -30474,7 +30487,9 @@ const findStateMissingKeyword = (
     const afterBrace = line.slice(braceIdx + 1).trim();
     let rebuilt: string | undefined;
     if (afterBrace.length === 0) {
-      if (hasClosingStateBraceAfter(rawLines, candidateIdx, lineCtx.compositeDepth + 1)) {
+      if (
+        hasClosingStateBraceAfter(rawLines, candidateIdx, lineCtx.compositeDepth + 1, structure)
+      ) {
         rebuilt = `state ${beforeBrace} {`;
       }
     } else if (afterBrace === '}') {
@@ -30495,7 +30510,7 @@ const findStateMissingKeyword = (
       !afterBrace.includes('}') &&
       !afterBrace.includes(';') &&
       isCleanStateLabelPrefix(afterBrace, true) &&
-      hasClosingStateBraceAfter(rawLines, candidateIdx, lineCtx.compositeDepth + 1)
+      hasClosingStateBraceAfter(rawLines, candidateIdx, lineCtx.compositeDepth + 1, structure)
     ) {
       rebuilt = `state ${beforeBrace} { ${afterBrace}`;
     }
@@ -30806,8 +30821,9 @@ const findStateArrowOrHyphenMistake = (
   }
 
   // Skip diagram header line (`stateDiagram-v2`), non-transition directives & `class` assignments
+  // (allow `scale` when used with a transition arrow or inside `<struct>` where `scale` is a valid ID)
   if (
-    /^\s*(?:statediagram(?:-v2)?(?=$|[\s;])|acctitle\s*:|accdescr\s*[:{]|direction\s+(?:tb|bt|rl|lr)\b|hide\s+empty\s+description\b|scale\s+|class\s+|classdef\s+|style\s+)/i.test(
+    /^\s*(?:statediagram(?:-v2)?(?=$|[\s;])|acctitle\s*:|accdescr\s*[:{]|direction\s+(?:tb|bt|rl|lr)\b|hide\s+empty\s+description\b|class\s+|classdef\s+|style\s+)/i.test(
       line
     )
   ) {
@@ -30816,6 +30832,15 @@ const findStateArrowOrHyphenMistake = (
 
   const { prefixEnd, colonIdx, commentIdx } = scanStatePrefixBeforeColonOrComment(line);
   const prefix = line.slice(0, prefixEnd);
+
+  if (
+    !lineCtx.inCompositeState &&
+    /^\s*scale\s+/i.test(prefix) &&
+    !hasUnquotedStateArrow(prefix) &&
+    findInvalidStateArrowInPrefix(prefix, false) === undefined
+  ) {
+    return undefined;
+  }
 
   // Root-level standalone `--` concurrency divider
   if (!lineCtx.inCompositeState && rawStateToken === 'INVALID' && prefix.trim() === '--') {
@@ -31036,25 +31061,32 @@ const findStateArrowOrHyphenMistake = (
       continue;
     }
     // Skip valid arrows and `[*]`
-    if (prefix.startsWith('<-->', i) || prefix.startsWith('-->>', i)) {
+    if (
+      (ch === '<' && prefix.startsWith('<-->', i)) ||
+      (ch === '-' && prefix.startsWith('-->>', i))
+    ) {
       if (++arrowCount > 1) {
         hasUnsafeSibling = true;
       }
       i += 4;
       continue;
     }
-    if (prefix.startsWith('-->', i) || prefix.startsWith('==>', i) || prefix.startsWith('..>', i)) {
+    if (
+      (ch === '-' && prefix.startsWith('-->', i)) ||
+      (ch === '=' && prefix.startsWith('==>', i)) ||
+      (ch === '.' && prefix.startsWith('..>', i))
+    ) {
       if (++arrowCount > 1) {
         hasUnsafeSibling = true;
       }
       i += 3;
       continue;
     }
-    if (prefix.startsWith('[*]', i)) {
+    if (ch === '[' && prefix.startsWith('[*]', i)) {
       i += 3;
       continue;
     }
-    if (prefix.startsWith('--', i)) {
+    if (ch === '-' && prefix.charAt(i + 1) === '-') {
       i += 2;
       continue;
     }
@@ -31067,10 +31099,10 @@ const findStateArrowOrHyphenMistake = (
         break;
       }
       if (
-        prefix.startsWith('-->', i) ||
-        prefix.startsWith('==>', i) ||
-        prefix.startsWith('..>', i) ||
-        prefix.startsWith('<-->', i)
+        (c === '-' && prefix.startsWith('-->', i)) ||
+        (c === '=' && prefix.startsWith('==>', i)) ||
+        (c === '.' && prefix.startsWith('..>', i)) ||
+        (c === '<' && prefix.startsWith('<-->', i))
       ) {
         break;
       }
@@ -31116,7 +31148,11 @@ const findStateArrowOrHyphenMistake = (
       }
       fixedPrefix += prefix.slice(copiedFrom, tokStart) + fixedToken;
       copiedFrom = i;
-    } else if (!isValidStateIdToken(token, lineCtx.inCompositeState)) {
+    } else if (
+      !hasUnsafeSibling &&
+      prefix.length <= MAX_SUGGESTION_LENGTH &&
+      !isValidStateIdToken(token, lineCtx.inCompositeState)
+    ) {
       hasUnsafeSibling = true;
     }
   }
@@ -31141,7 +31177,8 @@ const findStateArrowOrHyphenMistake = (
 };
 
 const STATE_HEADER_DIRECTION_RE = /^(statediagram(?:-v2)?)(\s+)(direction\s+(?:tb|bt|rl|lr))\b/i;
-const STATE_HEADER_BAD_VERSION_RE = /^(statediagram)(-v\d+|-beta|_v\d+|v\d+)(?=[\s:;{：；]|%%|$)/i;
+const STATE_HEADER_BAD_VERSION_RE =
+  /^(statediagram)(-v\d+|[_-]?beta|_v\d+|v\d+|s)(?=[\s:;{：；]|%%|$)/i;
 const STATE_HEADER_GLUED_DIR_RE = /^(statediagram(?:-v2)?)(td|tb|bt|rl|lr)(?=[\s:;：；]|%%|$)/i;
 const STATE_HEADER_TRAILING_PUNCT_RE = /^(statediagram(?:-v2)?)([\t ]*)([:：；]+)(.*)$/i;
 const STATE_HEADER_SEMI_RE = /^(statediagram(?:-v2)?)(;)(.*)$/i;
@@ -31180,7 +31217,13 @@ const STATE_RESERVED_RHS_TOKENS = new Set([
   'classdef',
   'scale',
 ]);
-const STATE_INITIAL_ONLY_RESERVED_IDS = new Set(['default', 'click', 'href', 'scale']);
+const STATE_INITIAL_ONLY_RESERVED_IDS = new Set([
+  'default',
+  'click',
+  'href',
+  'scale',
+  'statediagram',
+]);
 const STATE_RESERVED_LHS_RE =
   /^(\s*)(default|href|click|note|class|style|classdef|scale)(\s*-->.*)$/i;
 const STATE_RESERVED_RHS_RE =
@@ -31345,6 +31388,9 @@ const findStateHeaderSyntax = (
 };
 
 const stripStateTrailingComment = (line: string): string => {
+  if (!line.includes('%%') && !line.includes('#')) {
+    return line;
+  }
   let inDoubleQuote = false;
   let prevBoundary = true;
   for (let i = 0; i < line.length; i++) {
@@ -31392,16 +31438,55 @@ const hasClosingStateEndNoteAfter = (rawLines: readonly string[], startIdx: numb
 const hasClosingStateBraceAfter = (
   rawLines: readonly string[],
   startIdx: number,
-  initialDepth = 1
+  initialDepth = 1,
+  structure?: StateDiagramStructure
 ): boolean => {
   let depth = initialDepth;
+  let inDoubleQuote = false;
+  let inDirective = false;
   for (let i = startIdx + 1; i < rawLines.length; i++) {
+    const ctx = structure?.lineContexts[i];
+    if (ctx?.inNoteBlock || ctx?.inAccDescr) {
+      continue;
+    }
     const line = rawLines[i];
-    const { prefixEnd } = scanStatePrefixBeforeColonOrComment(line);
-    const prefix = line.slice(0, prefixEnd);
-    let inDoubleQuote = false;
+    let scanLine = line;
+    if (inDirective) {
+      const closeDir = line.indexOf('}%%');
+      if (closeDir === -1) {
+        continue;
+      }
+      inDirective = false;
+      scanLine = line.slice(closeDir + 3);
+    }
+    if (inDoubleQuote) {
+      const closeIdx = scanLine.indexOf('"');
+      if (closeIdx === -1) {
+        continue;
+      }
+      inDoubleQuote = false;
+      scanLine = scanLine.slice(closeIdx + 1);
+    } else if (/^\s*accdescr[\t ]*{/i.test(scanLine)) {
+      continue;
+    }
+    const { prefixEnd, commentIdx } = scanStatePrefixBeforeColonOrComment(scanLine);
+    const prefix = scanLine.slice(0, prefixEnd);
     for (let j = 0; j < prefix.length; j++) {
       const ch = prefix.charAt(j);
+      if (
+        !inDoubleQuote &&
+        ch === '%' &&
+        prefix.charAt(j + 1) === '%' &&
+        prefix.charAt(j + 2) === '{'
+      ) {
+        const dEnd = prefix.indexOf('}%%', j + 3);
+        if (dEnd !== -1) {
+          j = dEnd + 2;
+          continue;
+        }
+        inDirective = true;
+        break;
+      }
       if (ch === '"') {
         inDoubleQuote = !inDoubleQuote;
         continue;
@@ -31426,6 +31511,14 @@ const hasClosingStateBraceAfter = (
           }
         }
       }
+    }
+    if (
+      !inDoubleQuote &&
+      !inDirective &&
+      commentIdx !== -1 &&
+      scanLine.startsWith('%%{', commentIdx)
+    ) {
+      inDirective = true;
     }
   }
   return false;
@@ -32201,7 +32294,8 @@ const findStateAnonymousComposite = (
   lineCtx: StateDiagramLineContext,
   isStateEofError: boolean,
   isLexicalError: boolean,
-  rawStateToken: unknown
+  rawStateToken: unknown,
+  structure?: StateDiagramStructure
 ): DiagnosticMistakeMatch | undefined => {
   if (lineCtx.inNoteBlock || lineCtx.inAccDescr) {
     return undefined;
@@ -32216,7 +32310,7 @@ const findStateAnonymousComposite = (
     let suggestion: string | undefined;
     if (
       afterBrace.length === 0 &&
-      hasClosingStateBraceAfter(rawLines, candidateIdx, lineCtx.compositeDepth + 1)
+      hasClosingStateBraceAfter(rawLines, candidateIdx, lineCtx.compositeDepth + 1, structure)
     ) {
       suggestion = 'state CompositeState {';
     } else if (afterBrace === '}') {
@@ -32307,7 +32401,10 @@ const findStateScaleMistake = (
     return undefined;
   }
   const effective = stripStateTrailingComment(line).trimEnd();
-  if (hasUnquotedStateArrow(effective)) {
+  if (
+    hasUnquotedStateArrow(effective) ||
+    findInvalidStateArrowInPrefix(effective, false) !== undefined
+  ) {
     return undefined;
   }
   const match = /^(\s*scale)(?:([\t ]+)(.*))?$/i.exec(effective);
@@ -32480,10 +32577,12 @@ const findStateClickMistake = (
     };
   }
 
-  // Valid `click <State> href "<url>"` or `click <State> "<url>" "<tooltip>"` — zero FP & yield hyphenated IDs
+  // Valid `click <idStatement> href "<url>"` or `click <idStatement> "<url>" "<tooltip>"`
+  // (including spaced `:::` class shorthand and tight `href"..."` / `"..." "..."` accepted by stateDiagram.jison)
   if (
-    /^href[\t ]+"[^\n"]*"$/i.test(afterTarget) ||
-    /^"[^\n"]*"[\t ]+"[^\n"]*"$/.test(afterTarget)
+    /^(?:\[\*]|[^\s":;{}]+)(?:[\t ]*:::[\t ]*[^\s":;{}]+)?(?:[\t ]+href[\t ]*"[^\n"]*"|[\t ]+"[^\n"]*"[\t ]*"[^\n"]*")$/i.test(
+      rest
+    )
   ) {
     return undefined;
   }
@@ -32613,6 +32712,10 @@ const findStateClickMistake = (
     };
   }
 
+  if (!isTargetLine) {
+    return undefined;
+  }
+
   return {
     code: 'STATE_CLICK_SYNTAX',
     line: lineNumber,
@@ -32656,12 +32759,14 @@ const findStateConcurrencyMistake = (
   if (lineCtx.inCompositeState) {
     const labeledDivider = /^(\s*--[\t ]*)(:.*)$/.exec(effective);
     if (labeledDivider) {
+      const canSuggestBareDivider =
+        !labeledDivider[2].includes(';') && !labeledDivider[2].includes('}');
       return {
         code: 'STATE_CONCURRENCY_SYNTAX',
         line: lineNumber,
         column: labeledDivider[1].length + 1,
         hint: `Concurrency divider '--' cannot carry a ': label' description. Write '--' on its own line inside the composite state.`,
-        suggestion: '--',
+        suggestion: canSuggestBareDivider ? '--' : undefined,
       };
     }
   }
@@ -32712,6 +32817,9 @@ const findStateIncompleteTransition = (
         continue;
       }
       arrowCount++;
+      if (arrowCount > 1) {
+        return undefined;
+      }
       if (arrowStart === -1) {
         arrowStart = i;
       }
@@ -33270,7 +33378,8 @@ const detectStateSyntaxMistakes = (
       lineCtx,
       isStateEofError,
       isLexicalError,
-      rawStateToken
+      rawStateToken,
+      structure
     );
     if (anonComposite) {
       return anonComposite;
@@ -33295,7 +33404,8 @@ const detectStateSyntaxMistakes = (
       bodyStartIdx,
       lineCtx,
       rawStateToken,
-      isLexicalError
+      isLexicalError,
+      structure
     );
     if (missingKw) {
       return missingKw;

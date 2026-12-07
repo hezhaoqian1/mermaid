@@ -2885,4 +2885,251 @@ describe('PR #2H-1 stateDiagram Diagnostics Infrastructure & D-011 Contract Lock
       }
     });
   });
+
+  describe('11. Independent Audit Regressions (Fullwidth Dash/Alias Headers, Reserved stateDiagram, Brace Scanner & Lookback Guards)', () => {
+    it('diagnoses exact-case stateDiagram fullwidth dash/underscore & alias headers with live Try: round-trips', async () => {
+      const fullwidthHeaderCases: readonly {
+        header: string;
+        expectedTry: string | undefined;
+      }[] = [
+        { header: 'stateDiagram—v1', expectedTry: 'stateDiagram' },
+        { header: 'stateDiagram－v1', expectedTry: 'stateDiagram' },
+        { header: 'stateDiagram–beta', expectedTry: 'stateDiagram-v2' },
+        { header: 'stateDiagram—beta', expectedTry: 'stateDiagram-v2' },
+        { header: 'stateDiagram＿v2', expectedTry: 'stateDiagram-v2' },
+        { header: 'stateDiagram＿beta', expectedTry: 'stateDiagram-v2' },
+        { header: 'stateDiagram—v2 {', expectedTry: undefined },
+        { header: 'StateDiagram—v2', expectedTry: 'stateDiagram-v2' },
+        { header: 'state_diagram—v2', expectedTry: 'stateDiagram-v2' },
+      ];
+
+      for (const tc of fullwidthHeaderCases) {
+        const input = `${tc.header}\n  [*] --> Active`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `audit-fw-${tc.header}`);
+        expect(diag.code, tc.header).toBe('FULLWIDTH_PUNCTUATION');
+        expect(diag.line, tc.header).toBe(1);
+        expect(diag.suggestion, tc.header).toBe(tc.expectedTry);
+        if (tc.expectedTry !== undefined) {
+          await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+        }
+      }
+
+      const exactCaseAliasHeaders: readonly string[] = [
+        'stateDiagram_beta',
+        'stateDiagramBeta',
+        'stateDiagrams',
+      ];
+      for (const header of exactCaseAliasHeaders) {
+        const input = `${header}\n  [*] --> Active`;
+        const err = await captureParseError(input);
+        const diag = assertValidDiagnostic(err.diagnostic, input, `audit-alias-${header}`);
+        expect(diag.code, header).toBe('STATE_HEADER_SYNTAX');
+        expect(diag.line, header).toBe(1);
+        expect(diag.suggestion, header).toBe('stateDiagram-v2');
+        await applyStateSuggestionAndParse(input, diag.line, diag.suggestion);
+      }
+    });
+
+    it('treats stateDiagram as an INITIAL-only reserved ID to prevent TRY_FAIL on click, style, and arrows', async () => {
+      const rootReservedCases: readonly {
+        label: string;
+        input: string;
+        expectedCode: string;
+      }[] = [
+        {
+          label: 'click-stateDiagram-missing-href',
+          input: 'stateDiagram-v2\n  click stateDiagram "https://mermaid.js.org"',
+          expectedCode: 'STATE_CLICK_SYNTAX',
+        },
+        {
+          label: 'class-cjk-stateDiagram-class',
+          input: 'stateDiagram-v2\n  class 待支付 stateDiagram',
+          expectedCode: 'STATE_STYLE_SYNTAX',
+        },
+        {
+          label: 'arrow-to-stateDiagram-root',
+          input: 'stateDiagram-v2\n  A -> stateDiagram',
+          expectedCode: 'STATE_INVALID_ARROW',
+        },
+      ];
+
+      for (const tc of rootReservedCases) {
+        const err = await captureParseError(tc.input);
+        const diag = assertValidDiagnostic(err.diagnostic, tc.input, tc.label);
+        expect(diag.code, tc.label).toBe(tc.expectedCode);
+        expect(diag.line, tc.label).toBe(2);
+        expect(diag.suggestion, tc.label).toBeUndefined();
+      }
+
+      // Inside composite (<struct>), `stateDiagram` is a valid ID (`SD` rule is <INITIAL>-only)
+      const compositeInput = [
+        'stateDiagram-v2',
+        '  state Active {',
+        '    A -> stateDiagram',
+        '  }',
+      ].join('\n');
+      const compositeErr = await captureParseError(compositeInput);
+      const compositeDiag = assertValidDiagnostic(
+        compositeErr.diagnostic,
+        compositeInput,
+        'arrow-to-stateDiagram-composite'
+      );
+      expect(compositeDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(compositeDiag.line).toBe(3);
+      expect(compositeDiag.suggestion).toBe('A --> stateDiagram');
+      await applyStateSuggestionAndParse(
+        compositeInput,
+        compositeDiag.line,
+        compositeDiag.suggestion
+      );
+    });
+
+    it('omits unparseable Try: when closing brace lives inside a note block or on a labeled concurrency divider line', async () => {
+      const unclosedAnonWithNoteBrace = [
+        'stateDiagram-v2',
+        '  state {',
+        '    [*] --> A',
+        '  note right of A',
+        '    example }',
+        '  end note',
+      ].join('\n');
+      const anonErr = await captureParseError(unclosedAnonWithNoteBrace);
+      const anonDiag = assertValidDiagnostic(
+        anonErr.diagnostic,
+        unclosedAnonWithNoteBrace,
+        'audit-anon-note-brace'
+      );
+      expect(anonDiag.code).toBe('STATE_ANONYMOUS_COMPOSITE');
+      expect(anonDiag.line).toBe(2);
+      expect(anonDiag.suggestion).toBeUndefined();
+
+      const unclosedMissingKwWithNoteBrace = [
+        'stateDiagram-v2',
+        '  Active {',
+        '    [*] --> A',
+        '  note right of A',
+        '    example }',
+        '  end note',
+      ].join('\n');
+      const missingKwErr = await captureParseError(unclosedMissingKwWithNoteBrace);
+      const missingKwDiag = assertValidDiagnostic(
+        missingKwErr.diagnostic,
+        unclosedMissingKwWithNoteBrace,
+        'audit-missing-kw-note-brace'
+      );
+      expect(missingKwDiag.code).toBe('STATE_MISSING_STATE_KEYWORD');
+      expect(missingKwDiag.line).toBe(2);
+      expect(missingKwDiag.suggestion).toBeUndefined();
+
+      const concurrencyWithClosingBrace = [
+        'stateDiagram-v2',
+        '  state Active {',
+        '    A --> B',
+        '    -- : lane 2 ; }',
+      ].join('\n');
+      const concErr = await captureParseError(concurrencyWithClosingBrace);
+      const concDiag = assertValidDiagnostic(
+        concErr.diagnostic,
+        concurrencyWithClosingBrace,
+        'audit-concurrency-semicolon-brace'
+      );
+      expect(concDiag.code).toBe('STATE_CONCURRENCY_SYNTAX');
+      expect(concDiag.line).toBe(4);
+      expect(concDiag.suggestion).toBeUndefined();
+
+      // Braces inside inline `%%{...}%%` directives must not fake closing an unclosed block
+      // nor swallow the real closing brace of a closed block.
+      const unclosedWithDirectiveBraces = [
+        'stateDiagram-v2',
+        '  state {',
+        '    %%{ } }%%',
+        '    [*] --> A',
+      ].join('\n');
+      const dirUnclosedErr = await captureParseError(unclosedWithDirectiveBraces);
+      const dirUnclosedDiag = assertValidDiagnostic(
+        dirUnclosedErr.diagnostic,
+        unclosedWithDirectiveBraces,
+        'audit-anon-directive-unclosed'
+      );
+      expect(dirUnclosedDiag.code).toBe('STATE_ANONYMOUS_COMPOSITE');
+      expect(dirUnclosedDiag.line).toBe(2);
+      expect(dirUnclosedDiag.suggestion).toBeUndefined();
+
+      const closedWithThemeDirective = [
+        'stateDiagram-v2',
+        '  state {',
+        "    %%{init: {'theme': 'dark'}}%%",
+        '    [*] --> A',
+        '  }',
+      ].join('\n');
+      const dirClosedErr = await captureParseError(closedWithThemeDirective);
+      const dirClosedDiag = assertValidDiagnostic(
+        dirClosedErr.diagnostic,
+        closedWithThemeDirective,
+        'audit-anon-directive-closed'
+      );
+      expect(dirClosedDiag.code).toBe('STATE_ANONYMOUS_COMPOSITE');
+      expect(dirClosedDiag.line).toBe(2);
+      expect(dirClosedDiag.suggestion).toBe('state CompositeState {');
+      await applyStateSuggestionAndParse(
+        closedWithThemeDirective,
+        dirClosedDiag.line,
+        dirClosedDiag.suggestion
+      );
+    });
+
+    it('avoids lookback FPs on valid spaced-class/tight-href click lines and yields scale -> arrows to STATE_INVALID_ARROW', async () => {
+      const validClickThenStrayBraceCases: readonly { label: string; clickLine: string }[] = [
+        {
+          label: 'spaced-style-separator-click',
+          clickLine: '  click Docs ::: active href "https://mermaid.js.org"',
+        },
+        {
+          label: 'tight-href-quote-click',
+          clickLine: '  click Docs href"https://mermaid.js.org"',
+        },
+      ];
+
+      for (const tc of validClickThenStrayBraceCases) {
+        // Confirm the click line itself is genuinely accepted by live stateDiagram.jison
+        await assertStateParsesCleanly(
+          ['stateDiagram-v2', '  classDef active fill:#f9f', '  [*] --> Docs', tc.clickLine].join(
+            '\n'
+          ),
+          `${tc.label}-valid`
+        );
+
+        const broken = [
+          'stateDiagram-v2',
+          '  classDef active fill:#f9f',
+          '  [*] --> Docs',
+          tc.clickLine,
+          '  "stray"',
+        ].join('\n');
+        const err = await captureParseError(broken);
+        const diag = assertValidDiagnostic(err.diagnostic, broken, `${tc.label}-stray-string`);
+        expect(diag.code, tc.label).not.toBe('STATE_CLICK_SYNTAX');
+        expect(diag.line, tc.label).toBe(5);
+      }
+
+      const scaleArrow = 'stateDiagram-v2\n  scale -> Active';
+      const scaleErr = await captureParseError(scaleArrow);
+      const scaleDiag = assertValidDiagnostic(scaleErr.diagnostic, scaleArrow, 'audit-scale-arrow');
+      expect(scaleDiag.code).toBe('STATE_INVALID_ARROW');
+      expect(scaleDiag.line).toBe(2);
+      expect(scaleDiag.suggestion).toBeUndefined();
+
+      const scaleCommentWithArrow = 'stateDiagram-v2\n  scale 350-px width %% maps -> 350px';
+      const scaleCommentErr = await captureParseError(scaleCommentWithArrow);
+      const scaleCommentDiag = assertValidDiagnostic(
+        scaleCommentErr.diagnostic,
+        scaleCommentWithArrow,
+        'audit-scale-comment-arrow'
+      );
+      expect(scaleCommentDiag.code).toBe('STATE_SCALE_SYNTAX');
+      expect(scaleCommentDiag.line).toBe(2);
+      expect(scaleCommentDiag.suggestion).toBeUndefined();
+    });
+  });
 });
