@@ -23,6 +23,11 @@ const getStyles = (options: FlowChartStyleOptions): string =>
   [data-look="neo"].cluster rect {
     filter: none;
   }
+  .edgeLabel rect.label-rect-bg {
+    opacity: 0.92;
+    fill: ${options.edgeLabelBackground};
+    stroke: none;
+  }
 `;
 
 export default getStyles;

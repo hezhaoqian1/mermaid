@@ -56,20 +56,22 @@ export async function measureGroupLabel(
     // clone so `node.labelBBox` is exact across both Dagre and ELK without mutating `node`.
     const isRoundedHeader = node.shape === 'roundedWithTitle';
     const isUsecaseBoundary = node.shape === 'usecaseSystemBoundary';
-    const effectiveWidth = isRoundedHeader
-      ? Number.POSITIVE_INFINITY
-      : isUsecaseBoundary
-        ? 200
-        : measureWidth;
+    const isSwimlaneHeader = node.shape === 'swimlane' || node.shape === 'pool';
+    const effectiveWidth =
+      isRoundedHeader || isSwimlaneHeader
+        ? Number.POSITIVE_INFINITY
+        : isUsecaseBoundary
+          ? 200
+          : measureWidth;
     const measureNode =
-      effectiveWidth === undefined && !isRoundedHeader && !isUsecaseBoundary
+      effectiveWidth === undefined && !isRoundedHeader && !isUsecaseBoundary && !isSwimlaneHeader
         ? node
         : {
             ...node,
             ...(effectiveWidth === undefined ? {} : { width: effectiveWidth }),
             ...(isRoundedHeader
               ? { labelType: 'text' as const }
-              : isUsecaseBoundary
+              : isUsecaseBoundary || isSwimlaneHeader
                 ? { labelType: 'markdown' as const }
                 : {}),
           };

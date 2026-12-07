@@ -228,6 +228,21 @@ export function assignCoordinates(
     laneWidth[key] = Math.max(laneWidth[key] ?? 0, nodesWidth + 2 * side);
   }
 
+  // In LR/RL layouts, canonical lane X-span becomes the lane's vertical height after
+  // `applyLrDirectionTransform` transposes X/Y. Reserve enough span for long rotated
+  // lane titles (up to the single-line cap) so they stay inside their lane header band.
+  if (isHorizontal) {
+    const MAX_LR_SINGLE_LINE_TITLE = 280;
+    for (const L of lanesUsed) {
+      const lb = gWithDummies.nodeById.get(L)?.labelBBox;
+      if (lb && Number.isFinite(lb.width) && lb.width > 0) {
+        const desiredTitleSpan = Math.min(lb.width, MAX_LR_SINGLE_LINE_TITLE) + 24;
+        const minCanonicalWidth = Math.max(0, desiredTitleSpan - laneGap);
+        laneWidth[L] = Math.max(laneWidth[L] ?? 0, minCanonicalWidth);
+      }
+    }
+  }
+
   const centerX = new Map<string | null, number>();
   {
     const widths = laneOrderColumns.map(

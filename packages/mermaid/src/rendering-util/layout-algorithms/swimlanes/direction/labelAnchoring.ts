@@ -412,6 +412,56 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
       return undefined;
     };
 
+    const tryPerpendicularPool = (
+      pool: SegmentCandidate[],
+      allowForeignEdgeOverlap = false,
+      requireEndpointClearance = true
+    ): { laneId: string; anchor: { midX: number; midY: number } } | undefined => {
+      const rankedPool = rankSegments(pool);
+      const offsetY = Math.max(0, lh / 2 - 1);
+      const offsetX = Math.max(0, lw / 2 - 1);
+      for (const seg of rankedPool) {
+        const offsets =
+          seg.orientation === 'horizontal'
+            ? [
+                { dx: 0, dy: -offsetY },
+                { dx: 0, dy: offsetY },
+              ]
+            : [
+                { dx: -offsetX, dy: 0 },
+                { dx: offsetX, dy: 0 },
+              ];
+        for (const t of ALONG_SEGMENT_TS) {
+          const base = anchorAtT(seg, t);
+          if (requireEndpointClearance && !labelClearsTerminalEndpoints(seg, base)) {
+            continue;
+          }
+          for (const { dx, dy } of offsets) {
+            const shifted = { midX: base.midX + dx, midY: base.midY + dy };
+            const rect = rectFromCenterSize(shifted.midX, shifted.midY, lw, lh);
+            const laneId = findContainingLane(rect);
+            if (!laneId) {
+              continue;
+            }
+            if (labelOverlapsOwnMarker(rect, pts)) {
+              continue;
+            }
+            if (overlapsPlacedLabel(labelId, rect)) {
+              continue;
+            }
+            if (labelOverlapsForeignNode(labelId, rect)) {
+              continue;
+            }
+            if (!allowForeignEdgeOverlap && labelOverlapsForeignEdge(edge.id, rect)) {
+              continue;
+            }
+            return { laneId, anchor: shifted };
+          }
+        }
+      }
+      return undefined;
+    };
+
     const findLaneContainingFallback = (
       pool: SegmentCandidate[],
       requireEndpointClearance: boolean,
@@ -419,19 +469,21 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
     ): { laneId: string; anchor: { midX: number; midY: number } } | undefined => {
       const rankedPool = rankSegments(pool);
       for (const seg of rankedPool) {
-        const anchor = { midX: seg.midX, midY: seg.midY };
-        if (requireEndpointClearance && !labelClearsTerminalEndpoints(seg, anchor)) {
-          continue;
-        }
-        const placement = placementForAnchor(anchor);
-        if (
-          placement &&
-          !labelOverlapsOwnMarker(placement.rect, pts) &&
-          !overlapsPlacedLabel(labelId, placement.rect) &&
-          !labelOverlapsForeignNode(labelId, placement.rect) &&
-          (allowForeignEdgeOverlap || !labelOverlapsForeignEdge(edge.id, placement.rect))
-        ) {
-          return { laneId: placement.laneId, anchor: placement.anchor };
+        for (const t of ALONG_SEGMENT_TS) {
+          const anchor = anchorAtT(seg, t);
+          if (requireEndpointClearance && !labelClearsTerminalEndpoints(seg, anchor)) {
+            continue;
+          }
+          const placement = placementForAnchor(anchor);
+          if (
+            placement &&
+            !labelOverlapsOwnMarker(placement.rect, pts) &&
+            !overlapsPlacedLabel(labelId, placement.rect) &&
+            !labelOverlapsForeignNode(labelId, placement.rect) &&
+            (allowForeignEdgeOverlap || !labelOverlapsForeignEdge(edge.id, placement.rect))
+          ) {
+            return { laneId: placement.laneId, anchor: placement.anchor };
+          }
         }
       }
       return undefined;
@@ -440,8 +492,14 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
     const chosen =
       tryPool(poolBase) ??
       (poolBase.length < segments.length ? tryPool(segments) : undefined) ??
+      tryPerpendicularPool(poolBase, false, true) ??
+      (poolBase.length < segments.length
+        ? tryPerpendicularPool(segments, false, true)
+        : undefined) ??
       findLaneContainingFallback(segments, true) ??
+      tryPerpendicularPool(segments, false, false) ??
       findLaneContainingFallback(segments, false) ??
+      tryPerpendicularPool(segments, true, false) ??
       findLaneContainingFallback(segments, false, true);
 
     if (chosen) {

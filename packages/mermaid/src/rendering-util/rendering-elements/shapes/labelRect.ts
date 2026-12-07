@@ -26,10 +26,34 @@ export async function labelRect<T extends SVGGraphicsElement>(parent: D3Selectio
   // add the rect
   const rect = shapeSvg.insert('rect', ':first-child');
 
-  // Hide the rect we are only after the label
-  const totalWidth = 0.1;
-  const totalHeight = 0.1;
-  rect.attr('width', totalWidth).attr('height', totalHeight);
+  // For HTML labels (which render their own `.labelBkg` div) or non-edge-label dummy nodes
+  // (e.g. Dagre self-loop dummies), keep the legacy invisible 0.1×0.1 rect for zero drift.
+  // For pure-SVG edge-label nodes (`htmlLabels: false`), size the background rect around
+  // the text so the underlying edge path does not strike straight through the characters.
+  const isSvgTextLabel = label.select('foreignObject').empty();
+  if (
+    node.isEdgeLabel &&
+    isSvgTextLabel &&
+    Number.isFinite(bbox.width) &&
+    bbox.width > 0 &&
+    Number.isFinite(bbox.height) &&
+    bbox.height > 0
+  ) {
+    const padX = 4;
+    const padY = 2;
+    rect
+      .attr('class', 'label-rect-bg')
+      .attr('x', -(bbox.width / 2) - padX)
+      .attr('y', -(bbox.height / 2) - padY)
+      .attr('width', bbox.width + padX * 2)
+      .attr('height', bbox.height + padY * 2)
+      .attr('rx', 2)
+      .attr('ry', 2);
+  } else {
+    const totalWidth = 0.1;
+    const totalHeight = 0.1;
+    rect.attr('width', totalWidth).attr('height', totalHeight);
+  }
   shapeSvg.attr('class', 'label edgeLabel');
   label.attr(
     'transform',
