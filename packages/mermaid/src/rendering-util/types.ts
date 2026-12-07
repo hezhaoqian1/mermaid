@@ -133,6 +133,7 @@ export interface ClusterNode extends BaseNode {
   shape?: ClusterShapeID;
   isGroup: true;
   isEdgeLabel?: boolean;
+  maskSvgEdgeLabel?: boolean;
   edgeStart?: string;
   edgeEnd?: string;
   isDummy?: boolean;
@@ -141,6 +142,7 @@ export interface NonClusterNode extends BaseNode {
   shape?: ShapeID;
   isGroup: false;
   isEdgeLabel?: boolean;
+  maskSvgEdgeLabel?: boolean;
   edgeStart?: string;
   edgeEnd?: string;
   isDummy?: boolean;

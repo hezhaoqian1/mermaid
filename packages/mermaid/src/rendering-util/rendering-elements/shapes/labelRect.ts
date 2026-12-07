@@ -26,13 +26,16 @@ export async function labelRect<T extends SVGGraphicsElement>(parent: D3Selectio
   // add the rect
   const rect = shapeSvg.insert('rect', ':first-child');
 
-  // For HTML labels (which render their own `.labelBkg` div) or non-edge-label dummy nodes
-  // (e.g. Dagre self-loop dummies), keep the legacy invisible 0.1×0.1 rect for zero drift.
-  // For pure-SVG edge-label nodes (`htmlLabels: false`), size the background rect around
-  // the text so the underlying edge path does not strike straight through the characters.
+  // For HTML labels (which render their own `.labelBkg` div), non-edge-label dummy nodes
+  // (e.g. Dagre self-loop dummies), and shared grid/ddlt edge-label nodes (whose diagram
+  // stylesheets only style `.edgeLabel .label rect` rather than direct-child `rect.label-rect-bg`),
+  // keep the legacy invisible 0.1×0.1 rect for zero cross-diagram SVG drift.
+  // Only opt-in pure-SVG edge-label nodes (`maskSvgEdgeLabel: true`, e.g. swimlane-beta)
+  // size a `.label-rect-bg` backdrop so the underlying edge path does not strike through text.
   const isSvgTextLabel = label.select('foreignObject').empty();
   if (
     node.isEdgeLabel &&
+    node.maskSvgEdgeLabel === true &&
     isSvgTextLabel &&
     Number.isFinite(bbox.width) &&
     bbox.width > 0 &&

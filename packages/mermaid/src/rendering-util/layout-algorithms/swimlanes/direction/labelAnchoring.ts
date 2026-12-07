@@ -2,12 +2,10 @@
 import type { Edge, Node } from '../../../types.js';
 import {
   dedupeConsecutivePoints,
-  inflateRect,
   rectContainsRect,
   rectFromCenterSize,
   rectOfNodeBounds,
   rectsOverlap,
-  segmentBoundsOverlapRect,
 } from './geometry.js';
 import type { RectBounds } from './geometry.js';
 import { buildLaneModel } from '../lanes.js';
@@ -72,14 +70,10 @@ function normalizeRect(rect: RectBounds): RectBounds {
   };
 }
 
-function labelOverlapsOwnMarker(rect: RectBounds, pts: { x: number; y: number }[]): boolean {
-  const visiblePts = dedupeConsecutivePoints(pts);
-  const startMarker = markerClearanceRectFor(visiblePts, true);
-  const endMarker = markerClearanceRectFor(visiblePts, false);
-  return [startMarker, endMarker].some(
-    (marker) => marker && rectsOverlap(rect, normalizeRect(marker))
-  );
-}
+const ALONG_SEGMENT_TS = [0.5, 0.25, 0.75, 0.05, 0.95, 0.15, 0.85, 0.1, 0.9];
+const DENSE_ALONG_SEGMENT_TS = [0.5, 0.25, 0.75];
+const DENSE_CORRIDOR_SEGMENT_THRESHOLD = 64;
+const MAX_DENSE_EDGE_CHECKS_PER_EDGE = 4000;
 
 export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, Node>): void {
   // Build a set of foreign polylines once for overlap checks. Labelled
@@ -88,8 +82,10 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
   type RectLite = RectBounds;
   interface SegmentLite {
     edgeId: string;
-    p1: { x: number; y: number };
-    p2: { x: number; y: number };
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
   }
   const allEdgeSegments: SegmentLite[] = [];
   for (const other of edges) {
@@ -101,7 +97,15 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
       continue;
     }
     for (let i = 0; i < pts.length - 1; i++) {
-      allEdgeSegments.push({ edgeId: other.id, p1: pts[i], p2: pts[i + 1] });
+      const p1 = pts[i];
+      const p2 = pts[i + 1];
+      allEdgeSegments.push({
+        edgeId: other.id,
+        minX: Math.min(p1.x, p2.x),
+        maxX: Math.max(p1.x, p2.x),
+        minY: Math.min(p1.y, p2.y),
+        maxY: Math.max(p1.y, p2.y),
+      });
     }
   }
 
@@ -152,35 +156,6 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
   // labels a little farther away so the arrowhead remains visually readable.
   const LABEL_ENDPOINT_CLEARANCE = 12;
 
-  const labelOverlapsForeignNode = (labelId: string, rect: RectLite): boolean => {
-    const buffered = inflateRect(rect, LABEL_PLACEMENT_BUFFER);
-    for (const { nodeId, rect: nr } of foreignNodeRects) {
-      if (nodeId === labelId) {
-        continue;
-      }
-      if (rectsOverlap(buffered, nr)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const labelOverlapsForeignEdge = (edgeId: string, rect: RectLite): boolean => {
-    const buffered = inflateRect(rect, LABEL_PLACEMENT_BUFFER);
-    for (const s of allEdgeSegments) {
-      if (s.edgeId === edgeId) {
-        continue;
-      }
-      if (segmentBoundsOverlapRect(s.p1, s.p2, buffered)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const labelOverlapsAnything = (labelId: string, edgeId: string, rect: RectLite): boolean =>
-    labelOverlapsForeignNode(labelId, rect) || labelOverlapsForeignEdge(edgeId, rect);
-
   const placedLabelRects: { labelId: string; rect: RectLite }[] = [];
 
   const findContainingLane = (rect: RectLite): string | undefined => {
@@ -192,10 +167,14 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
     return undefined;
   };
 
-  const overlapsPlacedLabel = (labelId: string, rect: RectLite): boolean =>
-    placedLabelRects.some(
-      (placed) => placed.labelId !== labelId && rectsOverlap(rect, placed.rect)
-    );
+  const overlapsPlacedLabel = (labelId: string, rect: RectLite): boolean => {
+    for (const placed of placedLabelRects) {
+      if (placed.labelId !== labelId && rectsOverlap(rect, placed.rect)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   interface SegmentCandidate {
     idx: number;
@@ -302,7 +281,116 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
     // picks the placement with widest clearance to foreign geometry.
     const firstVisibleSegment = segments[0];
     const lastVisibleSegment = segments[segments.length - 1];
-    const ALONG_SEGMENT_TS = [0.5, 0.25, 0.75, 0.05, 0.95, 0.15, 0.85, 0.1, 0.9];
+
+    // Precompute edge-invariant marker clearance rects, ranked segment pools, and
+    // bounding-box-filtered foreign geometry once per edge outside the inner candidate loops.
+    const visiblePts = dedupeConsecutivePoints(pts);
+    const rawStartMarker = markerClearanceRectFor(visiblePts, true);
+    const rawEndMarker = markerClearanceRectFor(visiblePts, false);
+    const startMarker = rawStartMarker ? normalizeRect(rawStartMarker) : undefined;
+    const endMarker = rawEndMarker ? normalizeRect(rawEndMarker) : undefined;
+    const overlapsOwnMarker = (rect: RectLite): boolean =>
+      (startMarker !== undefined && rectsOverlap(rect, startMarker)) ||
+      (endMarker !== undefined && rectsOverlap(rect, endMarker));
+
+    const rankedPoolBase = rankSegments(poolBase);
+    const rankedSegments = poolBase.length < segments.length ? rankSegments(segments) : undefined;
+
+    let edgeMinX = Infinity;
+    let edgeMaxX = -Infinity;
+    let edgeMinY = Infinity;
+    let edgeMaxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < edgeMinX) {
+        edgeMinX = p.x;
+      }
+      if (p.x > edgeMaxX) {
+        edgeMaxX = p.x;
+      }
+      if (p.y < edgeMinY) {
+        edgeMinY = p.y;
+      }
+      if (p.y > edgeMaxY) {
+        edgeMaxY = p.y;
+      }
+    }
+    const filterPadX = lw + LABEL_PLACEMENT_BUFFER + 1;
+    const filterPadY = lh + LABEL_PLACEMENT_BUFFER + 1;
+    const searchLeft = edgeMinX - filterPadX;
+    const searchRight = edgeMaxX + filterPadX;
+    const searchTop = edgeMinY - filterPadY;
+    const searchBottom = edgeMaxY + filterPadY;
+
+    const nearbyForeignNodes: RectLite[] = [];
+    for (const entry of foreignNodeRects) {
+      if (entry.nodeId === labelId) {
+        continue;
+      }
+      const nr = entry.rect;
+      if (
+        nr.right > searchLeft &&
+        nr.left < searchRight &&
+        nr.bottom > searchTop &&
+        nr.top < searchBottom
+      ) {
+        nearbyForeignNodes.push(nr);
+      }
+    }
+
+    const nearbyForeignSegments: SegmentLite[] = [];
+    for (const s of allEdgeSegments) {
+      if (s.edgeId === edge.id) {
+        continue;
+      }
+      if (
+        s.maxX > searchLeft &&
+        s.minX < searchRight &&
+        s.maxY > searchTop &&
+        s.minY < searchBottom
+      ) {
+        nearbyForeignSegments.push(s);
+      }
+    }
+
+    const isDenseCorridor = nearbyForeignSegments.length > DENSE_CORRIDOR_SEGMENT_THRESHOLD;
+    const alongTs = isDenseCorridor ? DENSE_ALONG_SEGMENT_TS : ALONG_SEGMENT_TS;
+    let denseEdgeChecksRemaining = MAX_DENSE_EDGE_CHECKS_PER_EDGE;
+
+    const labelOverlapsNearbyForeignNode = (rect: RectLite): boolean => {
+      const bLeft = rect.left - LABEL_PLACEMENT_BUFFER;
+      const bRight = rect.right + LABEL_PLACEMENT_BUFFER;
+      const bTop = rect.top - LABEL_PLACEMENT_BUFFER;
+      const bBottom = rect.bottom + LABEL_PLACEMENT_BUFFER;
+      for (const nr of nearbyForeignNodes) {
+        if (bLeft < nr.right && bRight > nr.left && bTop < nr.bottom && bBottom > nr.top) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const labelOverlapsNearbyForeignEdge = (rect: RectLite): boolean => {
+      if (isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+        return true;
+      }
+      const bLeft = rect.left - LABEL_PLACEMENT_BUFFER;
+      const bRight = rect.right + LABEL_PLACEMENT_BUFFER;
+      const bTop = rect.top - LABEL_PLACEMENT_BUFFER;
+      const bBottom = rect.bottom + LABEL_PLACEMENT_BUFFER;
+      for (const s of nearbyForeignSegments) {
+        if (isDenseCorridor) {
+          if (denseEdgeChecksRemaining <= 0) {
+            return true;
+          }
+          denseEdgeChecksRemaining--;
+        }
+        if (s.maxX > bLeft && s.minX < bRight && s.maxY > bTop && s.minY < bBottom) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const anchorAtT = (seg: SegmentCandidate, t: number): { midX: number; midY: number } => {
       const a = pts[seg.idx];
       const b = pts[seg.idx + 1];
@@ -385,11 +473,16 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
       return true;
     };
     const tryPool = (
-      pool: SegmentCandidate[]
+      rankedPool: SegmentCandidate[]
     ): { laneId: string; anchor: { midX: number; midY: number } } | undefined => {
-      const rankedPool = rankSegments(pool);
+      if (isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+        return undefined;
+      }
       for (const seg of rankedPool) {
-        for (const t of ALONG_SEGMENT_TS) {
+        for (const t of alongTs) {
+          if (isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+            return undefined;
+          }
           const anchor = anchorAtT(seg, t);
           if (!labelClearsTerminalEndpoints(seg, anchor)) {
             continue;
@@ -398,13 +491,16 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
           if (!placement) {
             continue;
           }
-          if (labelOverlapsOwnMarker(placement.rect, pts)) {
+          if (overlapsOwnMarker(placement.rect)) {
             continue;
           }
           if (overlapsPlacedLabel(labelId, placement.rect)) {
             continue;
           }
-          if (!labelOverlapsAnything(labelId, edge.id, placement.rect)) {
+          if (
+            !labelOverlapsNearbyForeignNode(placement.rect) &&
+            !labelOverlapsNearbyForeignEdge(placement.rect)
+          ) {
             return { laneId: placement.laneId, anchor: placement.anchor };
           }
         }
@@ -413,11 +509,13 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
     };
 
     const tryPerpendicularPool = (
-      pool: SegmentCandidate[],
+      rankedPool: SegmentCandidate[],
       allowForeignEdgeOverlap = false,
       requireEndpointClearance = true
     ): { laneId: string; anchor: { midX: number; midY: number } } | undefined => {
-      const rankedPool = rankSegments(pool);
+      if (!allowForeignEdgeOverlap && isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+        return undefined;
+      }
       const offsetY = Math.max(0, lh / 2 - 1);
       const offsetX = Math.max(0, lw / 2 - 1);
       for (const seg of rankedPool) {
@@ -431,7 +529,10 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
                 { dx: -offsetX, dy: 0 },
                 { dx: offsetX, dy: 0 },
               ];
-        for (const t of ALONG_SEGMENT_TS) {
+        for (const t of alongTs) {
+          if (!allowForeignEdgeOverlap && isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+            return undefined;
+          }
           const base = anchorAtT(seg, t);
           if (requireEndpointClearance && !labelClearsTerminalEndpoints(seg, base)) {
             continue;
@@ -443,16 +544,16 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
             if (!laneId) {
               continue;
             }
-            if (labelOverlapsOwnMarker(rect, pts)) {
+            if (overlapsOwnMarker(rect)) {
               continue;
             }
             if (overlapsPlacedLabel(labelId, rect)) {
               continue;
             }
-            if (labelOverlapsForeignNode(labelId, rect)) {
+            if (labelOverlapsNearbyForeignNode(rect)) {
               continue;
             }
-            if (!allowForeignEdgeOverlap && labelOverlapsForeignEdge(edge.id, rect)) {
+            if (!allowForeignEdgeOverlap && labelOverlapsNearbyForeignEdge(rect)) {
               continue;
             }
             return { laneId, anchor: shifted };
@@ -463,13 +564,18 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
     };
 
     const findLaneContainingFallback = (
-      pool: SegmentCandidate[],
+      rankedPool: SegmentCandidate[],
       requireEndpointClearance: boolean,
       allowForeignEdgeOverlap = false
     ): { laneId: string; anchor: { midX: number; midY: number } } | undefined => {
-      const rankedPool = rankSegments(pool);
+      if (!allowForeignEdgeOverlap && isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+        return undefined;
+      }
       for (const seg of rankedPool) {
-        for (const t of ALONG_SEGMENT_TS) {
+        for (const t of alongTs) {
+          if (!allowForeignEdgeOverlap && isDenseCorridor && denseEdgeChecksRemaining <= 0) {
+            return undefined;
+          }
           const anchor = anchorAtT(seg, t);
           if (requireEndpointClearance && !labelClearsTerminalEndpoints(seg, anchor)) {
             continue;
@@ -477,10 +583,10 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
           const placement = placementForAnchor(anchor);
           if (
             placement &&
-            !labelOverlapsOwnMarker(placement.rect, pts) &&
+            !overlapsOwnMarker(placement.rect) &&
             !overlapsPlacedLabel(labelId, placement.rect) &&
-            !labelOverlapsForeignNode(labelId, placement.rect) &&
-            (allowForeignEdgeOverlap || !labelOverlapsForeignEdge(edge.id, placement.rect))
+            !labelOverlapsNearbyForeignNode(placement.rect) &&
+            (allowForeignEdgeOverlap || !labelOverlapsNearbyForeignEdge(placement.rect))
           ) {
             return { laneId: placement.laneId, anchor: placement.anchor };
           }
@@ -489,18 +595,16 @@ export function anchorLabelsToPolyline(edges: Edge[], nodeByIdMap: Map<string, N
       return undefined;
     };
 
+    const allRanked = rankedSegments ?? rankedPoolBase;
     const chosen =
-      tryPool(poolBase) ??
-      (poolBase.length < segments.length ? tryPool(segments) : undefined) ??
-      tryPerpendicularPool(poolBase, false, true) ??
-      (poolBase.length < segments.length
-        ? tryPerpendicularPool(segments, false, true)
-        : undefined) ??
-      findLaneContainingFallback(segments, true) ??
-      tryPerpendicularPool(segments, false, false) ??
-      findLaneContainingFallback(segments, false) ??
-      tryPerpendicularPool(segments, true, false) ??
-      findLaneContainingFallback(segments, false, true);
+      tryPool(rankedPoolBase) ??
+      (rankedSegments ? tryPool(rankedSegments) : undefined) ??
+      tryPerpendicularPool(rankedPoolBase, false, true) ??
+      (rankedSegments ? tryPerpendicularPool(rankedSegments, false, true) : undefined) ??
+      tryPerpendicularPool(allRanked, false, false) ??
+      findLaneContainingFallback(allRanked, false) ??
+      tryPerpendicularPool(allRanked, true, false) ??
+      findLaneContainingFallback(allRanked, false, true);
 
     if (chosen) {
       labelNode.x = chosen.anchor.midX;

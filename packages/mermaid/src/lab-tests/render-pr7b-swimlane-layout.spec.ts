@@ -184,6 +184,7 @@ describe('PR #R7B — swimlane-beta LR/TD CJK title bands, SVG edge-label mask &
         labelType: 'text',
         shape: 'labelRect',
         isEdgeLabel: true,
+        maskSvgEdgeLabel: true,
         isGroup: false,
       } as Node;
       await labelRect(parent, svgEdgeLabel);
@@ -732,6 +733,136 @@ describe('PR #R7B — swimlane-beta LR/TD CJK title bands, SVG edge-label mask &
       }
     } finally {
       restore();
+    }
+  });
+
+  it('keeps legacy 0.1x0.1 rect on non-swimlane grid/ddlt pure-SVG edge labels to prevent solid-black boxes (Audit P1-1)', async () => {
+    const restore = installSvgMetricsMock();
+    try {
+      // Unit check: generic grid/ddlt `isEdgeLabel: true` labelRect WITHOUT swimlane `maskSvgEdgeLabel` opt-in
+      // must keep the legacy 0.1×0.1 rect with no unstyled `.label-rect-bg` class.
+      setConfig({ htmlLabels: false, flowchart: { htmlLabels: false } });
+      const rootSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      document.body.appendChild(rootSvg);
+      const parent = select(rootSvg);
+
+      const gridEdgeLabel = {
+        id: 'grid-edge-label-1',
+        label: 'places',
+        labelType: 'text',
+        shape: 'labelRect',
+        isEdgeLabel: true,
+        isGroup: false,
+      } as Node;
+      await labelRect(parent, gridEdgeLabel);
+      const rect = rootSvg.querySelector('rect')!;
+      expect(rect.getAttribute('class')).toBeNull();
+      expect(rect.getAttribute('width')).toBe('0.1');
+      expect(rect.getAttribute('height')).toBe('0.1');
+
+      // E2E check: erDiagram + layout: grid + htmlLabels: false must NOT emit unstyled `rect.label-rect-bg`
+      // (er/styles.ts only styles `.edgeLabel .label rect`, so a direct-child `rect.label-rect-bg` renders solid #000000).
+      mermaidAPI.initialize({
+        securityLevel: 'strict',
+        logLevel: 'fatal',
+        htmlLabels: false,
+        layout: 'grid',
+      });
+      const erSource = `erDiagram
+  CUSTOMER ||--o{ ORDER : places`;
+      const { svg: erSvg } = await mermaidAPI.render('er-grid-svg-audit-p1-1', erSource);
+      expect(erSvg).not.toContain('NaN');
+      const host = document.createElement('div');
+      host.innerHTML = erSvg;
+      expect(host.querySelectorAll('rect.label-rect-bg').length).toBe(0);
+    } finally {
+      restore();
+    }
+  });
+
+  it('anchors 240 dense parallel labeled edges in anchorLabelsToPolyline without freezing (< 300ms, Audit P1-2)', () => {
+    const edgeCount = 240;
+    const nodes: Node[] = [
+      {
+        id: 'lane-top',
+        isGroup: true,
+        shape: 'swimlane',
+        x: 600,
+        y: 600,
+        width: 1200,
+        height: 1200,
+      } as Node,
+      {
+        id: 'lane-bot',
+        isGroup: true,
+        shape: 'swimlane',
+        x: 600,
+        y: 1800,
+        width: 1200,
+        height: 1200,
+      } as Node,
+      {
+        id: 'src',
+        parentId: 'lane-top',
+        isGroup: false,
+        x: 60,
+        y: 600,
+        width: 60,
+        height: 60,
+      } as Node,
+      {
+        id: 'dst',
+        parentId: 'lane-bot',
+        isGroup: false,
+        x: 1140,
+        y: 1800,
+        width: 60,
+        height: 60,
+      } as Node,
+    ];
+    const edges: Edge[] = [];
+    for (let i = 0; i < edgeCount; i++) {
+      const labelId = `dense-lbl-${i}`;
+      const yCorridor = 120 + i * 4;
+      const xJog1 = 180 + (i % 20) * 4;
+      const xJog2 = 960 + (i % 20) * 4;
+      nodes.push({
+        id: labelId,
+        parentId: 'lane-top',
+        isGroup: false,
+        isEdgeLabel: true,
+        x: 500,
+        y: yCorridor,
+        width: 96,
+        height: 24,
+      } as Node);
+      edges.push({
+        id: `dense-e-${i}`,
+        start: 'src',
+        end: 'dst',
+        labelNodeId: labelId,
+        points: [
+          { x: 90, y: yCorridor },
+          { x: xJog1, y: yCorridor },
+          { x: xJog1, y: yCorridor + 24 },
+          { x: xJog2, y: yCorridor + 24 },
+          { x: xJog2, y: 1260 + i * 4 },
+          { x: 1110, y: 1260 + i * 4 },
+        ],
+      } as Edge);
+    }
+
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const start = performance.now();
+    anchorLabelsToPolyline(edges, nodeMap);
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs, `240 dense parallel edges took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(300);
+    // Every anchored label keeps finite coordinates inside a lane
+    for (let i = 0; i < edgeCount; i++) {
+      const lbl = nodeMap.get(`dense-lbl-${i}`)!;
+      expect(Number.isFinite(lbl.x)).toBe(true);
+      expect(Number.isFinite(lbl.y)).toBe(true);
     }
   });
 });

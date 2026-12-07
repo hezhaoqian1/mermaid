@@ -81,6 +81,7 @@ export function createEdgeLabelNodes(data: LayoutData): LayoutData {
       width: 0, // populated when rendered / applied from fixture
       height: 0,
       isEdgeLabel: true,
+      maskSvgEdgeLabel: true,
       isDummy: true,
       parentId: labelLane,
       isGroup: false,
